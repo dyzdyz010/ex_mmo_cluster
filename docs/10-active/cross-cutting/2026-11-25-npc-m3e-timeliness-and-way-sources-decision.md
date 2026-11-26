@@ -670,30 +670,31 @@ flowchart LR
   写入 §一（已定 ⑨–⑪）、§3.0 A-13 / A-14、§七 风险 1 / 4 / 10、§九 与附录 B.4 的引用。**待用户定的题清零；仍未实施、未实跑。**
 - 2026-11-25T15:25Z：开始离线实施（第十个统筹会话）。第 0 步：M-3d 的 `harness/`、`configs/`、`scripts/` 复制到 `.demo/observe/npc-three-loop-m3e-20261125/`，基线测试全绿（harness 79 / 69 / 83 / 52，
   scripts 109 / 13 / 18 / 11），指纹 `464f047c848998fa`（同 M-3d）。第 1–21 步各交一个单独代理会话；§八 允许的两处并行因各步在同一副本里做原位变异会互相误红，统筹改为全部串行。进度明细在该目录 `plan.md`。
-- 2026-11-25T15:55Z：第 1 步（store 计划侧：种类 command、after 与提交时检查、关闭结局、last_run.status、三种事实、append_judged_fact）完成并经统筹核对，指纹 `9a792b3ae2b1f0c0`。另按 §十 回填清单第 1–7 条与同义处回填现行文档（只加注）。
-- 2026-11-25T16:10Z：第 2 步（store 心智侧：way_judgments 栏、named_regions；一次性指令不能当 parent）完成并经统筹核对，指纹 `ed3d6db46d0861ef`。
-- 2026-11-25T16:35Z：第 3 步（queue_view：window_ended、item_status、after_status、stop_asked、one_shot_facts_due、open_items；doable 改由 item_status）完成并经统筹核对，指纹 `5c119302ca0dd413`。
-- 2026-11-25T16:55Z：第 4 步（契约数据：semantic_types.json 的 arg_sources，24 原子 70 参数 3 节点；accept 读入）完成并经统筹核对，指纹 `61f693d14b124669`。
-- 2026-11-25T17:25Z：第 5 步（接纳：读钟一次、回执 game_time、Q3、after 透传、关闭结局、accept.RULES 21 个码、原子记录字段）完成并经统筹核对，指纹 `730e95f8682ff4f3`；§3.11 漏列的 run.py / fakes.py 夹具各补 after: None。
-- 2026-11-25T17:30Z：第 6 步（接纳：contract_problems 接入、删 build_site_problems 与 do_listed 查树一半、experience_check；原 B-10 的 prefab remove / replace 由收变拒）完成并经统筹核对，指纹 `459876eb1b045e2e`。
-- 2026-11-25T17:50Z：第 7 步（区域名接纳侧：sem.region、区域名三条、note_region 重名、render._kind；sem 为 null 按开放类型）完成并经统筹核对，指纹 `4f92ff52b0069bea`。另：用户定第 7–10 步照做，第 11 步起暂停，等另一份意图图稿定了再决定。
-- 2026-11-25T18:10Z：第 8 步（指令接纳侧：add_command 只给表思考、command_calls / command_decode、保留名 one_time_command、ITEM_ID 补 c4、think.HINT）完成并经统筹核对，指纹 `f4c0ac35cd37dd6d`。附录 B.4 例子的 <CALLS> 暂为占位，按已定 ⑪ 在实跑准备时填；表思考工具表 53,889 → 65,950 字符。
-- 2026-11-25T18:30Z：第 9 步（评价接纳侧：evaluate_experience 工具定义、way_unknown / version_mismatch / given_at_start、评价追加不改经验、丢弃记录）完成并经统筹核对，指纹 `e0357623f249191b`。
-- 2026-11-25T19:05Z：第 10 步（思考强度按会话类型 outer low / inner high、别名载入即拒；会话 game_minute；experience_check 事件；boot 多 contract_sha / named_regions）完成并经统筹核对，指纹 `4ac4e20efda2f5d2`。§3.11 漏列、统筹允许的清单外改动：presets.py boot 事件一处、outer.py / inner.py 各一行传游戏钟。**按用户定在此暂停**：第 11 步起等意图图稿（docs/10-active/cross-cutting/2026-11-25-npc-intention-graph-decision.md，另一会话写、待用户定）定了再决定。仍未实跑、0 次模型请求。
+- 2026-11-25T15:42Z：第 1 步（store 计划侧：种类 command、after 与提交时检查、关闭结局、last_run.status、三种事实、append_judged_fact）完成并经统筹核对，指纹 `9a792b3ae2b1f0c0`。另按 §十 回填清单第 1–7 条与同义处回填现行文档（只加注）。
+- 2026-11-25T15:54Z：第 2 步（store 心智侧：way_judgments 栏、named_regions；一次性指令不能当 parent）完成并经统筹核对，指纹 `ed3d6db46d0861ef`。
+- 2026-11-25T16:16Z：第 3 步（queue_view：window_ended、item_status、after_status、stop_asked、one_shot_facts_due、open_items；doable 改由 item_status）完成并经统筹核对，指纹 `5c119302ca0dd413`。
+- 2026-11-25T16:32Z：第 4 步（契约数据：semantic_types.json 的 arg_sources，24 原子 70 参数 3 节点；accept 读入）完成并经统筹核对，指纹 `61f693d14b124669`。
+- 2026-11-25T16:58Z：第 5 步（接纳：读钟一次、回执 game_time、Q3、after 透传、关闭结局、accept.RULES 21 个码、原子记录字段）完成并经统筹核对，指纹 `730e95f8682ff4f3`；§3.11 漏列的 run.py / fakes.py 夹具各补 after: None。
+- 2026-11-25T17:25Z：第 6 步（接纳：contract_problems 接入、删 build_site_problems 与 do_listed 查树一半、experience_check；原 B-10 的 prefab remove / replace 由收变拒）完成并经统筹核对，指纹 `459876eb1b045e2e`。
+- 2026-11-25T23:35Z：第 7 步（区域名接纳侧：sem.region、区域名三条、note_region 重名、render._kind；sem 为 null 按开放类型）完成并经统筹核对，指纹 `4f92ff52b0069bea`。另：用户定第 7–10 步照做，第 11 步起暂停，等另一份意图图稿定了再决定。
+- 2026-11-25T23:52Z：第 8 步（指令接纳侧：add_command 只给表思考、command_calls / command_decode、保留名 one_time_command、ITEM_ID 补 c4、think.HINT）完成并经统筹核对，指纹 `f4c0ac35cd37dd6d`。附录 B.4 例子的 <CALLS> 暂为占位，按已定 ⑪ 在实跑准备时填；表思考工具表 53,889 → 65,950 字符。
+- 2026-11-26T00:08Z：第 9 步（评价接纳侧：evaluate_experience 工具定义、way_unknown / version_mismatch / given_at_start、评价追加不改经验、丢弃记录）完成并经统筹核对，指纹 `e0357623f249191b`。
+- 2026-11-26T00:33Z：第 10 步（思考强度按会话类型 outer low / inner high、别名载入即拒；会话 game_minute；experience_check 事件；boot 多 contract_sha / named_regions）完成并经统筹核对，指纹 `4ac4e20efda2f5d2`。§3.11 漏列、统筹允许的清单外改动：presets.py boot 事件一处、outer.py / inner.py 各一行传游戏钟。**按用户定在此暂停**：第 11 步起等意图图稿（docs/10-active/cross-cutting/2026-11-25-npc-intention-graph-decision.md，另一会话写、待用户定）定了再决定。仍未实跑、0 次模型请求。
 - 2026-11-25：用户定[总框架稿](2026-11-25-npc-four-layer-framework-decision.md)（U-34、U-35），按其 §11 第 3 条回填本稿，只加注、原文保留：§一 已定 ①②、Q1–Q2；§3.0 统一命名表的条目状态、前驱状态、新事实种类、Jev 选项、日志字段五行；§3.1 D-1；§3.2 D-2 两处；§3.3 D-3 四处；§3.5 D-5 两处；§3.7 D-7；§3.9 D-9；§五 O-1–O-4；§八 做法与第 11、12 步；§十 末尾；统筹另补 §二“前驱不收列表”、§3.0 节点字段 `after` 两处；第 11 步起按其 §10 继续。
 - 2026-11-25（第十个统筹会话，续）：暂停解除，按总框架稿 §10 继续：次序 11a → 11 → 12a → 12b → 12c → 13–21（第 12 步 D-1 不做）。开工前核对试验台自第 10 步后未动（指纹 `4ac4e20efda2f5d2`）。第 11a 步已派出（after 收列表、after_closed 按 F-H-7、有方式的节点不挂子节点、删 stop_asked）；提示词里 after 的字段说明与 AFTER_TEXT 由统筹按 F-H-1 的列表语义机械改写。
 - 2026-11-25（续）：用户补定（原话「同意，随 ⑪ 一起换」）：一次性指令说明例子的 what / why 随 ⑪ 一起换成出生点附近那条路线的说法，实跑准备时与 <CALLS> 一并定、报用户看；已加注在 §一 ⑪ 与附录 B.4。
-- 2026-11-26T07:40Z：第 11a 步（按总框架稿：after 收列表 F-H-1、after_closed 按 F-H-7、有方式的节点不挂子节点 F-H-6、删 stop_asked）完成并经统筹核对，指纹 `c8fca2eda74f4401`。
-- 2026-11-26T08:15Z：第 11 步（决策循环每轮写两种一次性事实；前驱被打断按总框架稿 F-9）完成并经统筹核对，指纹 `c0931ec2f0fcd761`。总框架稿 §10 的 12a–12c 由统筹细分为 12a 状态表、12b 造不出帧、12c 卡住、12d 判断点与事实种类收尾、12e 挂起帧结局与等待范围（内容不变；先换状态表再取消计划节点问 Jev，免得中间失败条目无人把关被反复重开），明细在 m3e `plan.md`。
-- 2026-11-26T09:10Z：第 12a 步（总框架稿 F-7 状态表、after_status 读前驱的 F-7 状态、F-H-7 补齐、登记 stuck / cannot_start）完成并经统筹核对，指纹 `f775a3f2ceba38e2`。实施中查出 D-3 / O-3“环写不出来”的论证漏了“父条目等它的一步”：一步加 after 能绕成互等的环，已报用户定。
+- 2026-11-26T06:36Z：第 11a 步（按总框架稿：after 收列表 F-H-1、after_closed 按 F-H-7、有方式的节点不挂子节点 F-H-6、删 stop_asked）完成并经统筹核对，指纹 `c8fca2eda74f4401`。
+- 2026-11-26T07:02Z：第 11 步（决策循环每轮写两种一次性事实；前驱被打断按总框架稿 F-9）完成并经统筹核对，指纹 `c0931ec2f0fcd761`。总框架稿 §10 的 12a–12c 由统筹细分为 12a 状态表、12b 造不出帧、12c 卡住、12d 判断点与事实种类收尾、12e 挂起帧结局与等待范围（内容不变；先换状态表再取消计划节点问 Jev，免得中间失败条目无人把关被反复重开），明细在 m3e `plan.md`。
+- 2026-11-26T07:53Z：第 12a 步（总框架稿 F-7 状态表、after_status 读前驱的 F-7 状态、F-H-7 补齐、登记 stuck / cannot_start）完成并经统筹核对，指纹 `f775a3f2ceba38e2`。实施中查出 D-3 / O-3“环写不出来”的论证漏了“父条目等它的一步”：一步加 after 能绕成互等的环，已报用户定。
 - 2026-11-26：用户定（原话「照建议，扩到间接情形拒绝」）：`after_ancestor` 扩到间接情形（§3.3“环与死锁”已加注）；由统筹另派一个小步（m3e `plan.md` 的 12b2）实施。
-- 2026-11-26T09:55Z：第 12b 步（造不出帧写 cannot_start、slot_open 每槽一次、window_ended_unstarted 只对 expired 写）完成并经统筹核对，指纹 `e1ca729a0ee8f331`。
+- 2026-11-26T08:20Z：第 12b 步（造不出帧写 cannot_start、slot_open 每槽一次、window_ended_unstarted 只对 expired 写）完成并经统筹核对，指纹 `e1ca729a0ee8f331`。
 - 2026-11-26：用户问当前设计怎样，统筹答：方向对、状态与职责清楚；实施中暴露一类“非终态的永久等待不触发卡住”（被放弃的一步、前驱是备忘）；下次实跑同时改的多。用户定（原话「照建议，先加读数，继续做。既然结构大改那之前的数据肯定不能改用了，要产出新数据，过去的旧经验当然不能再用了」）：不改设计、加两项读数（实跑读数段已加注）、实施照次序继续；第一次实跑先小规模；旧数据不作对照与预估、旧经验不再用（§七 风险 1 已加注），诊断与判定脚本只面向 M-3e 新数据。
 - 2026-11-26（续）：澄清上条：“旧经验”指 M-3d 各运行里表思考写的经验（风险 1 那 64 条），不含启动经验库 G0；G0 已整份过新契约，照用。统筹更正：风险 1 的“55 / 64 会被拒”是旧提示词下的产出对新契约的试算，不能预估新运行；新运行的拒绝次数与用满 6 轮的会话占比只从实跑读数看。
-- 2026-11-26T10:40Z：第 12b2 步（前驱环按 after_ancestor 的间接情形整条拒；reason_kind / reason_detail 改为事实字段）完成并经统筹核对，指纹 `3965e74a874b64c6`。
-- 2026-11-26T12:10Z：第 12c 步（总框架稿 F-8 卡住与 F-H-13 没有可做的事：判定、去重、append_judged_fact 写 stuck 事实、请求原因改为 stop_and_think / stuck / slot_open）完成并经统筹核对，指纹 `62431c69662d8c1f`；合成闭环变慢且 test_run 偶发一条失败、卡住事实字段同名不同义，交收尾小步 12c2。
-- 2026-11-26T11:45Z：第 12c2 步（12c 收尾：合成闭环恢复按会话上限停，test_run 约 4 分钟 → 约 15 s；卡住事实的节点与终态改用专门字段 ends）完成并经统筹核对，指纹 `2227965cd808bfdf`。查出 test_run 偶发失败的根因是睡眠快进向桥要的时刻可能已过（M-3c 起就有的竞态），交小步 12c3 修。
-- 2026-11-26T12:20Z：第 12c3 步（睡眠快进的竞态：桥回“世界时间已过目标”时按权威结局照常 observe、重判，不当致命错误；只认结构化字段）完成并经统筹核对，指纹 `ce28cf5cf025afb2`；test_run 偶发失败的根因收掉。
-- 2026-11-26T12:05Z：第 12d 步（总框架稿 F-5 判断点封闭表：计划节点不问 Jev、挂起帧机械恢复、参数槽不再有 not_now；事实种类与栏按 F-9 收尾）完成并经统筹核对，指纹 `8ef39189bafa9d06`。代理两次因 API 502 中断未交回报，统筹按 README 记录与文件核对。
-- 2026-11-26T13:20Z：第 12e 步（总框架稿 F-H-9 挂起后作废的帧由执行槽写 interrupted 结局；F-4 等待范围 = 请求范围，意图卡住不挡别的意图）完成并经统筹核对，指纹 `7ee50ec0f5b5d525`。总框架稿 §10 的第 12 步至此全部完成。
-- 2026-11-26T13:50Z：第 13 步（指令帧：一次性指令到队头直接开帧、失败即停、结局不写实参、不记经验统计；no_way 过渡收掉）完成并经统筹核对，指纹 `6c0ab06106e1ca2c`。指令里查询原子的结局摘要会带出查询范围，记为 O-5 的已知例外、实跑读数。
+- 2026-11-26T08:37Z：第 12b2 步（前驱环按 after_ancestor 的间接情形整条拒；reason_kind / reason_detail 改为事实字段）完成并经统筹核对，指纹 `3965e74a874b64c6`。
+- 2026-11-26T09:51Z：第 12c 步（总框架稿 F-8 卡住与 F-H-13 没有可做的事：判定、去重、append_judged_fact 写 stuck 事实、请求原因改为 stop_and_think / stuck / slot_open）完成并经统筹核对，指纹 `62431c69662d8c1f`；合成闭环变慢且 test_run 偶发一条失败、卡住事实字段同名不同义，交收尾小步 12c2。
+- 2026-11-26T10:46Z：第 12c2 步（12c 收尾：合成闭环恢复按会话上限停，test_run 约 4 分钟 → 约 15 s；卡住事实的节点与终态改用专门字段 ends）完成并经统筹核对，指纹 `2227965cd808bfdf`。查出 test_run 偶发失败的根因是睡眠快进向桥要的时刻可能已过（M-3c 起就有的竞态），交小步 12c3 修。
+- 2026-11-26T11:01Z：第 12c3 步（睡眠快进的竞态：桥回“世界时间已过目标”时按权威结局照常 observe、重判，不当致命错误；只认结构化字段）完成并经统筹核对，指纹 `ce28cf5cf025afb2`；test_run 偶发失败的根因收掉。
+- 2026-11-26T11:55Z：第 12d 步（总框架稿 F-5 判断点封闭表：计划节点不问 Jev、挂起帧机械恢复、参数槽不再有 not_now；事实种类与栏按 F-9 收尾）完成并经统筹核对，指纹 `8ef39189bafa9d06`。代理两次因 API 502 中断未交回报，统筹按 README 记录与文件核对。
+- 2026-11-26T12:46Z：第 12e 步（总框架稿 F-H-9 挂起后作废的帧由执行槽写 interrupted 结局；F-4 等待范围 = 请求范围，意图卡住不挡别的意图）完成并经统筹核对，指纹 `7ee50ec0f5b5d525`。总框架稿 §10 的第 12 步至此全部完成。
+- 2026-11-26T13:11Z：第 13 步（指令帧：一次性指令到队头直接开帧、失败即停、结局不写实参、不记经验统计；no_way 过渡收掉）完成并经统筹核对，指纹 `6c0ab06106e1ca2c`。指令里查询原子的结局摘要会带出查询范围，记为 O-5 的已知例外、实跑读数。
+- 2026-11-26T13:35Z：更正：本文件第 1–13 步各条进度的时刻原是统筹估写的，有的晚于实际、有一条（第 13 步）晚于当时的钟；已按各步核对产物 `steps/verify-*.txt` 的写入时间改正（第 0 步 15:25Z 原就是读钟所得）。
