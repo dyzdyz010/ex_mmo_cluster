@@ -415,6 +415,7 @@ flowchart TD
 | 4 | 推送心智去帧号：`STATE_TEXT` 三句、`status_text` 的 `waits_for_thinking` 特例、`_started` 行首；钉住旧句的用例改 | `render`、`test_decide`、`test_slot_think`、`test_run` | 无（与 第 3 步 都改 `test_slot_think`，串行做） | V-10、V-11 |
 | 5 | D-4 谓词：`WILL_START_STATES`、`compute.plan_empty` 读 `open_items`；模块说明“待办表空”改写；`test_decide.py:1463` 改期望 | `queue_view`、测试 | — | V-12–V-15 |
 | 6 | D-5：`plan_empty_due` 去掉比较；`plan_empty_streak`（A、B 两条迹象）；`_stuck_text` 接次数一句；文本常量 | `queue_view`、`decide`、测试 | 5 | V-16–V-24 |
+| 6b | 诊断测试里两段完整运行夹具按 D-4、D-5 重搭（第 5 步之后它们只靠墙钟停、7 条读数用例红；统筹加的一步） | `scripts/test_diagnose_m3e.py` | 6 | 原有读数用例 |
 | 7 | `bounding_window` 收成一处，`_end_text` 改调 | `queue_view`、`decide` | — | V-27 |
 | 7a | D-7 第 1、4–7 条：游戏秒与墙钟秒的换算（`clock`）、删 `wait_scale`；等待切片、片间边界（`StepDone` / observe / 取收件箱）；截止 D 记进挂起记录、恢复按 D（顺带修恢复时重睡）；`wait` 事件与轨迹、小结 | `clock`、`executor`、`slot`、`config`、`run.py`（`DRY_CFG`）、`logschema`、测试 | — | V-32–V-40 |
 | 8 | D-6 + D-7 第 2、3 条：`Context` 加 now、`_durations` 多一个候选与 skipped 原因；`WAIT_SECONDS` 上限一个游戏日；G0 复制成本轮副本、四处 `maximum`、`G0_FILE` 与 g0 标签；`semantic_types.json` duration 说明；G0 整份重过契约 | `candidates`、`decide`、`formats`、`presets`、G0 副本、`semantic_types.json`、测试 | 7、7a | V-26、V-28、V-29、V-42 |
@@ -499,3 +500,4 @@ flowchart TD
 - 2026-11-27T05:12Z：第 2 步（D-1）完成（单独代理会话）：无参数查询本地收 `{}` 与 `{"atom": 名}`，`for_api` 发送前把属性全列进 required，发出的两张工具表与冻结版逐字相同；V-5、V-6 先红后绿，变异 4 处。统筹核对文件、diff 与全部测试，指纹 `f0d6629bf2e3365d`。
 - 2026-11-27T05:30Z：第 3 步（D-2）完成（单独代理会话）：广场由场地点派生成第四块启动区域并经 `must` 核对，B.8 例子换名 “the riverbank”；V-7–V-9 先红后绿，变异 6 处；契约 sha 不变。统筹核对文件、diff 与全部测试，指纹 `26ec98374cb1d097`。查出 `test_decide.BOOT` 手写 3 块区域、产品已产生不了，并进第 4 步改成产品产出。
 - 2026-11-27T05:50Z：第 4 步（D-3）完成（单独代理会话）：推送心智三句状态段与“已开始的调用”行首不再写帧号，等表思考写槽名与所属条目；V-10、V-11 先红后绿，变异 5 处。同一步把 `test_decide.BOOT` 换成产品产出。统筹核对文件、diff 与全部测试，指纹 `2f1b39f097b6ccca`。
+- 2026-11-27T06:18Z：第 5 步（D-4）完成（单独代理会话）：`WILL_START_STATES`、`plan_empty` 加“没有会自己开始的条目”；V-12–V-15 先红后绿，变异 5 处，harness 全绿，指纹 `81317178d5193a86`。诊断测试里两段完整运行夹具是按旧谓词写的（等到点的条目不再引起请求，正是 D-4 的本意），7 条读数用例红；统筹定在第 6 步之后加第 6b 步重搭这两段（§八）。另定：测试配置倍率 0 时等待不占墙钟（D-7 的换算，7a 实施）。
