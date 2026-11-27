@@ -1,6 +1,6 @@
 # NPC 下一轮（M-3f）：空闲时的表思考、“没有可做的事”的定义，值来源与写法的几处填补（2026-11-27）
 
-> 状态：草稿，待用户看原创决策后实施。决策项 D-0–D-6；用户定的部分见 §一，稿子只补实施细节、依据、测试矩阵与次序。
+> 状态：实施中（用户 2026-11-27 定 §十 第 1 条丙、对 §五 没提异议；丙的细节统筹补成 D-7）。决策项 D-0–D-7；用户定的部分见 §一，稿子只补实施细节、依据、测试矩阵与次序。
 > 上一轮：M-3e（[决策稿](2026-11-25-npc-m3e-timeliness-and-way-sources-decision.md)、总框架稿 [2026-11-25-npc-four-layer-framework-decision.md](2026-11-25-npc-four-layer-framework-decision.md)）；
 > 证据：M-3e 实跑按环节报告 `.demo/observe/npc-three-loop-m3e-20261125/report/per-link.md`（不进 git，路径相对仓库根）。
 
@@ -30,6 +30,7 @@
 | ⑥ | 一次性指令里的等待先不做（④之后再看读数） | 不做，只读读数 |
 | — | 不动：每次会话 6 轮、里思考只评价 / 丢弃 / 改写认识 | — |
 | — | 诊断脚本游戏分钟起算点下一轮开头先修（统筹定，只影响读数） | D-0 |
+| §十 1 | 丙：`wait_seconds` 定为 NPC 的游戏秒，实睡 `N / clock_rate`，上限按时段能有多长放大，长等待切片、片间查停（2026-11-27T04:30Z） | D-7 |
 
 ## 二、目标与范围
 
@@ -40,7 +41,7 @@
 
 ## 三、决策项
 
-名字照 M-3e 稿 §3.0 的风格；代码引用指 M-3e 冻结版 `.demo/observe/npc-three-loop-m3e-20261125/harness/`（指纹 `33fcc9bf0b49f1de`）。D-0–D-3 由分稿 A、D-4–D-6 由分稿 B 起草，统筹合成；各项末尾“统筹定”一行是统筹按用户 2026-11-26 定的分工（显而易见的事由统筹定、报结果）补的。
+名字照 M-3e 稿 §3.0 的风格；代码引用指 M-3e 冻结版 `.demo/observe/npc-three-loop-m3e-20261125/harness/`（指纹 `33fcc9bf0b49f1de`）。D-0–D-3 由分稿 A、D-4–D-6 由分稿 B 起草，统筹合成；D-7 是 §十 第 1 条定丙之后统筹补的细节；各项末尾“统筹定”一行是统筹按用户 2026-11-26 定的分工（显而易见的事由统筹定、报结果）补的。
 
 ### D-0 诊断脚本的游戏分钟起算点
 
@@ -218,17 +219,90 @@
   - **单位查清**：`wait_seconds` 的数是名义秒——执行器实睡 `秒数 × wait_scale`（`executor.py:95-98`），游戏钟 = 现实时间 × `clock_rate`（`clock.GameClock.now`）。所以 1 名义秒 = `clock_rate × wait_scale` 游戏秒（记作 g）。M-3e 六次实跑 `clock_rate` 24、`wait_scale` 0.1（`runs/*/config.json`）→ g = 2.4；上限 600（`formats.WAIT_SECONDS`、`stay_a_while` 的 seconds）只覆盖 **24 游戏分钟**，与 s59 20:05 开始、走到广场、20:30 完成吻合。产品没有 `wait_scale`（= 1）时 g = 24，600 覆盖 240 游戏分钟。dry 配置 `wait_scale` 0.0（`run.py:505`）→ g = 0。
   - **时段多长**（本稿只读复算六次运行最后一份快照）：带时段的条目 90 条，时段长中位 60、最长 600 游戏分钟；≤ 24 分钟的 14 条，≤ 240 的 84 条。其中 `stay_a_while` 46 条，≤ 24 分钟的 7 条。另有模型自写的 `pass_the_hours_here`（8）、`pass_a_while_here`（4）、`wait_half_an_hour`（1）等方式（推断：模型自己在拼更长的等待，内容未查）。
   - 现有三档的候选文字 “10 minutes (600 seconds)” 里的“分钟”是名义秒 / 60，不是游戏分钟（实跑里是 24 游戏分钟）；与时段（游戏钟）不是同一单位。
+  - （§十 第 1 条定丙之后，2026-11-27）以上是 M-3e 的现状。丙把 `wait_seconds` 定为游戏秒（D-7），g 恒为 1、不再是配置算出的量；下面第 2、3 条已按丙改写，
+    三档的文字 “10 minutes (600 seconds)” 由此字面成立。
 - 定了什么：
   1. **取哪个时段**：条目自己与祖先带的时段里 `to` 最早的那个——它一结束，条目就 `expired`（F-7“它或它的祖先的时段已结束”）、未执行的帧就再也做不成（`queue_view.out_of_reach`）。收成一个函数 `queue_view.bounding_window(snap, 条目)`（没有 → None）；`decide._end_text` 现在内联取“已结束的里 `to` 最早的”，条目已 expired 时两者相同，改为调它（DRY）。写法用 `render.window_text`。
-  2. **值**：剩余游戏分钟 R = `window.to − now`（now 用这一轮读的那一次钟，plan §12 第 30 条；列举时条目是 ready，所以 from ≤ now < to、R > 0）；秒数 v = ⌈R × 60 / g⌉。g 只在一处定义（由 `clock_rate`、`wait_scale` 两个配置键算，组合根交给决策循环、经 `candidates.Context` 带给列举器；`Context` 加 `now` 与 g 两栏）。
-  3. **超出上限时的最小做法**：v 与三档走同一个 `_bounded(…, schema)`——超过上限就不列，`skipped` 记一次原因 `"the end of its time is past the longest wait"`（listing 日志已有 skipped 计数）；不截到上限（截了就不再是“到时段结束”，只是又一档）。g = 0（只有 dry 配置）时同样不列，原因 `"waits take no game time in this run"`。没有时段的条目不多列，三档照旧。
+  2. **值**：剩余游戏分钟 R = `window.to − now`（now 用这一轮读的那一次钟，plan §12 第 30 条；列举时条目是 ready，所以 from ≤ now < to、R > 0）；秒数 v = R × 60（丙：`wait_seconds` 是游戏秒，D-7）。
+     决策循环建 `candidates.Context` 时传这一轮的 now（`Context` 加 `now` 一栏）。（原稿的 g 与它的两个配置键随丙取消，2026-11-27 改写。）
+  3. **超出上限时的最小做法**：v 与三档走同一个 `_bounded(…, schema)`——超过上限就不列，`skipped` 记一次原因 `"the end of its time is past the longest wait"`（listing 日志已有 skipped 计数）；不截到上限（截了就不再是“到时段结束”，只是又一档）。
+     上限按 D-7 是一个游戏日，合法时段的 R 都在内；这一支只在模型自写经验里时长参数的上限更小时生效（`_bounded` 按该参数自己的 schema）。没有时段的条目不多列，三档照旧。
+     （原稿“g = 0 时不列”一种原因随丙取消：dry 下等待也按 `clock_rate` 实睡。）
   4. **候选文字**（照 `_durations` 现有写法拟，统筹定）：`f"until the end of its time ({window_text}): {R} minutes left ({v} seconds)"`；source `"window"`；order_value v（`ORDER_BY` 的 duration 仍按 seconds 排，与三档混排）。
   5. 对所有 duration 槽一样列（G0 里 `stay_a_while`、`patrol_two_points`、`keep_company`、`greet_and_stay`，`semantic_types.json` 里 type 为 duration 的四处），不按方式分支；合不合适由 Jev 选（`patrol_two_points` 的 seconds 进每一轮的两处等待，选它会超出时段——只写事实，判断交给 Jev，记读数）。
-- owner 模块：`candidates`（`_durations` 多一个候选、`Context` 两栏、`NONE_LISTED` 不变）；`queue_view`（`bounding_window`）；`decide`（建 `Context` 时传 now 与 g；`_end_text` 改调 `bounding_window`）；g 的定义放 `clock`（游戏钟倍率的 owner），`run.py` 组合根按配置给；`semantic_types.json` 的 duration `about` 改写一句（数据）。
+- owner 模块：`candidates`（`_durations` 多一个候选、`Context` 加 `now`、`NONE_LISTED` 不变）；`queue_view`（`bounding_window`）；`decide`（建 `Context` 时传 now；`_end_text` 改调 `bounding_window`）；`semantic_types.json` 的 duration `about` 改写一句（数据，写法见 D-7 第 3 条）。游戏秒与墙钟秒的换算在 `clock`（D-7，第 7a 步）。
 - 可观测面：`listing` 日志（候选、skipped 原因计数）、`jev` 日志（选了哪项）。读数：这一候选列出 / 因超上限不列 / 被选中的次数，按方式分；被选中的帧结束时刻与时段 `to` 之差（游戏分钟）；同一时段里同一件事另写的次数（R-20 同口径）。
 - 依据：Park et al. 2023 §4.3：“A plan includes a location, a starting time, and a duration.”（原句见 D-5）——计划条目自带时长，执行把它填满；我们的条目有时段、方式的等待却只有固定三档，D-6 让“填满时段”成为可选的一项，选不选仍由 Jev。时段左闭右开沿用代码已引的 RFC 5545 §3.6.1（`queue_view.window_ended`，本次未重读原文）。
 - 原创决策：是（取值方式、超上限不列不截）。检索范围：Generative Agents 计划时长；没查到“参数候选按所属计划的剩余时段算”的出处，Generative Agents 的时长由 LLM 分解时直接写出，不经候选列举，不适用。
 - 统筹定（2026-11-27）：不论 §十 第 1 条怎么定，duration 候选的文字一律写**游戏分钟**（现有三档 “10 minutes (600 seconds)” 里的“分钟”不是 NPC 的游戏分钟，与时段、推送心智的钟点不是同一单位——事实写错了，照改）。覆盖多长、`wait_seconds` 的单位见 §十 第 1 条，待用户定。
+  （2026-11-27 补：用户定丙，`wait_seconds` 即游戏秒，现有三档的文字不用改就是游戏分钟；上限与切片见 D-7。）
+
+### D-7 等待以游戏秒计、上限一个游戏日、长等待切片与挂起后恢复（§十 第 1 条丙的细节）
+
+- 问题与证据：
+  - 单位：`wait_seconds: N` 实睡 `N × wait_scale` 墙钟秒（`executor.py:95-98`），实跑 `wait_scale` 0.1、`clock_rate` 24，1 个“秒” = 2.4 游戏秒，上限 600 合 24 游戏分钟（D-6“单位查清”）；与 NPC 看到的时段、钟点不是同一单位。
+  - 打断：一次等待是一次实睡。`between_steps` 只在两个原子步骤之间调（`executor._atom`），等待期间判停与抢占都看不到；
+    执行槽有帧时决策循环只在 `StepDone` 到时处理计划节点与抢占（`decide._one`：`running is not None and not boundary` 就不处理），等待期间又不发 `StepDone`。
+  - **现有缺陷（起草时读代码查出）**：挂起帧恢复时按“记下的桥回答”重放（`slot._Recorder`），等待不在记录里，只在还有回答待重放时跳过实睡
+    （`slot._execute`：`sleep=lambda s: None if rec.replaying() else self.sleep(s)`）。最后一个已做原子步骤之后、挂起点之前的等待，恢复时会整段再睡一遍：
+    树 `[A, wait, B]` 在 B 前被抢占，恢复时 A 重放、wait 重睡、再做 B。与模块说明“从挂起处接着做”不符。
+- 定了什么（用户定丙：单位是游戏秒、实睡 `N / clock_rate`、上限按时段能有多长放大、切片查停、片长复用睡眠快进的 30 游戏分钟；以下细节统筹定）：
+  1. **单位与换算**：`wait_seconds: N` = NPC 的 N 个游戏秒。墙钟秒 = 游戏秒 / `clock_rate`，只在 `clock`（游戏钟倍率的 owner）定义一次，执行槽交给执行器。
+     配置键 `wait_scale` 删掉（`config.DEFAULTS`、`run.DRY_CFG`、`slot.Slot.DEFAULTS`）；配置里再写它，按现有规则报 unknown config key。
+     dry（`clock_rate` 1440）下 600 游戏秒实睡约 0.42 s；单元测试照旧注入空的 `sleep`。现有三档 60 / 300 / 600 即 1 / 5 / 10 游戏分钟。
+  2. **上限 = 一个游戏日 86,400 秒**：`formats.WAIT_SECONDS.maximum = 24 × 60 × 60`。理由：时段只在同一天里、`from` 早于 `to`（`accept.py:657`），`to` 最晚 `24:00`（`formats.HHMM`），
+     所以合法时段最长 1,440 游戏分钟；上限取它，D-6 的“到时段结束”对任何合法时段都不会因上限不列。数据核对：M-3e 带时段的条目 90 条，时段最长 600 游戏分钟，全部在内
+     （M-3e 实际只覆盖 24 分钟，14 条在内；丙下不改上限只覆盖 10 分钟）。不取样本里最长的 600 分钟：那只是一个系列的样本，模型写得出更长的合法时段，
+     取样本值会让合法时段落进“超上限不列”。
+  3. **G0 跟着改，原件不动**：G0 的 15 条在 `.demo/observe/npc-mind-ops-m2c-20261121/g0-v2.json`，M-3e 与更早的轮次也读它。M-3f 复制进本轮 harness（`g0_m3f.json`），
+     只改四条 duration 经验（`stay_a_while`、`patrol_two_points`、`keep_company`、`greet_and_stay`）里 `seconds` 的 `maximum`（600 → 86,400）与来源注记里的 “integer 1-600”，
+     `about` 加一句来历；`formats.G0_FILE` 指向它，`presets` 的 g0 指纹标签随之改名。参数说明 “Integer number of seconds; …” 与 `wait_seconds` 节点的说明 “Wait.” 都不改：
+     NPC 的世界里只有游戏时间，“秒”就是它的秒。G0 整份（16 条）重过契约。`semantic_types.json` duration 的 `about` 改为
+     “时长 seconds（游戏秒）：1 / 5 / 10 游戏分钟三档；条目带时段时另列到时段结束（D-6）；不超过 schema 上限”。
+  4. **切片与片间边界**：片长 S = `sleep_step_game_minutes` × 60 游戏秒（30 游戏分钟，倍率 24 下 75 墙钟秒；配置键沿用，说明改为“睡眠快进与等待每片多少游戏分钟”）。
+     一次等待按 S 切开、最后一片取余；**片与片之间**是一个边界，照原子步骤的边界做：发 `StepDone`（`step` 仍是已做的原子步骤数，`status` = `waiting`）、observe 一次、取一次收件箱；
+     不提交 `frame_progress.step`、不写 `step` 事件（这不是原子步骤）。N ≤ S 时只有一片、没有片间边界，与现状相同；等待之后那个原子步骤的边界照旧。
+     发 `StepDone` 是“照步骤边界”里不可少的一项：不发，决策循环要等整段等待做完才处理更急的条目。
+  5. **截止只定一次（恢复按绝对截止）**：等待开始时取截止 D = 此刻 + N（游戏秒，按 `GameClock`，即 harness 里“此刻”的唯一来源；observe 只给到分钟，`GameClock` 补一个到秒的读数）。
+     被抢占挂起时，D 与记下的桥回答一起记进挂起记录（`slot._held`），按执行次序排。恢复重放时每遇到一个等待都用同一条规则：剩余 = D − 此刻；
+     ≤ 0 → 不实睡，这一步完成、接着下一步；> 0 → 按片接着等到 D。挂起之前已做完的等待 D 必已过，所以这条规则顺带修了上面那处“恢复时整段重睡”的缺陷，不另设分支。
+     停下（GoIdle / Stop）照旧：整棵树 `interrupted`，不恢复。
+  6. **一段之内不读钟**：剩余只在一段开始时（开始等待、恢复）由 D − 此刻算一次，段内按片累减。理由：世界钟只到分钟，段内每片都读钟会把截断误差带进每一片；
+     单元测试的 `sleep` 是空函数、钟不走，段内读钟会让循环停不下来。代价：段内每个边界的开销（observe、取收件箱，毫秒级）累加到完成时刻上，只会晚于 D、不会早于 D；
+     挂起期间的长间隔不累加（恢复时按 D 重算）。
+  7. **时段结束时谁先生效**：沿用现行规则，不另加。挂起中的帧过了时段由决策循环作废（`queue_view.out_of_reach`，B-8），等待不再恢复；
+     正在跑的帧照 B-8 跑完，等待到 D 完成（同刻 done 先于 expired，V-30）。“到时段结束”候选的 v 在列举时算（D-6），等待开始时 D = 开始 + v，
+     所以完成时刻比时段 `to` 晚“列举到开始等待”那一段（例如先走过去），记读数（D-6 已有“结束时刻与 `to` 之差”）。
+- 不变量：
+  - I-1 截止 D 在等待第一次开始时定一次，挂起、恢复、重放都不重算；
+  - I-2 等待以完成结束时，`GameClock` 的此刻 ≥ D；
+  - I-3 每次都在 D 之前恢复时，完成时刻与不被抢占时相同（差一段的边界开销），与挂起次数、挂起时长无关；
+  - I-4 恢复时已过 D：零实睡、不发命令、接着下一步；
+  - I-5 两个边界之间至多实睡一片；
+  - I-6 停下不恢复；
+  - I-7 不被挂起时，一次等待的实睡总和 = N / `clock_rate`。
+- owner 模块：`clock`（换算、到秒的此刻）；`executor`（等待步：D、切片、片间边界回调、轨迹）；`slot`（片间边界的 `StepDone` / observe / 取收件箱，挂起记录里的 D，重放）；
+  `config` / `run`（删 `wait_scale`，`sleep_step_game_minutes` 的说明）；`logschema`（新事件 `wait`）——以上第 7a 步。`formats`（`WAIT_SECONDS`、`G0_FILE`）、`presets`（g0 标签）、
+  G0 副本、`semantic_types.json`——第 8 步。`decide` 不改（`StepDone` 的现有处理即可）。
+- 可观测面：新日志事件 `wait`（执行槽写，每段等待结束写一条：帧、树里的路径、N、D、本段开始与结束的游戏时刻、片数、实睡墙钟秒、结束方式 completed / interrupted / suspended，
+  恢复后的那一段标明是恢复）；轨迹里的等待项记同样几栏。经历的步骤小结：等完写 `waited N s`（原样），没等完写 `waited k of N s`（k = 结束时刻 − (D − N)）。
+  读数：等待按结束方式计数；被抢占的等待数、恢复时已过 D 的次数；完成的等待里 结束 − 开始 < N 的条数（I-2，应为 0）；片间边界上发生的抢占与判停次数。
+- 依据（原文与抓取记录：`.demo/observe/npc-three-loop-m3e-20261125/steps/m3f-wait-resume-research.md`，单独代理会话 2026-11-26 抓取 15 页，统筹抽核了引文）：
+  - Linux `clock_nanosleep(2)`（man7.org）：“To perform a relative sleep that avoids these problems, call clock_gettime(2) for the desired clock, add the desired interval to the returned time value,
+    and then call clock_nanosleep() with the TIMER_ABSTIME flag.”“(An absolute sleep can be restarted using the same t argument.)”“If t is less than or equal to the current value of the clock,
+    then clock_nanosleep() returns immediately without suspending the calling thread.”钟被改之后 “the new clock value shall be used to determine the time at which a thread blocked on an absolute
+    clock_nanosleep() will wake up”。同页与 `nanosleep(2)` 都说相对时长（`rem`）反复重启会漂移。
+  - Temporal Workflow Pause（docs.temporal.io，页面标 Pre-release）：“Workflow Pause doesn't stop time from passing. … Timer deadlines continue to advance.”
+    “Timers that fire while Paused are processed by Workflow code after the Workflow is Unpaused.”“The Workflow continues from its existing state.”
+    Temporal Timers：执行者不在时到点的 Timer，回来后 “will resolve, causing execution to proceed”。
+  - Guava `Uninterruptibles.sleepUninterruptibly`、CPython `threading.Condition.wait_for` 源码：截止一次定死，醒来按 截止 − 此刻 重算剩余。
+  - 停下一侧（JDK `Thread.sleep` 与 Java Tutorial “Interrupts”、Microsoft Learn《Cancellation in Managed Threads》）：协作式取消、取消后不可撤回、长任务周期性查——对应片间查收件箱、停下不恢复；它们不讲恢复。
+  - 适用与取舍：我们的游戏钟在挂起期间照走，睡眠帧快进就是一次改钟，与 clock_nanosleep 的绝对截止、Temporal 的挂起最贴近；同框架里睡眠帧本来就按条目上的绝对醒来时刻恢复（`slot._sleep`）。
+    `wait_seconds: N` 因此按“让 N 游戏秒过去”理解，不按“NPC 自己累计 N 秒”：后者没有来源覆盖，挂起多久就把完成推后多久，“到时段结束”会越过时段。
+    第 6 条“段内不读钟”偏离了“每次按 截止 − 此刻 重算”，理由与代价写在那里。
+  - 不适用：行为树引擎（BehaviorTree.CPP 的 `halt()` 让节点回到 IDLE、再进入时重新计时；UE `UBTTask_Wait` 只查到二手线索）是“从头再等”，因为那里打断就是重置、没有恢复；我们的抢占有恢复。
+- 原创决策：否（恢复语义取自上列做法；上限由时段的格式推出；片间边界沿用原子步骤边界；重放补上等待是现有“重放记下的回答”的补全）。
+- 统筹定（2026-11-27）：以上第 1–7 条，报用户。
 
 ## 四、流程图（D-4、D-5：没有可做的事 → 请求 → 会话 → 仍空再请 / 不空清零）
 
@@ -254,9 +328,9 @@ flowchart TD
 | O-1 | D-4：F-7 状态逐一归类“会自己开始”；`blocked` / `waits_for_steps` 由前驱链底与它的一步算 | Kinny & Georgeff 1991（IJCAI-91 原文）；Park et al. 2023 §4.3 | 文献的计划没有前驱边，没有“链底不动”的情形；只借“计划里有将来的条目就是有事可做” | 归类错会漏请或永不请 | 谓词成立 ⇔ 再没有消息会叫醒决策循环 | V-12–V-15 |
 | O-2 | D-5：交回后计划仍空即再请，连续次数作为事实交给表思考、代码不读回（方向用户定） | 同上；gRPC Connection Backoff Protocol（只作下一轮退避线索） | BDI 假定规划必产出计划；Generative Agents 的计划按构造覆盖整天，都没有“规划者交回后仍空” | 会话消耗（不加退避，用户定） | 每次交回至多再请一次；没有可写的计数器 | V-16–V-25 |
 | O-3 | D-5：连续次数从只追加数据的两条迹象派生（A 两条之间有帧的结局 / 造不出帧；B 新写了非备忘条目） | — | 存储不留中间快照，逐版本判不了 | 两种边角与字面定义不同 | 次数是事实日志与条目表的纯函数 | V-18–V-20，读数 |
-| O-4 | D-6：duration 候选按所属条目的剩余时段算，超出上限不列、不截 | Park et al. 2023 §4.3 | 那里的时长由模型分解计划时直接写出，不经候选列举 | 覆盖长度取决于 §十 第 1 条 | 时段只一处定义（`queue_view.bounding_window`） | V-26–V-30 |
+| O-4 | D-6：duration 候选按所属条目的剩余时段算，超出上限不列、不截 | Park et al. 2023 §4.3 | 那里的时长由模型分解计划时直接写出，不经候选列举 | 覆盖长度见 D-7（上限一个游戏日，合法时段都在内） | 时段只一处定义（`queue_view.bounding_window`） | V-26–V-30 |
 
-依据原句、适用条件与取舍写在各决策项的“依据”里（AGENTS §2.2 第 8 条）。D-0–D-3 不是原创决策（都往现成框架里填内容）。
+依据原句、适用条件与取舍写在各决策项的“依据”里（AGENTS §2.2 第 8 条）。D-0–D-3 不是原创决策（都往现成框架里填内容）；D-7 也不是（恢复语义取自绝对截止的成熟做法，见 D-7“依据”）。
 
 ## 六、按环节的测试矩阵（按 `../Voxim/Docs/Testing.md`；夹具一律从现成代码路径产出）
 
@@ -287,12 +361,24 @@ flowchart TD
 | V-23 | 系统函数 | 世界事件多出请求 | 请求在等时来一条世界事件判 carry_on → 不新请求；交回后恰一次 | ThinkRequest 数 | 6 |
 | V-24 | 系统函数 | 没有交回也再请 | 不发 `MindChanged`（模拟会话上限）→ 任意多条 `Timer` / 事实之后都不再请求 | ThinkRequest 数 | 6 |
 | V-25 | 闭环（`LoopTest`，fakes） | 空转链断在任一环 | 空 → 请求 → 假表思考第一次什么都不写 → 再请、事实带 “2 times in a row” → 假表思考第二次写一条 ready 条目 → 开帧、帧完成；全程表思考会话恰 2 次 | session_start / end、fact、frame | 9 |
-| V-26 | 系统函数 `candidates` | 候选值或单位错 | 条目时段 20:05–22:00、now 21:50、g = 2.4 → 列出 v = ⌈10 × 60 / 2.4⌉ = 250、文字带 `window_text` 与 “10 minutes left” | listing 候选 | 8 |
+| V-26 | 系统函数 `candidates` | 候选值或单位错 | 条目时段 20:05–22:00、now 21:50 → 列出 v = 10 × 60 = 600、文字带 `window_text` 与 “10 minutes left (600 seconds)”（丙改写：原稿 g = 2.4、v = 250） | listing 候选 | 8 |
 | V-27 | 模块 | 取错时段 | 祖先时段 `to` 更早 → 用祖先的；`decide._end_text` 的 expired 句子现有用例全过（改调 `bounding_window`） | listing、stuck 事实文本 | 7 |
-| V-28 | 系统函数 | 超上限时截断或报错 | 剩余 115 分钟（v = 2875 > 600）→ 不列、`skipped` 记原因一次；g = 0 → 不列、记另一原因 | listing.skipped | 8 |
+| V-28 | 系统函数 | 超上限时截断或报错 | G0 `stay_a_while` 剩余 115 分钟（v = 6,900）→ 列出；同一时段换成模型自写、时长参数上限 600 的经验 → 不列、`skipped` 记原因一次（丙改写：原稿的 g = 0 一例随丙取消） | listing.skipped | 8 |
 | V-29 | 系统函数 | 没时段也列 | 无时段的条目 duration 槽只列三档，与改前逐字相同 | listing 候选 | 8 |
 | V-30 | 闭环 | 选了“到时段结束”仍提前完成或判 expired | Jev 选它 → 帧在 `to` 之后不久结束、条目 `done`（同刻 done 先于 expired） | frame、last_run、item_status | 9 |
 | V-31 | 诊断脚本 | 读数算错 | 构造的日志上：连续次数最大值、空转会话数、D-4 残留（写 plan_empty 时有 `waits_for_time` / `running` 条目的条数）、D-6 列出 / 不列 / 选中各一例 | 诊断输出 | 10 |
+| V-32 | 模块 `clock` / `executor`（单位） | 仍按 `wait_scale` 睡，或换算写在两处 | 倍率 24：`wait_seconds: 600` 实睡合计 25 s；倍率 1440：合计 600 / 1440 s；配置里写 `wait_scale` → unknown config key；harness 代码里不再有 `wait_scale` | 轨迹实睡、配置错误 | 7a |
+| V-33 | 模块 `executor`（切片） | 不切，或片数、片长错 | N = 7,200、S = 1,800 → 4 片、每片 75 s（倍率 24）、片间边界 3 次；N = 600 → 1 片、0 次边界 | 实睡序列、边界回调次数 | 7a |
+| V-34 | 模块 `slot`（片间边界） | 片间边界少做或多做 | 每个片间边界恰 1 条 `StepDone`（`step` 不变、`status` waiting）、observe 1 次、取收件箱 1 次；`frame_progress.step` 不变、没有 `step` 事件 | StepDone、observe 次数、frame_progress | 7a |
+| V-35 | 系统函数（停下） | 等待中停不下，或停下后还睡 | N = 7,200，第 2 个片间边界取到 GoIdle → 树 `interrupted`（`HALT_REASON`），之后不再实睡；Stop 同理；`wait` 事件 interrupted、小结 `waited 3600 of 7200 s` | 结局、`wait` 事件、实睡 | 7a |
+| V-36 | 系统函数（D 之前恢复） | 恢复做成续剩余 / 当作结束 / 从头再等 | N = 2 游戏小时、开始于 T，第 1 个片间边界（T + 30 min）被抢占、T + 70 min 恢复 → 完成于 T + 2 h，恢复段实睡 50 游戏分钟（续剩余是 T + 160、从头再等是 T + 190、当作结束是 T + 70） | `wait` 事件、`GameClock` | 7a |
+| V-37 | 系统函数（D 之后恢复） | 已过 D 仍等 | 同上、T + 3 h 恢复 → 零实睡、不发命令、接着下一步 | 实睡、桥命令数 | 7a |
+| V-38 | 系统函数（现有缺陷） | 恢复时重睡已做完的等待 | 树 `[A, wait 600, B]` 在 B 之前被抢占 → 恢复时 A 重放、wait 零实睡、B 发出；改前代码上红（重睡一次） | 实睡、桥命令 | 7a |
+| V-39 | 系统函数（截止只定一次） | 恢复时重算 D | 同一等待挂起—恢复 3 次、每次都在 D 之前 → 完成时刻仍是 D；各段 `wait` 事件的 D 相同 | `wait` 事件 | 7a |
+| V-40 | 决策循环 + 执行槽（抢占进得来） | 等待中更急的条目要等整段做完 | 帧在等 2 游戏小时，更高档的条目在第 1 片里到点（`Timer` window_open）→ 在下一个片间边界被抢占（`FrameStart(preempts)`）；改前要等整段等待做完 | FrameStart、frame 事件 | 7a |
+| V-41 | 闭环（`LoopTest`，fakes） | 钟被快进越过 D 后恢复仍等 | 等待中的帧被睡眠帧抢占、睡眠快进越过 D → 恢复后零实睡完成、接着下一步 | `wait` 事件、frame | 9 |
+| V-42 | 接纳（G0 契约） | G0 副本改多了，或契约不过 | 副本与 `g0-v2.json` 原件只差四处 `maximum`、四处来源注记与 `about`；16 条过契约；四处 `maximum` = `WAIT_SECONDS.maximum` = 86,400 | `experience_check`、逐项 diff | 8 |
+| V-43 | 诊断脚本 | 等待读数算错 | 构造的日志上：`wait` 事件按结束方式计数、恢复时已过 D 的次数、I-2 违例数（应为 0）各一例 | 诊断输出 | 10 |
 
 ## 七、风险
 
@@ -307,8 +393,14 @@ flowchart TD
 9. **D-5 次数判法的两种边角**（新写的一步一开始就挂在不动的前驱上；复活的条目没开帧又被关）：与字面“计划按 D-4 不空过”不同，读数对照，统筹已定按两条迹象判，见 D-5 末“统筹定”。
 10. **次数一句可能让模型为“打破连续”写凑数的条目**（推断，未见数据）。读数：次数 ≥ 2 之后那次会话写的条目，后来的结局。
 11. **D-6 在现行实跑配置下多半列不出**：上限 600 只覆盖 24 游戏分钟，M-3e 的 `stay_a_while` 时段 46 条里 39 条更长；不改上限或等待单位，walled-1 那种“做完再写”仍会出现。读数：因超上限不列的次数。
+    （丙之后：上限一个游戏日，合法时段都在内，D-7 第 2 条；这一风险只剩模型自写经验里上限更小的时长参数。）
 12. **D-6 用在多处等待的方式上会超出时段**（如 `patrol_two_points`）：B-8 让在跑的帧跑完，超出部分记读数（选中按方式分、结束时刻与 `to` 之差）。
 13. **长等待期间叫不停**：`wait_seconds` 是一次实睡，判停与抢占只在原子步骤之间生效（`executor.py` 说明 G-9 一段）。现行上限下最长 24 游戏分钟，与现状相同；上限或 `wait_scale` 一旦放大，这段一起变长。
+    （丙之后由 D-7 切片解决：两个边界之间至多一片 = 30 游戏分钟 = 倍率 24 下 75 墙钟秒，M-3e 里一次等待最长不可打断 60 墙钟秒，量级相同。收尾等线程的 `join_timeout_s` 120 s 大于一片。）
+14. **D-7 长等待占住执行槽**：上限一个游戏日 = 倍率 24 下 3,600 墙钟秒，占实跑墙钟上限 5,400 s 的三分之二；`patrol_two_points` 选“到时段结束”会在每一轮的两处各等一次（D-6 第 5 条）。
+    可打断（片间边界）、受时段作废与墙钟上限约束，不另加限制。读数：等待的游戏分钟按方式与候选来源分；结束时刻与时段 `to` 之差。
+15. **D-7 片间边界多出的决策轮**：每片发一条 `StepDone`，决策循环每 75 墙钟秒多算一轮（`queue` 日志多一行），不调模型。读数：片间边界数、其中引起抢占的次数。
+16. **睡眠帧的快进边界不发 `StepDone`**（现状，读代码所得，本轮不动）：睡着时更急的计划条目照旧等醒来才处理，只有世界事件经判断叫醒。D-7 只改 `wait_seconds`。
 
 ## 八、实施次序
 
@@ -324,12 +416,13 @@ flowchart TD
 | 5 | D-4 谓词：`WILL_START_STATES`、`compute.plan_empty` 读 `open_items`；模块说明“待办表空”改写；`test_decide.py:1463` 改期望 | `queue_view`、测试 | — | V-12–V-15 |
 | 6 | D-5：`plan_empty_due` 去掉比较；`plan_empty_streak`（A、B 两条迹象）；`_stuck_text` 接次数一句；文本常量 | `queue_view`、`decide`、测试 | 5 | V-16–V-24 |
 | 7 | `bounding_window` 收成一处，`_end_text` 改调 | `queue_view`、`decide` | — | V-27 |
-| 8 | g 的唯一定义（`clock`）、组合根传入、`Context` 加 now 与 g、`_durations` 多一个候选与两种 skipped 原因、`semantic_types.json` duration 说明 | `clock`、`run.py`、`decide`、`candidates`、数据、测试 | 7 | V-26、V-28、V-29 |
-| 9 | 闭环两条 | `test_run` / `LoopTest` 夹具 | 第 6 步、第 8 步 | V-25、V-30 |
-| 10 | 诊断：J-5 的 plan_empty 一半改成“每次交回仍空恰再请一次”；新读数（连续次数最大值、空转会话数、D-4 残留、D-6 三项） | 诊断脚本 | 第 6 步、第 8 步 | V-31 |
+| 7a | D-7 第 1、4–7 条：游戏秒与墙钟秒的换算（`clock`）、删 `wait_scale`；等待切片、片间边界（`StepDone` / observe / 取收件箱）；截止 D 记进挂起记录、恢复按 D（顺带修恢复时重睡）；`wait` 事件与轨迹、小结 | `clock`、`executor`、`slot`、`config`、`run.py`（`DRY_CFG`）、`logschema`、测试 | — | V-32–V-40 |
+| 8 | D-6 + D-7 第 2、3 条：`Context` 加 now、`_durations` 多一个候选与 skipped 原因；`WAIT_SECONDS` 上限一个游戏日；G0 复制成本轮副本、四处 `maximum`、`G0_FILE` 与 g0 标签；`semantic_types.json` duration 说明；G0 整份重过契约 | `candidates`、`decide`、`formats`、`presets`、G0 副本、`semantic_types.json`、测试 | 7、7a | V-26、V-28、V-29、V-42 |
+| 9 | 闭环三条 | `test_run` / `LoopTest` 夹具 | 第 6 步、第 8 步 | V-25、V-30、V-41 |
+| 10 | 诊断：J-5 的 plan_empty 一半改成“每次交回仍空恰再请一次”；新读数（连续次数最大值、空转会话数、D-4 残留、D-6 三项、D-7 等待各项） | 诊断脚本 | 第 6 步、第 8 步 | V-31、V-43 |
 | 11 | 全量离线：`run.py dry` 三种预设四项 0；测试循环 10 次；量工具表；重算指纹 | — | 1–10 | 全部 |
 
-第 8 步（D-6）的内容取决于 §十 第 1 条：选乙或丙，另加一步“长等待切片、片间查停”，放在第 8 步之前（编为 7a），丙的 G0 数据与 `formats.WAIT_SECONDS` 改动并进第 8 步。
+§十 第 1 条定丙（2026-11-27），7a 与第 8 步按 D-7 写定；7a 在第 8 步之前（上限放大之前先让长等待可打断）。
 
 ## 九、实跑读数与花费（实施完另写实跑计划；这里只定要读什么）
 
@@ -346,12 +439,20 @@ flowchart TD
 | `close_todo` 拿帧号被拒 | 6 | D-3 |
 | `query_balances` 等无参数查询被拒 | 18 | D-1 |
 | 一次性指令里 `wait_seconds` 被拒 | 3 | ⑥ 要不要做 |
+| “到时段结束”候选列出 / 不列 / 选中；选中的帧结束时刻与时段 `to` 之差 | —（新读数） | D-6、D-7 |
+| 等待按结束方式计数；被抢占的等待、恢复时已过 D 的次数；完成的等待里不足 N 的条数 | —（新读数） | D-7（最后一项应为 0） |
+| 片间边界数；其中引起抢占 / 判停的次数 | —（新读数） | D-7 |
+
+**与 M-3e 基线不可直接比的项（丙改了等待的单位）**：M-3e 的三档 60 / 300 / 600 实为 2.4 / 12 / 24 游戏分钟（实睡 6 / 30 / 60 墙钟秒），M-3f 是 1 / 5 / 10 游戏分钟
+（实睡 2.5 / 12.5 / 25 墙钟秒），短到 M-3e 的 1 / 2.4。凡含等待时长的读数都不能拿 M-3e 的数直接比：每帧的游戏分钟与墙钟秒、每游戏小时的帧数与请求数（R-21、R-29）、
+就绪集空且执行槽空闲的游戏分钟、同一件事因做完太早而重写的次数（R-20：三档更短会让它变多，“到时段结束”会让它变少，按选中的候选来源分开读）、每次运行的游戏时长与花费。
+比的时候按候选来源分（三档 / 到时段结束）、按每游戏小时折算，并写明单位不同。不含时长的计数（拒绝次数、none_fits、帧号被拒、无参数查询被拒）照常比。
 
 花费：M-3e 每次 0.18–0.41 美元、6 次 1.82 美元。D-5 会让原来空等的运行多开会话（至多到会话上限 30），按每次至多约 0.45 美元估，6 次约 2–2.7 美元；整轮硬上限仍 15 美元、新账本。
 
 ## 十、待用户定
 
-1. **（2026-11-27T04:30Z 用户定：丙——原话「按你推荐开新会话继续」，统筹推荐的是丙）** **D-6 能覆盖多长、`wait_seconds` 的单位**（不是用户定过的设计，但会改测试配置或启动经验 G0 的数据，所以请用户定）：
+1. **（2026-11-27T04:30Z 用户定：丙——原话「按你推荐开新会话继续」，统筹推荐的是丙；细节统筹补成 D-7，2026-11-27T04:50Z）** **D-6 能覆盖多长、`wait_seconds` 的单位**（不是用户定过的设计，但会改测试配置或启动经验 G0 的数据，所以请用户定）：
    - 事实：执行器把 `wait_seconds: N` 实睡 `N × wait_scale` 墙钟秒（`executor.py:98`），游戏钟按 `clock_rate` 24 走；实跑 `wait_scale` 0.1，所以 1 个“秒”= 2.4 游戏秒，上限 600 只合 **24 游戏分钟**。
      M-3e 带时段的条目 90 条、时段中位 60 游戏分钟，`stay_a_while` 46 条里 39 条超过 24 分钟——照现状 D-6 多半列不出来。产品代码（`apps/`）里没有 `wait_seconds`，所以“哪种单位与产品一致”无从对照（分稿 B 的乙方案以此为理由，统筹核实不成立）。
    - 甲：照本稿做，只记读数，下一轮再看。代价：walled-1 那种“做完再重写”基本不会减少。
@@ -377,6 +478,8 @@ flowchart TD
 12. §8 风险 8：读数加连续次数最大值、空转会话数。
 13. §4.2 U-11–U-12、T-2、O-8 三行里“待办树有变化才再请求”：加注指向 D-5。
 14. 下一轮 harness 副本 `queue_view` / `decide` / `candidates` 模块说明随第 5–8 步改（代码内文档，实施步里做）。
+15. 通用心智稿 `2026-11-21-npc-generic-mind-decision.md` G-9（执行途中的新事件只在原子步骤之间看）：加注 M-3f D-7，`wait_seconds` 的片与片之间也是边界、挂起后按绝对截止恢复。
+16. harness 副本 `executor` / `slot` / `clock` / `config` 的模块说明随第 7a 步改（代码内文档，实施步里做）；`per-link.md` §6 第二条加注“M-3f 第 1 步已修”（统筹，第 1 步核对后）。
 
 ## 十二、进度
 
@@ -385,3 +488,10 @@ flowchart TD
 - 2026-11-27T04:05Z：两份分稿写成、统筹核对（冻结版指纹 `33fcc9bf0b49f1de` 未变；分稿 B 的 `wait_scale` / `clock_rate` / 执行器实睡、场地文件里广场坐标都对过原文）并合成本稿。统筹定：D-1 本地收、D-2 例子换名、D-3 C.2 不改、D-4 链底、D-5 两条迹象与次数一句、D-6 候选文字写游戏分钟；§十 第 1 条待用户定。
 - 下一步：用户定 §十 第 1 条、看过原创决策（§五）之后，统筹做第 0 步，按 §八 逐步交单独代理、串行、统筹核对；实跑计划实施完另写。
 - 2026-11-27T04:30Z：统筹把合成稿报给用户（各项结论、统筹定的几处、§五 四条原创决策、§十 第 1 条甲 / 乙 / 丙与推荐丙），用户答「按你推荐开新会话继续」：§十 第 1 条定**丙**（`wait_seconds` 定为 NPC 的游戏秒、执行器实睡 `N / clock_rate` 墙钟秒、上限按时段长度放大，长等待切片查停）；用户对 §五 没提异议。丙的未定细节（上限取多少、切片后被抢占时这一步怎样恢复、G0 四条 duration 经验与 `formats.WAIT_SECONDS` 的改法）由下一统筹会话查依据后写进本稿、报用户结果，再做第 0 步。统筹换会话（接力说明第十二版在 `.demo/observe/npc-three-loop-m3e-20261125/handoff-brief.md`）。
+- 2026-11-27T04:45Z（第十三个统筹会话）：第 0 步完成。M-3e 冻结版复制到 `.demo/observe/npc-three-loop-m3f-20261127/`（60 个文件逐个 sha256 相同，指纹 `33fcc9bf0b49f1de`），
+  基线全绿（harness 115 / 121 / 123 / 66；scripts 100 / 14 / 19 / 111）；`steps/verify.sh`（多跑 scripts 测试）、`steps/brief-common.md`、`plan.md` 写好。进度表在该目录 `plan.md`。
+- 2026-11-27T04:50Z：丙的细节写成 D-7（统筹定，报用户）：上限一个游戏日 86,400 秒（合法时段最长 1,440 游戏分钟）；被抢占挂起后按开始时定下的绝对截止恢复
+  （依据：Linux `clock_nanosleep` 的 `TIMER_ABSTIME`、Temporal Workflow Pause 等，单独代理会话查原文，`steps/m3f-wait-resume-research.md`；统筹抽核引文）；
+  片间边界照原子步骤边界发 `StepDone`、observe、取收件箱（决策循环只在 `StepDone` 处理抢占）；G0 复制成本轮副本再改，原件不动。起草时读代码查出一处现有缺陷：
+  恢复时挂起点之前的等待会整段重睡，D-7 的同一条规则顺带修掉。§六 加 V-32–V-43，§七 加风险 14–16，§八 加 7a、第 8 步按丙写定，§九 加三项读数与“不可直接比”一段。
+  第 1 步（D-0）已交单独代理会话（与 D-7 无关，先行）。
