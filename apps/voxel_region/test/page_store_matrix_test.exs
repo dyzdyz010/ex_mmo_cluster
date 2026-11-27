@@ -17,7 +17,7 @@ defmodule VoxelRegion.PageStoreMatrixTest do
   # 原始真值字段（判定器 a）；派生索引、缓存与订阅不比较。地形的基底 + 稀疏格是同一真值的两种表示（发布与回放会换基底），
   # 按区域物化后比较（`truth/1` 的 reads，即判定器 b 的正式读取）。
   @truth [:seq, :refined, :attachments, :attachment_owners, :attachment_serial, :instances,
-    :macro_owners, :liquid_units, :liquid_active, :epochs, :placed_by, :damage, :material_balances, :material_supplies,
+    :macro_owners, :liquid_units, :liquid_active, :epochs, :placed_by, :damage, :material_balances, :material_supplies, :trade_receipts,
     :caster_energy, :craft_ledger, :food_ledger, :food_receipts, :phase_inventory, :beacons, :beacon_attunements, :thermal,
     :interaction_history, :interaction_floor]
 

@@ -1,5 +1,5 @@
 defmodule MmoContracts.Session.Codec do
-  @protocol_version 45
+  @protocol_version 46
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
   def protocol_version, do: @protocol_version
@@ -170,7 +170,10 @@ defmodule MmoContracts.Session.Codec do
        ]},
     17 =>
       {Session.SayResult,
-       [identity: :identity, request_id: :u64, conversation_id: :u64, turn: :u32, reason: :utf8]}
+       [identity: :identity, request_id: :u64, conversation_id: :u64, turn: :u32, reason: :utf8]},
+    # 经济 E1（Hello 46）：钱包只读查询与权威余额下发（不修改既有 1..17 及 G0 冻结样本）。
+    18 => {Session.WalletQuery, [identity: :identity, request_id: :u64]},
+    19 => {Session.WalletState, [identity: :identity, balance: :u64, revision: :u64]}
   }
 
   @moduledoc "现行认证、入场、心跳的纯字节契约；大端，入场位置仍为旧 UE/cm，不是 canonical 米。"

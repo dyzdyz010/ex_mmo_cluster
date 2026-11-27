@@ -34,6 +34,7 @@ defmodule GateServer.Session.QuicConnection do
             auth: Auth,
             auth_monitor: nil,
             router: WorldServer.Movement,
+            economy_wallet_reader: &DataService.Economy.wallet_state/1,
             streams: %{},
             purposes: %{},
             max_datagram: 0,
@@ -78,6 +79,8 @@ defmodule GateServer.Session.QuicConnection do
        scene: Keyword.get(opts, :scene_module, SceneServer.Movement.Scene),
        auth: Keyword.get(opts, :auth_module, Auth),
        router: Keyword.get(opts, :route_module, WorldServer.Movement),
+       economy_wallet_reader:
+         Keyword.get(opts, :economy_wallet_reader, &DataService.Economy.wallet_state/1),
        reliable: %{1 => :queue.new(), 2 => :queue.new()},
        busy: MapSet.new(),
        pending_datagrams: :gb_trees.empty()
@@ -708,6 +711,7 @@ defmodule GateServer.Session.QuicConnection do
       player: state.player,
       scene: state.scene,
       scene_ref: state.route.scene_ref,
+      economy_wallet_reader: state.economy_wallet_reader,
       identity: state.identity,
       cid: state.cid,
       received_us: queued_at,
@@ -862,6 +866,20 @@ defmodule GateServer.Session.QuicConnection do
       })
     else
       enqueue_edit(state, {:say, request})
+    end
+  end
+
+  defp control(%{identity: identity} = state, %Session.WalletQuery{} = request)
+       when identity != nil do
+    cond do
+      request.identity != identity ->
+        %{state | stale_identity: state.stale_identity + 1}
+
+      state.pending_transfer != nil ->
+        state
+
+      true ->
+        enqueue_edit(state, {:wallet_query, request})
     end
   end
 

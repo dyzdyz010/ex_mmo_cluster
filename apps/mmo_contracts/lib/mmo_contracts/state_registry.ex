@@ -43,6 +43,13 @@ defmodule MmoContracts.StateRegistry do
       app: :data_service,
       spec: "PERS-5",
       note: "角色"
+    },
+    %{
+      holder: DataService.Economy,
+      state_class: :durable_authoritative,
+      app: :data_service,
+      spec: "流通与经济系统决策稿 E1",
+      note: "统一基础货币的 PostgreSQL 不可变复式记账账本与托管结算单真值"
     }
   ]
 

@@ -85,6 +85,26 @@ defmodule GateServer.Session.Dispatch do
     {:ok, state}
   end
 
+  # 经济 E1：钱包只读查询复用串行动作 worker，权威余额来自 PostgreSQL 复式账本。
+  def handle({:wallet_query, request}, %{status: :in_scene, cid: cid} = state) do
+    %{balance: balance, revision: revision} = read_wallet(state, cid)
+    {gate, _} = state.sink.ref
+
+    Sink.reliable(gate, state.identity, :control, %MmoContracts.Session.WalletState{
+      identity: state.identity,
+      balance: balance,
+      revision: revision
+    })
+
+    emit(state, "economy.wallet", %{
+      request_id: request.request_id,
+      balance: balance,
+      revision: revision
+    })
+
+    {:ok, state}
+  end
+
   # 只读余额取已鉴权的角色身份，不依赖移动 Ready 握手。
   def handle(
         {:voxel_production_intent, %{action: 0} = request},
@@ -414,4 +434,13 @@ defmodule GateServer.Session.Dispatch do
       send_encoded(state, {:voxel_material_balance, Map.put(balance, :request_id, request_id)})
     end
   end
+
+  defp read_wallet(%{economy_wallet_reader: reader}, cid) when is_function(reader, 1),
+    do: reader.(cid)
+
+  defp read_wallet(%{economy: mod}, cid) when is_atom(mod),
+    do: mod.wallet_state(cid)
+
+  defp read_wallet(_state, cid),
+    do: DataService.Economy.wallet_state(cid)
 end

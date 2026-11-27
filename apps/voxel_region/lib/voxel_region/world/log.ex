@@ -326,7 +326,7 @@ defmodule VoxelRegion.World.Log do
     state
     |> Map.take([:log, :seq, :cv, :source, :source_state, :region_bases, :overlay, :overlay_regions,
       :snapshots, :refined, :refined_owners, :refined_regions, :instances, :structure, :macro_owners, :macro_owner_regions, :macro_owner_cells, :attachments, :attachment_regions, :liquid_units, :liquid_regions, :structure_pages, :canopy,
-      :properties, :damage, :epochs, :material_balances, :caster_energy, :material_supplies, :craft_ledger,
+      :properties, :damage, :epochs, :material_balances, :caster_energy, :material_supplies, :trade_receipts, :craft_ledger,
       :food_ledger, :food_receipts, :placed_by, :protection, :beacons, :beacon_attunements, :phase_inventory, :thermal,
       :attachment_serial, :attachment_owners, :material_units_per_micro, :liquid_active,
       :cache, :decoded])
@@ -364,6 +364,7 @@ defmodule VoxelRegion.World.Log do
         material_balances: state.material_balances,
         caster_energy: state.caster_energy,
         material_supplies: state.material_supplies,
+        trade_receipts: state.trade_receipts,
         craft_ledger: state.craft_ledger,
         food_ledger: state.food_ledger,
         food_receipts: state.food_receipts,
@@ -461,6 +462,7 @@ defmodule VoxelRegion.World.Log do
         thermal: Map.get(txn, :thermal, state.thermal),
         phase_inventory: Map.merge(state.phase_inventory, Map.get(txn, :phase_inventory, %{})),
         material_supplies: Map.merge(state.material_supplies, Map.get(txn, :material_supplies, %{})),
+        trade_receipts: VoxelRegion.World.Economy.merge_trade_receipts(state.trade_receipts, Map.get(txn, :trade_receipts, %{})),
         craft_ledger: Map.get(txn, :craft_ledger, state.craft_ledger),
         food_ledger: Map.get(txn, :food_ledger, state.food_ledger),
         food_receipts: Production.merge_food_receipts(state.food_receipts, Map.get(txn, :food_receipts, %{})),

@@ -38,6 +38,7 @@ defmodule VoxelRegion.World do
     Casting,
     Catalogs,
     Claims,
+    Economy,
     Edits,
     HeatCommit,
     Liquids,
@@ -366,6 +367,14 @@ defmodule VoxelRegion.World do
   @doc "全局系统功能：服务端授权供给材料，同角色/来源只记账一次；不经 Gate 暴露。"
   def material_supply(server, cid, supply_id, quantities),
     do: VoxelRegion.World.PageLoad.call(server, {:material_supply, cid, supply_id, quantities}, 300_000)
+
+  @doc "全局系统功能：跨 World 交易结算的材料侧原子原语；同 settlement_id 幂等，已取消墓碑显式拒绝。"
+  def settle_trade(server \\ @name, settlement_id, transfers, audit_meta \\ %{}),
+    do: VoxelRegion.World.PageLoad.call(server, {:settle_trade, settlement_id, transfers, audit_meta}, 300_000)
+
+  @doc "全局系统功能：为超时恢复器持久化 :cancelled 墓碑；若已提交则返回 {:already_committed, seq}。"
+  def cancel_trade_receipt(server \\ @name, settlement_id),
+    do: VoxelRegion.World.PageLoad.call(server, {:cancel_trade_receipt, settlement_id}, 300_000)
 
   @doc """
   只测试作者注水入口（与 `material_supply/4` 同类，不经 Gate、不进分发）：从 seed 宏格六邻洪泛液体可进入的开放格
@@ -835,6 +844,8 @@ defmodule VoxelRegion.World do
           bodies: %{},
           magic: Catalogs.load_magic(opts),
           material_supplies: %{},
+          # 跨 World 交易结算的幂等收据（settlement_id => {:committed, seq} | :cancelled）；随日志/页表 globals 持久化。
+          trade_receipts: %{},
           # 只测试 GM 工具开关（World.Gm）：部署显式开启才为 true；不持久化。
           gm_tools: Keyword.get(opts, :gm_tools, VoxelRegion.World.Gm.enabled?()),
           # 合成账（R8-04）：材料 => 合成造成的累计净单位变化；随日志／检查点持久化。
@@ -971,7 +982,8 @@ defmodule VoxelRegion.World do
   # `{:error, reason}` 回执（客户端为 `ResultFrame.error`）。工具 / 施法的 action 0 只查询、不提交，照常服务。
   # 进行中的动作（已接纳的施法、信标读条、热 / 液体步进）走到自己的提交边界；回落由写回确认恢复（`PageCut.assess/1`）。
   @commit_calls [:apply_edit, :apply_edits, :tool_intent, :production_intent, :attachment_intent, :prefab_intent,
-    :place_prefab, :remove_prefab, :replace_prefab, :spell_intent, :material_supply, :liquid_fill, :gm, :parcel_install,
+    :place_prefab, :remove_prefab, :replace_prefab, :spell_intent, :material_supply, :settle_trade, :cancel_trade_receipt,
+    :liquid_fill, :gm, :parcel_install,
     :beacon_install, :author_regions, :liquid_experiment, :thermal_experiment, :publish_properties, :publish_parameters,
     :prepare, :adopt_liquid, :prepare_intent, :prepared_intent]
 
@@ -1443,6 +1455,12 @@ defmodule VoxelRegion.World do
         end
     end
   end
+
+  defp call({:settle_trade, settlement_id, transfers, audit_meta}, _, state),
+    do: Economy.settle_trade(state, settlement_id, transfers, audit_meta)
+
+  defp call({:cancel_trade_receipt, settlement_id}, _, state),
+    do: Economy.cancel_trade_receipt(state, settlement_id)
 
   defp call({:gm_prepare, key, args}, _from, state), do: {:reply, VoxelRegion.World.Gm.prepare_move(state, key, args), state}
 

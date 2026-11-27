@@ -123,6 +123,9 @@ defmodule VoxelRegion.Access do
     timeout: :simulation,
     reference: :simulation,
     DOWN: :simulation,
+    # 跨 World 经济结算（主体 :system，由编排层/恢复器调用；不开放给玩家意图直接触发）
+    settle_trade: :simulation,
+    cancel_trade_receipt: :simulation,
 
     # 只读查询与订阅
     content_version: :read,

@@ -228,3 +228,15 @@ defmodule MmoContracts.Session.SayResult do
   @enforce_keys [:identity, :request_id, :conversation_id, :turn, :reason]
   defstruct @enforce_keys
 end
+
+defmodule MmoContracts.Session.WalletQuery do
+  @moduledoc "全局经济 Hello46：已鉴权角色查询自身权威基础货币余额（底层中性字段，玩家层默认显示为维尔 / Vael）。"
+  @enforce_keys [:identity, :request_id]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.WalletState do
+  @moduledoc "全局经济 Hello46：服务端权威基础货币余额快照；balance 为非负整数最小单位，revision 随账本入账单调递增。"
+  @enforce_keys [:identity, :balance, :revision]
+  defstruct @enforce_keys
+end
