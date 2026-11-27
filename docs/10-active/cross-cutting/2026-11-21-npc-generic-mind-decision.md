@@ -543,6 +543,7 @@ M-2b 的实测观察（probe，只测“心智 harness + 受控 Body”，不经
 8. **DeepSeek 工具调用文档**（`https://api-docs.deepseek.com/guides/tool_calls`）。严格模式用 `base_url="https://api.deepseek.com/beta"` 且每个 function 设 `strict: true`；
    每个 object 的属性全部 `required`、`additionalProperties: false`；string 不支持 `minLength` / `maxLength`；array 不支持 `minItems` / `maxItems`；支持 `$def` / `$ref` 与递归；思考与非思考模式都支持。
    文档**没写**、由本线预检实测到的四条：`type` 数组只认标量 + null、不允许没有属性的对象、`anyOf` 每支要带 `type`（M-0 预检补记 1–2、M-1 预检补记 1）、`anyOf` 的一支不能是类型数组（哪怕只是标量 + null；M-2c 预检 1，`integration/README.md`），均为 HTTP 400 原文。→ 本地按产品原 schema 复核不可省（§4.5）。
+   （2026-11-27 [M-3f 决策稿](2026-11-27-npc-m3f-idle-thinking-and-value-sources-decision.md) D-1 加注：M-3e 实跑严格模式下模型仍发出 18 次不合 schema 的参数——无参数查询 `query_balances` 写 `{}`、被本地以缺 `atom` 拒；API 参考 `https://api-docs.deepseek.com/api/create-chat-completion` 对 `parameters` 的说明是 “Omitting `parameters` defines a function with an empty parameter list.”，本线未实测。M-3f 改为本地收 `{}`。）
 9. **SwiftSage**，Lin et al. 2023，arXiv:2305.17390（ar5iv §3.4、§5）。快模块常态运行，满足启发式条件（连续 5 步零奖励、动作无效、关键决定、出现异常）切到慢的 LLM；切换由“a heuristic algorithm”控制，学一个模块来决定何时切换留作将来工作（§5）。
    **借鉴**：快慢分工、慢的只在需要时上。**不适用**：固定规则——本项目由 Jev 在完整心智上判断（原创决策 O-2），失败 / 无效 / 异常只作为送去判断的事实。
 10. **OpenClaw Dreaming**（`https://docs.openclaw.ai/concepts/dreaming`，2026-11-22 抓取）。“Dreaming is the background memory consolidation system in `memory-core`.”；“auto-manages one cron job for a full dreaming sweep”，缺省 `0 3 * * *`；
@@ -653,7 +654,7 @@ M-2b 的实测观察（probe，只测“心智 harness + 受控 Body”，不经
 | G-6 | 推送里“我记得”怎样取 | 认识（有界）+ 按叫醒事实与附近的人召回；去掉“我的建筑”固定分路 | §4.8；M-1 B2 |
 | G-7 | 执行器 | 数据树编译成 `Brain.Tree`，只留一个执行器 | §4.10；AGENTS 2.2.2 |
 | G-8 | 怎样进入唯一生产组合根 | (a) 原地替换 `"npc"` 内部 | §7；铁律 10 |
-| G-9 | 执行途中的新事件 | 送叫醒判断；判“停下”时在步骤边界 `halt`，世界事务不撤销（同现有 `Brain.Tree.halt/1` 语义） | `brain/tree.ex:44-47` |
+| G-9 | 执行途中的新事件 | 送叫醒判断；判“停下”时在步骤边界 `halt`，世界事务不撤销（同现有 `Brain.Tree.halt/1` 语义）（2026-11-27 [M-3f 决策稿](2026-11-27-npc-m3f-idle-thinking-and-value-sources-decision.md) D-7 加注：`wait_seconds` 长等待按片切开，片与片之间也是边界——发 `StepDone`、observe、取收件箱；被抢占挂起后按开始时定下的绝对截止恢复） | `brain/tree.ex:44-47` |
 | G-10 | 思考时 `say` 直接执行 | 保留（M-0 起如此）；被搭话走同一条“叫醒 → 思考 → `say`”，延迟实测后再定是否要单独的快路 | M-2b：思考中位 9.1 s |
 | G-11 | 待办加“不早于”时刻；日程可排到明天 | 两者都加 | M-2b 时间错位 |
 | G-12 | 启动数据放哪、怎么版本化 | 仓内数据文件（如 `apps/npc_server/priv/` 下），带版本与每条出处；登记时写入一次 | §4.9 |
