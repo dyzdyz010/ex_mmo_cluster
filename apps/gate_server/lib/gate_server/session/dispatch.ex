@@ -105,6 +105,107 @@ defmodule GateServer.Session.Dispatch do
     {:ok, state}
   end
 
+  # 经济 E2：面对面交易复用串行动作 worker；Scene 维护会话状态与距离防骗，双方确认后由
+  # WorldServer.Economy 执行跨 World 幂等结算，并向双端同步推送最新钱包与材料余额。
+  def handle({:trade_action, request}, %{status: :in_scene} = state) do
+    scene_outcome =
+      try do
+        state.scene.trade_action(state.scene_ref, state.identity, request)
+      catch
+        :exit, reason ->
+          Logger.warning(
+            "trade_delivery_unknown request_id=#{request.request_id} reason=#{inspect(reason)}"
+          )
+
+          {:error, :delivery_unknown}
+      end
+
+    {gate, _} = state.sink.ref
+
+    case scene_outcome do
+      {:ok, %{trade_id: tid}} ->
+        send_trade_result(gate, state.identity, request.request_id, tid, 0, "ok", 0)
+
+        emit(state, "economy.trade_result", %{
+          request_id: request.request_id,
+          trade_id: tid,
+          status: :ok,
+          reason: "ok"
+        })
+
+      {:error, reason} ->
+        reason_str = to_string(reason)
+
+        send_trade_result(
+          gate,
+          state.identity,
+          request.request_id,
+          request.trade_id,
+          1,
+          reason_str,
+          0
+        )
+
+        emit(state, "economy.trade_result", %{
+          request_id: request.request_id,
+          trade_id: request.trade_id,
+          status: :rejected,
+          reason: reason_str
+        })
+
+      {:settle, plan} ->
+        settle_result = execute_trade_settlement(state, plan)
+        notify_trade_settlement_finished(state, plan, settle_result)
+
+        case settle_result do
+          {:ok, receipt} ->
+            world_seq = Map.get(receipt, :world_seq) || 0
+
+            send_trade_result(
+              gate,
+              state.identity,
+              request.request_id,
+              plan.trade_id,
+              2,
+              "ok",
+              world_seq
+            )
+
+            push_post_trade_balances(state, plan, request.request_id)
+
+            emit(state, "economy.trade_result", %{
+              request_id: request.request_id,
+              trade_id: plan.trade_id,
+              status: :settled,
+              world_seq: world_seq,
+              reason: "ok"
+            })
+
+          {:error, reason} ->
+            reason_str = to_string(reason)
+
+            send_trade_result(
+              gate,
+              state.identity,
+              request.request_id,
+              plan.trade_id,
+              3,
+              reason_str,
+              0
+            )
+
+            emit(state, "economy.trade_result", %{
+              request_id: request.request_id,
+              trade_id: plan.trade_id,
+              status: :failed,
+              reason: reason_str
+            })
+        end
+    end
+
+    {:ok, state}
+  end
+
   # 只读余额取已鉴权的角色身份，不依赖移动 Ready 握手。
   def handle(
         {:voxel_production_intent, %{action: 0} = request},
@@ -443,4 +544,75 @@ defmodule GateServer.Session.Dispatch do
 
   defp read_wallet(_state, cid),
     do: DataService.Economy.wallet_state(cid)
+
+  defp send_trade_result(gate, identity, request_id, trade_id, status, reason, world_seq) do
+    Sink.reliable(gate, identity, :control, %MmoContracts.Session.TradeResult{
+      identity: identity,
+      request_id: request_id,
+      trade_id: trade_id,
+      status: status,
+      reason: reason,
+      world_seq: world_seq
+    })
+  end
+
+  defp execute_trade_settlement(state, plan) do
+    request = Map.put(plan, :world_ref, Map.get(state, :world_ref))
+
+    try do
+      case state do
+        %{economy_settler: settler} when is_function(settler, 1) -> settler.(request)
+        %{economy_settler: mod} when is_atom(mod) and not is_nil(mod) -> mod.settle(request)
+        _ -> WorldServer.Economy.settle(request)
+      end
+    catch
+      :exit, reason ->
+        Logger.warning(
+          "trade_settlement_exit settlement_id=#{plan.settlement_id} reason=#{inspect(reason)}"
+        )
+
+        {:error, :settlement_pending}
+    end
+  end
+
+  defp notify_trade_settlement_finished(state, plan, settle_result) do
+    try do
+      state.scene.finish_trade_settlement(state.scene_ref, plan.trade_id, plan.revision, settle_result)
+    catch
+      :exit, reason ->
+        Logger.warning(
+          "trade_finish_notify_failed trade_id=#{plan.trade_id} reason=#{inspect(reason)}"
+        )
+
+        :ok
+    end
+  end
+
+  defp push_post_trade_balances(state, plan, request_id) do
+    world_mod = Map.get(state, :world_mod, VoxelRegion.World)
+
+    for %{identity: peer_identity, cid: peer_cid, gate: peer_gate} <- Map.get(plan, :peers, []),
+        is_pid(peer_gate) do
+      %{balance: balance, revision: revision} = read_wallet(state, peer_cid)
+
+      Sink.reliable(peer_gate, peer_identity, :control, %MmoContracts.Session.WalletState{
+        identity: peer_identity,
+        balance: balance,
+        revision: revision
+      })
+
+      if plan.transfers != [] and Map.get(state, :world_ref) != nil do
+        peer_sink = Sink.quic(peer_gate, peer_identity)
+
+        for balance_row <- world_mod.material_balances(state.world_ref, peer_cid) do
+          Sink.send_encoded(
+            peer_sink,
+            {:voxel_material_balance, Map.put(balance_row, :request_id, request_id)}
+          )
+        end
+      end
+    end
+
+    :ok
+  end
 end

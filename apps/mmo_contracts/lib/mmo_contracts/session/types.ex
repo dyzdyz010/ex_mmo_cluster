@@ -240,3 +240,62 @@ defmodule MmoContracts.Session.WalletState do
   @enforce_keys [:identity, :balance, :revision]
   defstruct @enforce_keys
 end
+
+defmodule MmoContracts.Session.TradeAsset do
+  @moduledoc "全局经济 Hello47：面对面交易单条资产报价；kind=1 为材料（id=material_id，amount=units），预留物品堆叠。"
+  @enforce_keys [:kind, :id, :amount]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.TradeAction do
+  @moduledoc """
+  全局经济 Hello47：面对面双边交易上行操作（含单向给予）。
+  action: 1=invite, 2=accept, 3=set_offer, 4=lock, 5=confirm, 6=cancel。
+  """
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :trade_id,
+    :action,
+    :target_id,
+    :revision,
+    :currency,
+    :assets
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.TradeUpdate do
+  @moduledoc """
+  全局经济 Hello47：面对面交易双端视角推送；每方收到以自己为 self、对端为 peer 的不可变快照。
+  state: 1=invited, 2=negotiating, 3=locked, 4=settled, 5=cancelled。
+  """
+  @enforce_keys [
+    :identity,
+    :trade_id,
+    :state,
+    :revision,
+    :peer_id,
+    :peer_name,
+    :self_currency,
+    :self_assets,
+    :peer_currency,
+    :peer_assets,
+    :self_locked,
+    :peer_locked,
+    :self_confirmed,
+    :peer_confirmed,
+    :tax_bps,
+    :reason
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.TradeResult do
+  @moduledoc """
+  全局经济 Hello47：与 TradeAction.request_id 关联的受理/结算回执。
+  status: 0=ok, 1=rejected, 2=settled, 3=failed。
+  """
+  @enforce_keys [:identity, :request_id, :trade_id, :status, :reason, :world_seq]
+  defstruct @enforce_keys
+end

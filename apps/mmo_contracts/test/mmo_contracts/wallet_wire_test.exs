@@ -1,6 +1,6 @@
 defmodule MmoContracts.WalletWireTest do
   @moduledoc """
-  只测试（T0 协议层）：手写字节 golden 验证 Hello 46 与 WalletQuery(18) / WalletState(19)，
+  只测试（T0 协议层）：手写字节 golden 验证 Hello 47 与 WalletQuery(18) / WalletState(19)，
   不以自编码自解码代替线契约；既有 G0 31 个冻结字节样本保持原样通过。
   """
   use ExUnit.Case, async: true
@@ -16,18 +16,18 @@ defmodule MmoContracts.WalletWireTest do
   # domain=1, kind=19, body=24(identity) + 8(balance) + 8(revision) = 40B
   @wallet_state <<255, 1::16, 1, 19, 40::32, 1::64, 2::64, 3::64, 123_456::64, 7::64>>
 
-  test "Hello 46 协商钱包能力并拒绝旧版 Hello 45" do
-    assert Session.Codec.protocol_version() == 46
+  test "Hello 47 协商钱包能力并拒绝旧版 Hello 45" do
+    assert Session.Codec.protocol_version() == 47
 
     {:ok, packet} =
       Session.Codec.encode(%Session.Hello{
-        protocol_version: 46,
+        protocol_version: 47,
         kernel_id: <<1::256>>,
         profile_id: <<2::256>>
       })
 
-    <<prefix::binary-size(9), 46::16, tail::binary>> = IO.iodata_to_binary(packet)
-    assert {:ok, %Session.Hello{protocol_version: 46}} = Session.Codec.decode(prefix <> <<46::16>> <> tail)
+    <<prefix::binary-size(9), 47::16, tail::binary>> = IO.iodata_to_binary(packet)
+    assert {:ok, %Session.Hello{protocol_version: 47}} = Session.Codec.decode(prefix <> <<47::16>> <> tail)
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<45::16>> <> tail)
   end
 

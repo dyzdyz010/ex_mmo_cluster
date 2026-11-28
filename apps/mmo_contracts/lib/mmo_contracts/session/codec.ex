@@ -1,9 +1,12 @@
 defmodule MmoContracts.Session.Codec do
-  @protocol_version 46
+  @protocol_version 47
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
   def protocol_version, do: @protocol_version
   alias MmoContracts.Session
+
+  @trade_asset {:struct, Session.TradeAsset, [kind: :u8, id: :u32, amount: :u64]}
+  @max_trade_assets 16
 
   @m1_messages %{
     1 =>
@@ -173,7 +176,50 @@ defmodule MmoContracts.Session.Codec do
        [identity: :identity, request_id: :u64, conversation_id: :u64, turn: :u32, reason: :utf8]},
     # 经济 E1（Hello 46）：钱包只读查询与权威余额下发（不修改既有 1..17 及 G0 冻结样本）。
     18 => {Session.WalletQuery, [identity: :identity, request_id: :u64]},
-    19 => {Session.WalletState, [identity: :identity, balance: :u64, revision: :u64]}
+    19 => {Session.WalletState, [identity: :identity, balance: :u64, revision: :u64]},
+    # 经济 E2（Hello 47）：面对面双边安全交易（含单向给予）。
+    20 =>
+      {Session.TradeAction,
+       [
+         identity: :identity,
+         request_id: :u64,
+         trade_id: :u64,
+         action: :u8,
+         target_id: :u64,
+         revision: :u64,
+         currency: :u64,
+         assets: {:array, :u16, @trade_asset}
+       ]},
+    21 =>
+      {Session.TradeUpdate,
+       [
+         identity: :identity,
+         trade_id: :u64,
+         state: :u8,
+         revision: :u64,
+         peer_id: :u64,
+         peer_name: :utf8,
+         self_currency: :u64,
+         self_assets: {:array, :u16, @trade_asset},
+         peer_currency: :u64,
+         peer_assets: {:array, :u16, @trade_asset},
+         self_locked: :bool,
+         peer_locked: :bool,
+         self_confirmed: :bool,
+         peer_confirmed: :bool,
+         tax_bps: :u16,
+         reason: :utf8
+       ]},
+    22 =>
+      {Session.TradeResult,
+       [
+         identity: :identity,
+         request_id: :u64,
+         trade_id: :u64,
+         status: :u8,
+         reason: :utf8,
+         world_seq: :u64
+       ]}
   }
 
   @moduledoc "现行认证、入场、心跳的纯字节契约；大端，入场位置仍为旧 UE/cm，不是 canonical 米。"
@@ -360,5 +406,39 @@ defmodule MmoContracts.Session.Codec do
     :ok
   end
 
+  defp accept_m1(%Session.TradeAction{action: action, assets: assets}) do
+    true = action in 1..6
+    valid_trade_assets!(assets)
+    :ok
+  end
+
+  defp accept_m1(%Session.TradeUpdate{
+         state: state,
+         self_assets: self_assets,
+         peer_assets: peer_assets,
+         tax_bps: tax_bps
+       }) do
+    true = state in 1..5 and tax_bps <= 5000
+    valid_trade_assets!(self_assets)
+    valid_trade_assets!(peer_assets)
+    :ok
+  end
+
+  defp accept_m1(%Session.TradeResult{status: status}) do
+    true = status in 0..3
+    :ok
+  end
+
   defp accept_m1(_), do: :ok
+
+  defp valid_trade_assets!(assets) do
+    true = length(assets) <= @max_trade_assets
+
+    true =
+      Enum.all?(assets, fn %Session.TradeAsset{kind: kind, id: id, amount: amount} ->
+        kind == 1 and id > 0 and amount > 0
+      end)
+
+    MmoContracts.Session.Wire.ordered!(Enum.map(assets, &{&1.kind, &1.id}))
+  end
 end

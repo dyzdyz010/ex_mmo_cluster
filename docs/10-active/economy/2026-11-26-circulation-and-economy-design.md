@@ -1,7 +1,7 @@
 # 流通与经济系统设计决策稿（货币账本、面对面交易、EVE 式订单簿市场）
 
 日期：2026-11-26。分类：**Global system 设计**；验收夹具、Demo 市场种子配置与测试驱动属于 Test-only。
-状态：**方向与货币名已由用户拍板（2026-11-26，玩家层默认显示名「维尔 / Vael」，底层字段中性 `currency`）；切片 E1 服务端（账本 + 跨 World 幂等结算 + Reconciler + Hello 46 钱包协议与 Gate 分发）已完成并实跑验收，待接续 Voxim UE 客户端钱包接入**。
+状态：**方向与货币名已由用户拍板（2026-11-26，玩家层默认显示名「维尔 / Vael」，底层字段中性 `currency`）；切片 E1（服务端 + Voxim 客户端钱包）已完成提交；切片 E2 服务端（Hello 47 面对面交易协议、`SceneServer.Trade` 纯状态机与 `Movement.Scene` 活性接入、Gate 分发与双端结算刷新）已完成并实跑验收，待接续 Voxim E2 面对面交易客户端 UI 设计与接入**。
 
 相关真相源与设计前提：
 - [Voxim 运行时边界](../../00-current-truth/design/server/voxim-runtime.md)
@@ -252,3 +252,10 @@ sequenceDiagram
   - `world_server`：新增 `WorldServer.Economy` 与 `WorldServer.Economy.Reconciler`（挂入 `WorldServer.Supervisor`），通过真实 PG + 真实 World 正常结算、材料不足退回及两类崩溃/超时故障注入测试；
   - `gate_server`：`QuicConnection` 与 `Dispatch` 接入 `WalletQuery` → `WalletState` 控制流下发。
   - **停点（待下一短会话接续）**：Voxim 客户端 `MmoSessionCodec.{h,cpp}` 升 Hello 46 + `WalletQuery/WalletState` 手写字节 golden + 背包/HUD「维尔」余额显示 + `Voxel.Economy.Wallet` CLI 观察入口。
+- **2026-11-27（切片 E1 Voxim 客户端提交 + 切片 E2 服务端完成）**：
+  - Voxim 客户端 `dyzdyz010/economy-e1` (`cea7458d`) 完成 Hello 46 协议、`FVoxelM1Client` 单调版本钱包状态、`Voxel.Economy.Wallet` CLI 与定稿 r3 原神式布局 C++/作者脚本接入（UE Automation 31/31 全绿）。
+  - 服务端切片 E2 完成：
+    - `mmo_contracts`：升 Hello 46 → 47，追加 `20 TradeAction` / `21 TradeUpdate` / `22 TradeResult` 及嵌套 `TradeAsset`（单方 ≤ 16 项且严格递增有序，G0 31 冻结字节原样保留）；
+    - `scene_server`：新增 `SceneServer.Trade` 纯状态机（6m 发起/8m 迟滞断开、单会话忙锁、改价清零双端锁定与确认并递增 revision、过期 revision 拒绝、单向给予支持、30s/60s 超时清理）并接入 `Movement.Scene`（定时器、20Hz 观察位置检查、离场/移交自动中止、`observe_trades/1`）；
+    - `gate_server`：`QuicConnection` 与 `Dispatch` 接入 `TradeAction` 分发、调用 `WorldServer.Economy.settle/1` 完成跨 World 原子结算、回填 Scene 终态并向双端同步下发最新 `WalletState` 与 `0x81` 材料余额帧；
+    - `world_server`：新增真实 PG + 真实 `VoxelRegion.World` + `SceneServer.Trade` + `WorldServer.Economy` 端到端集成测试 `p2p_trade_integration_test.exs`。

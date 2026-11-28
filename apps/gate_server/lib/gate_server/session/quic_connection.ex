@@ -35,6 +35,7 @@ defmodule GateServer.Session.QuicConnection do
             auth_monitor: nil,
             router: WorldServer.Movement,
             economy_wallet_reader: &DataService.Economy.wallet_state/1,
+            economy_settler: &WorldServer.Economy.settle/1,
             streams: %{},
             purposes: %{},
             max_datagram: 0,
@@ -81,6 +82,7 @@ defmodule GateServer.Session.QuicConnection do
        router: Keyword.get(opts, :route_module, WorldServer.Movement),
        economy_wallet_reader:
          Keyword.get(opts, :economy_wallet_reader, &DataService.Economy.wallet_state/1),
+       economy_settler: Keyword.get(opts, :economy_settler, &WorldServer.Economy.settle/1),
        reliable: %{1 => :queue.new(), 2 => :queue.new()},
        busy: MapSet.new(),
        pending_datagrams: :gb_trees.empty()
@@ -712,6 +714,7 @@ defmodule GateServer.Session.QuicConnection do
       scene: state.scene,
       scene_ref: state.route.scene_ref,
       economy_wallet_reader: state.economy_wallet_reader,
+      economy_settler: state.economy_settler,
       identity: state.identity,
       cid: state.cid,
       received_us: queued_at,
@@ -880,6 +883,29 @@ defmodule GateServer.Session.QuicConnection do
 
       true ->
         enqueue_edit(state, {:wallet_query, request})
+    end
+  end
+
+  defp control(%{identity: identity} = state, %Session.TradeAction{} = request)
+       when identity != nil do
+    reason =
+      cond do
+        request.identity != identity -> "invalid_session"
+        state.pending_transfer != nil -> "transfer_in_progress"
+        true -> nil
+      end
+
+    if reason do
+      send_message(state, 1, %Session.TradeResult{
+        identity: identity,
+        request_id: request.request_id,
+        trade_id: request.trade_id,
+        status: 1,
+        reason: reason,
+        world_seq: 0
+      })
+    else
+      enqueue_edit(state, {:trade_action, request})
     end
   end
 

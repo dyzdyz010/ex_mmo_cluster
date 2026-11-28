@@ -3,7 +3,7 @@ defmodule SceneServer.Movement.Scene do
   use GenServer
   require Logger
   alias MmoContracts.{Session, Voxel}
-  alias SceneServer.Dialogue
+  alias SceneServer.{Dialogue, Trade}
   alias SceneServer.Movement.{Player, CollisionUpdates, Replication, Clock}
 
   @doc "从明确的 route 和资产导出启动唯一 writer。"
@@ -21,6 +21,17 @@ defmodule SceneServer.Movement.Scene do
   @doc "读取当前 Scene 内可听见 NPC 新话题的 `{entity_id, entity_epoch}`；提交时由 say 裁决。"
   def dialogue_topic_targets(scene, cid),
     do: GenServer.call(scene, {:dialogue_topic_targets, cid})
+
+  @doc "经济切片 E2：面对面交易动作唯一权威入口；双方确认后返回不可变结算计划，不阻塞 Scene 主循环。"
+  def trade_action(scene, identity, request),
+    do: GenServer.call(scene, {:trade_action, identity, request})
+
+  @doc "经济切片 E2：编排层完成跨 World 原子结算后回填终态并通知双方。"
+  def finish_trade_settlement(scene, trade_id, revision, result),
+    do: GenServer.call(scene, {:finish_trade_settlement, trade_id, revision, result})
+
+  @doc "经济切片 E2：只读面对面交易统计（活跃数、累计成交/取消/超时）。"
+  def observe_trades(scene), do: GenServer.call(scene, :observe_trades)
 
   @doc "从本场景的实际移动与出生配置提供只读设计上下文。"
   def design_context(scene), do: GenServer.call(scene, :design_context)
@@ -157,6 +168,12 @@ defmodule SceneServer.Movement.Scene do
       characters: %{},
       dialogue: Dialogue.new(),
       dialogue_timer: nil,
+      trade:
+        Trade.new(
+          scene_id: Keyword.fetch!(opts, :scene_id),
+          tax_bps: Keyword.get(opts, :trade_tax_bps, 0)
+        ),
+      trade_timer: nil,
       requests: %{},
       workers: %{},
       tick: 0,
@@ -304,6 +321,45 @@ defmodule SceneServer.Movement.Scene do
     end
 
     {:reply, result, state}
+  end
+
+  def handle_call(:observe_trades, _, state),
+    do: {:reply, Trade.observe(state.trade), state}
+
+  def handle_call({:trade_action, identity, request}, _, state) do
+    monotonic_ms = div(now(state), 1000)
+    roster = dialogue_roster(state)
+    {trade, outcome, updates} = Trade.handle(state.trade, identity, request, roster, monotonic_ms)
+    state = %{state | trade: trade} |> schedule_trade()
+    push_trade_updates(state, updates)
+
+    reply =
+      case outcome do
+        {:settle, plan} ->
+          peers =
+            Enum.map(plan.peers, fn %{identity: peer_id, cid: cid} ->
+              gate = case Map.get(state.characters, peer_id), do: (%{gate: g} -> g; _ -> nil)
+              %{identity: peer_id, cid: cid, gate: gate}
+            end)
+
+          {:settle, %{plan | peers: peers}}
+
+        other ->
+          other
+      end
+
+    Logger.info(
+      "trade_session scene_id=#{state.scene_id} request_id=#{Map.get(request, :request_id)} action=#{Map.get(request, :action)} outcome=#{inspect(elem(reply, 0))}"
+    )
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({:finish_trade_settlement, trade_id, revision, result}, _, state) do
+    {trade, updates} = Trade.finish_settlement(state.trade, trade_id, revision, result)
+    state = %{state | trade: trade} |> schedule_trade()
+    push_trade_updates(state, updates)
+    {:reply, :ok, state}
   end
 
   def handle_call({:connect_neighbour, peer, offset}, _, state) do
@@ -463,8 +519,11 @@ defmodule SceneServer.Movement.Scene do
         Process.demonitor(c.monitor, [:flush])
         :ok = DynamicSupervisor.terminate_child(state.players, c.player)
 
-        {:reply, {:ok, observer},
-         %{state | characters: characters, dialogue: Dialogue.leave(state.dialogue, old)}}
+        {trade, trade_updates} = Trade.leave(state.trade, old)
+        state = %{state | characters: characters, dialogue: Dialogue.leave(state.dialogue, old), trade: trade}
+        push_trade_updates(state, trade_updates)
+
+        {:reply, {:ok, observer}, schedule_trade(state)}
     end
   end
 
@@ -614,6 +673,7 @@ defmodule SceneServer.Movement.Scene do
       Map.merge(info, %{
         character_count: map_size(state.characters),
         dialogue: Dialogue.observe(state.dialogue),
+        trade: Trade.observe(state.trade),
         replication_pid: state.replication,
         player_supervisor_pid: state.players,
         mailbox: mailbox,
@@ -661,6 +721,15 @@ defmodule SceneServer.Movement.Scene do
   end
 
   def handle_info({:timeout, _, :dialogue_expire}, state), do: {:noreply, state}
+
+  def handle_info({:timeout, timer, :trade_expire}, %{trade_timer: {timer, _}} = state) do
+    {trade, updates} = Trade.expire(state.trade, div(now(state), 1000))
+    state = %{state | trade: trade, trade_timer: nil} |> schedule_trade()
+    push_trade_updates(state, updates)
+    {:noreply, state}
+  end
+
+  def handle_info({:timeout, _, :trade_expire}, state), do: {:noreply, state}
 
   def handle_info({:projectile_receipt, id, identity, life, hit, seq}, state) do
     case Map.get(state.characters, identity) do
@@ -758,11 +827,22 @@ defmodule SceneServer.Movement.Scene do
             end
           )
 
-        {:noreply,
-         %{
-           state
-           | characters: Map.put(state.characters, result.identity, %{c | observation: result})
-         }}
+        state = %{
+          state
+          | characters: Map.put(state.characters, result.identity, %{c | observation: result})
+        }
+
+        state =
+          if map_size(state.trade.trades) > 0 do
+            {trade, updates} = Trade.check_proximity(state.trade, dialogue_roster(state))
+            next = %{state | trade: trade} |> schedule_trade()
+            push_trade_updates(next, updates)
+            next
+          else
+            state
+          end
+
+        {:noreply, state}
 
       _ ->
         {:noreply, state}
@@ -968,7 +1048,10 @@ defmodule SceneServer.Movement.Scene do
         close_sink(state, c.gate, identity, reason)
         :ok = Player.stop(c.player)
         Replication.leave(state.replication, identity, c.id, c.epoch, state.tick)
-        %{state | characters: characters, dialogue: Dialogue.leave(state.dialogue, identity)}
+        {trade, trade_updates} = Trade.leave(state.trade, identity)
+        next = %{state | characters: characters, dialogue: Dialogue.leave(state.dialogue, identity), trade: trade}
+        push_trade_updates(next, trade_updates)
+        schedule_trade(next)
     end
   end
 
@@ -1008,6 +1091,36 @@ defmodule SceneServer.Movement.Scene do
       end
 
     %{state | dialogue_timer: timer}
+  end
+
+  defp push_trade_updates(state, updates) do
+    for {recipient, update} <- updates do
+      case Map.get(state.characters, recipient) do
+        %{gate: gate} -> state.sink.reliable(gate, recipient, :control, update)
+        _ -> :ok
+      end
+    end
+
+    :ok
+  end
+
+  defp schedule_trade(state) do
+    if state.trade_timer, do: Process.cancel_timer(elem(state.trade_timer, 0))
+
+    timer =
+      case Trade.next_expiry(state.trade) do
+        nil ->
+          nil
+
+        deadline ->
+          {:erlang.start_timer(
+             max(0, deadline - div(now(state), 1000)),
+             self(),
+             :trade_expire
+           ), deadline}
+      end
+
+    %{state | trade_timer: timer}
   end
 
   defp new_conversation_id(dialogue) do
