@@ -375,17 +375,19 @@ S1 实际覆盖（5 项）：
 
 ---
 
-## 9. 待用户拍板
+## 9. 用户已拍板决议（U1–U7 / A1–A4）
 
-| # | 问题 | 选项 | 推荐 | 阻塞 |
-|---|---|---|---|---|
-| U1 | 世界书口径 | (a) 作为填 Unknown 的游戏侧机制先实现，不回写正典；(b) 先立 WB Proposal 恢复相关条款再实现 | (a) | S1 |
-| U2 | 停机期间灵炁是否回补 | (a) 计入（ServerTime）；(b) 不计入（需持久世界模拟钟） | (a) | S1 |
-| U3 | 聚气功率 P_gather（即自然功率上限，§1.3 原则 2） | 草案 5 kW / 20 kW / 其他；φ₀、τ、r 按草案 | 20 kW | S1 |
-| U4 | 〈聚〉前摇中移动是否打断 | (a) 不打断，球心取出手位置；(b) 像分选 / 信标一样移动即打断 | (a) | S1 |
-| U5 | 〈取〉是否退出蓄能石 | (a) 退出，只取灵炁；(b) 保留蓄能石来源（〈取〉两种目标语义） | (a) | S3 |
-| U6 | 聚灵石获取途径 | 世界生成矿脉（两端 worldgen 同改）/ 合成配方 / 暂只作者放置 | S3 开工前定 | S3 |
-| U7 | 聚气身体代价 | 首片不做 / 做 | 不做 | — |
+| # | 问题 | 决议 | 状态 |
+|---|---|---|---|
+| U1 | 世界书口径 | (a) 作为填世界书 Unknown 的游戏侧机制实现，不回写正典 | 已定（2026-11-26） |
+| U2 | 停机期间灵炁是否回补 | (a) 计入，时间线用 `MmoContracts.ServerTime` | 已定（2026-11-26） |
+| U3 | 聚气功率 P_gather 与场参数 | `P_gather = 20 kW`；`φ₀ = 2000 J/m³`、`τ = 600 s`、`ε = 1 J`、`r = 4 m` | 已定（2026-11-26） |
+| U4 | 〈聚〉前摇中移动是否打断 | (a) 不打断，球心取出手那一刻的手边点 | 已定（2026-11-26） |
+| A1（原 U5） | 〈取〉来源与效率 | 环境灵炁〈聚〉、聚灵石 91〈取〉、蓄能石 42〈取〉三者并存；蓄能石效率更高 `caster.draw_efficiency = 0.95`，灵炁来源 `anima.draw_efficiency = 0.9` | 已定（2026-11-28） |
+| A2（原 U6） | 聚灵石 91 与获取途径 | 本次统一切片上线材料 91 `anima_stone`（聚灵石，`μ = 500`，静息 1 MJ/格，`anima_rest_shift_j` 记账防挖放套利），暂只作者放置（不改双端 worldgen） | 已定（2026-11-28） |
+| A3 | 他人地块上的聚灵石归属 | 〈聚〉仍验手边与脚下权限；4 m 球内自动跳过他人受保护区域的格，不偷抽他人聚灵石阵也不因球边擦到保护区报错 | 已定（2026-11-28） |
+| A4 | 客户端灵炁储量显示 | 扩展 `0x7E`（flags 位 4 = `16`，24 B 后缀 `a0_j:f64, at_us:u64, rest_j:f64`）并升 Hello 47，瞄准方块实时闭式推演回补显示 | 已定（2026-11-28） |
+| U7 | 聚气身体代价 | 首片不做 | 已定（2026-11-26） |
 
 ---
 
@@ -442,3 +444,14 @@ S1 实际覆盖（5 项）：
     - `gate_server` **14 passed**（`voxim_spell_dispatch_test`、`voxim_production_dispatch_test`）；
     - `npc_server` **6 passed**（`npc_cast_world_test`）。
   - **下一步 U-2（客户端 `Voxim/magic-v2-online`）**：① Hello 47 + `0x7E` 灵炁后缀解码 + HUD 实时闭式储量显示；② 材料 91 聚灵石 C++ 枚举/碰撞表/属性轴/资产；③ 目录 v5 解码（`TopKeys` 放行 `anima`、`SpellProgramUsesTargetV2` 豁免 `energy.gather`）+ `sync_magic_catalog.py` 导入 `DA_MagicCatalogV5`；④ 编辑器多 `CasterAction` 切换、中文标签与表现层 `energy.gather` / `energy.draw`；⑤ UE 编译、Automation 单测与真实双端短场景验收。
+- **2026-11-28 客户端 U-2 一次性收口完成（已实现、已编译、已跑 UE Automation 211/211 与离线玩法单测 194/194；未实跑双端短场景、未推送）**：
+  - 服务端提交：`magic-v2-p1 @ 6936ab56`（本地，未推送）。
+  - 客户端提交：`Voxim/magic-v2-online @ ab90b67a`（本地，未推送）：
+    - **协议与线格式**：`FMmoHello::ProtocolVersion` 46 → 47，`Docs/M1/fixtures/movement-wire-v47`（80 文件）；`VoxelDamageState.h` / `VoxelGateCodec.cpp` 补 `FVoxelAnimaState` 与 `0x7E` flags 位 4（24 B 灵炁后缀），新增 `VoxelAnimaWireTests.cpp`（`Voxim.Net.AnimaWire`）与服务端 `anima_wire_test.exs` 两组冻结黄金样本逐字节对拍。
+    - **材质 91 聚灵石与资产**：`VoxelMaterialPalette.h`（`AnimaStone = 91`、`Count = 92`）、`VoxelMaterialCollision.generated.h`（`blocking_hash = e71305c2…`）、`VoxelPropertyCatalog.{h,cpp}` 与 `VoxelPropertyCatalogAsset.{h,cpp}`（`anima_capacity` 校验要求 JSON 有限正数 `EJson::Number`）；离线无头 UE Python 同步 `T_VoxelSurfaceArray` / `T_VoxelDetailArray`（276 层）、`DA_VoxelMaterialSounds`（89 行）、`DA_MaterialCoverageV1`（`79b3c5d7…`，92 材料，91 聚灵石 `anima_capacity = 500`）、`DA_InventoryCatalog`（器件页补 91）。
+    - **目录 v5、编辑器、表现与 HUD**：`VoxelSpellProgramV2.{h,cpp}` 解析可选 `anima` 段并按服务端同契约交叉校验 `energy.gather`，`SpellProgramUsesTargetV2` 对 `energy.gather` 返回 `false`；`Scripts/sync_magic_catalog.py` 同步正式目录 `0387b4aa…` 到 `DA_MagicCatalogV5`（15 符号 / 10 预设）并删旧 `22c459f0…`；`SpellServerCommitV2` 钉到 `6936ab56`；`VoxelSpellEditor.cpp` 支持多 `CasterAction` 循环切换（`结构 → 取能 → 聚气 → 结构`）；`VoxelMagicPresentation.cpp` 与 `DA_PresentationCatalog` 接入 `energy.gather`（向心灵气丝 `NS_CastGlyphConverge`）并放宽 `energy.draw` 粒子流支持灵炁格；`VoxelPlayerReadout.{h,cpp}` / `VoxelDamageInteraction.cpp` / `VoximHudWidget.cpp` 接入闭式解实时 HUD 灵炁读数、`聚灵` 特性与结构化事件 `anima.hud`；`L_GameplayDemo` / `L_Qinglan` 同步标签与 `ProductionMaterials`。
+  - **验证证据**：
+    - `VoximEditor` 编译通过（`Result: Succeeded`）；
+    - 定向 UE Automation（`tag=anima_u2_r2`，日志 `Saved/Logs/Automation_20261128_072120anima_u2_r2_b0.log`）：`selected=211 completed=211 failed=0 missing=0 unexpected=0 rc=0`（首轮 `anima_u2` `207/209` 抓出 `VoxelPropertyCatalog.cpp` 字符串 `"500"` 隐式转数字与 `VoxelInventoryTests` 器件页期望 2 处真实问题，修复后全绿）；
+    - 离线玩法判定器单测（`Docs/Gameplay` 6 模块：`test_smoke_checks` / `test_projectile_combat` / `test_interaction_aim_acceptance` / `test_magic_slice8_plan` / `test_magic_slice8_hot` / `test_magic_range_log`）：**194/194 通过**。
+  - **待收口**：真实双客户端短场景联调验收（WSL 原生 `voxim_server` release 基于 `6936ab56` + 属性目录 `79b3c5d7…` + 两个真实 UE 客户端），需独占桌面焦点约 5 分钟。
