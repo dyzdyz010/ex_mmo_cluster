@@ -594,8 +594,10 @@ defmodule VoxelRegion.DamageWorldTest do
     assert snapshot.structures==%{}
     # 施放前摇（协议 27）：窗口内待施放同为属性观察的一部分；本场景没有施法。
     assert snapshot.casts==%{}
+    # 灵炁场：场读数同为观察契约的一部分；本场景没有魔法目录（无灵炁场参数），与无热环境的 thermal_accounting 同为 nil。
+    assert snapshot.anima_accounting==nil
     assert Map.keys(snapshot)|>Enum.sort()==Enum.sort([:seq,:property_states,:property_context,:epochs,
-      :material_balances,:liquid_quantities,:phase_inventory,:thermal_accounting,:protection,:structures,:casts])
+      :material_balances,:liquid_quantities,:phase_inventory,:thermal_accounting,:anima_accounting,:protection,:structures,:casts])
     assert [_]=World.simulation_snapshot(c.w,[],{{1,0,0},{2,1,1}}).property_states
   end
 

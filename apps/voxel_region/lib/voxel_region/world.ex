@@ -833,6 +833,10 @@ defmodule VoxelRegion.World do
           material_balances: %{},
           # 魔法增量 1：施法者能量（cid => J）是权威真值，随日志／检查点持久化；不自动回复。
           caster_energy: %{},
+          # 灵炁场 S1（`VoxelRegion.AnimaField`）：偏离静息的宏格记录（cell => %{a_j, at_us}）是权威真值，按 16³ 子块进页、随日志／检查点持久化；
+          # 场账（anima_taken_j / anima_radiated_j / anima_background_j）进全局行。没有记录的格即静息量。
+          anima: %{},
+          anima_ledger: %{},
           # Scene 每秒报来的施法者相干度系数（cid => {identity, factor}）；identity 只界定派生状态推送的去重范围。
           # 相干度 = 目录相干度 × 它（`coherence/2`）；派生、不持久化，未报过按 1.0。
           caster_coherence: %{},
@@ -1312,7 +1316,8 @@ defmodule VoxelRegion.World do
       material_balances: Observation.balance_projection(state.material_balances, characters),
       liquid_quantities: Map.filter(state.liquid_units, fn {cell, _} -> in_box.(cell) end),
       phase_inventory: Map.filter(state.phase_inventory, fn {{cid, _}, _} -> cid in characters end),
-      thermal_accounting: Observation.thermal_accounting(state.thermal, in_box)
+      thermal_accounting: Observation.thermal_accounting(state.thermal, in_box),
+      anima_accounting: Observation.anima_accounting(state, in_box)
     })
     {:reply, snapshot, state}
   end

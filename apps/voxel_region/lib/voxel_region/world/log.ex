@@ -333,7 +333,7 @@ defmodule VoxelRegion.World.Log do
     state
     |> Map.take([:log, :seq, :cv, :source, :source_state, :region_bases, :overlay, :overlay_regions,
       :snapshots, :refined, :refined_owners, :refined_regions, :instances, :structure, :macro_owners, :macro_owner_regions, :macro_owner_cells, :attachments, :attachment_regions, :liquid_units, :liquid_regions, :structure_pages, :canopy,
-      :properties, :damage, :epochs, :material_balances, :caster_energy, :material_supplies, :craft_ledger,
+      :properties, :damage, :epochs, :material_balances, :caster_energy, :anima, :anima_ledger, :material_supplies, :craft_ledger,
       :food_ledger, :food_receipts, :placed_by, :protection, :beacons, :beacon_attunements, :phase_inventory, :thermal,
       :attachment_serial, :attachment_owners, :material_units_per_micro, :liquid_active,
       :cache, :decoded])
@@ -370,6 +370,8 @@ defmodule VoxelRegion.World.Log do
         epochs: VoxelRegion.EpochChunk.flat(state.epochs),
         material_balances: state.material_balances,
         caster_energy: state.caster_energy,
+        anima: state.anima,
+        anima_ledger: state.anima_ledger,
         material_supplies: state.material_supplies,
         craft_ledger: state.craft_ledger,
         food_ledger: state.food_ledger,
@@ -478,7 +480,10 @@ defmodule VoxelRegion.World.Log do
         instances: instances_after(state, txn),
         material_balances:
           Map.merge(state.material_balances, Map.get(txn, :material_balances, %{})),
-        caster_energy: Map.merge(state.caster_energy, Map.get(txn, :caster_energy, %{}))
+        caster_energy: Map.merge(state.caster_energy, Map.get(txn, :caster_energy, %{})),
+        # 灵炁场：按格增量（nil = 删除，与在线提交同一 `AnimaField.apply_delta/2`）；场账整值替换。
+        anima: VoxelRegion.AnimaField.apply_delta(state.anima, Map.get(txn, :anima, %{})),
+        anima_ledger: Map.get(txn, :anima_ledger, state.anima_ledger)
     }
     # 归属增量（nil = 删除，与 Production.merge_placed 同义）经 put_macro_owner 同步维护派生索引。
     |> then(&Enum.reduce(Map.get(txn, :macro_owners, %{}), &1, fn {cell, owner}, s -> put_macro_owner(s, cell, owner) end))

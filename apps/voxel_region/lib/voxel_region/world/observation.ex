@@ -9,6 +9,7 @@ defmodule VoxelRegion.World.Observation do
   require Logger
   alias VoxelRegion.Damage
   alias VoxelRegion.{CollisionSource, Prefab}
+  alias VoxelRegion.AnimaField
   alias MmoContracts.Voxel.{CanonicalDelta, CanonicalSnapshot, Codec}
   import VoxelRegion.World.Canonical
   alias VoxelRegion.World.{Payloads}
@@ -100,6 +101,27 @@ defmodule VoxelRegion.World.Observation do
         ledger
     end
   end
+
+  @doc """
+  灵炁场读数（灵炁场 S1）：求值时刻、场账、驻留记录数与两项求和、盒内逐条记录。灵炁场参数未接入目录时为 nil。
+  闭合式（测试侧核对）：`deviation_j = anima_background_j + pending_j − anima_taken_j`。两项求和只覆盖驻留的记录。
+  场账 `anima_radiated_j` 是取用损耗回到背景，与结构账的 `anima_radiated_mj`（拟态结构维持损耗）是两笔不同的账。
+  参数来源：魔法目录 v5 尚未带灵炁场段（〈聚〉接入待移植，见决策稿），所以目前恒为 nil。
+  """
+  def anima_accounting(%{magic: %{anima: params}} = state, in_box) when params != nil do
+    now = MmoContracts.ServerTime.server_us(state.server_clock)
+
+    records =
+      for {cell, r} <- state.anima, in_box.(cell), into: %{},
+        do: {cell, %{a_now_j: AnimaField.value(r, params, now), a0_j: r.a_j, at_us: r.at_us,
+                     expires_at_us: AnimaField.expires_at_us(r, params)}}
+
+    %{evaluated_at_us: now, rest_j: AnimaField.rest_j(params), ledger: state.anima_ledger,
+      record_count: map_size(state.anima), deviation_j: AnimaField.deviation_j(state.anima, params, now),
+      pending_j: AnimaField.pending_j(state.anima, params, now), records: records}
+  end
+
+  def anima_accounting(_state, _in_box), do: nil
 
   # 全局系统功能：占用与属性在同一 GenServer 提交点采样。
   # 有气候区时附上同一份区表（Scene 的身体按所在格取空气温度，VoxelRegion.Climate.air_k/2）；没有时不加键。
