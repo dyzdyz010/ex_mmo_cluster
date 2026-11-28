@@ -10,7 +10,8 @@ defmodule VoxelRegion.Magic.Catalog do
 
   解码为 `%VoxelRegion.Magic.Catalog{}`：符号表按 u16 下标索引（`Catalog.Symbol` / `Catalog.Slot`）、预留下标表
   （`reserved`，设计 v2.4 K3：未开放阶段的下标只占位，解码层按未知下标拒绝）、计数上限、`backup_modes`、配额、
-  运行期常数与预设字节；任何不符都抛出带字段路径的 `ArgumentError`。
+  运行期常数、可选的灵炁场段（`anima`，仅在符号表发布 `energy.gather` 时必填且须含 5 个正浮点常数，未发布时不得提供）
+  与预设字节；任何不符都抛出带字段路径的 `ArgumentError`。
   预设逐个经 `Program.diagnose_ir/2` 解码，保证发布的预设都是合法程序。
 
   版本 4（v1 JSON 程序的旧目录）已随切片 3 删除（决策稿 `2026-11-19-slice3-protocol.md` §6）：部署 v4 文件时
@@ -99,7 +100,8 @@ defmodule VoxelRegion.Magic.Catalog do
     :group_requires_all,
     :symbols,
     :reserved,
-    :presets
+    :presets,
+    anima: nil
   ]
 
   # 段名：目录字符串 → 程序布局中的段（设计 §11.4.1）。
@@ -142,8 +144,9 @@ defmodule VoxelRegion.Magic.Catalog do
   @property_classes ~w(thermal emission appearance mechanical)
   # 读数来源（设计 v2.10 E2）：读数段符号必填。
   @reading_sources %{"external" => :external, "self" => :self}
-  @top_fields ~w(version caster construction limits quotas runtime semblance group_signature symbols reserved_symbols
-    presets)
+  @top_fields ~w(version caster construction limits quotas runtime semblance anima group_signature symbols
+    reserved_symbols presets)
+  @anima_fields ~w(background_j_per_m3 recovery_s snap_j gather_radius_m gather_power_w)a
   @symbol_fields ~w(index id section phase in_program property_class reading_source params ranges_by_param provides
     provides_by_param
     requires_all requires_any requires_by_param excludes max_per_group max_per_rule unique_by refs numeric_checks units
@@ -235,6 +238,7 @@ defmodule VoxelRegion.Magic.Catalog do
         thermal_conductivity_w_per_m_k:
           positive!(semblance, "thermal_conductivity_w_per_m_k", "semblance")
       },
+      anima: anima!(data, symbols),
       group_requires_all:
         tags!(object!(data, "group_signature")["requires_all"], "group_signature.requires_all"),
       symbols: symbols,
@@ -303,6 +307,20 @@ defmodule VoxelRegion.Magic.Catalog do
       triple!(runtime["grade_multipliers"], "runtime.grade_multipliers")
     )
     |> Map.put(:repair_quality, triple!(runtime["repair_quality"], "runtime.repair_quality"))
+  end
+
+  # 灵炁场常数段：当且仅当符号表发布 `energy.gather` 时必填，5 项正数统一规范为 float；未发布时禁止出现。
+  defp anima!(data, symbols) do
+    has_gather = Enum.any?(Map.values(symbols), &(&1.id == "energy.gather"))
+
+    if has_gather do
+      object!(data, "anima")
+      |> numbers!(@anima_fields, "anima")
+      |> Map.new(fn {key, value} -> {key, value * 1.0} end)
+    else
+      check!(not Map.has_key?(data, "anima"), "anima", "未发布 energy.gather 时不得提供 anima 段")
+      nil
+    end
   end
 
   defp symbols!(entries) do

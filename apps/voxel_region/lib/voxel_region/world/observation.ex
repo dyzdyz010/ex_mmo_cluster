@@ -81,7 +81,7 @@ defmodule VoxelRegion.World.Observation do
       :circuit_peltier_absorbed_j, :circuit_peltier_released_j, :circuit_light_j, :circuit_removed_j, :parameter_rebase_j, :fuel_rebase_j,
       :phase_paid_j, :phase_unused_j, :phase_supplied_j, :phase_authored_units, :phase_authored_energy_j,
       :transform_j, :transform_units, :transform_reductant_fuel_j,
-      :caster_granted_j, :caster_drawn_j, :draw_loss_j, :cast_waste_j, :spell_heat_j, :cast_interrupt_heat_j, :cast_interrupt_radiation_j,
+      :caster_granted_j, :caster_drawn_j, :caster_anima_j, :draw_loss_j, :cast_waste_j, :spell_heat_j, :cast_interrupt_heat_j, :cast_interrupt_radiation_j,
       :semblance_created_j, :semblance_exchanged_j, :semblance_light_j, :semblance_released_j, :body_exchange_j,
       :projectile_body_j, :projectile_rejected_j])
     sources = for {cell, source} <- thermal.sources, in_box.(cell), into: %{},
@@ -104,9 +104,10 @@ defmodule VoxelRegion.World.Observation do
 
   @doc """
   灵炁场读数（灵炁场 S1）：求值时刻、场账、驻留记录数与两项求和、盒内逐条记录。灵炁场参数未接入目录时为 nil。
-  闭合式（测试侧核对）：`deviation_j = anima_background_j + pending_j − anima_taken_j`。两项求和只覆盖驻留的记录。
-  场账 `anima_radiated_j` 是取用损耗回到背景，与结构账的 `anima_radiated_mj`（拟态结构维持损耗）是两笔不同的账。
-  参数来源：魔法目录 v5 尚未带灵炁场段（〈聚〉接入待移植，见决策稿），所以目前恒为 nil。
+  场账 `state.anima_ledger` 键：`field_taken_mj`（整数 mJ，累计取走）、`field_loss_radiated_mj`（整数 mJ，取用损耗回到背景，
+  与结构账 `anima_radiated_mj` 区分）、`field_background_j`（浮点 J，已兑现的背景流入）。
+  闭合式（测试侧核对）：`deviation_j = field_background_j + pending_j − field_taken_mj / 1000`，
+  `field_taken_mj = round(caster_anima_j * 1000) + field_loss_radiated_mj`。两项求和只覆盖驻留的记录。
   """
   def anima_accounting(%{magic: %{anima: params}} = state, in_box) when params != nil do
     now = MmoContracts.ServerTime.server_us(state.server_clock)

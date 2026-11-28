@@ -834,7 +834,7 @@ defmodule VoxelRegion.World do
           # 魔法增量 1：施法者能量（cid => J）是权威真值，随日志／检查点持久化；不自动回复。
           caster_energy: %{},
           # 灵炁场 S1（`VoxelRegion.AnimaField`）：偏离静息的宏格记录（cell => %{a_j, at_us}）是权威真值，按 16³ 子块进页、随日志／检查点持久化；
-          # 场账（anima_taken_j / anima_radiated_j / anima_background_j）进全局行。没有记录的格即静息量。
+          # 场账（field_taken_mj / field_loss_radiated_mj / field_background_j）进全局行。没有记录的格即静息量。
           anima: %{},
           anima_ledger: %{},
           # Scene 每秒报来的施法者相干度系数（cid => {identity, factor}）；identity 只界定派生状态推送的去重范围。

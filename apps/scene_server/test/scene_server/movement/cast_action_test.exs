@@ -397,4 +397,90 @@ defmodule SceneServer.Movement.CastActionTest do
       assert s.action == nil
     end
   end
+
+  # U4（灵炁场 S1b）：〈聚〉等 `allow_move: true` 的非普攻程序在前摇中移动超过 0.25 m 不打断；
+  # 对照 `allow_move: false`（或省略）同样移动超过 0.25 m 即以 `:interrupted_moved` 打断；
+  # `allow_move: true` 收到 `:windup_disrupted` 或主动取消时照样打断。
+  test "U4 移动打断豁免：allow_move: true 移动超过 0.25 m 不打断；对照 allow_move: false / 缺省即打断", c do
+    base = Map.merge(c.state, %{baseline: nil, simulation_tick: 40})
+
+    # 1. allow_move: true（非持物普攻，如〈聚〉）：移出 0.5 m (> 0.25 m) 经 timeline 推进不打断、保持 :windup。
+    {:noreply, s} = Player.handle_call({:spell, c.id, c.request, %{}}, c.from, base)
+    assert_receive {:player_spell_request, _, _, {:prepare_cast, key, _, _, _}}
+
+    plan_allow = %{
+      windup_s: 10.0,
+      checkpoint_s: nil,
+      steps: [%{adjust_s: 0.0, inject_s: 2.5}],
+      basic_attack: false,
+      allow_move: true
+    }
+
+    {:noreply, s} = Player.handle_info({:cast_prepared, key, plan_allow}, s)
+    moved = %{s | state: %{position: {1.5, 2.0, 3.0}, yaw: 0}}
+    {:noreply, after_move} = Player.handle_info({:timeline, 40, 0, 1, [], []}, moved)
+
+    refute_received {:cancel_cast, _, _, _}
+    assert %{phase: :windup, basic_attack: false, allow_move: true} = after_move.action
+
+    # 2. 对照反例：不传 allow_move 与显式 allow_move: false，同样移动 0.5 m 立即触发 interrupted_moved。
+    for {idx, extra} <- [{1, %{}}, {2, %{allow_move: false}}] do
+      req = %{c.request | client_intent_seq: c.request.client_intent_seq + idx}
+      {:noreply, s0} = Player.handle_call({:spell, c.id, req, %{}}, c.from, base)
+      assert_receive {:player_spell_request, _, _, {:prepare_cast, k0, _, _, _}}
+
+      plan_block =
+        Map.merge(
+          %{
+            windup_s: 10.0,
+            checkpoint_s: nil,
+            steps: [%{adjust_s: 0.0, inject_s: 2.5}],
+            basic_attack: false
+          },
+          extra
+        )
+
+      {:noreply, s0} = Player.handle_info({:cast_prepared, k0, plan_block}, s0)
+      moved0 = %{s0 | state: %{position: {1.5, 2.0, 3.0}, yaw: 0}}
+      {:noreply, interrupted} = Player.handle_info({:timeline, 40, 0, 1, [], []}, moved0)
+
+      assert_receive {:cancel_cast, ^k0, :interrupted_moved, _k}
+      assert interrupted.action == nil
+    end
+  end
+
+  test "U4 allow_move: true 收到 windup_disrupted 或主动取消时照样打断", c do
+    for {notice, reason} <- [{:dose, :interrupted_disrupted}, {:cancel, :interrupted_cancelled}] do
+      request = %{
+        c.request
+        | client_intent_seq: c.request.client_intent_seq + if(notice == :dose, do: 0, else: 1)
+      }
+
+      {:noreply, s} = Player.handle_call({:spell, c.id, request, %{}}, c.from, c.state)
+      assert_receive {:player_spell_request, _, _, {:prepare_cast, key, _, _, _}}
+
+      plan = %{
+        windup_s: 2.8,
+        checkpoint_s: nil,
+        steps: [%{adjust_s: 0.0, inject_s: 2.5}],
+        basic_attack: false,
+        allow_move: true
+      }
+
+      {:noreply, s} = Player.handle_info({:cast_prepared, key, plan}, s)
+      assert %{basic_attack: false, allow_move: true} = s.action
+
+      s =
+        case notice do
+          :dose ->
+            elem(Player.handle_info({:windup_disrupted, key, 0.44}, s), 1)
+
+          :cancel ->
+            elem(Player.handle_call({:spell, c.id, %{request | action: 2}, %{}}, c.from, s), 2)
+        end
+
+      assert_receive {:cancel_cast, ^key, ^reason, _k}
+      assert s.action == nil
+    end
+  end
 end

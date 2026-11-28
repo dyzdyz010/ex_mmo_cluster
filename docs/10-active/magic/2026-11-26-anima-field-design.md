@@ -2,7 +2,7 @@
 
 > 分类：全局系统功能（World 物理状态 + 魔法取能）；手写目录夹具、注入时钟为只测试（不进分发）。
 >
-> 状态：**U1–U4 已定；S1 在分支 `magic-v2-anima`（基于 `magic-v2-p1`）上只保留与目录版本无关的场模型与持久化，〈聚〉接入待按魔法目录 v5 重新移植（见 §11 2026-11-28）。master 不含本专题改动。**
+> 状态：**U1–U4 已定；S1 服务端已按魔法目录 v5 完整移植并在 `magic-v2-anima` 上通过模块、世界集成、Player U4 与 PG 持久化回归（见 §11 2026-11-28）；现行正式目录 `priv/magic/22c459f0…` 保持不变，待 S2 客户端同步发布新目录与双端短场景验收后再并入目标分支。master 不含本专题改动。**
 >
 > 关联真相源：
 > - 魔法规则正文（§4.1 灵炁方向草案，2026-10-01 搁置）：[`Voxim/Docs/Magic.md`](../../../../Voxim/Docs/Magic.md)
@@ -116,9 +116,9 @@
 | 可取总量 | ΣA_i(now) | A(now) |
 | 分账 | `Cost.draw(请求 mJ, trunc(可取 × 1000), 余额 mJ, 目录)` → taken / gained = round(η·taken) / loss | 同左 |
 | 写回 | 每格按比例 A_i ← A_i · (1 − taken / ΣA)（原创决策 D6） | 该格 A ← A − taken |
-| loss 去向 | **灵炁辐射回背景**（`anima_radiated_j`），不变成热 | 同左（现行蓄能石是变成石格的热，S3 改） |
+| loss 去向 | **灵炁辐射回背景**（场账 `field_loss_radiated_mj`，整数 mJ），不变成热 | 同左（现行蓄能石是变成石格的热，S3 改） |
 
-走火与支付沿用现行规则：可支付 = 余额 + gained（取用的构型损耗从取得里付），`available_mj < cost_mj` 走火，扣 `min(cost_mj, 余额)` 落脚下成热；相干度先判。施法自身的构型损耗仍按现行 `cast_waste_j` 落脚下成热，与世界书“维持消耗以普通热、微弱辉光或灵炁辐射进入环境”（`chapter4.typ:115`）一致。
+分阶段失败与支付沿用魔法 v2 规则（`Cost.staged_failure/3`）：可支付 = 余额 + gained（取用的构型损耗从取得里付），`available_mj < spent_mj` 在第 1 步中断（`:interrupted_energy`，`fail_step = 1`），扣 `min(spent_mj, 余额)` 按释放形态落于形成位置，场不变；Ω 不足（`:interrupted_omega`）先判。建成时施法自身的构型损耗仍按现行 `cast_waste_j` 落脚下成热，与世界书“维持消耗以普通热、微弱辉光或灵炁辐射进入环境”（`chapter4.typ:115`）一致。
 
 ### 2.5 账
 
@@ -135,20 +135,20 @@ flowchart LR
 
 **守恒口径（用户 2026-11-26 定）**：体素世界内部的能量不守恒，因为灵炁会从背景流入、回到背景。把背景当成一个账户，则每一焦耳都有出处，“世界 + 背景”总量恒定。本仓已有同类边界项：热和气候环境换热（`environment_j`，`thermal.ex:634`）、开户充能（`caster_granted_j`，`casting.ex:59` 注释原话“凭空注入”）、燃烧与作者初始化燃料（`combustion_j`、`fuel_initialized_j`，`observation.ex:79-85`）；世界书 C5 `dE/dt = P_feed − P_work − P_emit − P_leak` 本身也是开放系统记账。运行时不加守恒断言，闭合由测试核对（同热账）。
 
-场账（`state.anima.ledger`，新）：
+场账（`state.anima_ledger`，独立于热账与结构账；按魔法 v2 移植口径改名并统一整数 mJ，与结构账 `anima_radiated_mj` 区分）：
 
-- `anima_taken_j`：〈聚〉/〈取〉从场取走的总量（= taken_mj / 1000 累加）。
-- `anima_radiated_j`：取用损耗回到背景。
-- `anima_background_j`：已兑现的背景净流入（带号）。在记录被改写或吸附删除时，把“从 t₀ 到此刻的弛豫量”计入。
+- `field_taken_mj`：〈聚〉/〈取〉从场取走的总量（整数 mJ，累加 `draw.taken_mj`）。
+- `field_loss_radiated_mj`：取用损耗回到背景（整数 mJ，累加 `draw.loss_mj`；与拟态结构维持损耗 `anima_radiated_mj` 是两笔不同的账）。
+- `field_background_j`：已兑现的背景净流入（浮点 J，带号；指数闭式解连续值）。在记录被改写或吸附删除时，把“从 t₀ 到此刻的弛豫量”与写回吸附残差计入。
 - `anima_rest_shift_j`：材料变化造成的静息量移位（S3 起）。
 
-施法者账来源项（沿用现有 `state.thermal` 账里的施法者项）：新增 `caster_anima_j`（从灵炁取得的 gained）。`caster_drawn_j` / `draw_loss_j` 在 S1–S2 只表示蓄能石取能，S3 起冻结不再增长。
+施法者账来源项（沿用现有 `state.thermal` 账里的施法者项）：新增 `caster_anima_j`（从灵炁取得的 `gained_mj / 1000`）。`caster_drawn_j` / `draw_loss_j` 在 S1–S2 只表示蓄能石取能，S3 起冻结不再增长。
 
 闭合式（测试侧核对，运行时不加断言；对照热账做法）：在观察时刻 t_obs，
 
-  Σ_记录 (A_i(t_obs) − rest_i) = anima_background_j + 待兑现弛豫 + anima_rest_shift_j − anima_taken_j
+  Σ_记录 (A_i(t_obs) − rest_i) = field_background_j + 待兑现弛豫 + anima_rest_shift_j − field_taken_mj / 1000
 
-  anima_taken_j = caster_anima_j + anima_radiated_j
+  field_taken_mj = round(caster_anima_j × 1000) + field_loss_radiated_mj
 
 其中“待兑现弛豫” = Σ_记录 (A_i(t_obs) − A₀ᵢ)，由快照读口一并给出。
 
@@ -199,8 +199,8 @@ flowchart LR
 | **A. 一次性取用 + 前摇即“聚的过程”（采用）** | `energy.gather{energy_j}`；取入时长计入前摇；出手时一次结算 | **采用**：前摇、取消、驻留依赖、走火、广播、日志全部是现成的；Player 不需要知道程序内容 |
 | B. 持续引导 | 开始 / 结束意图，World 每拍按功率入账 | 新协议消息、新生命周期（断线、死亡、移交、移动）和 World 侧每施法者定时器；首片没有必要 |
 
-- 程序形态新增 `["energy.gather"] => {"hand", :hand}`（`program.ex` `@shapes`），目录动词白名单 `@implemented` 加入 `energy.gather`（`catalog.ex:27`）。
-- 移动是否打断：现行法术前摇不因移动取消，只有信标 / 分选 / 传送这类引导在 Player 里记起点、移动即打断（`player.ex:137`、`:1687`）。〈聚〉沿法术语义不打断，球心取出手时位置（U4，用户已定）。
+- 目录 v5 与程序表示：`energy.gather` 属于 `caster_action` 段、下标 `61`（`0x003D`，顺延冻结的 0..60 表序，不留空洞）、参数槽 `energy_j`（`dec`, `J`, `[1000, 500000]`）、无 `numeric_checks`。`Program.diagnose_ir/2` 原样按 `kind = 0, n_act = 1` 与 `section == :caster_action` 数据驱动解码，无需特判。
+- 移动是否打断（U4，用户已定）：魔法 v2 切片 6 为一般法术前摇引入了 0.25 m 移动打断（`SceneServer.Movement.Player.interrupt_channel/1`）。为兑现 U4 且保持 Player 不解析程序，World 在 `begin_cast/7` 下发的前摇计划增加 `allow_move: basic_attack or gather?`，Player 仅按 `allow_move: false` 判定移动打断（受伤、驱散剂量与主动取消照样打断）；出手时按 `refresh_pending/3` 取最新手边点为球心。
 - 地块权限（S1 实施定）：只按手边格判（与拟态成形同一做法），球内取用的格不逐格判权限——首片灵炁处处同一静息量，不属于任何地块。**S3 待定**：聚灵石放在他人地块上时，〈聚〉能否把它也取走（否则别人能抽干你的灵石阵）。
 - 驻留：施法的现有读取闭包 `Closure.magic/2` 已装入施法者 30 m 射程内的全部区域，4 m 的球在其中，闭包不改。
 
@@ -288,8 +288,8 @@ sequenceDiagram
 
 | 切片 | 改动 | 协议 |
 |---|---|---|
-| S1 服务端 | 魔法目录增 `energy.gather` 符号（权重、姿态、`energy_j` 槽），**含该符号的目录必须给出 `anima` 段**（`background_j_per_m3`、`recovery_s`、`snap_j`、`gather_radius_m`、`gather_power_w`，全部为正），与“含 `form.semblance` 必须给 `semblance` 段”同一约定，**目录版本仍为 4**，因此不与客户端已有的 V5 目录草稿线（`VoxelMagicCatalogV5Asset.h`）争编号；不含该符号的现网目录（`71ca543b…`）照常装入，`anima: nil`。`Cost.physical_j` 加 `energy.gather` → 0；Test-only 手写目录夹具 `4c623b7c…` | 无：0x82 程序是 JSON，0x83 不变，Hello 45 不变 |
-| S2 客户端 | UE 魔法目录资产加符号 / 姿态 / 槽 / 参数并发布（新 SHA，服务端部署同一份）；预设“聚气 50 kJ”；编辑器符号；〈聚〉表现（灵炁从四周汇向手边，可参照现有取能流 `VoxelMagicPresentation.cpp:124-171`）；HUD 不变 | 目录 SHA 双端锁定（`stale_magic_catalog`），无线格式变化 |
+| S1 服务端 | 目录 v5 增可选顶层 `anima` 段（`background_j_per_m3`、`recovery_s`、`snap_j`、`gather_radius_m`、`gather_power_w`，全部为正），与符号 `energy.gather`（下标 61，`caster_action` 段，`energy_j` 槽 `[1 kJ, 500 kJ]`）一一对应；不含该符号的现行 P1 目录（`priv/magic/22c459f0…`）照常装入且 `anima: nil`。S1 期间不替换正式目录，新增 Test-only v5 夹具 `583ae029…` 验证；`Cost.quote_structure/3` 对 `energy.gather` 复用步 `inject_s` 记取入段（物理能量 0）；`Casting` 结算 + 场账改名整数 mJ + `Player` `allow_move` 豁免 | 无：0x82 程序为 IR v2，0x83 不变，Hello 46 不变 |
+| S2 客户端 | 服务端在 `priv/magic/<new_sha256>.json` 发布含〈聚〉（选定可辨识姿态）与预设 `gather_50kj`「聚气 50 kJ」的新目录并删旧文件，客户端 `Scripts/sync_magic_catalog.py` 同步导入 `DA_MagicCatalogV5`。客户端代码 4 处改动：① `VoxelSpellProgramV2.cpp`：`TopKeys` 放行可选 `"anima"`，`SpellProgramUsesTargetV2` 改为仅 `energy.draw` 需准星目标（`energy.gather` 不需要）；② `VoxelSpellEditor.cpp`：`ToggleTarget` 支持在多个 `CasterAction`（〈取〉/〈聚〉）间切换并补显示名与字形；③ `VoxelMagicPresentation.cpp`：新增 `energy.gather` 聚灵吸入表现（可调研复用既有 B2 聚灵吸入 Niagara）；④ 跑 UE Automation 单测与真实双端短场景 | 目录 SHA 双端锁定（`stale_magic_catalog`），无线格式变化 |
 | S3 | 材料 91 聚灵石（`voxim_materials.json`，其 `blocking_hash` 进会话身份，客户端必须同版本；客户端 `VoxelMaterialPalette.h` Count 与碰撞表生成；`DA_VoxelProperties` 新轴 `anima_capacity` 在 `damage.ex` 校验）；`npc_server/README.md:141`“先有取能程序”的说法同步改；〈取〉改目标；rest 移位接线；取能流改找灵炁格；如要显示聚灵石储量则增 0x7E 后缀并升 Hello；迁移依赖蓄能石的 smoke（`magic_range.py`、`magic_semblance.py`、`magic_windup.py`、`semblance_side.py`、`body_revive.py`、`smoke_checks.py`、`thermo_short/expect.py`） | 视储量显示而定 |
 
 注意：法杖光弹的开户充能推导绑定在目录 `71ca543b` 的报价上（`casting.ex:17-22`）。新目录只加符号和参数，不改光弹相关的符号、姿态与成本参数，所以光弹报价不变；推导注释和 `MagicStaffBoltTest` 要改成指向新目录并复核同值。
@@ -300,7 +300,7 @@ NPC：NPC 不开户、法术带由作者给出（`casting.ex:61`、`npc_server/R
 
 ## 6. 可观测面（先于实现定义，AGENTS §3.2）
 
-- **快照读口**（S1 已实现）：`World.simulation_snapshot` 增加 `anima_accounting`（`Observation.anima_accounting/2`）：求值时刻 `evaluated_at_us`、静息量 `rest_j`、场账 `ledger`（`anima_taken_j` / `anima_radiated_j` / `anima_background_j`）、驻留记录数 `record_count`、偏离总量 `deviation_j`、待兑现回补 `pending_j`，以及盒内每格 `{a_now_j, a0_j, at_us, expires_at_us}`。`thermal_accounting` 增 `caster_anima_j`。目录没有灵炁场参数时为 nil。两项求和只覆盖驻留记录。
+- **快照读口**（S1 已实现）：`World.simulation_snapshot` 增加 `anima_accounting`（`Observation.anima_accounting/2`）：求值时刻 `evaluated_at_us`、静息量 `rest_j`、场账 `ledger`（`field_taken_mj` / `field_loss_radiated_mj` / `field_background_j`）、驻留记录数 `record_count`、偏离总量 `deviation_j`、待兑现回补 `pending_j`，以及盒内每格 `{a_now_j, a0_j, at_us, expires_at_us}`。`thermal_accounting` 增 `caster_anima_j`。目录没有灵炁场参数时为 nil。两项求和只覆盖驻留记录。
 - **结构化日志**（S1 已实现）：
   - `voxel_anima_take seq= cid= kind=gather center= cells= available_mj= requested_mj= taken_mj= gained_mj= radiated_mj= records_written=`（〈聚〉成功时）
   - 现有 `voxel_spell` 行在〈聚〉时增 `anima_taken_mj=`（走火为 0）
@@ -416,3 +416,14 @@ S1 实际覆盖（5 项）：
   - **保留**（与目录版本无关）：`VoxelRegion.AnimaField` 与 `anima_field_test`；World 状态 `anima` / `anima_ledger`；日志回放、检查点、事务元数据白名单、粗层重建核对；页段 11 与全局行；`anima_accounting` 快照读口（参数未接入时为 nil）；`PageInvariant` 灵炁分组；观察契约键清单。
   - **未带过来、待移植**：目录 `anima` 段与 `energy.gather` 符号（要写成 v5 目录 schema 与 `priv/magic/<sha256>.json` 作者源）、Program 形态、Cost 取入段、Casting 结算与 `caster_anima_j`、`voxel_anima_take` 日志、`magic_gather_test`、`anima_world_test` 与 v4 手写目录夹具 `4c623b7c…`。v4 版实现可从上述 stash 取回作参照。
   - 命名提醒：v2 结构账已有 `anima_radiated_mj`（拟态结构维持损耗的灵炁辐射，整数 mJ，在 `structures` 账里）；场账的 `anima_radiated_j`（取用损耗回到背景）在另一张表 `anima_ledger`，两者不是同一笔账。移植时考虑统一为整数 mJ 并改名区分。
+- **2026-11-28 S1 按目录 v5 完整移植完成（已实现、已跑模块/世界/PG 回归；未接客户端，未实跑，未推送，未并入 `magic-v2-p1`）**：
+  - **并入决策**：`magic-v2-p1`（`a2290e2c`）已是 P1 收口送审基线且 CI 固定客户端 `9b41cfc6`，现阶段**不并入**；等 S1 + S2（客户端同步发布正式目录 v5 与双端短场景验收）全部闭环后，将 `magic-v2-anima` 变基到目标分支并 `--ff-only` 并入（若 P1 尚未合入 `master` 则并入 `magic-v2-p1` 同步发布；若 P1 已先合入 `master` 则直接变基到 `master`）。
+  - **S1a（目录 v5 + Cost）**：`Catalog` 增可选顶层 `anima` 段（与 `energy.gather` 一一对应，5 项正浮点校验，现行 `priv/magic/22c459f0…` 不改且 `anima: nil`）；`Cost.quote_structure/3` 对 `energy.gather` 复用步 `inject_s` 记入 `T_in = energy_mj / 1000 / gather_power_w` 与维持损耗 `b·T_in`（`physical_mj = 0`）；`Program.diagnose_ir/2` 原样数据驱动解码下标 `61`（`0x003D`）。Test-only 夹具 `apps/voxel_region/test/fixtures/magic/583ae0294b375bda33950f517be91b2f3a0f6509220bc5a7d1681aa88105f850.json`。
+  - **S1b（Casting + 场账 mJ 改名 + Player U4 移动豁免）**：
+    - `World.Casting` 接入 `energy.gather` 的 `spell_effect`、`spell_subject`、`cast_funding`、`settle_gather`、`commit_settlement` 与 `settle_interrupted`（走火走 v2 分阶段失败 `:interrupted_energy`，`fail_step = 1`，`anima_taken_mj=0`，场不变；成功写 `voxel_anima_take` 与 `voxel_spell ... anima_taken_mj=`）。
+    - 场账 `state.anima_ledger` 统一改名：`field_taken_mj`（整数 mJ）、`field_loss_radiated_mj`（整数 mJ，与结构账 `anima_radiated_mj` 彻底区分）、`field_background_j`（连续浮点 J）；`Observation.thermal_accounting/2` 登记 `:caster_anima_j`。
+    - 兑现 U4：魔法 v2 切片 6 为一般法术加了 0.25 m 移动打断，因此 `Casting.begin_cast/7` 前摇计划新增 `allow_move: basic_attack or gather?`，`SceneServer.Movement.Player` 改按 `allow_move: false` 判移动打断（仍不解析程序），出手时由 `refresh_pending/3` 取最新手边点为球心。
+  - **验证（WSL Linux，OTP 29.1.2 / Elixir 1.20.5，独立工作区 `/home/dyz/magic-v2-anima-20261128`，独立测试库 `mmo_magic_v2_anima_20261128` @ PG 55501）**：
+    - 改前红：`magic_gather_test.exs` `0/6`、`anima_world_test.exs` `1/8`、`cast_action_test.exs` `13/15`。
+    - 改后绿：`voxel_region` 15 个测试文件（`anima_field`、`magic_gather`、`anima_world`、`magic_ir`、`magic_cost`、`magic_quote_samples`、`magic_world`、`magic_windup_world`、`magic_staff_bolt`、`magic_structure_world`、`magic_admission_world`、`damage_world`、`overlay_log_fresh_vm`、`overlay_log_prefix`、`coarse_rebuild`）共 **219 passed**（日志 `/home/dyz/magic-v2-anima-20261128/logs/s1-verify-052302.log`）；`scene_server`（`cast_action_test`、`cast_wait_lifecycle_test`）**24 passed**（日志 `scene_server-052058.log`）；新增与已合格文件 `mix format --check-formatted` 通过。
+  - **下一步 S2**：在 `Voxim` 从 `magic-v2-online`（`9b41cfc6`）开同源分支 `magic-v2-anima`，选定〈聚〉正式姿态并发布唯一作者源 `priv/magic/<new_sha256>.json`，同步客户端 4 处代码（`VoxelSpellProgramV2.cpp`、`VoxelSpellEditor.cpp`、`VoxelMagicPresentation.cpp`、`DA_MagicCatalogV5`）与 UE Automation 单测，最后跑真实双端短场景验收。

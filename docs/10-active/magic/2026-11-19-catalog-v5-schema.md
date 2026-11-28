@@ -31,6 +31,7 @@ flowchart LR
 | `quotas` | 对象 | 设计 §5.6 配额，见 §4 |
 | `runtime` | 对象 | 设计 §13 第 21 项等运行期常数，见 §4 |
 | `semblance` | 对象 | `specific_heat_j_per_kg_k`（C_th = 质量 × 比热）、`thermal_conductivity_w_per_m_k`（T15 接触上限） |
+| `anima` | 可选对象 | 灵炁场参数（`2026-11-26-anima-field-design.md`）：`background_j_per_m3`、`recovery_s`、`snap_j`、`gather_radius_m`、`gather_power_w`（全部为正数）。**与符号 `energy.gather` 一一对应**：`symbols` 含 `energy.gather` 时必填；不含时不得提供（解码后 `anima: nil`，现行 P1 目录 `22c459f0…` 照常装入） |
 | `group_signature` | 对象 | `requires_all`：每个结构组必须具备的标签（表达 §3.1“恰好 1 个〈形〉、恰好 1 个〈蓄〉”，与各符号 `max_per_group: 1` 合用） |
 | `symbols` | 数组 | 已发布符号表，见 §5 |
 | `reserved_symbols` | 数组 | 预留下标表 `[{index, id}]`，见 §5.1 |

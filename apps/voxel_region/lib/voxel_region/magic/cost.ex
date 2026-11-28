@@ -23,7 +23,8 @@ defmodule VoxelRegion.Magic.Cost do
     贪心，并列时按目录序（即规范字节序）；规则按优先级，每条依次是读数段、响应段、〈否〉内联响应。
   - **逐步计价**（§4.2、§11.4.7）：q_0 = 目录 `rest_pose`，d_i = ‖q_i − q_{i−1}‖₂；S_i、P_i 为前 i 步的单元与精度
     （P = 1 + Σπ），体积项 V/V_ref 在〈形〉一步加入，H_i 为前 i 步物理能量；
-    b_i = b0·max(b_floor, S_i·P_i + V_i/V_ref + H_i/E_ref)^α；调整 T_adj = d_i·√(η/b_i)、注能 T_inj = E_i / P_max、
+    b_i = b0·max(b_floor, S_i·P_i + V_i/V_ref + H_i/E_ref)^α；调整 T_adj = d_i·√(η/b_i)、注能 T_inj = E_i / P_max
+    （〈聚〉复用注能段位置计入取入段 T_in = E_req / gather_power_w 与维护损耗 b·T_in，物理能量仍为 0，原创决策 D5）、
     本步损耗 L_i = 2·d_i·√(η·b_i) + b_i·T_inj；出手前置 hold = b_final·release_lead_s 并入最后一步（§4.2，v2.9 A6）。
   - **从零定义**（§4.5，v2.9 Q21(a)）：P1 没有〈仿〉，同组写入 c ≥ 2 类性质（目录 `property_class`）时按从零定义计价：
     单元 = Σ_{i=1..c} (1 + s_u·(i − 1))、精度 +s_p·(c − 1)、修复质量 Q = `repair_quality[2]`；s_u、s_p 取目录
@@ -103,12 +104,15 @@ defmodule VoxelRegion.Magic.Cost do
   一个结构组的报价。输入是已过字节层与签名层的合法程序（P1 只有 1 个结构组；多组的计价规则随 P2 定，此处函数子句
   不匹配即显式失败）。
 
-  施法者动作程序（〈取〉，`kind: :caster_action`）不建结构，只有构造计价（设计 v2.10 E4，§4.2、附录 A.12）：`units`、
-  `precision`（S·P = 1，即 0x83 的 `quote_s`）、`physical_mj`（恒为 0：〈取〉的能量来自能源，不由施法者注入）、
+  施法者动作程序（〈取〉、〈聚〉，`kind: :caster_action`）不建结构，只有构造计价（设计 v2.10 E4，§4.2、附录 A.12）：
+  `units`、`precision`（S·P = 1，即 0x83 的 `quote_s`）、`physical_mj`（恒为 0：能量来自外部能源或灵炁场，不由施法者注入）、
   `loss_mj` = `total_mj`（构型损耗 + 出手前置维护）、`loss_rounding_mj`、`windup_s`、`steps`（`staged_failure/3`
-  照常判 `fail_step`），以及 `rejects`。E4 规定 `rejects` 只可能含 T6：目录〈取〉声明 `numeric_checks: ["domain"]`
+  照常判 `fail_step`），以及 `rejects`。其中〈聚〉（`energy.gather`）按原创决策 D5 复用步骤的 `inject_s` 位置计入
+  取入段 `T_in = energy_mj / 1000 / catalog.anima.gather_power_w` 与对应维护损耗 `b·T_in`（不产生 `physical_mj`）；
+  〈取〉与全部结构程序的计价保持不变。E4 规定 `rejects` 只可能含 T6：目录〈取〉声明 `numeric_checks: ["domain"]`
   （目录加载时保证施法者动作段只能声明 `domain`），按 `site.formation_distance_m`（施法者到能源目标）与结构共用同一个
-  T6 判定。施法域距离只在这里判一次，World 不再另做距离检查（决策稿 §3.5）。0x83 的其余结构类字段对它填 0（§11.4.6）。
+  T6 判定；〈聚〉不声明 `numeric_checks`，因此 `rejects` 恒为空表。施法域距离只在这里判一次，World 不再另做距离检查
+  （决策稿 §3.5）。0x83 的其余结构类字段对它填 0（§11.4.6）。
 
   参数与原决策稿 `quote_structure/4` 的差异及理由：施法者分辨 Ω_eff 不进报价，只交给 `staged_failure/3`；施放处读数
   合并为 `site/0`，因为 T6 需要形成距离、T15 需要 World 的热环境系数，二者都不在目录里。报价与施放同源（设计 v2.10
@@ -131,13 +135,23 @@ defmodule VoxelRegion.Magic.Cost do
   def quote_structure(%Program{kind: :caster_action, action: %Glyph{} = action}, catalog, site) do
     {placed, _pose} = nearest_first([{action, 0}], catalog.construction.rest_pose, catalog, [])
 
+    # 原创决策 D5：〈聚〉的取入段 T_in 复用步骤的 inject_s 位置计入前摇与维护损耗 b·T_in，物理能量仍为 0。
+    inject_s =
+      case action do
+        %Glyph{id: "energy.gather", params: %{"energy_mj" => energy_mj}} ->
+          %{"energy.gather" => energy_mj / 1000 / catalog.anima.gather_power_w}
+
+        _ ->
+          %{}
+      end
+
     %{
       units: Enum.sum(Enum.map(placed, & &1.units)),
       precision: 1 + Enum.sum(Enum.map(placed, & &1.precision)),
       # 只有施放处读数：施法者动作段只能声明 T6（目录加载时保证），T6 只读 site。
       rejects: rejects(placed, %{site: site}, catalog)
     }
-    |> Map.merge(construction(placed, %{}, 0.0, catalog))
+    |> Map.merge(construction(placed, %{}, 0.0, catalog, inject_s))
   end
 
   def quote_structure(
@@ -353,11 +367,17 @@ defmodule VoxelRegion.Magic.Cost do
 
   # ---- 逐步计价（§4.2、§11.4.7）----
 
-  defp construction(placed, physical, volume, %Catalog{
-         runtime: rt,
-         construction: c,
-         caster: caster
-       }) do
+  defp construction(
+         placed,
+         physical,
+         volume,
+         %Catalog{
+           runtime: rt,
+           construction: c,
+           caster: caster
+         },
+         extra_inject_s \\ %{}
+       ) do
     start = %{units: 0, precision: 1, volume: 0.0, physical_mj: 0, loss_j: 0.0, b_w: nil}
 
     {steps, last} =
@@ -379,7 +399,7 @@ defmodule VoxelRegion.Magic.Cost do
               c.alpha
             )
 
-        inject_s = energy_mj / 1000 / caster.max_power_w
+        inject_s = Map.get(extra_inject_s, part.symbol, energy_mj / 1000 / caster.max_power_w)
 
         loss_j =
           acc.loss_j + (2 * part.distance * :math.sqrt(c.eta_j_s_per_rad2 * b) + b * inject_s)
