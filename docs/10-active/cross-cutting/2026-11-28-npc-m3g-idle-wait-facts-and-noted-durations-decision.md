@@ -124,7 +124,7 @@
 
 - 问题与证据：walled-2 seq 645 “Maybe I can't pick arbitrary — the tool says values must be from listed ones?”——模型不知道有什么写法能让一个值以后被列出。
 - 定了什么：
-  1. **约束段**：`formats.OUTPUT_TEXT["add_todo"]` 那一段加一句（输出什么、为了什么）：`"Give how_long: how long I mean to spend on it, in seconds; when how long to wait is picked for it, this length is listed with the others."`，段里的例子加 `"how_long"`（例 7200）；例子离线按 schema 校验（同现有各段）。
+  1. **约束段**：`formats.OUTPUT_TEXT["add_todo"]` 那一段加一句（输出什么、为了什么）：`"Give how_long: how long I mean to spend on it, in seconds; when how long to wait is picked for it, this length is listed with the others."`，段里的例子加 `"how_long"`（例子是 “Get out of the pit”，取 1800，统筹定）；例子离线按 schema 校验（同现有各段）。
   2. **推送心智**：`render._line` 对待办在“不早于”段之后加 `" — how long I mean to spend: {v} seconds"`。心智里有的东西表思考要看得见；Jev 的 `state` 就是推送心智（seq 494 `request.state`），它也看得见。日程、一次性指令的行逐字不变。
   3. **不改**：`outer.slot_facts`、`think.USER_TAIL`、`think.SYSTEM`、Jev 的问法与 none_fits 文字（提示词简单，用法由工具说明给）。
 - owner 模块：`formats`（约束段）；`render`（条目行）。
@@ -284,3 +284,4 @@ D-0、D-1、D-2、D-5 不是原创决策（往现成判断点、视图与约束�
 - 2026-11-28T03:00Z：第 1 步（D-0）完成（单独代理会话）：`mind.moment_at` 收成一处，三份 `_moment` 删掉、内联的同一写法都改调它；纯重构，全部测试与用例数不变。统筹核对文件、diff 与全部测试，指纹 `64867fc8078d1c8c`。`candidates._at_text` 同义，并进第 6 步。第 2 步已交单独代理会话。
 - 2026-11-28T03:15Z：第 2 步（D-2）完成（单独代理会话）：`queue_view.earliest_wait`；V-1、V-2 先红后绿，变异 2 处。统筹核对文件、diff 与全部测试，指纹 `4b5d369ffc1154b3`。第 3 步已交单独代理会话。
 - 2026-11-28T03:20Z：统筹向用户讲 O-1，用户定（原话见 §一 ②′）：时长写进待办结构作必填字段，取代原稿另起心智原子 `note_how_long`。统筹据此改写 D-3–D-5、§四、§五、§六 V-12–V-29、§七、§八 第 4–9 步（原第 4、5 步并成第 4 步，共 0–9 步）、§九、§十、§十一；统筹定的细节：只加在待办上、必填不可为空、写下不变（要改就关掉重写）、source `planned`、同值留 planned、只读条目自己的、界外不列不截。第 3 步仍在跑（只改 `decide`，与本次改写不冲突）。
+- 2026-11-28T03:40Z：第 3 步（D-1）完成（单独代理会话）：事实判停问法在被判事实后接一行最早等到点的条目与还有多久，事实记录不变；V-3–V-9 先红后绿，变异 3 处。统筹核对文件、diff 与全部测试，指纹 `5b4216dfefb55232`。第 4 步已交单独代理会话。
