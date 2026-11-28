@@ -102,7 +102,7 @@
 - 问题与证据：同 D-3；`candidates._durations` 现在只有两种来源：`tier`（三档）与 `window`（M-3f D-6）（`candidates.py:899-916`）。
 - 定了什么：
   1. `_durations` 读 `S.how_long_of(ctx.snap, 帧所属的条目)`（与取时段用同一个条目 id）；有值 v 时与三档、窗口同走 `_bounded((v,), s)`（s = 该方式自己的 seconds 参数 schema）。
-  2. 在界内：列一项，`SOURCE_PLANNED = "planned"`（与 `SOURCE_TIER`、`SOURCE_WINDOW` 并列，`candidates.py:98`），order_value v，按 seconds 与三档、窗口混排（`ORDER_BY` 不变）。候选文字常量 `PLANNED_LENGTH = "the length I planned for it: {} minutes ({} seconds)"`，分钟 = v / 60（整除写整数，否则一位小数，例 7100 → 118.3），写游戏分钟（M-3f D-6 统筹定）。
+  2. 在界内：列一项，`SOURCE_PLANNED = "planned"`（与 `SOURCE_TIER`、`SOURCE_WINDOW` 并列，`candidates.py:98`），order_value v，按 seconds 与三档、窗口混排（`ORDER_BY` 不变）。候选文字常量 `PLANNED_LENGTH = "the length I planned for it: {} ({} seconds)"`，前一格是分钟的写法，与三档共用 `candidates` 里同一个函数（整除写整数、60 秒写 “1 minute”、否则一位小数，例 7200 → “120 minutes”、7100 → “118.3 minutes”），写游戏分钟（M-3f D-6 统筹定；统筹 2026-11-28 定共用写法，免得出现 “1 minutes”）。
   3. **同值时留它**：追加次序 planned → window → 三档，排序稳定，`_dedupe` 留先出现的那一项（M-3f D-6 的窗口已是这样排在三档之前）。打算 600、三档也有 600 时列出的仍是 3 个值，但 600 那一项的文字与 source 是 planned——Jev 由此看得出这是写待办时打算的，选不选仍是 Jev 的事。
   4. 超出界限（大于上限或小于下限）：不列，`skipped` 记一次 `PLANNED_OUT_OF_BOUNDS = "the length I planned for it is outside this wait's bounds"`；不截到界内（同 M-3f D-6：截了就不是打算的那个值）。G0 四条 duration 经验上限 86,400 与 `WAIT_SECONDS` 相同，只在模型自写经验的时长参数界限更窄时生效。
   5. **不是待办的条目**（日程、一次性指令）：`_durations` 的输出、`listing` 日志与改前逐字相同；待办的时长槽多这一项（至多 1 + 1 + 3 = 5 项，不到 `LIST_CAP` 8）。
@@ -285,3 +285,4 @@ D-0、D-1、D-2、D-5 不是原创决策（往现成判断点、视图与约束�
 - 2026-11-28T03:15Z：第 2 步（D-2）完成（单独代理会话）：`queue_view.earliest_wait`；V-1、V-2 先红后绿，变异 2 处。统筹核对文件、diff 与全部测试，指纹 `4b5d369ffc1154b3`。第 3 步已交单独代理会话。
 - 2026-11-28T03:20Z：统筹向用户讲 O-1，用户定（原话见 §一 ②′）：时长写进待办结构作必填字段，取代原稿另起心智原子 `note_how_long`。统筹据此改写 D-3–D-5、§四、§五、§六 V-12–V-29、§七、§八 第 4–9 步（原第 4、5 步并成第 4 步，共 0–9 步）、§九、§十、§十一；统筹定的细节：只加在待办上、必填不可为空、写下不变（要改就关掉重写）、source `planned`、同值留 planned、只读条目自己的、界外不列不截。第 3 步仍在跑（只改 `decide`，与本次改写不冲突）。
 - 2026-11-28T03:40Z：第 3 步（D-1）完成（单独代理会话）：事实判停问法在被判事实后接一行最早等到点的条目与还有多久，事实记录不变；V-3–V-9 先红后绿，变异 3 处。统筹核对文件、diff 与全部测试，指纹 `5b4216dfefb55232`。第 4 步已交单独代理会话。
+- 2026-11-28T04:10Z：第 4 步（D-3 + D-5 约束段）完成（单独代理会话）：`add_todo` 多必填 `how_long`，约束句与例子，待办记录带它、`store.how_long_of`；V-12–V-16、V-25 先红后绿，变异 4 处。统筹核对文件、diff 与全部测试，指纹 `c7c0e2f7fd9aa77c`。统筹定：存储层不加检查，测试里直接经存储搭待办的帮手补值（并进第 5 步）；旧快照不加兼容。D-4 候选的分钟写法与三档共用。第 5 步已交单独代理会话。
