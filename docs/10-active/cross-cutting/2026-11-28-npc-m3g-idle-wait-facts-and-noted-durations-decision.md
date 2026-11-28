@@ -34,9 +34,9 @@
 
 ### D-0 时刻写法收成一处（`mind.moment_at`）
 
-- 问题与证据：`accept.py:523`、`outer.py:115`、`render.py:128` 各有一份 `def _moment(minute): return M.moment(M.world_time_at(minute))`，逐字相同（调用 3 / 2 / 12 处）；D-1 也要同一写法。
-- 定了什么：`mind` 加公共函数 `moment_at(minute)`（绝对游戏分钟 → `day D, HH:MM`，即 `moment(world_time_at(minute))`）；三份 `_moment` 删掉、调用处改调它；D-1 也调它。任何输出文字逐字不变。
-- owner 模块：`mind`；`accept`、`outer`、`render` 只改调用。
+- 问题与证据：`accept.py:523`、`outer.py:115`、`render.py:128` 各有一份 `def _moment(minute): return M.moment(M.world_time_at(minute))`，逐字相同（调用 3 / 2 / 12 处）；另有同一写法内联在 `decide`（6 处）、`slot`（3）、`inner`（1）、`mind.window_text`（1），测试与诊断脚本里 4 处（第 0 步统筹 grep）；D-1 也要同一写法。
+- 定了什么：`mind` 加公共函数 `moment_at(minute)`（绝对游戏分钟 → `day D, HH:MM`，即 `moment(world_time_at(minute))`）；三份 `_moment` 删掉，harness 与 scripts 里凡写 `moment(world_time_at(x))` 的都改调它；D-1 也调它。任何输出文字逐字不变。
+- owner 模块：`mind`；`accept`、`outer`、`render`、`decide`、`slot`、`inner` 与测试、诊断脚本只改调用。
 - 可观测面：无（文字不变）。
 - 依据：AGENTS §2.2 第 2 条（同一写法只定义一次）。
 - 原创决策：否。测试：纯重构，现有用例不改期望全过；harness 里不再有 `def _moment`（AGENTS §3 第 14 条，不加新用例）。
@@ -231,7 +231,7 @@ D-0、D-1、D-2、D-5 不是原创决策（往现成判断点、视图与约束�
 | 步 | 内容 | 改哪些模块 | 依赖 | 测试 |
 |---|---|---|---|---|
 | 0 | 复制 M-3f 冻结版，基线全绿，记指纹；`steps/verify.sh`、`steps/brief-common.md`、`plan.md` 照 M-3f 目录改写（统筹） | — | — | 现有测试文件 |
-| 1 | D-0：`mind.moment_at`，删 `render` / `accept` / `outer` 三份 `_moment`、改调用 | `mind`、`render`、`accept`、`outer` | 0 | 现有用例全过（纯重构） |
+| 1 | D-0：`mind.moment_at`，删 `render` / `accept` / `outer` 三份 `_moment`，凡写 `moment(world_time_at(x))` 处改调它 | `mind`、`render`、`accept`、`outer`、`decide`、`slot`、`inner`、测试、`scripts/diagnose_m3e.py` | 0 | 现有用例全过（纯重构） |
 | 2 | D-2：`queue_view.earliest_wait`；模块说明一句 | `queue_view`、测试 | 0 | V-1、V-2 |
 | 3 | D-1：`_fact` 问法在事实那一行之后另起一行接 `NEXT_WAIT_TEXT` / `NO_WAIT_TEXT`；两句常量；模块说明“判断点”一段 | `decide`、`test_decide` | 1、2 | V-3–V-9 |
 | 4 | D-3 存储一半：栏 `how_long_planned`、写者表、`set` 操作（调 `_open_tree_node`）、`how_long_of`、`_EMPTY` 加空表 | `store`、测试 | 0 | V-15（存储一半）、V-16 |
@@ -292,3 +292,4 @@ D-0、D-1、D-2、D-5 不是原创决策（往现成判断点、视图与约束�
 - 2026-11-28T02:00Z（第十五个统筹会话）：接手；用户确认本周额度够、照常做。两份分稿并行交单独代理会话起草（A：D-1、D-2；B：D-3–D-5；`.demo/observe/npc-three-loop-m3f-20261127/steps/m3g-part-{a,b}.md`，说明在同目录 `m3g-part-{a,b}-brief.md`，均不进 git）。
 - 2026-11-28T02:30Z：两份分稿写成、统筹核对（A：pit-3 seq 661 / 666 / 667 / 957、walled-3 seq 2063 的事实、队列与 Jev 回答，seq 667 推送心智里 s30 一行的 “now: waits until day 787, 19:30”；B：walled-1 seq 477 / 478 / 486 / 487 / 493 / 494、walled-2 seq 636 / 645 / 652 / 653 / 711 的候选、回答与推理原文；两份引的代码行都对过冻结版），合成本稿。统筹定：D-0 并入、D-1 落点在问法、D-3 记在条目上、D-4 候选文字与同值留 noted、只做 duration。
 - 下一步：把 §五 O-1 报用户；没有异议就做第 0 步，按 §八 逐步交单独代理、串行、统筹核对；实跑计划实施完另写。
+- 2026-11-28T02:40Z：统筹把合成稿报给用户（各项结论、统筹定的几处、§五 O-1）。第 0 步完成（统筹）：M-3f 冻结版 `harness/`、`configs/`、`scripts/` 复制到 `.demo/observe/npc-three-loop-m3g-20261128/`，61 个文件逐个 sha256 相同、指纹 `72642b78332a392d`，基线全绿（harness 119 / 140 / 141 / 72；scripts 129 / 100 / 14 / 19）；`steps/verify.sh`、`steps/brief-common.md`、`plan.md` 写好。D-0 范围按统筹 grep 扩到内联的同一写法（decide / slot / inner / mind 11 处与测试、诊断 4 处）。第 1–3 步与 O-1 无关，先做；第 4–7 步等用户看过 O-1。第 1 步已交单独代理会话。
