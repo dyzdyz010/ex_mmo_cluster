@@ -5,9 +5,8 @@ defmodule VoxelRegion.MagicIrTest do
   - 契约：设计 v2.6 §11.4（TheWorldBook `docs/2026-11-19-glyph-composition-game-design.md`）的字节布局、
     §11.4.2 的 B1 槽检查顺序与 K1 `dec` 规范判据、§11.4.3 的拒绝清单与 K4 分层；目录 schema 见
     `docs/10-active/magic/2026-11-19-catalog-v5-schema.md`。
-  - 夹具：目录是唯一作者源 `priv/magic/22c459f0….json`（按 schema 手写的 P1 内容：14 个符号与 47 个预留下标，
-    按 §2.3 表序冻结全部 61 个下标；姿态照抄 §2.6），测试直接读发布物，不另存副本；`fixtures/magic/ir-v2-samples.json` 是从设计
-    §11.4.4 逐字抽取的 9 组冻结字节（服务端持有的唯一判据）。
+  - 夹具：目录是唯一作者源 `priv/magic/0387b4aa….json`（按 schema 手写的 P1 内容：15 个符号与 47 个预留下标，
+    按 §2.3 表序冻结下标 0..60 并追加灵炁场〈聚〉61，共 62 个下标；姿态照抄 §2.6 与 glyph_atlas.py 验证结果），测试直接读发布物，不另存副本；`fixtures/magic/ir-v2-samples.json` 是冻结字节（服务端持有的唯一判据）。
   - 判定：冻结样本的期望语义值抄自设计 §11.4.4 的逐字节注释；反例字节在样本上按注释偏移手工改写，期望原因与偏移手算。
   - 不覆盖：签名规则（见 `magic_signature_test.exs`）、数值检查与计价（切片 0b）。
   """
@@ -17,10 +16,10 @@ defmodule VoxelRegion.MagicIrTest do
   alias VoxelRegion.Magic.{Catalog, Program}
   alias VoxelRegion.Magic.Program.{Glyph, Group, Rule}
 
-  @digest "22c459f0a8beb59d2396131d935736b98f4a6d0933f77152103f25e0b6b1ecdc"
+  @digest "0387b4aa1d25436f6bd76e1c4080f8e09b8afac83303bf2aba8b0aae03c105a3"
   @path Application.app_dir(:voxel_region, "priv/magic/#{@digest}.json")
   @samples Path.expand("fixtures/magic/ir-v2-samples.json", __DIR__)
-  @preset_ids ~w(draw_1mj draw_2mj lamp fireball hot_throw scorch dispel_pulse timed_ember guarded_fireball)
+  @preset_ids ~w(draw_1mj draw_2mj lamp fireball hot_throw scorch dispel_pulse timed_ember guarded_fireball gather_50kj)
 
   setup_all do
     samples = Jason.decode!(File.read!(@samples))
@@ -128,15 +127,27 @@ defmodule VoxelRegion.MagicIrTest do
     assert degrees.(34) == [130, -45, 10, 45, 45, 0]
     assert degrees.(35) == [130, -45, 10, -10, -5, -45]
     assert degrees.(54) == [80, -130, -35, 15, 80, 20]
+    assert degrees.(61) == [155, -90, -95, -45, -90, 135]
 
-    # K3：已发布 14 个 + 预留 47 个 = §2.3 表序全部 61 个下标；〈容〉〈满〉已发布，〈否〉只预留。
-    assert {map_size(c.catalog.symbols), map_size(c.catalog.reserved)} == {14, 47}
+    # K3 + U-1d：已发布 15 个 + 预留 47 个 = 62 个下标（0..61）；〈容〉〈满〉〈聚〉已发布，〈否〉只预留。
+    assert {map_size(c.catalog.symbols), map_size(c.catalog.reserved)} == {15, 47}
 
     assert Enum.sort(Map.keys(c.catalog.symbols) ++ Map.keys(c.catalog.reserved)) ==
-             Enum.to_list(0..60)
+             Enum.to_list(0..61)
 
-    assert {c.catalog.symbols[0x17].id, c.catalog.symbols[0x24].id} ==
-             {"cpl.capacity", "cond.load"}
+    assert {c.catalog.symbols[0x17].id, c.catalog.symbols[0x24].id, c.catalog.symbols[61].id} ==
+             {"cpl.capacity", "cond.load", "energy.gather"}
+
+    assert c.catalog.caster.draw_efficiency == 0.95
+
+    assert c.catalog.anima === %{
+             background_j_per_m3: 2000.0,
+             recovery_s: 600.0,
+             snap_j: 1.0,
+             gather_radius_m: 4.0,
+             gather_power_w: 20_000.0,
+             draw_efficiency: 0.9
+           }
 
     assert {c.catalog.reserved[0x35], c.catalog.reserved[60]} == {"resp.backup", "real.ascend"}
 
@@ -153,7 +164,7 @@ defmodule VoxelRegion.MagicIrTest do
 
     assert Enum.at(c.catalog.symbols[23].params, 0).enum == %{0 => "storage", 2 => "repair"}
 
-    # 9 个预设（§11.4.5 清单与推荐 id）与冻结样本逐字相同；加载时已逐个解码并通过签名，这里再经入口复核一次。
+    # 10 个预设（§11.4.5 清单 9 组 + U-1d gather_50kj）与冻结样本逐字相同；加载时已逐个解码并通过签名，这里再经入口复核一次。
     assert Enum.map(c.catalog.presets, &{&1.id, &1.program}) ==
              Enum.map(@preset_ids, &{&1, c.bytes[&1]})
 
@@ -195,7 +206,7 @@ defmodule VoxelRegion.MagicIrTest do
       symbol(c.data, "anchor.surface", &Map.delete(&1, "refs")),
       # K3 预留表：下标与已发布符号重复、id 与已发布符号重复、表序留空洞、预留项重复。
       reserved.(&[%{"index" => 2, "id" => "x.shadow"} | &1]),
-      reserved.(&[%{"index" => 61, "id" => "cpl.glow"} | &1]),
+      reserved.(&[%{"index" => 62, "id" => "cpl.glow"} | &1]),
       reserved.(&tl/1),
       reserved.(&[hd(&1) | &1])
     ]
@@ -222,7 +233,7 @@ defmodule VoxelRegion.MagicIrTest do
     end
   end
 
-  test "冻结样本：9 组字节解码为设计 §11.4.4 声明的语义值", c do
+  test "冻结样本：10 组预设字节解码为声明的语义值", c do
     %{
       "draw_1mj" => draw,
       "lamp" => lamp,
@@ -231,8 +242,9 @@ defmodule VoxelRegion.MagicIrTest do
       "timed_ember" => ember
     } = c.bytes
 
-    # 字节数与设计各标题一致（定时火种 v2.3 已更正为 38 B）。
-    assert Enum.map(@preset_ids, &byte_size(c.bytes[&1])) == [7, 7, 30, 43, 35, 32, 33, 38, 55]
+    # 字节数与设计各标题一致（定时火种 v2.3 已更正为 38 B；U-1d gather_50kj 为 7 B）。
+    assert Enum.map(@preset_ids, &byte_size(c.bytes[&1])) ==
+             [7, 7, 30, 43, 35, 32, 33, 38, 55, 7]
 
     # 取能：energy_j = dec(e=3, m=1000) = 1 000 000 J = 1e9 mJ。
     assert diagnose(c, draw) ==

@@ -569,9 +569,12 @@ defmodule VoxelRegion.World.Casting do
             {:continue, next}
 
           program.kind == :caster_action ->
-            case checked.effect.action do
-              :draw -> settle_draw(next, pending, checked, quote, funding)
-              :gather -> settle_gather(next, pending, checked, quote, funding)
+            case {checked.effect.action, funding} do
+              {:draw, %{draw: draw}} when draw != nil ->
+                settle_draw(next, pending, checked, quote, funding)
+
+              {action, %{gather: gather}} when action in [:gather, :draw] and gather != nil ->
+                settle_anima_take(next, pending, checked, quote, funding)
             end
 
           program.kind == :structure ->
@@ -621,16 +624,27 @@ defmodule VoxelRegion.World.Casting do
     })
   end
 
-  # 〈聚〉建成（灵炁场 S1b）：从出手时刻手边点球内按比例取走 `draw.taken_mj`，施法者得 `draw.gained_mj`（计入热账
-  # `caster_anima_j`）、构型损耗作为有限热源留在脚下（`cast_waste_j`）；取用损耗回到背景（场账整数 mJ
-  # `field_loss_radiated_mj`，与结构账 `anima_radiated_mj` 区分），写回时把回补兑现进 `field_background_j`。
-  defp settle_gather(state, pending, checked, quote, funding) do
+  # 灵炁取用建成（〈聚〉球内按比例取，或〈取〉非蓄能石整宏格单格取）：取走 `draw.taken_mj`，施法者得
+  # `draw.gained_mj`（计入热账 `caster_anima_j`）、构型损耗作为有限热源留在脚下（`cast_waste_j`）；取用损耗回到
+  # 背景（场账整数 mJ `field_loss_radiated_mj`，与结构账 `anima_radiated_mj` 区分），写回时把回补兑现进
+  # `field_background_j`。
+  defp settle_anima_take(state, pending, checked, quote, funding) do
     %{
-      gather: %{draw: draw, field: field, now_us: now_us},
+      gather: %{
+        kind: kind,
+        center: center,
+        field_cells: field_cells,
+        requested_mj: requested_mj,
+        draw: draw,
+        field: field,
+        now_us: now_us
+      },
       balance_mj: balance_mj
     } = funding
 
     total_mj = quote.total_mj
+    {mu_map, state} = anima_mu_map(state, field_cells)
+    mu_fn = &Map.fetch!(mu_map, &1)
 
     change =
       AnimaField.take(
@@ -639,16 +653,18 @@ defmodule VoxelRegion.World.Casting do
         field.total_j,
         draw.taken_mj / 1000,
         state.magic.anima,
-        now_us
+        now_us,
+        mu_fn
       )
 
-    ledger = %{
-      field_taken_mj: Map.get(state.anima_ledger, :field_taken_mj, 0) + draw.taken_mj,
-      field_loss_radiated_mj:
-        Map.get(state.anima_ledger, :field_loss_radiated_mj, 0) + draw.loss_mj,
-      field_background_j:
-        Map.get(state.anima_ledger, :field_background_j, 0.0) + change.background_j
-    }
+    ledger =
+      Map.merge(state.anima_ledger, %{
+        field_taken_mj: Map.get(state.anima_ledger, :field_taken_mj, 0) + draw.taken_mj,
+        field_loss_radiated_mj:
+          Map.get(state.anima_ledger, :field_loss_radiated_mj, 0) + draw.loss_mj,
+        field_background_j:
+          Map.get(state.anima_ledger, :field_background_j, 0.0) + change.background_j
+      })
 
     thermal =
       %{state.thermal | active: true}
@@ -671,8 +687,8 @@ defmodule VoxelRegion.World.Casting do
       {{:ok, %{seq: seq}} = reply, next} ->
         Logger.info(
           "voxel_anima_take seq=#{seq} cid=#{pending.actor.cid} request_id=#{pending.request.request_id} " <>
-            "kind=gather center=#{inspect(checked.effect.center)} cells=#{length(checked.effect.field_cells)} " <>
-            "available_mj=#{field.available_mj} requested_mj=#{checked.effect.requested_mj} " <>
+            "kind=#{kind} center=#{inspect(center)} cells=#{length(field_cells)} " <>
+            "available_mj=#{field.available_mj} requested_mj=#{requested_mj} " <>
             "taken_mj=#{draw.taken_mj} gained_mj=#{draw.gained_mj} radiated_mj=#{draw.loss_mj} " <>
             "background_j=#{change.background_j} records_written=#{map_size(change.delta)}"
         )
@@ -760,10 +776,7 @@ defmodule VoxelRegion.World.Casting do
           |> Thermal.ledger(:cast_interrupt_radiation_j, radiation_mj / 1000)
       end
 
-    gather_log =
-      if match?(%Program{kind: :caster_action, action: %{id: "energy.gather"}}, pending.program),
-        do: " anima_taken_mj=0",
-        else: ""
+    gather_log = if funding.gather != nil, do: " anima_taken_mj=0", else: ""
 
     commit_settlement(state, pending, checked, quote, %{
       thermal: thermal,
@@ -948,6 +961,12 @@ defmodule VoxelRegion.World.Casting do
     {cx, cy, cz} = center = hand_point(actor, request)
     cell = {floor(cx), floor(cy), floor(cz)}
 
+    # A3：手边格与脚下格仍由 Access.authorize_cells 判权；球内边缘扫进他人保护区的格自动跳过，既不报错也不动他人灵炁格。
+    field_cells =
+      center
+      |> AnimaField.sphere(state.magic.anima.gather_radius_m)
+      |> Enum.filter(&Access.writable?({:character, actor.cid}, state.protection, [&1]))
+
     {:ok,
      %{
        kind: :caster_action,
@@ -955,7 +974,7 @@ defmodule VoxelRegion.World.Casting do
        target: nil,
        requested_mj: requested_mj,
        center: center,
-       field_cells: AnimaField.sphere(center, state.magic.anima.gather_radius_m),
+       field_cells: field_cells,
        formation: cell,
        formation_distance_m: 0.0,
        cells: [cell]
@@ -1022,11 +1041,17 @@ defmodule VoxelRegion.World.Casting do
     {floor(x), floor(y), floor(z)}
   end
 
-  # 作用对象：〈取〉只作用于未细分的蓄能石宏格；〈聚〉取自手边球内灵炁场，不要求实体目标；结构的作用面已由形成锚确定。
+  # 作用对象：〈取〉支持未细分蓄能石，或启用灵炁场（目录含 anima 段）时的任意未细分整宏格；
+  # 〈聚〉取自手边球内灵炁场，不要求实体目标；结构的作用面已由形成锚确定。
   defp spell_subject(_state, %{kind: :caster_action, action: :gather}), do: :ok
 
-  defp spell_subject(state, %{kind: :caster_action, action: :draw, target: target}),
-    do: if(battery?(state, target), do: :ok, else: {:error, :invalid_target})
+  defp spell_subject(state, %{kind: :caster_action, action: :draw, target: target}) do
+    cond do
+      battery?(state, target) -> :ok
+      target.granularity == 0 and state.magic.anima != nil -> :ok
+      true -> {:error, :invalid_target}
+    end
+  end
 
   defp spell_subject(_state, %{kind: :structure}), do: :ok
 
@@ -1115,19 +1140,85 @@ defmodule VoxelRegion.World.Casting do
   # - 〈取〉与〈聚〉（用户 2026-11-21 裁定，决策稿 §14）：构型损耗从取得的能量里付，判定用“余额 + η·ΔE”，
   #   否则余额为 0 的角色永远在第 1 步中断、取不到能；中断时取能不发生，所以扣费以余额为限。
   defp cast_funding(state, cid, %{kind: :caster_action, action: :gather} = effect) do
+    anima_funding(
+      state,
+      cid,
+      :gather,
+      effect.center,
+      effect.field_cells,
+      effect.requested_mj
+    )
+  end
+
+  defp cast_funding(
+         state,
+         cid,
+         %{kind: :caster_action, action: :draw, target: target, requested_mj: requested_mj} =
+           effect
+       ) do
+    cond do
+      battery?(state, target) ->
+        balance_mj = balance_mj(state, cid)
+        draw = energy_draw(state, effect, balance_mj)
+
+        %{
+          balance_mj: balance_mj,
+          draw: draw,
+          gather: nil,
+          available_mj: balance_mj + draw.gained_mj,
+          payable_mj: balance_mj
+        }
+
+      target.granularity == 0 and state.magic.anima != nil ->
+        cell = Damage.macro(target)
+        anima_funding(state, cid, :draw, cell, [cell], requested_mj)
+
+      true ->
+        balance_mj = balance_mj(state, cid)
+
+        %{
+          balance_mj: balance_mj,
+          draw: nil,
+          gather: nil,
+          available_mj: balance_mj,
+          payable_mj: balance_mj
+        }
+    end
+  end
+
+  defp cast_funding(state, cid, _effect) do
+    balance_mj = balance_mj(state, cid)
+
+    %{
+      balance_mj: balance_mj,
+      draw: nil,
+      gather: nil,
+      available_mj: balance_mj,
+      payable_mj: balance_mj
+    }
+  end
+
+  # 灵炁取用资金准备（〈聚〉球内多格与〈取〉非蓄能石单格共用，效率取 catalog.anima.draw_efficiency）。
+  defp anima_funding(state, cid, kind, center, field_cells, requested_mj) do
     balance_mj = balance_mj(state, cid)
     now_us = MmoContracts.ServerTime.server_us(state.server_clock)
+    {mu_map, _state} = anima_mu_map(state, field_cells)
+    mu_fn = &Map.fetch!(mu_map, &1)
 
     {values, total_j} =
-      AnimaField.available(state.anima, effect.field_cells, state.magic.anima, now_us)
+      AnimaField.available(state.anima, field_cells, state.magic.anima, now_us, mu_fn)
 
     available_field_mj = trunc(total_j * 1000)
-    draw = Cost.draw(effect.requested_mj, available_field_mj, balance_mj, state.magic)
+    draw = Cost.draw(requested_mj, available_field_mj, balance_mj, state.magic, :anima)
 
     %{
       balance_mj: balance_mj,
       draw: nil,
       gather: %{
+        kind: kind,
+        center: center,
+        field_cells: field_cells,
+        requested_mj: requested_mj,
         draw: draw,
         field: %{values: values, total_j: total_j, available_mj: available_field_mj},
         now_us: now_us
@@ -1137,36 +1228,18 @@ defmodule VoxelRegion.World.Casting do
     }
   end
 
-  defp cast_funding(state, cid, effect) do
-    balance_mj = balance_mj(state, cid)
-    draw = energy_draw(state, effect, balance_mj)
-    gained_mj = if draw, do: draw.gained_mj, else: 0
-
-    %{
-      balance_mj: balance_mj,
-      draw: draw,
-      gather: nil,
-      available_mj: balance_mj + gained_mj,
-      payable_mj: balance_mj
-    }
-  end
-
-  # 〈取〉的取能分账（整数 mJ，附石行）；目标不是蓄能石（报价不判作用对象）或不是〈取〉时为 nil。
+  # 蓄能石〈取〉的取能分账（整数 mJ，附石行；效率取 catalog.caster.draw_efficiency）。
   defp energy_draw(
          state,
          %{kind: :caster_action, action: :draw, target: target, requested_mj: requested_mj},
          balance_mj
        ) do
-    if battery?(state, target) do
-      stone = property_state(state, target)
+    stone = property_state(state, target)
 
-      requested_mj
-      |> Cost.draw(trunc(Map.get(stone, :stored_j, 0.0) * 1000), balance_mj, state.magic)
-      |> Map.put(:stone, stone)
-    end
+    requested_mj
+    |> Cost.draw(trunc(Map.get(stone, :stored_j, 0.0) * 1000), balance_mj, state.magic, :battery)
+    |> Map.put(:stone, stone)
   end
-
-  defp energy_draw(_state, _effect, _balance_mj), do: nil
 
   defp numeric_checks(quote) do
     case reject_names(quote) do

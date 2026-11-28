@@ -8,7 +8,7 @@ defmodule GateServer.VoximSpellDispatchTest do
 
   World 用目录 v5 发布物 `apps/voxel_region/priv/magic/<sha256>.json`（P9）与材料目录 b1aca503…；施法者能量 0（新角色）。
   蓄能石 (1,1,0) 的 10 MJ 储能是作者初态，经持久化边界安装一次（同 voxel_region 的魔法 World 用例）。
-  程序字节取自 `ir-v2-samples.json`（唯一来源）；期望值只来自线契约、目录常数（η 0.9）与报价样本
+  程序字节取自 `ir-v2-samples.json`（唯一来源）；期望值只来自线契约、目录常数（蓄能石 η 0.95、灵炁 η 0.9）与报价样本
   （`quote-v2-samples.json` 的 draw_1mj：total 560 750 mJ、前摇 0.430375 s、S·P = 1），不调 `Magic.Cost`。
   """
   use ExUnit.Case, async: false
@@ -331,9 +331,9 @@ defmodule GateServer.VoximSpellDispatchTest do
     assert_in_delta quote, 560.75, 1.0e-9
     assert_in_delta windup, 0.430375, 1.0e-6
 
-    # 施法者动作程序（kind 0）：x0…detect_w 为 0；余额 0 < 第 1 步累计 560 750 mJ → fail_step 1；
+    # 施法者动作程序（kind 0）：x0…detect_w 为 0；叶为未细分整宏格（静息 2 kJ 灵炁，按 η = 0.9 可得 1.8 kJ ≥ 560.75 J）→ fail_step 0；
     # 叶在眼前 3 m（≤ 施法域 6 m）→ rejects 0；entries_* 与 first_tick_min_j 为 0（设计 v2.10 E4）。
-    assert extension(frame) == [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    assert extension(frame) == [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     refute_receive {:mmo_voxel_bytes, :session, _}, 50
     assert World.seq(c.world) == seq
   end
@@ -353,7 +353,7 @@ defmodule GateServer.VoximSpellDispatchTest do
 
     assert_in_delta quote, 560.75, 1.0e-9
     assert_in_delta spent, 560.75, 1.0e-9
-    assert_in_delta energy, 0.9 * 1.0e6 - 560.75, 1.0e-6
+    assert_in_delta energy, 0.95 * 1.0e6 - 560.75, 1.0e-6
 
     assert_receive {:mmo_voxel_bytes, :session,
                     <<0x68, 7::64, 8::32, 1::64, 0, ^seq::64, 0::16, 2::16, "ok">>},

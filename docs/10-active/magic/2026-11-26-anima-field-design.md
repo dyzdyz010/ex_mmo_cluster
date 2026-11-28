@@ -2,7 +2,7 @@
 
 > 分类：全局系统功能（World 物理状态 + 魔法取能）；手写目录夹具、注入时钟为只测试（不进分发）。
 >
-> 状态：**U1–U4 已定；S1 服务端已按魔法目录 v5 完整移植并在 `magic-v2-anima` 上通过模块、世界集成、Player U4 与 PG 持久化回归（见 §11 2026-11-28）；现行正式目录 `priv/magic/22c459f0…` 保持不变，待 S2 客户端同步发布新目录与双端短场景验收后再并入目标分支。master 不含本专题改动。**
+> 状态：**概念统一已拍板（A1 三者并存 + 蓄能石 η=0.95 / 灵炁 η=0.9；A2 材料 91 聚灵石 μ=500 + `anima_rest_shift_j`；A3 〈聚〉跳过他人保护区格；A4 `0x7E` 灵炁后缀 + Hello 47）；`magic-v2-anima` 已快进并入 `magic-v2-p1`，服务端全套实现、正式目录 v5 `0387b4aa…` 发布与 527 项服务端验证已通过（见 §11 2026-11-28）；现进入 `Voxim/magic-v2-online` 客户端一次性配套与双端验收。master 不含本专题改动。**
 >
 > 关联真相源：
 > - 魔法规则正文（§4.1 灵炁方向草案，2026-10-01 搁置）：[`Voxim/Docs/Magic.md`](../../../../Voxim/Docs/Magic.md)
@@ -427,3 +427,18 @@ S1 实际覆盖（5 项）：
     - 改前红：`magic_gather_test.exs` `0/6`、`anima_world_test.exs` `1/8`、`cast_action_test.exs` `13/15`。
     - 改后绿：`voxel_region` 15 个测试文件（`anima_field`、`magic_gather`、`anima_world`、`magic_ir`、`magic_cost`、`magic_quote_samples`、`magic_world`、`magic_windup_world`、`magic_staff_bolt`、`magic_structure_world`、`magic_admission_world`、`damage_world`、`overlay_log_fresh_vm`、`overlay_log_prefix`、`coarse_rebuild`）共 **219 passed**（日志 `/home/dyz/magic-v2-anima-20261128/logs/s1-verify-052302.log`）；`scene_server`（`cast_action_test`、`cast_wait_lifecycle_test`）**24 passed**（日志 `scene_server-052058.log`）；新增与已合格文件 `mix format --check-formatted` 通过。
   - **下一步 S2**：在 `Voxim` 从 `magic-v2-online`（`9b41cfc6`）开同源分支 `magic-v2-anima`，选定〈聚〉正式姿态并发布唯一作者源 `priv/magic/<new_sha256>.json`，同步客户端 4 处代码（`VoxelSpellProgramV2.cpp`、`VoxelSpellEditor.cpp`、`VoxelMagicPresentation.cpp`、`DA_MagicCatalogV5`）与 UE Automation 单测，最后跑真实双端短场景验收。
+- **2026-11-28 概念统一并入 `magic-v2-p1` + 服务端一次性收口（U-1a–U-1d 已实现并过 527 项服务端验证；未接客户端、未实跑、未推送）**：
+  - **用户拍板概念统一（取消 S2/S3 拆分返工，单线合并推进）**：
+    - 分支：`magic-v2-anima`（`8dc49c97`）已 `git merge --ff-only` 并入 `magic-v2-p1`，后续全专题统一在 `magic-v2-p1` + `Voxim/magic-v2-online` 单线完成。
+    - **A1（原 U5）**：环境灵炁〈聚〉、聚灵石〈取〉、蓄能石〈取〉**三者并存**；蓄能石效率更高 `caster.draw_efficiency = 0.95`，灵炁（〈聚〉与灵炁格〈取〉）`anima.draw_efficiency = 0.9`。
+    - **A2（原 U6）**：本次同期上线材料 91 聚灵石 `anima_stone`（`μ = 500`，单格静息 1 MJ，`anima_capacity` 轴与 `anima_rest_shift_j` 静息移位记账，挖放不白嫖），暂只作者放置（不改双端 worldgen）。新 `blocking_hash = e71305c283b9ae223b5c12a62af611e7c43735053f9502cb198ee7e34699b3fa`。
+    - **A3（保护区归属）**：〈聚〉仍校验手边与脚下格权限，4 m 球内自动跳过他人保护区的格（只从公共格与本人有权格取能，不偷抽他人聚灵石阵）。
+    - **A4（HUD 储量显示）**：扩展 `0x7E`（flags 位 4 = `16`，24 B 后缀 `a0_j:f64, at_us:u64, rest_j:f64`，供客户端按闭式解实时推演回补）并升 **Hello 47**；World 在 `Canonical.property_state/3` 附带灵炁三元组，在 `Observation.property_snapshot/3`、`property_transaction/3` 与 `WindowSnapshot.freeze/2` 覆盖偏离静息的聚灵石与受影响实体格（过滤球内空气格防刷屏）。
+  - **正式目录 v5 唯一作者源发布**：`apps/voxel_region/priv/magic/0387b4aa1d25436f6bd76e1c4080f8e09b8afac83303bf2aba8b0aae03c105a3.json`（删除旧 `22c459f0…`）。下标 `61` `energy.gather` 姿态 `[155, -90, -95, -45, -90, 135]`（`glyph_atlas.py` 验证：A 层同族左臂，像素距 10.63 px、镜像 10.20 px、关节距 3.34 rad）；新增预设 `gather_50kj`（`020001003d21f4`，报价 `3 862 789 mJ`、前摇 `3.331395 s`）；原有 9 预设与法杖光弹报价逐位不变；同步重生成 `ir-v2-samples.json`、`quote-v2-samples.json`、`structure-v2-samples.json`、`wire-v2-samples.json`。
+  - **服务端验证（WSL Linux，OTP 29.1.2 / Elixir 1.20.5，`/home/dyz/magic-v2-20261126/mt.sh`）**：
+    - `mmo_contracts` 全量 **222 passed**（含新增 `anima_wire_test.exs` 与 92 项材料测试）；
+    - `voxel_region` 16 个魔法/灵炁/属性测试文件 **261 passed**（含 `anima_world_test` 16 项、`magic_gather_test`、`magic_quote_samples_test` 0 漂移）；
+    - `scene_server` **24 passed**（`cast_action_test`、`cast_wait_lifecycle_test`）+ `voxim_scene_test:1106` **2 passed**；
+    - `gate_server` **14 passed**（`voxim_spell_dispatch_test`、`voxim_production_dispatch_test`）；
+    - `npc_server` **6 passed**（`npc_cast_world_test`）。
+  - **下一步 U-2（客户端 `Voxim/magic-v2-online`）**：① Hello 47 + `0x7E` 灵炁后缀解码 + HUD 实时闭式储量显示；② 材料 91 聚灵石 C++ 枚举/碰撞表/属性轴/资产；③ 目录 v5 解码（`TopKeys` 放行 `anima`、`SpellProgramUsesTargetV2` 豁免 `energy.gather`）+ `sync_magic_catalog.py` 导入 `DA_MagicCatalogV5`；④ 编辑器多 `CasterAction` 切换、中文标签与表现层 `energy.gather` / `energy.draw`；⑤ UE 编译、Automation 单测与真实双端短场景验收。

@@ -22,7 +22,7 @@ defmodule VoxelRegion.MagicStructureTest do
   @moduletag :t0
   alias VoxelRegion.Magic.{Catalog, Cost, Program, Structure}
 
-  @digest "22c459f0a8beb59d2396131d935736b98f4a6d0933f77152103f25e0b6b1ecdc"
+  @digest "0387b4aa1d25436f6bd76e1c4080f8e09b8afac83303bf2aba8b0aae03c105a3"
   @path Application.app_dir(:voxel_region, "priv/magic/#{@digest}.json")
   @samples Path.expand("fixtures/magic/ir-v2-samples.json", __DIR__)
   @ambient_k 293.15
@@ -49,7 +49,7 @@ defmodule VoxelRegion.MagicStructureTest do
 
     programs =
       Map.new(
-        bytes |> Map.drop(["draw_1mj", "draw_2mj"]) |> Map.put("sustained_field", field),
+        bytes |> Map.drop(["draw_1mj", "draw_2mj", "gather_50kj"]) |> Map.put("sustained_field", field),
         fn {id, b} -> {id, program!(b, catalog)} end
       )
 

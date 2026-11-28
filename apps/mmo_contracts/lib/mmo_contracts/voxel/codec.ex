@@ -586,12 +586,23 @@ defmodule MmoContracts.Voxel.Codec do
              Map.get(t, :source_current_a, 0.0)::float-64>>, 8},
         else: {<<>>, 0}
 
+    # Hello 47：灵炁场后缀 24 字节（地标灵炁量 a0_j f64、地标时刻 at_us u64、静息量 rest_j f64），flags 位 4（16），
+    # 在电源后缀之后。不含 :anima_j 时不编码、位 4 为 0。
+    {anima, anima_flag} =
+      case Map.fetch(t, :anima_j) do
+        {:ok, a_j} ->
+          {<<a_j::float-64, Map.get(t, :anima_at_us, 0)::64, t.anima_rest_j::float-64>>, 16}
+
+        :error ->
+          {<<>>, 0}
+      end
+
     {:ok,
      <<0x7E, t.request_id::64, t.seq::64, x::signed-64, y::signed-64, z::signed-64,
        t.granularity::8, t.incarnation::64, birth::64, occurrence::32, t.material::16,
        t.hp::float-64, t.max_hp::float-64, t.defense::float-64, t.digest::binary-size(32),
-       t.flags + present + closed + supply::8, temperature::binary, combustion::binary,
-       electric::binary, source::binary>>}
+       t.flags + present + closed + supply + anima_flag::8, temperature::binary,
+       combustion::binary, electric::binary, source::binary, anima::binary>>}
   end
 
   def encode({:voxel_log_entry_payload, payload}) when is_binary(payload) do

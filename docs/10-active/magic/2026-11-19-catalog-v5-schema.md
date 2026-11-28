@@ -25,13 +25,13 @@ flowchart LR
 | 字段 | 类型 | 语义 |
 |---|---|---|
 | `version` | 5 | 目录版本 |
-| `caster` | 对象 | `resolution_omega`（建构分辨 Ω，单位“单元 × 精度”）、`capacity_j`、`max_power_w`、`draw_efficiency`（0 < η ≤ 1） |
+| `caster` | 对象 | `resolution_omega`（建构分辨 Ω，单位“单元 × 精度”）、`capacity_j`、`max_power_w`、`draw_efficiency`（0 < η ≤ 1；蓄能石取能效率，U-1d 正式目录 = 0.95） |
 | `construction` | 对象 | 构造计价：`b0_w`、`b_floor`（维护功率底数下限，b_i = b0 · max(b_floor, …)^α，设计 §4.2、§11.4.7；P1 = 1）、`alpha`、`e_ref_j`、`eta_j_s_per_rad2`、`release_lead_s`（≥ 0）、`rest_pose`（6 关节，整数度） |
 | `limits` | 对象 | 见 §3 |
 | `quotas` | 对象 | 设计 §5.6 配额，见 §4 |
 | `runtime` | 对象 | 设计 §13 第 21 项等运行期常数，见 §4 |
 | `semblance` | 对象 | `specific_heat_j_per_kg_k`（C_th = 质量 × 比热）、`thermal_conductivity_w_per_m_k`（T15 接触上限） |
-| `anima` | 可选对象 | 灵炁场参数（`2026-11-26-anima-field-design.md`）：`background_j_per_m3`、`recovery_s`、`snap_j`、`gather_radius_m`、`gather_power_w`（全部为正数）。**与符号 `energy.gather` 一一对应**：`symbols` 含 `energy.gather` 时必填；不含时不得提供（解码后 `anima: nil`，现行 P1 目录 `22c459f0…` 照常装入） |
+| `anima` | 可选对象 | 灵炁场参数（`2026-11-26-anima-field-design.md`）：`background_j_per_m3`（2000）、`recovery_s`（600）、`snap_j`（1）、`gather_radius_m`（4）、`gather_power_w`（20000，以上 5 项全部为正数）与 `draw_efficiency`（0 < η ≤ 1；灵炁取用效率，0.9）。**与符号 `energy.gather` 一一对应**：`symbols` 含 `energy.gather` 时必填；不含时不得提供（解码后 `anima: nil`）。现行正式目录 `0387b4aa…` 已启用 |
 | `group_signature` | 对象 | `requires_all`：每个结构组必须具备的标签（表达 §3.1“恰好 1 个〈形〉、恰好 1 个〈蓄〉”，与各符号 `max_per_group: 1` 合用） |
 | `symbols` | 数组 | 已发布符号表，见 §5 |
 | `reserved_symbols` | 数组 | 预留下标表 `[{index, id}]`，见 §5.1 |
@@ -104,7 +104,7 @@ flowchart LR
 | `section` | 是 | `caster_action`、`anchor.form`、`anchor.ref`、`shape`、`quality`、`energy`、`motion`、`rule.reading`、`rule.response` |
 | `phase` | 是 | 阶段号（正整数）；只发布已开放阶段的符号（B4） |
 | `in_program` | 否，默认 true | false 表示该符号只用于编辑器、计价与字形，下标出现在程序任何 Glyph 位置都拒绝（〈否〉，N3） |
-| `property_class` | 否 | 质段耦合写入的性质类别（设计 v2.9 §4.5，Q21(a)），取值 `thermal`、`emission`、`appearance`、`mechanical`；只允许 `quality` 段符号写，其余段写即拒绝；不写 = 不写入性质类（字段缺省，不写 `null`）。同组写入 ≥ 2 个不同类别时 Cost 按“从零定义”计价（附加量随构造顺序在引入第 k 类的那一步累加）。P1：〈热〉= `thermal`、〈辉〉= `emission`，其余 12 个符号不写 |
+| `property_class` | 否 | 质段耦合写入的性质类别（设计 v2.9 §4.5，Q21(a)），取值 `thermal`、`emission`、`appearance`、`mechanical`；只允许 `quality` 段符号写，其余段写即拒绝；不写 = 不写入性质类（字段缺省，不写 `null`）。同组写入 ≥ 2 个不同类别时 Cost 按“从零定义”计价（附加量随构造顺序在引入第 k 类的那一步累加）。P1：〈热〉= `thermal`、〈辉〉= `emission`，其余 13 个符号不写 |
 | `reading_source` | `rule.reading` 段必填，其余段不得写 | 读数来源（设计 v2.10 E2，§4.2、§11.4.5）：`external` = 读外部信号，外人可借此注入伪造信号；`self` = 读结构自身状态。Cost 的 `entries_spoof` = 本组规则所读、`reading_source = external` 的读数**种类**数，只看本字段，不从签名的耦合要求推断（P3〈至〉依赖参考锚而非耦合，推断会误判）。设计取值：〈遇〉〈温〉〈明〉〈临〉〈至〉〈压〉为 `external`，〈时〉〈满〉〈扰〉〈记〉为 `self`。P1：〈遇〉= `external`，〈时〉〈满〉= `self` |
 | `params` | 是 | 槽数组，**顺序即字节顺序**，P1 照抄设计 §11.4.2 槽表；见下表 |
 | `ranges_by_param` | 否 | `{枚举槽: {枚举名: {槽: [min, max]}}}`；必须覆盖该枚举的每个已发布值；“须为 0”写作 `[0, 0]` |
@@ -141,23 +141,24 @@ P2 开放〈纳〉〈印〉前，按设计 v2.10 E1（§4.2、§11.4.5）加入�
 
 ### 5.1 预留下标 `reserved_symbols[]`
 
-设计 v2.4 K3：目录 v5 按 §2.3 表序一次冻结全部 61 个下标（0 = `energy.draw` … 60 = `real.ascend`）。
+设计 v2.4 K3 按 §2.3 表序冻结下标 0..60（0 = `energy.draw` … 60 = `real.ascend`）；灵炁场概念统一 U-1d 追加下标 61 = `energy.gather`，共 62 个下标（0..61）。
 
-- 已开放阶段的符号进 `symbols`；其余 47 个只以 `{index, id}` 写进 `reserved_symbols`，不带签名、槽或姿态。
+- 已开放阶段的符号进 `symbols`（15 个）；其余 47 个只以 `{index, id}` 写进 `reserved_symbols`，不带签名、槽或姿态。
 - 预留项**不发布**：解码层只认 `symbols`，预留下标出现在字节任何 Glyph 位置都按 `{:unknown_index, …}` 拒绝（§11.4.3 拒绝清单的“未知下标”）。
 - 发布时把该项从 `reserved_symbols` 移进 `symbols`，下标不变；下标永不复用。〈否〉`resp.backup` 预留 0x0035，P2 以 `in_program = false` 发布。
 - 加载约束：`index` 与 `id` 各自唯一，且都不与 `symbols` 重复；已发布与预留的下标合起来恰好是 0..n−1（表序不留空洞）。
 
 ## 6. P1 发布物
 
-- 文件：`apps/voxel_region/priv/magic/22c459f0a8beb59d2396131d935736b98f4a6d0933f77152103f25e0b6b1ecdc.json`（切片 7 版：`flights_per_caster` 2 → 3；取代切片 3 版 `e337873b…`；更早依次取代 Test-only 夹具 `ce77caac…`、`64834aa5…`、`c6f60cdb…`、`77036cbc…`、`fcc1002a…`，旧文件已删除）。测试经 `Application.app_dir(:voxel_region, "priv/magic/<sha256>.json")` 读它。
+- 文件：`apps/voxel_region/priv/magic/0387b4aa1d25436f6bd76e1c4080f8e09b8afac83303bf2aba8b0aae03c105a3.json`（灵炁场 U-1d 版：取代切片 7 版 `22c459f0…`；更早依次取代切片 3 版 `e337873b…` 与 Test-only 夹具 `ce77caac…`、`64834aa5…`、`c6f60cdb…`、`77036cbc…`、`fcc1002a…`，旧文件已删除）。测试经 `Application.app_dir(:voxel_region, "priv/magic/<sha256>.json")` 读它。
+- 灵炁场 U-1d 相对 `22c459f0…` 恰改 4 处：① `caster.draw_efficiency` `0.9` → `0.95`（蓄能石取能效率）；② 顶层新增 `anima` 6 字段（`background_j_per_m3: 2000`、`recovery_s: 600`、`snap_j: 1`、`gather_radius_m: 4`、`gather_power_w: 20000`、`draw_efficiency: 0.9`）；③ `symbols` 末尾追加下标 61 `energy.gather`（`caster_action`，`energy_j` ∈ [1000, 500000] J，姿态 `[155, -90, -95, -45, -90, 135]`）；④ `presets` 末尾追加 `gather_50kj`（`020001003d21f4`）。原有 9 个预设与法杖光弹报价逐位不变；`ir-v2-samples.json`、`quote-v2-samples.json`、`structure-v2-samples.json`、`wire-v2-samples.json` 同步 `catalog_digest` 并补入 `gather_50kj`。
 - 切片 3 相对 `fcc1002a…` 只加一个字段：〈取〉0 `numeric_checks: ["domain"]`（设计 v2.10 E4）。程序字节不变；`ir-v2-samples.json` 与 `quote-v2-samples.json` 只更新 `catalog_digest`，报价数值与两个取能预设的 `rejects`（空，样本 site 的形成距离 3 m）不变。
 - v2.10 相对 `77036cbc…` 只加三个字段：〈遇〉34 `reading_source = "external"`，〈时〉35、〈满〉36 `reading_source = "self"`（E2）。程序字节不变；`ir-v2-samples.json` 与 `quote-v2-samples.json` 只更新 `catalog_digest`，报价数值不变。
 - v2.9 相对 `c6f60cdb…` 只改三处：〈热〉`phi_grade` 区间 [1, 3] → [1, 1]（A3）；〈热〉〈辉〉加 `property_class`；`runtime` 加 `scratch_unit_step`、`scratch_precision_step`。程序字节与 `ir-v2-samples.json` 的样本不变，只更新其 `catalog_digest`。
-- 离线报价样本 `test/fixtures/magic/quote-v2-samples.json`（带同一 `catalog_digest`）：9 个预设经 `Cost.quote_structure/3` 的报价与 T5/T13/T15 各一个反例，供客户端 U0 对接；由 `test/magic_quote_samples_test.exs` 生成并校验不漂移。
-- 14 个 P1 符号，下标取设计 §2.3 表序（〈容〉0x0017、〈满〉0x0024）；其余 47 个下标写入 `reserved_symbols`（含〈否〉0x0035）。签名按设计 §2.3、§3.1–3.3 写成数据。
-- `pose` 照抄设计 §2.6 的 14 个 P1 姿态（整数度；〈取〉保留 v4 姿态）。v2.8（字形辨识 G1）调整了〈遇〉34、〈时〉35、〈满〉36、〈散〉44 四个姿态，〈散〉所在响应层左三位改为 (−60, −45, 10)。
-- 预设：§11.4.5 清单的 9 组，按清单顺序：`draw_1mj`、`draw_2mj`、`lamp`、`fireball`、`hot_throw`、`scorch`、`dispel_pulse`、`timed_ember`、`guarded_fireball`。字节从设计 §11.4.4 逐字抽取；同一份字节另存 `test/fixtures/magic/ir-v2-samples.json`（带本目录 digest），供客户端测试读取。
+- 离线报价样本 `test/fixtures/magic/quote-v2-samples.json`（带同一 `catalog_digest`）：10 个目录预设 + 无质量法杖光弹 `staff_bolt_massless` 共 11 项经 `Cost.quote_structure/3` 的报价与 T5/T13/T15 各一个反例，供客户端 U0 对接；由 `test/magic_quote_samples_test.exs` 生成并校验不漂移。
+- 15 个 P1 符号（设计 §2.3 表序 14 个，含〈容〉0x0017、〈满〉0x0024，加灵炁场〈聚〉61 = 0x003d）；其余 47 个下标写入 `reserved_symbols`（含〈否〉0x0035），合计 62 个下标（0..61）。签名按设计 §2.3、§3.1–3.3 写成数据。
+- `pose`：前 14 个照抄设计 §2.6 的 P1 姿态（整数度；〈取〉保留 v4 姿态；v2.8 G1 调整了〈遇〉34、〈时〉35、〈满〉36、〈散〉44 四个姿态，〈散〉所在响应层左三位为 (−60, −45, 10)）；〈聚〉61 为 `[155, -90, -95, -45, -90, 135]`（经 `glyph_atlas.py` 验证的 A 层可辨识姿态）。
+- 预设：§11.4.5 清单的 9 组加 U-1d 的 `gather_50kj`，共 10 组，按序为：`draw_1mj`、`draw_2mj`、`lamp`、`fireball`、`hot_throw`、`scorch`、`dispel_pulse`、`timed_ember`、`guarded_fireball`、`gather_50kj`。字节另存 `test/fixtures/magic/ir-v2-samples.json`（带本目录 digest），供客户端测试读取。
 - `construction.b_floor = 1`；`quotas` / `runtime` 含 §11.4.5.1 建议补入的全部字段（§4 标 ★）。
 
 ### 6.1 唯一作者源与发布约定

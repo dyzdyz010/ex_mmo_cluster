@@ -103,23 +103,40 @@ defmodule VoxelRegion.World.Observation do
   end
 
   @doc """
-  灵炁场读数（灵炁场 S1）：求值时刻、场账、驻留记录数与两项求和、盒内逐条记录。灵炁场参数未接入目录时为 nil。
+  灵炁场读数（灵炁场 S1 / U-1b）：求值时刻、场账、驻留记录数与两项求和、盒内逐条记录（含各自 `rest_j`）。灵炁场参数未接入目录时为 nil。
   场账 `state.anima_ledger` 键：`field_taken_mj`（整数 mJ，累计取走）、`field_loss_radiated_mj`（整数 mJ，取用损耗回到背景，
-  与结构账 `anima_radiated_mj` 区分）、`field_background_j`（浮点 J，已兑现的背景流入）。
-  闭合式（测试侧核对）：`deviation_j = field_background_j + pending_j − field_taken_mj / 1000`，
+  与结构账 `anima_radiated_mj` 区分）、`field_background_j`（浮点 J，已兑现的背景流入）、`anima_rest_shift_j`（浮点 J，材料变化造成的静息量移位）。
+  闭合式（测试侧核对）：`deviation_j = field_background_j + pending_j + anima_rest_shift_j − field_taken_mj / 1000`，
   `field_taken_mj = round(caster_anima_j * 1000) + field_loss_radiated_mj`。两项求和只覆盖驻留的记录。
   """
   def anima_accounting(%{magic: %{anima: params}} = state, in_box) when params != nil do
     now = MmoContracts.ServerTime.server_us(state.server_clock)
+    {mu_map, _state} = anima_mu_map(state, Map.keys(state.anima))
+    mu_fn = &Map.fetch!(mu_map, &1)
 
     records =
-      for {cell, r} <- state.anima, in_box.(cell), into: %{},
-        do: {cell, %{a_now_j: AnimaField.value(r, params, now), a0_j: r.a_j, at_us: r.at_us,
-                     expires_at_us: AnimaField.expires_at_us(r, params)}}
+      for {cell, r} <- state.anima, in_box.(cell), into: %{} do
+        mu = mu_fn.(cell)
 
-    %{evaluated_at_us: now, rest_j: AnimaField.rest_j(params), ledger: state.anima_ledger,
-      record_count: map_size(state.anima), deviation_j: AnimaField.deviation_j(state.anima, params, now),
-      pending_j: AnimaField.pending_j(state.anima, params, now), records: records}
+        {cell,
+         %{
+           a_now_j: AnimaField.value(r, params, now, mu),
+           a0_j: r.a_j,
+           at_us: r.at_us,
+           expires_at_us: AnimaField.expires_at_us(r, params, mu),
+           rest_j: AnimaField.rest_j(params, mu)
+         }}
+      end
+
+    %{
+      evaluated_at_us: now,
+      rest_j: AnimaField.rest_j(params),
+      ledger: state.anima_ledger,
+      record_count: map_size(state.anima),
+      deviation_j: AnimaField.deviation_j(state.anima, params, now, mu_fn),
+      pending_j: AnimaField.pending_j(state.anima, params, now, mu_fn),
+      records: records
+    }
   end
 
   def anima_accounting(_state, _in_box), do: nil
@@ -231,9 +248,13 @@ defmodule VoxelRegion.World.Observation do
       for {_, t} <- state.damage,
           t.granularity in [0, 1, 4],
           VoxelRegion.PropertyObservation.relevant?(t, box),
-          do: %{t | seq: state.seq, request_id: 0}
+          do: attach_anima(state, t, %{t | seq: state.seq, request_id: 0})
 
-    macros = (macros ++ owned_macro_observations(state,box)) |> Map.new(&{Damage.key(&1),&1}) |> Map.values()
+    macros =
+      (macros ++ owned_macro_observations(state, box) ++ anima_macro_observations(state, box))
+      |> Map.new(&{Damage.key(&1), &1})
+      |> Map.values()
+
     components = if geometry == nil, do: component_observations(state, box), else: component_rows(state, box, geometry)
     %{
       property_states:
@@ -260,6 +281,76 @@ defmodule VoxelRegion.World.Observation do
       property_state(state,target)
     end
   end
+
+  # 安全定位整宏格目标：跳过细化格、空气与未驻留区域。
+  defp macro_target_at(state, cell) do
+    if Map.has_key?(state.refined, cell) do
+      {nil, state}
+    else
+      case cell_value(state, 0, cell) do
+        {:ok, {0, _}, s} ->
+          {nil, s}
+
+        {:ok, {_m, _}, s} ->
+          target_at(Prefab.micro_coord(cell, 0), s)
+
+        {:error, _reason, s} ->
+          {nil, s}
+      end
+    end
+  end
+
+  # 快照中窗口内偏离静息的高聚灵整宏格（μ > 1，如聚灵石）。
+  defp anima_macro_observations(%{properties: nil}, _box), do: []
+
+  defp anima_macro_observations(%{magic: %{anima: params}} = state, box) when params != nil do
+    {rows, _state} =
+      Enum.reduce(state.anima, {[], state}, fn {cell, _record}, {acc, s} ->
+        if box == nil or VoxelRegion.PropertyObservation.contains?(cell, box) do
+          case macro_target_at(s, cell) do
+            {%{granularity: 0, material: m} = target, s} when m != 0 ->
+              if Damage.anima_capacity(s.properties, m) > 1.0,
+                do: {[property_state(s, target) | acc], s},
+                else: {acc, s}
+
+            {_, s} ->
+              {acc, s}
+          end
+        else
+          {acc, s}
+        end
+      end)
+
+    rows
+  end
+
+  defp anima_macro_observations(_state, _box), do: []
+
+  # 事务提交后的灵炁变动投影：仅对非空气整宏格且小批量（≤ 4 格）、高聚灵（μ > 1）或已有 damage 记录的格发出属性行。
+  defp anima_transaction_observations(%{properties: nil}, _txn), do: []
+
+  defp anima_transaction_observations(%{magic: %{anima: params}} = state, %{anima: delta})
+       when params != nil and is_map(delta) and map_size(delta) > 0 do
+    small? = map_size(delta) <= 4
+
+    {rows, _state} =
+      Enum.reduce(delta, {[], state}, fn {cell, _record}, {acc, s} ->
+        case macro_target_at(s, cell) do
+          {%{granularity: 0, material: m} = target, s} when m != 0 ->
+            if small? or Damage.anima_capacity(s.properties, m) > 1.0 or
+                 Map.has_key?(s.damage, Damage.key(target)),
+               do: {[property_state(s, target) | acc], s},
+               else: {acc, s}
+
+          {_, s} ->
+            {acc, s}
+        end
+      end)
+
+    rows
+  end
+
+  defp anima_transaction_observations(_state, _txn), do: []
 
   def property_transaction(before, state, txn) do
     # 几何变化发布统一叶子汇总；删除保留提交前实际占用范围。
@@ -315,14 +406,40 @@ defmodule VoxelRegion.World.Observation do
       |> Enum.filter(fn cell -> (Map.has_key?(before.macro_owners, cell) or Map.has_key?(state.macro_owners, cell)) and
         (Map.get(before.macro_owners,cell) != Map.get(state.macro_owners,cell) or VoxelRegion.EpochChunk.get(before.epochs,cell) != VoxelRegion.EpochChunk.get(state.epochs,cell)) end)
       |> MapSet.new()
-    rows = if MapSet.size(changed_macros) == 0 do
-      rows
-    else
-      removed = owned_macro_observations(before,nil,changed_macros)
-        |> Enum.map(&%{&1 | seq: state.seq,hp: 0.0,flags: 1,request_id: 0})
-      fresh = owned_macro_observations(state,nil,changed_macros)
-      (removed ++ rows ++ fresh) |> Map.new(&{Damage.key(&1),&1}) |> Map.values()
-    end
+    rows =
+      if MapSet.size(changed_macros) == 0 do
+        rows
+      else
+        removed =
+          owned_macro_observations(before, nil, changed_macros)
+          |> Enum.map(&%{&1 | seq: state.seq, hp: 0.0, flags: 1, request_id: 0})
+
+        fresh = owned_macro_observations(state, nil, changed_macros)
+        (removed ++ rows ++ fresh) |> Map.new(&{Damage.key(&1), &1}) |> Map.values()
+      end
+
+    # 灵炁场增量投影（Hello 47 A4）：只投影提交后仍为非空气整宏格且满足筛选条件的变动格，
+    # 空气格一律不发，防止〈聚〉将球内大量空气格刷进 PropertyBatch。
+    anima_rows = anima_transaction_observations(state, txn)
+
+    rows =
+      if anima_rows == [],
+        do: rows,
+        else: (rows ++ anima_rows) |> Map.new(&{Damage.key(&1), &1}) |> Map.values()
+
+    # 存活整宏格的灵炁三元组始终按唯一真值 state.anima 刷新，防止经 damage 携带过期值。
+    rows =
+      if match?(%{magic: %{anima: params}} when params != nil, state) and state.properties != nil do
+        Enum.map(rows, fn
+          %{granularity: 0, flags: flags} = row ->
+            if Bitwise.band(flags, 1) == 0, do: attach_anima(state, row, row), else: row
+
+          row ->
+            row
+        end)
+      else
+        rows
+      end
 
     # 观察格 = 提交前后该叶子／附件实际占的宏格：各建一次 owner/id → 格索引（只含本批行涉及的身份），
     # 不再每行各扫一遍全世界的细化格与附件槽（行数随实例子树线性增长时会变成平方级）。
@@ -423,7 +540,7 @@ defmodule VoxelRegion.World.Observation do
       state,
       Map.merge(
         %{seq: entry.seq, entries: [%{entry | coarse: []}], coarse: entry.coarse},
-        Map.take(entry, [:property_states, :epochs])
+        Map.take(entry, [:property_states, :epochs, :anima])
       ),
       chunks,
       keys,

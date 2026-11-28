@@ -18,7 +18,7 @@ defmodule VoxelRegion.MagicCostTest do
   @moduletag :t0
   alias VoxelRegion.Magic.{Catalog, Cost, Program, Structure}
 
-  @digest "22c459f0a8beb59d2396131d935736b98f4a6d0933f77152103f25e0b6b1ecdc"
+  @digest "0387b4aa1d25436f6bd76e1c4080f8e09b8afac83303bf2aba8b0aae03c105a3"
   @path Application.app_dir(:voxel_region, "priv/magic/#{@digest}.json")
   @samples Path.expand("fixtures/magic/ir-v2-samples.json", __DIR__)
   @ambient_k 293.15
@@ -408,16 +408,17 @@ defmodule VoxelRegion.MagicCostTest do
   end
 
   test "draw/4 整数 mJ 分账：石减 taken = gained + loss，非整除半数远离零且上限受石与容量制约", c do
-    # 1 234 567 × 0.9 = 1 111 110.3 → round = 1 111 110，loss = 123 457（两端同一整数 taken）。
-    assert %{taken_mj: 1_234_567, gained_mj: 1_111_110, loss_mj: 123_457} =
+    # 蓄能石默认走 caster.draw_efficiency = 0.95：1 234 567 × 0.95 = 1 172 838.65 → round = 1 172 839，
+    # loss = 61 728（两端同一整数 taken）。
+    assert %{taken_mj: 1_234_567, gained_mj: 1_172_839, loss_mj: 61_728} =
              Cost.draw(1_234_567, 10_000_000_000, 0, c.catalog)
 
     # 受容量余量限制：容量 5e9 mJ，余额 4.9e9 mJ → 最多取 1e8 mJ。
-    assert %{taken_mj: 100_000_000, gained_mj: 90_000_000, loss_mj: 10_000_000} =
+    assert %{taken_mj: 100_000_000, gained_mj: 95_000_000, loss_mj: 5_000_000} =
              Cost.draw(2_000_000_000, 10_000_000_000, 4_900_000_000, c.catalog)
 
     # 受石储能限制。
-    assert %{taken_mj: 500_000, gained_mj: 450_000, loss_mj: 50_000} =
+    assert %{taken_mj: 500_000, gained_mj: 475_000, loss_mj: 25_000} =
              Cost.draw(2_000_000, 500_000, 0, c.catalog)
   end
 end

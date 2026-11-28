@@ -22,7 +22,7 @@ defmodule VoxelRegion.MagicStructureWireSamplesTest do
   alias VoxelRegion.Magic.{Catalog, Cost, Program, Semblance, Structure}
   alias VoxelRegion.World.Structures
 
-  @digest "22c459f0a8beb59d2396131d935736b98f4a6d0933f77152103f25e0b6b1ecdc"
+  @digest "0387b4aa1d25436f6bd76e1c4080f8e09b8afac83303bf2aba8b0aae03c105a3"
   @catalog_path Application.app_dir(:voxel_region, "priv/magic/#{@digest}.json")
   @ir_samples Path.expand("fixtures/magic/ir-v2-samples.json", __DIR__)
   @path Path.expand("fixtures/magic/structure-v2-samples.json", __DIR__)

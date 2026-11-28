@@ -4,7 +4,7 @@
     "resolution_omega": 16,
     "capacity_j": 5000000,
     "max_power_w": 1000000,
-    "draw_efficiency": 0.9
+    "draw_efficiency": 0.95
   },
   "construction": {
     "b0_w": 1000,
@@ -105,7 +105,8 @@
     "recovery_s": 600,
     "snap_j": 1,
     "gather_radius_m": 4,
-    "gather_power_w": 20000
+    "gather_power_w": 20000,
+    "draw_efficiency": 0.9
   },
   "group_signature": {
     "requires_all": ["form:semblance", "energy:load"]

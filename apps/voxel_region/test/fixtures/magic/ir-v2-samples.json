@@ -1,6 +1,6 @@
 {
-  "source": "TheWorldBook docs/2026-11-19-glyph-composition-game-design.md v2.6 §11.4.4（逐字抽取，未改字节）；staff_bolt_massless 由 ex_mmo_cluster 魔法 v2 切片 5 增补（见其 design）",
-  "catalog_digest": "22c459f0a8beb59d2396131d935736b98f4a6d0933f77152103f25e0b6b1ecdc",
+  "source": "TheWorldBook docs/2026-11-19-glyph-composition-game-design.md v2.6 §11.4.4（逐字抽取，未改字节）；staff_bolt_massless 由 ex_mmo_cluster 魔法 v2 切片 5 增补（见其 design）；gather_50kj 由灵炁场概念统一 U-1d 增补（见 2026-11-26-anima-field-design.md）",
+  "catalog_digest": "0387b4aa1d25436f6bd76e1c4080f8e09b8afac83303bf2aba8b0aae03c105a3",
   "note": "IR v2 冻结样本：服务端持有的唯一判据；客户端测试读同一份字节。下标按目录 v5 夹具（= 设计 §2.3 表序，K3 冻结）。",
   "samples": [
     {
@@ -52,6 +52,11 @@
       "id": "staff_bolt_massless",
       "design": "法杖光弹（ex_mmo_cluster 魔法 v2 切片 5/5b，Q5-1，非设计 §11.4.4 抽取）：〈握〉〈形 球 0.05 m，无质量〉〈辉 100 W〉〈蓄 1742 J〉〈投 30 m/s〉｜当〈遇〉则〈散〉；〈蓄〉取 30 m/s 发射后第 3 个热拍在飞行中衰竭的区间 1593–1891 J 的中点（第一个热拍在出生后墙钟 (0, 0.5] s 内到来，任何发射相位下路程 30–45 m）",
       "program_hex": "020101000700010002000032000000000000010010006401001b06ce01001e7530010001002201002c00"
+    },
+    {
+      "id": "gather_50kj",
+      "design": "聚气 50 kJ（灵炁场概念统一 U-1d，目录 v5 预设）：〈聚 50 kJ〉，下标 61（0x003d），energy_j = dec(2, 500) = 50 000 J",
+      "program_hex": "020001003d21f4"
     }
   ]
 }

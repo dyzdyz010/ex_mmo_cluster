@@ -34,17 +34,19 @@ defmodule MmoContracts.MagicWireTest do
     do:
       Enum.find(@ir["samples"], &(&1["id"] == id))["program_hex"] |> Base.decode16!(case: :lower)
 
-  test "Hello 46：当前版本是 46，Hello 45 与更早版本在线边界拒绝" do
-    assert Session.Codec.protocol_version() == 46
+  test "Hello 47：当前版本是 47，Hello 46 与更早版本在线边界拒绝" do
+    assert Session.Codec.protocol_version() == 47
+
+    # 魔法 v2 冻结样本在 Hello 46 冻结，Hello 47 仅扩展 0x7E 灵炁后缀、不改样本字节。
     assert @wire["protocol_version"] == 46
-    hello = %Session.Hello{protocol_version: 46, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+    hello = %Session.Hello{protocol_version: 47, kernel_id: <<1::256>>, profile_id: <<2::256>>}
     {:ok, packet} = Session.Codec.encode(hello)
-    <<prefix::binary-size(9), 46::16, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), 47::16, tail::binary>> = IO.iodata_to_binary(packet)
 
-    assert {:ok, %Session.Hello{protocol_version: 46}} =
-             Session.Codec.decode(prefix <> <<46::16>> <> tail)
+    assert {:ok, %Session.Hello{protocol_version: 47}} =
+             Session.Codec.decode(prefix <> <<47::16>> <> tail)
 
-    for old <- [45, 44, 43, 35, 29] do
+    for old <- [46, 45, 44, 43, 35, 29] do
       assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<old::16>> <> tail)
     end
   end

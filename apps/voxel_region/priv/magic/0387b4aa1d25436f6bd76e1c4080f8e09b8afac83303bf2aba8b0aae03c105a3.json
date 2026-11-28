@@ -4,7 +4,7 @@
     "resolution_omega": 16,
     "capacity_j": 5000000,
     "max_power_w": 1000000,
-    "draw_efficiency": 0.9
+    "draw_efficiency": 0.95
   },
   "construction": {
     "b0_w": 1000,
@@ -99,6 +99,14 @@
   "semblance": {
     "specific_heat_j_per_kg_k": 500,
     "thermal_conductivity_w_per_m_k": 400
+  },
+  "anima": {
+    "background_j_per_m3": 2000,
+    "recovery_s": 600,
+    "snap_j": 1,
+    "gather_radius_m": 4,
+    "gather_power_w": 20000,
+    "draw_efficiency": 0.9
   },
   "group_signature": {
     "requires_all": ["form:semblance", "energy:load"]
@@ -260,6 +268,14 @@
       "max_per_group": 1,
       "units": 1, "precision": 0,
       "pose": [80, -130, -35, 15, 80, 20]
+    },
+    {
+      "index": 61, "id": "energy.gather", "section": "caster_action", "phase": 1,
+      "params": [
+        {"name": "energy_j", "class": "dec", "unit": "J", "min": 1000, "max": 500000}
+      ],
+      "units": 1, "precision": 0,
+      "pose": [155, -90, -95, -45, -90, 135]
     }
   ],
   "reserved_symbols": [
@@ -320,6 +336,7 @@
     {"id": "scorch", "name": "灼点", "program_hex": "0201010008ff000100020000fa00000000029401000f3a980101001b15dc0000"},
     {"id": "dispel_pulse", "name": "驱散脉冲", "program_hex": "0201010008ff000100020000c800000000000001003623e80bb801001b22580000"},
     {"id": "timed_ember", "name": "定时火种", "program_hex": "0201010008ff000100020100960096009600000001001b27d00001000100230bb8ff01002c00"},
-    {"id": "guarded_fireball", "name": "过热保险火球", "program_hex": "0201010007000100020000fa0000000001f401000f4e200101001b17d001001e2ee0020001002201002c00010100240101138801002c00"}
+    {"id": "guarded_fireball", "name": "过热保险火球", "program_hex": "0201010007000100020000fa0000000001f401000f4e200101001b17d001001e2ee0020001002201002c00010100240101138801002c00"},
+    {"id": "gather_50kj", "name": "聚气 50 kJ", "program_hex": "020001003d21f4"}
   ]
 }

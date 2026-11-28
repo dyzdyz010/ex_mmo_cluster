@@ -5,7 +5,7 @@ defmodule VoxelRegion.MagicQuoteSamplesTest do
 
   - 契约：样本文件里每个字段都等于用同一目录、同一组施放处读数调用 `Cost.quote_structure/3` 的结果。浮点量按
     `@decimals` 位小数四舍五入后写入、比较；整数（能量 mJ、计数）逐位比较。
-  - 夹具：程序字节取冻结样本 `fixtures/magic/ir-v2-samples.json`（9 个设计预设，含 2 个施法者动作〈取〉，另加切片 5 的
+  - 夹具：程序字节取冻结样本 `fixtures/magic/ir-v2-samples.json`（10 个目录预设，含 2 个〈取〉与 1 个〈聚〉，另加切片 5 的
     无质量法杖光弹 `staff_bolt_massless`）；拒绝反例由
     样本改写槽字节得到（偏移按设计 §11.4.4 逐字节注释手数），经真实 `Program.decode_ir/2` 接纳，都是玩家能写出的程序。
   - 生成：本文件的 `document/2` 是样本文件的唯一生成器，只调用产品函数，不另写计价逻辑。实现或目录有意改变时，
@@ -17,7 +17,7 @@ defmodule VoxelRegion.MagicQuoteSamplesTest do
   @moduletag :t0
   alias VoxelRegion.Magic.{Catalog, Cost, Program}
 
-  @digest "22c459f0a8beb59d2396131d935736b98f4a6d0933f77152103f25e0b6b1ecdc"
+  @digest "0387b4aa1d25436f6bd76e1c4080f8e09b8afac83303bf2aba8b0aae03c105a3"
   @catalog_path Application.app_dir(:voxel_region, "priv/magic/#{@digest}.json")
   @ir_samples Path.expand("fixtures/magic/ir-v2-samples.json", __DIR__)
   @path Path.expand("fixtures/magic/quote-v2-samples.json", __DIR__)
@@ -173,7 +173,7 @@ defmodule VoxelRegion.MagicQuoteSamplesTest do
 
     file = Jason.decode!(File.read!(@path))
     assert file["catalog_digest"] == @digest and c.ir["catalog_digest"] == @digest
-    assert length(file["presets"]) == 10 and length(file["rejected"]) == 3
+    assert length(file["presets"]) == 11 and length(file["rejected"]) == 3
 
     for key <- (Map.keys(expected) ++ Map.keys(file)) |> Enum.uniq(),
         do: assert(file[key] == expected[key], "字段 #{key} 与实现不一致；如属有意改变，按 generator 重新生成")

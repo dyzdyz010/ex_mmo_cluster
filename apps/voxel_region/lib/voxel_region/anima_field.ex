@@ -13,30 +13,32 @@ defmodule VoxelRegion.AnimaField do
   - 读时代入闭式解，不逐拍推进、没有活动集：未驻留页、调度延迟、停机都不会丢演化时间（值只取决于记录与此刻）。
     时间线是 `MmoContracts.ServerTime`，停机区间照常回补（用户 2026-11-26 定）；跨重启墙钟回拨时 Δt 取 0。
   - 吸附契约：|A(t) − rest| ≤ ε（目录 `snap_j`）时 A(t) 定义为 rest。因此删记录不改变状态，只改变表示。
-  - 静息量 rest = μ_eff · V · φ₀：宏格 V = 1 m³；首片所有材料与空气 μ_eff = 1，rest 处处等于目录背景密度。
+  - 静息量 rest = μ_eff · V · φ₀：宏格 V = 1 m³；整宏格取材料 `anima_capacity`（缺省 1.0），空气与细化宏格取 1.0。
 
-  **账**（`take/6` 返回兑现的背景流入）：每次改写一格，把“从地标到此刻的回补”与“写回时的吸附残差”计入背景流入，
-  于是 Σ_记录 (A(t) − rest) = 背景流入 + 待兑现回补 − 取走总量，其中待兑现回补 = Σ_记录 (A(t) − A₀)（`pending_j/3`）。
+  **账**（`take/7` 与 `shift_rest/4`）：每次改写一格，把“从地标到此刻的回补”与“写回时的吸附残差”计入背景流入；
+  材料变化保持 A 不变，把 `old_rest − new_rest` 计入静息移位账 `anima_rest_shift_j`。于是
+  Σ_记录 (A(t) − rest) = 背景流入 + 待兑现回补 + 静息移位 − 取走总量，其中待兑现回补 = Σ_记录 (A(t) − A₀)（`pending_j/4`）。
   """
 
   # 宏格体积（m³）：VoxelMacroSizeCm = 100。
   @volume_m3 1.0
 
-  @doc "宏格静息量（J）。首片 μ_eff 处处为 1。"
-  def rest_j(params), do: params.background_j_per_m3 * @volume_m3
+  @doc "宏格静息量（J）：`μ_eff · V · φ₀`，`mu` 缺省 1.0。"
+  def rest_j(params, mu \\ 1.0), do: params.background_j_per_m3 * @volume_m3 * mu
 
   @doc "一条记录在 `now_us` 的灵炁量（J）；`nil` 记录即静息量。含吸附契约。"
-  def value(nil, params, _now_us), do: rest_j(params)
+  def value(record, params, now_us, mu \\ 1.0)
+  def value(nil, params, _now_us, mu), do: rest_j(params, mu)
 
-  def value(%{a_j: a, at_us: at}, params, now_us) do
-    rest = rest_j(params)
+  def value(%{a_j: a, at_us: at}, params, now_us, mu) do
+    rest = rest_j(params, mu)
     current = rest + (a - rest) * :math.exp(-max(now_us - at, 0) / 1.0e6 / params.recovery_s)
     if abs(current - rest) <= params.snap_j, do: rest, else: current
   end
 
   @doc "记录的到期时刻（µs）：偏差衰减到吸附阈值之时。已在阈值内的记录即其地标时刻。"
-  def expires_at_us(%{a_j: a, at_us: at}, params) do
-    deviation = abs(a - rest_j(params))
+  def expires_at_us(%{a_j: a, at_us: at}, params, mu \\ 1.0) do
+    deviation = abs(a - rest_j(params, mu))
 
     if deviation <= params.snap_j,
       do: at,
@@ -52,22 +54,22 @@ defmodule VoxelRegion.AnimaField do
         do: {x, y, z}
   end
 
-  @doc "一组格此刻的量：`{[{格, A}], ΣA}`。"
-  def available(records, cells, params, now_us) do
-    values = Enum.map(cells, &{&1, value(Map.get(records, &1), params, now_us)})
+  @doc "一组格此刻的量：`{[{格, A}], ΣA}`；`mu_fn` 按格给出有效聚灵系数（缺省恒 1.0）。"
+  def available(records, cells, params, now_us, mu_fn \\ fn _ -> 1.0 end) do
+    values = Enum.map(cells, &{&1, value(Map.get(records, &1), params, now_us, mu_fn.(&1))})
     {values, Enum.sum(Enum.map(values, &elem(&1, 1))) * 1.0}
   end
 
   @doc """
-  从 `available/4` 给出的格里按比例取走 `taken_j`：每格 A ← A · (1 − taken / ΣA)。与遍历顺序无关，任何格都不会取成负数。
+  从 `available/5` 给出的格里按比例取走 `taken_j`：每格 A ← A · (1 − taken / ΣA)。与遍历顺序无关，任何格都不会取成负数。
   返回 `%{delta: %{格 => 记录 | nil}, background_j: 兑现的背景流入}`；`delta` 只含记录确有变化的格（nil = 删除）。
-  调用方保证 `taken_j ≤ total_j`（`Magic.Cost.draw/4` 已按可取总量截断）。
+  调用方保证 `taken_j ≤ total_j`（`Magic.Cost.draw/5` 已按可取总量截断）。
   """
-  def take(records, values, total_j, taken_j, params, now_us) do
+  def take(records, values, total_j, taken_j, params, now_us, mu_fn \\ fn _ -> 1.0 end) do
     keep = if total_j > 0, do: 1.0 - taken_j / total_j, else: 1.0
-    rest = rest_j(params)
 
     Enum.reduce(values, %{delta: %{}, background_j: 0.0}, fn {cell, current}, acc ->
+      rest = rest_j(params, mu_fn.(cell))
       before = Map.get(records, cell)
       landmark = if before, do: before.a_j, else: rest
       left = current * keep
@@ -79,15 +81,53 @@ defmodule VoxelRegion.AnimaField do
     end)
   end
 
+  @doc """
+  材料变化引起的静息量移位（决策稿 §2.3 原创决策 D2）：灵炁归空间格不归材料实例，保持 A 不变，仅按新旧 `μ_eff`
+  更新静息参考；`shifts` 为 `[{cell, old_mu, new_mu}]`，`old_mu == new_mu` 跳过。
+  返回 `%{delta: %{格 => 记录 | nil}, background_j: 兑现的背景流入, rest_shift_j: 静息移位量}`。
+  """
+  def shift_rest(records, shifts, params, now_us) do
+    Enum.reduce(shifts, %{delta: %{}, background_j: 0.0, rest_shift_j: 0.0}, fn
+      {_cell, same, same}, acc ->
+        acc
+
+      {cell, old_mu, new_mu}, acc ->
+        old_rest = rest_j(params, old_mu)
+        new_rest = rest_j(params, new_mu)
+        before = Map.get(records, cell)
+        landmark = if before, do: before.a_j, else: old_rest
+        current = value(before, params, now_us, old_mu)
+        record = if abs(current - new_rest) <= params.snap_j, do: nil, else: %{a_j: current, at_us: now_us}
+        stored = if record, do: current, else: new_rest
+
+        # 背景流入 = 旧静息下的地标到此刻回补 + 新静息下的写回吸附残差；静息移位 = old_rest − new_rest。
+        acc = %{
+          acc
+          | background_j: acc.background_j + (current - landmark) + (stored - current),
+            rest_shift_j: acc.rest_shift_j + (old_rest - new_rest)
+        }
+
+        if before == nil and record == nil,
+          do: acc,
+          else: %{acc | delta: Map.put(acc.delta, cell, record)}
+    end)
+  end
+
   @doc "按格合并记录增量（nil = 删除）；在线提交与日志回放共用。"
   def apply_delta(records, delta),
     do: Enum.reduce(delta, records, fn {cell, nil}, acc -> Map.delete(acc, cell); {cell, r}, acc -> Map.put(acc, cell, r) end)
 
   @doc "待兑现回补 Σ (A(t) − A₀)：记录自地标以来已发生、尚未计入背景流入账的回补。"
-  def pending_j(records, params, now_us),
-    do: Enum.sum(Enum.map(records, fn {_, r} -> value(r, params, now_us) - r.a_j end)) * 1.0
+  def pending_j(records, params, now_us, mu_fn \\ fn _ -> 1.0 end),
+    do: Enum.sum(Enum.map(records, fn {cell, r} -> value(r, params, now_us, mu_fn.(cell)) - r.a_j end)) * 1.0
 
   @doc "此刻偏离静息的总量 Σ (A(t) − rest)。"
-  def deviation_j(records, params, now_us),
-    do: Enum.sum(Enum.map(records, fn {_, r} -> value(r, params, now_us) - rest_j(params) end)) * 1.0
+  def deviation_j(records, params, now_us, mu_fn \\ fn _ -> 1.0 end),
+    do:
+      Enum.sum(
+        Enum.map(records, fn {cell, r} ->
+          mu = mu_fn.(cell)
+          value(r, params, now_us, mu) - rest_j(params, mu)
+        end)
+      ) * 1.0
 end

@@ -15,7 +15,7 @@ defmodule VoxelRegion.MagicStaffBoltTest do
     墙钟 (0, 0.5] s 内到来，所以任何发射相位下路程都在 (30, 45] m。飞行、〈遇〉与人物命中由
     `magic_structure_world_test.exs` 的 W5-3 覆盖。
 
-  IR v2 法杖光弹（复用 v5 目录 `22c459f0…` 既有 14 符号，42 B）：
+  IR v2 法杖光弹（复用 v5 目录 `0387b4aa…` 既有 15 符号中的前 14 符号，42 B）：
   `〈握〉〈形 球 0.05 m，无质量〉〈辉 100 W〉〈蓄 1742 J〉〈投 30 m/s〉｜当〈遇〉则〈散〉`
   hex = `020101000700010002000032000000000000010010006401001b06ce01001e7530010001002201002c00`
   （物品目录夹具 `fixtures/items/c9aa29e6…` 是客户端真实发布物，与此程序一致；`catalog_holdables_test.exs` 读它。本文件用测试内持物表。）
@@ -526,21 +526,33 @@ defmodule VoxelRegion.MagicStaffBoltTest do
              draw_cast(c, c.a, ir_program("draw_1mj"), 1_000_000)
 
     s = observe(c.w)
-    # 余额 497 084 850 + gained 900 000 000 − 取能构型损耗 560 750 = 1 396 524 100 mJ = 1 396 524.1 J。
-    assert caster.energy_j == 1_396_524.1
+    # 蓄能石 η = 0.95：余额 497 084 850 + gained 950 000 000 − 取能构型损耗 560 750 = 1 446 524 100 mJ = 1 446 524.1 J。
+    assert caster.energy_j == 1_446_524.1
     assert caster.spent_j == 560.75
     assert_in_delta battery(s).stored_j, 9.0e6, 1.0e-6
-    assert_in_delta ledger(s, :caster_drawn_j) - ledger(before, :caster_drawn_j), 900_000.0, 1.0e-9
-    assert_in_delta ledger(s, :draw_loss_j) - ledger(before, :draw_loss_j), 100_000.0, 1.0e-9
+    assert_in_delta ledger(s, :caster_drawn_j) - ledger(before, :caster_drawn_j), 950_000.0, 1.0e-9
+    assert_in_delta ledger(s, :draw_loss_j) - ledger(before, :draw_loss_j), 50_000.0, 1.0e-9
   end
 
-  test "作用于目标格的法术不放宽：〈附〉瞄空回 :no_target，〈取〉指向普通石回 :invalid_target，均不扣能", c do
+  test "作用于目标格的法术不放宽：〈附〉瞄空回 :no_target，〈取〉指向细分构件回 :invalid_target，均不扣能", c do
     {:ok, _} = send_state(c.w, c.a)
+    # 在空气宏格 (-1, 2, 0) 安装 1 微格石质细分构件（granularity == 2），验证〈取〉拒绝非整宏格目标。
+    prefabs_dir = Path.join(c.root, "prefabs")
+    File.mkdir_p!(prefabs_dir)
+
+    chip =
+      <<"VXPD", 1::32-little, 1::32-little, 0::signed-little-32, 0::signed-little-32,
+        0::signed-little-32, @stone::16-little, 0::32-little>>
+
+    File.write!(Path.join(prefabs_dir, "chip.vxpd"), chip)
+    :ok = World.publish_prefabs(c.w, prefabs_dir)
+    {:ok, _} = World.place_prefab(c.w, :crypto.hash(:sha256, chip), {-4, 20, 4}, 0)
+
     bal = energy(c.w)
     assert {:error, :no_target} = aimed(c, c.a, ir_program("scorch"), @up, 1_000_000)
-    # 地面石宏格 (0,0,1) 顶面中心微格：眼睛射线首个命中即它，在本地施法域 6 m 内。
+
     assert {:error, :invalid_target} =
-             draw_cast(c, c.a, ir_program("draw_1mj"), 2_000_000, {4, 7, 12})
+             draw_cast(c, c.a, ir_program("draw_1mj"), 2_000_000, {-4, 20, 4})
 
     assert energy(c.w) == bal
   end

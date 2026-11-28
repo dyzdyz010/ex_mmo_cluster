@@ -137,6 +137,15 @@ defmodule VoxelRegion.World.WindowSnapshot do
         epochs: Map.take(state.epochs, chunks),
         protection: %{regions: state.protection.regions},
         thermal: state.thermal && Map.take(state.thermal, [:config]),
+        magic: state.magic && Map.take(state.magic, [:anima]),
+        anima:
+          if(state.magic && state.magic.anima,
+            do:
+              Map.filter(state.anima, fn {cell, _} ->
+                VoxelRegion.PropertyObservation.contains?(cell, box)
+              end),
+            else: %{}
+          ),
         pending_casts:
           Map.new(state.pending_casts, fn {cid, pending} -> {cid, %{record: pending.record}} end)
       })

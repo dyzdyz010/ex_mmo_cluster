@@ -10,7 +10,8 @@ defmodule VoxelRegion.Magic.Catalog do
 
   解码为 `%VoxelRegion.Magic.Catalog{}`：符号表按 u16 下标索引（`Catalog.Symbol` / `Catalog.Slot`）、预留下标表
   （`reserved`，设计 v2.4 K3：未开放阶段的下标只占位，解码层按未知下标拒绝）、计数上限、`backup_modes`、配额、
-  运行期常数、可选的灵炁场段（`anima`，仅在符号表发布 `energy.gather` 时必填且须含 5 个正浮点常数，未发布时不得提供）
+  运行期常数、可选的灵炁场段（`anima`，仅在符号表发布 `energy.gather` 时必填且须含 5 个正浮点常数与
+  `draw_efficiency ∈ (0, 1]`，未发布时不得提供）
   与预设字节；任何不符都抛出带字段路径的 `ArgumentError`。
   预设逐个经 `Program.diagnose_ir/2` 解码，保证发布的预设都是合法程序。
 
@@ -309,13 +310,17 @@ defmodule VoxelRegion.Magic.Catalog do
     |> Map.put(:repair_quality, triple!(runtime["repair_quality"], "runtime.repair_quality"))
   end
 
-  # 灵炁场常数段：当且仅当符号表发布 `energy.gather` 时必填，5 项正数统一规范为 float；未发布时禁止出现。
+  # 灵炁场常数段：当且仅当符号表发布 `energy.gather` 时必填，5 项正数与 `draw_efficiency`（0 < η ≤ 1）统一规范为 float；
+  # 未发布时禁止出现。
   defp anima!(data, symbols) do
     has_gather = Enum.any?(Map.values(symbols), &(&1.id == "energy.gather"))
 
     if has_gather do
-      object!(data, "anima")
-      |> numbers!(@anima_fields, "anima")
+      anima = object!(data, "anima")
+
+      anima
+      |> numbers!(@anima_fields, "anima", ["draw_efficiency"])
+      |> Map.put(:draw_efficiency, fraction!(anima, "draw_efficiency", "anima"))
       |> Map.new(fn {key, value} -> {key, value * 1.0} end)
     else
       check!(not Map.has_key?(data, "anima"), "anima", "未发布 energy.gather 时不得提供 anima 段")

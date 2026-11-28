@@ -41,7 +41,7 @@ defmodule VoxelRegion.Magic.Cost do
     `entries_charge` P1 恒为 0；判据见 `entries/2`。
   - **数值检查**（§3.3，只在服务端）：只做本组符号在目录 `numeric_checks` 中声明过的检查，结果全部列在 `rejects`；
     检查名与顺序取自线协议的唯一定义 `MmoContracts.Voxel.Codec.spell_reject_checks/0`。
-  - **取能分账**：`draw/4`，〈取〉成功时石储能、施法者所得与损耗的整数 mJ 分账。
+  - **取能分账**：`draw/5`（4 参默认 `:battery`），〈取〉与〈聚〉成功时来源减少量、施法者所得与损耗的整数 mJ 分账。
 
   v1（JSON 程序、v4 目录）的报价与二值走火已随切片 3 删除（决策稿 `2026-11-19-slice3-protocol.md` §6）。
   """
@@ -683,17 +683,31 @@ defmodule VoxelRegion.Magic.Cost do
   end
 
   # ===========================================================================
-  # 取能分账（〈取〉）
+  # 取能分账（〈取〉与〈聚〉）
   # ===========================================================================
 
   @doc """
-  〈取〉的取能分账（整数 mJ，施法者账的最小单位；目录 v5 `caster`）：石减少 `taken_mj` = 施法者取得 `gained_mj` +
-  损耗 `loss_mj`，两端同一整数。入参均为整数 mJ：请求（来自 IR v2 `energy_mj`）、石储能（调用方 `trunc(stored_j × 1000)`）、
-  施法者余额；容量取 `round(caster.capacity_j × 1000)`；取得按 `round(η × taken_mj)`，损耗是差额。
+  〈取〉与〈聚〉的取能分账（整数 mJ，施法者账的最小单位）：来源减少 `taken_mj` = 施法者取得 `gained_mj` +
+  损耗 `loss_mj`，两端同一整数。入参均为整数 mJ：请求（来自 IR v2 `energy_mj`）、可用能量（蓄能石储能或灵炁场
+  可用总量 `trunc(available_j × 1000)`）、施法者余额；容量取 `round(caster.capacity_j × 1000)`；
+  `source` 为 `:battery`（默认，向后兼容 4 参调用，取 `catalog.caster.draw_efficiency`）或
+  `:anima`（取 `catalog.anima.draw_efficiency`）；取得按 `round(η × taken_mj)`，损耗是差额。
   """
-  def draw(requested_mj, stored_mj, balance_mj, %Catalog{caster: caster}) do
-    taken = min(requested_mj, min(stored_mj, round(caster.capacity_j * 1000) - balance_mj))
-    gained = round(caster.draw_efficiency * taken)
+  def draw(
+        requested_mj,
+        available_mj,
+        balance_mj,
+        %Catalog{caster: caster} = catalog,
+        source \\ :battery
+      ) do
+    efficiency =
+      case source do
+        :battery -> caster.draw_efficiency
+        :anima -> catalog.anima.draw_efficiency
+      end
+
+    taken = min(requested_mj, min(available_mj, round(caster.capacity_j * 1000) - balance_mj))
+    gained = round(efficiency * taken)
     %{taken_mj: taken, gained_mj: gained, loss_mj: taken - gained}
   end
 end

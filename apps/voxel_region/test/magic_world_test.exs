@@ -11,8 +11,8 @@ defmodule VoxelRegion.MagicWorldTest do
   （同 v1 用例：新蓄能石为空，单测无法经正常玩法充满），之后只经正式施法入口变化。
 
   程序字节取自 `ir-v2-samples.json`；取能量非样本值的〈取〉按 §11.4.1 布局现编（kind 0、下标 0、`dec` 槽），客户端
-  编辑器同样能产生。期望值只取自报价样本 `quote-v2-samples.json`（总价、各步时长与累计支出）、目录常数（η 0.9、
-  `release_heat_fraction` 0.5、施法域 6 m）与决策稿的结算口径，不调 `Magic.Cost`。
+  编辑器同样能产生。期望值只取自报价样本 `quote-v2-samples.json`（总价、各步时长与累计支出）、目录常数（蓄能石 η 0.95、
+  灵炁 η 0.9、`release_heat_fraction` 0.5、施法域 6 m）与决策稿的结算口径，不调 `Magic.Cost`。
 
   驱动方式：`TestSupport.spell/3` 走 `World.spell_intent/3`，前摇出现后直接投递出手授权；需要观察 W1 检查的用例由测试
   进程充当 Player（收 `cast_prepared` / `cast_checked`，发 `check_cast` / `authorize_cast`），与真实 Player 同一消息。
@@ -259,7 +259,7 @@ defmodule VoxelRegion.MagicWorldTest do
     assert settled == record
   end
 
-  # 余额 = 0.9·R − 560.75 J 的〈取〉（R 为请求取能量，目录 η 0.9，构型损耗取报价样本 draw_1mj 的 total）。
+  # 余额 = 0.95·R − 560.75 J 的〈取〉（R 为请求取能量，蓄能石目录 η 0.95，构型损耗取报价样本 draw_1mj 的 total）。
   defp fund(c, request_j, at) do
     assert {:ok, %{outcome: nil}} = spell(c, @stone_micro, draw(request_j), at: at)
     energy(c)
@@ -277,25 +277,43 @@ defmodule VoxelRegion.MagicWorldTest do
     assert seq == before.seq + 2
     s = observe(c.w)
 
-    # ΔE = min(1 MJ, 10 MJ, 5 MJ − 0) = 1 MJ；得 0.9 MJ；付报价 560.75 J（附录 A.12：260.75 + 出手前置 300）。
-    assert_in_delta caster.energy_j, 900_000.0 - loss_j, 1.0e-6
+    # ΔE = min(1 MJ, 10 MJ, 5 MJ − 0) = 1 MJ；按蓄能石 η = 0.95 得 0.95 MJ、损 0.05 MJ；
+    # 付报价 560.75 J（附录 A.12：260.75 + 出手前置 300）。
+    assert_in_delta caster.energy_j, 950_000.0 - loss_j, 1.0e-6
     assert_in_delta caster.spent_j, loss_j, 1.0e-9
     assert_in_delta caster.quote_j, loss_j, 1.0e-9
     assert {caster.quote_s, caster.capacity_j, caster.resolution_eff} == {1.0, 5.0e6, 16.0}
     # 结算后的状态只带前 73 B（扩展段为 0）。
     assert {caster.quote_windup_s, caster.fail_step, caster.rejects} == {0.0, 0, []}
     assert battery(s).stored_j == 9.0e6
-    assert_in_delta ledger(s, :caster_drawn_j), 900_000.0, 1.0e-6
-    assert_in_delta ledger(s, :draw_loss_j), 100_000.0, 1.0e-6
+    assert_in_delta ledger(s, :caster_drawn_j), 950_000.0, 1.0e-6
+    assert_in_delta ledger(s, :draw_loss_j), 50_000.0, 1.0e-6
     assert_in_delta ledger(s, :cast_waste_j), loss_j, 1.0e-9
 
     assert_in_delta ledger(s, :caster_drawn_j) + ledger(s, :draw_loss_j),
                     1.0e7 - battery(s).stored_j,
                     1.0e-6
 
-    # 有限热源：石格 0.1 MJ、脚下 560.75 J。
-    assert_in_delta s.thermal.sources[{2, 1, 0}].remaining_j, 100_000.0, 1.0e-6
+    # 有限热源：石格 0.05 MJ、脚下 560.75 J。
+    assert_in_delta s.thermal.sources[{2, 1, 0}].remaining_j, 50_000.0, 1.0e-6
     assert_in_delta s.thermal.sources[{0, 0, 0}].remaining_j, loss_j, 1.0e-9
+  end
+
+  test "A1 并存正例：对非蓄能石未细分整宏格（叶 28）施〈取〉按灵炁 η = 0.9 扣取 2 kJ 灵炁并付构型损耗", c do
+    draw = sample("draw_1mj")
+    loss_j = draw["total_mj"] / 1000
+
+    assert {:ok, %{outcome: nil, caster: caster}} =
+             spell(c, @leaf_micro, program("draw_1mj"))
+
+    # 叶格静息灵炁 2 kJ，按 anima.draw_efficiency = 0.9 得 1800 J、损 200 J（记入场账），扣构型损耗 560.75 J。
+    assert_in_delta caster.energy_j, 1800.0 - loss_j, 1.0e-6
+    assert_in_delta caster.spent_j, loss_j, 1.0e-9
+    s = observe(c.w)
+    assert_in_delta ledger(s, :caster_anima_j), 1800.0, 1.0e-6
+    assert_in_delta ledger(s, :cast_waste_j), loss_j, 1.0e-9
+    assert_in_delta s.thermal.sources[{0, 0, 0}].remaining_j, loss_j, 1.0e-9
+    assert Map.get(s.thermal.sources, {0, 2, 3}) == nil
   end
 
   test "报价（action 0）：0x83 v2 全字段，不改世界、不占施法间隔；〈取〉只填 fail_step 与 rejects，结构填扩展段", c do
@@ -373,7 +391,7 @@ defmodule VoxelRegion.MagicWorldTest do
   # W1 路径一：前摇开始时预判出第 k 步中断，到 t_k 时仍中断 → 在第 k 步结算。〈附〉的形成格是叶（未细分热节点），
   # 支出按 release_heat_fraction 0.5 一半作为有限热源落在叶格、一半计入辐射账（W7）。
   test "W1/W7 第 k 步时刻仍失败：灼点在第 2 步余额耗尽，t_2 检查即结算 interrupted_energy，扣光余额，一半热落叶格", c do
-    # R = 1734 J → 余额 0.9·1734 − 560.75 ≈ 999.85 J：够付第 1 步〈附〉（337.711 J），不够第 2 步〈形〉（1203.902 J）。
+    # R = 1734 J → 余额 0.95·1734 − 560.75 = 1086.55 J：够付第 1 步〈附〉（337.711 J），不够第 2 步〈形〉（1203.902 J）。
     balance = fund(c, 1734, 1_000_000)
     [anchor, form | _] = sample("scorch")["steps"]
     assert balance * 1000 >= anchor["spent_mj"] and balance * 1000 < form["spent_mj"]
@@ -421,7 +439,7 @@ defmodule VoxelRegion.MagicWorldTest do
 
     authorize(c, cast, 1_000_000)
     assert {:ok, %{outcome: nil}} = reply(cast)
-    assert_in_delta energy(c), 900_000.0 - sample("draw_1mj")["total_mj"] / 1000, 1.0e-6
+    assert_in_delta energy(c), 950_000.0 - sample("draw_1mj")["total_mj"] / 1000, 1.0e-6
     assert battery(observe(c.w)).stored_j == 9.0e6
   end
 
@@ -453,8 +471,20 @@ defmodule VoxelRegion.MagicWorldTest do
     assert observe(c.w).casts == %{}
   end
 
-  test "拒绝不扣能量、不改世界：施法过快、目录过期、程序非法（带上下文日志）、目标不是蓄能石、他人地块", c do
+  test "拒绝不扣能量、不改世界：施法过快、目录过期、程序非法（带上下文日志）、目标是细分构件、他人地块", c do
     fund(c, 1_000_000, 1_000_000)
+    # 在空气宏格 (-1, 2, 0) 安装 1 微格石质细分构件（granularity == 2），不挡叶与蓄能石视线。
+    prefabs_dir = Path.join(c.root, "prefabs")
+    File.mkdir_p!(prefabs_dir)
+
+    chip =
+      <<"VXPD", 1::32-little, 1::32-little, 0::signed-little-32, 0::signed-little-32,
+        0::signed-little-32, @stone::16-little, 0::32-little>>
+
+    File.write!(Path.join(prefabs_dir, "chip.vxpd"), chip)
+    :ok = World.publish_prefabs(c.w, prefabs_dir)
+    {:ok, _} = World.place_prefab(c.w, :crypto.hash(:sha256, chip), {-4, 20, 4}, 0)
+
     seq = World.seq(c.w)
     energy = energy(c)
     unchanged = fn seq -> assert {World.seq(c.w), energy(c)} == {seq, energy} end
@@ -475,7 +505,7 @@ defmodule VoxelRegion.MagicWorldTest do
 
     assert log =~ "voxel_magic_program_rejected cid=#{@cid}" and log =~ "reason={:version, 123}"
     refute log =~ "voxel_cast_rejected"
-    assert {:error, :invalid_target} = spell(c, @leaf_micro, program("draw_1mj"), at: 4_000_000)
+    assert {:error, :invalid_target} = spell(c, {-4, 20, 4}, program("draw_1mj"), at: 4_000_000)
     unchanged.(seq)
 
     # 他人（cid 2002）认领叶所在列：〈附〉的目标格在他人地块 → protected_region。

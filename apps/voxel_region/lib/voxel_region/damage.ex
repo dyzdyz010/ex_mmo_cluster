@@ -238,6 +238,13 @@ defmodule VoxelRegion.Damage do
     # 传送信标：beacon_anchor 标出锚心石（只作信标，信标核心须是它）；出现时只能为 true。
     true = Enum.all?(materials, fn {_, m} -> Map.get(m, "beacon_anchor", true) == true end)
 
+    # 灵炁场聚灵容量系数轴（μ，缺省 1.0）：出现时必须为正数（如聚灵石 91 取 500）。
+    true =
+      Enum.all?(materials, fn {_, m} ->
+        not Map.has_key?(m, "anima_capacity") or
+          (is_number(m["anima_capacity"]) and m["anima_capacity"] > 0)
+      end)
+
     # R8-04 增量 2 开关材料轴：circuit_switch 的格／附件闭合时按本行电导率导电，断开绝缘，只能在导体上。
     # 配方（黑盒构件的唯一来源）：产物行上 recipe_inputs（其他非空气材料、正整数单位）与 recipe_units（一次合成的产物单位）成组。
     true =
@@ -351,6 +358,16 @@ defmodule VoxelRegion.Damage do
   @doc "既有库存的整数精度；旧 B1–B3 内容保持一单位一微格。"
   def material_units(%{attachments: %{"material_units_per_micro" => units}}), do: units
   def material_units(_), do: 1
+
+  @doc "材料的聚灵容量系数 μ（属性目录缺省或无该字段时为 1.0）。"
+  def anima_capacity(nil, _id), do: 1.0
+
+  def anima_capacity(%{materials: materials}, id) do
+    case materials do
+      %{^id => %{"anima_capacity" => cap}} when is_number(cap) -> cap * 1.0
+      _ -> 1.0
+    end
+  end
 
   def volume(0), do: 1.0
   def volume(1), do: 1.0 / (@micro * @micro * @micro)

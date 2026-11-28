@@ -16,7 +16,7 @@ defmodule NpcServer.NpcCastWorldTest do
   v1 JSON 程序原样（`profile.spells` 未迁移时实际会有的字节）。
 
   期望值只取自报价样本与目录常数，不调 `Magic.Cost`：〈取〉1 MJ 的构型损耗 = 样本 draw_1mj 的 total 560 750 mJ、
-  前摇 0.430375 s；目录 η 0.9 → 施放后能量 0.9 × 1 MJ − 560.75 J、蓄能石剩 9 MJ；Ω_eff = 目录 `resolution_omega` 16 ×
+  前摇 0.430375 s；目录蓄能石 η 0.95 → 施放后能量 0.95 × 1 MJ − 560.75 J、蓄能石剩 9 MJ；Ω_eff = 目录 `resolution_omega` 16 ×
   健康身体系数 1.0；S·P = 1 × 1。
   """
   use ExUnit.Case, async: false
@@ -60,7 +60,7 @@ defmodule NpcServer.NpcCastWorldTest do
   @draw_quote @quotes["presets"] |> Enum.find(&(&1["id"] == "draw_1mj")) |> Map.fetch!("quote")
   @loss_j @draw_quote["total_mj"] / 1000
   @windup_ms trunc(@draw_quote["windup_s"] * 1000)
-  @gained_j 0.9 * 1_000_000
+  @gained_j 0.95 * 1_000_000
 
   defmodule Route do
     def route(1),

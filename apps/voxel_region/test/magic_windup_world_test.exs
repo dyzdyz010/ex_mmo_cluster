@@ -341,7 +341,7 @@ defmodule VoxelRegion.MagicWindupWorldTest do
     :ok = VoxelRegion.TestSupport.activate_simulation(w, @simulation_box)
     {actor, request} = request(c, @stone_micro, program("draw_1mj"), 3_000_000)
     assert {:ok, %{outcome: nil}} = VoxelRegion.TestSupport.spell(w, actor, request)
-    assert_in_delta energy(c), 900_000.0 - sample("draw_1mj")["total_mj"] / 1000, 1.0e-6
+    assert_in_delta energy(c), 950_000.0 - sample("draw_1mj")["total_mj"] / 1000, 1.0e-6
   end
 
   test "取消不扣能、不产生作用，旧授权无效且监视随动作退休", c do
