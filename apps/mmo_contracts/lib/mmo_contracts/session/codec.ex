@@ -1,5 +1,5 @@
 defmodule MmoContracts.Session.Codec do
-  @protocol_version 47
+  @protocol_version 48
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
   def protocol_version, do: @protocol_version
@@ -7,6 +7,27 @@ defmodule MmoContracts.Session.Codec do
 
   @trade_asset {:struct, Session.TradeAsset, [kind: :u8, id: :u32, amount: :u64]}
   @max_trade_assets 16
+  @market_order_entry {:struct, Session.MarketOrderEntry,
+                       [
+                         order_id: :u64,
+                         side: :u8,
+                         asset_kind: :u8,
+                         asset_id: :u32,
+                         unit_pack: :u64,
+                         unit_price: :u64,
+                         qty_remaining: :u64,
+                         owner_kind: :u8,
+                         expires_at_ms: :u64
+                       ]}
+  @market_delivery_entry {:struct, Session.MarketDeliveryEntry,
+                          [
+                            delivery_id: :u64,
+                            asset_kind: :u8,
+                            asset_id: :u32,
+                            amount: :u64,
+                            source_kind: :u8
+                          ]}
+  @max_market_entries 64
 
   @m1_messages %{
     1 =>
@@ -219,6 +240,54 @@ defmodule MmoContracts.Session.Codec do
          status: :u8,
          reason: :utf8,
          world_seq: :u64
+       ]},
+    # 经济 E3（Hello 48）：EVE 式区域订单簿市场（盘口查询、限价/即时买卖、撤单与待领箱）。
+    23 =>
+      {Session.MarketQuery,
+       [
+         identity: :identity,
+         request_id: :u64,
+         hub_id: :utf8,
+         asset_kind: :u8,
+         asset_id: :u32
+       ]},
+    24 =>
+      {Session.MarketView,
+       [
+         identity: :identity,
+         request_id: :u64,
+         hub_id: :utf8,
+         buy_orders: {:array, :u16, @market_order_entry},
+         sell_orders: {:array, :u16, @market_order_entry},
+         my_orders: {:array, :u16, @market_order_entry},
+         deliveries: {:array, :u16, @market_delivery_entry},
+         broker_fee_bps: :u16,
+         sales_tax_bps: :u16
+       ]},
+    25 =>
+      {Session.MarketAction,
+       [
+         identity: :identity,
+         request_id: :u64,
+         hub_id: :utf8,
+         action: :u8,
+         order_id: :u64,
+         asset_kind: :u8,
+         asset_id: :u32,
+         unit_price: :u64,
+         quantity: :u64
+       ]},
+    26 =>
+      {Session.MarketResult,
+       [
+         identity: :identity,
+         request_id: :u64,
+         status: :u8,
+         reason: :utf8,
+         order_id: :u64,
+         filled_qty: :u64,
+         balance: :u64,
+         world_seq: :u64
        ]}
   }
 
@@ -429,7 +498,77 @@ defmodule MmoContracts.Session.Codec do
     :ok
   end
 
+  defp accept_m1(%Session.MarketQuery{hub_id: hub_id, asset_kind: kind}) do
+    true = byte_size(hub_id) > 0 and byte_size(hub_id) <= 64 and kind in 0..1
+    :ok
+  end
+
+  defp accept_m1(%Session.MarketView{
+         hub_id: hub_id,
+         buy_orders: buys,
+         sell_orders: sells,
+         my_orders: mine,
+         deliveries: deliveries,
+         broker_fee_bps: broker_bps,
+         sales_tax_bps: tax_bps
+       }) do
+    true =
+      byte_size(hub_id) > 0 and byte_size(hub_id) <= 64 and
+        broker_bps <= 5000 and tax_bps <= 5000
+
+    valid_market_orders!(buys)
+    valid_market_orders!(sells)
+    valid_market_orders!(mine)
+    valid_market_deliveries!(deliveries)
+    :ok
+  end
+
+  defp accept_m1(%Session.MarketAction{hub_id: hub_id, action: action, asset_kind: kind}) do
+    true =
+      byte_size(hub_id) > 0 and byte_size(hub_id) <= 64 and
+        action in 1..6 and kind in 0..1
+
+    :ok
+  end
+
+  defp accept_m1(%Session.MarketResult{status: status}) do
+    true = status in 0..2
+    :ok
+  end
+
   defp accept_m1(_), do: :ok
+
+  defp valid_market_orders!(orders) do
+    true = length(orders) <= @max_market_entries
+
+    true =
+      Enum.all?(orders, fn %Session.MarketOrderEntry{
+                             order_id: id,
+                             side: side,
+                             asset_kind: ak,
+                             asset_id: aid,
+                             unit_pack: pack,
+                             unit_price: price,
+                             owner_kind: ok
+                           } ->
+        id > 0 and side in 1..2 and ak == 1 and aid > 0 and pack > 0 and price > 0 and ok in 1..2
+      end)
+  end
+
+  defp valid_market_deliveries!(deliveries) do
+    true = length(deliveries) <= @max_market_entries
+
+    true =
+      Enum.all?(deliveries, fn %Session.MarketDeliveryEntry{
+                                 delivery_id: id,
+                                 asset_kind: ak,
+                                 asset_id: aid,
+                                 amount: amount,
+                                 source_kind: sk
+                               } ->
+        id > 0 and ak == 1 and aid > 0 and amount > 0 and sk in 1..4
+      end)
+  end
 
   defp valid_trade_assets!(assets) do
     true = length(assets) <= @max_trade_assets

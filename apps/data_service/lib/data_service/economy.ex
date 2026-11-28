@@ -446,7 +446,9 @@ defmodule DataService.Economy do
         FROM economy_accounts a
         LEFT JOIN economy_settlements s
           ON s.settlement_id = a.owner_id AND s.status = 'reserved'
-        WHERE a.kind = 'escrow' AND a.balance <> 0 AND s.settlement_id IS NULL
+        LEFT JOIN market_orders m
+          ON m.escrow_id = a.owner_id AND m.status = 'open'
+        WHERE a.kind = 'escrow' AND a.balance <> 0 AND s.settlement_id IS NULL AND m.id IS NULL
         """,
         []
       ).rows
@@ -466,7 +468,9 @@ defmodule DataService.Economy do
 
   # ---- 内部事务辅助（仅在 Repo.transaction 内调用）
 
-  defp post_in_tx(idempotency_key, kind, normalized_entries, meta) do
+  @doc false
+  # 供同库事务内的 DataService.Market 组合原子记账（外部请走 post/4）。
+  def post_in_tx(idempotency_key, kind, normalized_entries, meta) do
     now = DateTime.utc_now()
 
     inserted_tx =

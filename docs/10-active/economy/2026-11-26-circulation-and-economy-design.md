@@ -259,3 +259,10 @@ sequenceDiagram
     - `scene_server`：新增 `SceneServer.Trade` 纯状态机（6m 发起/8m 迟滞断开、单会话忙锁、改价清零双端锁定与确认并递增 revision、过期 revision 拒绝、单向给予支持、30s/60s 超时清理）并接入 `Movement.Scene`（定时器、20Hz 观察位置检查、离场/移交自动中止、`observe_trades/1`）；
     - `gate_server`：`QuicConnection` 与 `Dispatch` 接入 `TradeAction` 分发、调用 `WorldServer.Economy.settle/1` 完成跨 World 原子结算、回填 Scene 终态并向双端同步下发最新 `WalletState` 与 `0x81` 材料余额帧；
     - `world_server`：新增真实 PG + 真实 `VoxelRegion.World` + `SceneServer.Trade` + `WorldServer.Economy` 端到端集成测试 `p2p_trade_integration_test.exs`。
+- **2026-11-27（切片 E2 Voxim 客户端提交 + 切片 E3 服务端完成）**：
+  - Voxim 客户端 `dyzdyz010/economy-e1` (`e958e364`) 完成 Hello 47 面对面交易（38 个 `movement-wire-v47` 双端二进制样本逐字节对齐、`FVoxelM1Client` 交易运行时与防骗提示、`[F]` 附近发起入口、7 条 `Voxel.Trade.*` CLI 命令、定稿 r2 交易桌 + 内嵌随身行囊拖拽/点选分拆 UI 与 HUD 邀请横幅，UE Automation 45/45 全绿）。
+  - 服务端切片 E3（EVE 式区域订单簿市集 + NPC 种子收购/供货单 + 离线待领交付箱）完成并在 WSL Linux + PostgreSQL 实跑通过：
+    - `data_service`：新增迁移 `20261127000001_create_market_tables.exs`（`market_orders` / `market_deliveries`、`CHECK` 约束、价格-时间索引、NPC 种子部分唯一索引）与 `DataService.Market`（`durable_authoritative`，登记入 `StateRegistry`），统一在同事务调用 `DataService.Economy.post_in_tx/4` 按严格锁序推进撮合、挂单托管、撤单退款/退货、到期清扫与 NPC 补货；更新 `audit_zero_sum/0` 识别活跃市集挂单托管账户；
+    - `world_server`：新增 `WorldServer.Market`（默认「青岚市集」`qinglan_market`、XYZ 6m 距离校验、声望减免费率钩子、跨 World `settle_trade` 编排与 `claim_delivery` 幂等领取）与 `WorldServer.Market.Maintainer`（挂入 `WorldServer.Application` 定期补货与过期回收），以及真实 PG + 真实 `VoxelRegion.World` 集成测试 `market_order_book_integration_test.exs`（含崩溃注入幂等领取与 `audit_zero_sum` 守恒核验）；
+    - `mmo_contracts`：升 Hello 47 → 48，追加 `23 MarketQuery` / `24 MarketView` / `25 MarketAction` / `26 MarketResult` 与 `MarketOrderEntry` / `MarketDeliveryEntry`（G0 31 个冻结字节原样保留）及手写跨端字节 golden `market_wire_test.exs`；
+    - `scene_server` & `gate_server`：`Movement.Scene` 新增 `player_position/2` 权威坐标查询；`GateServer.Session.{QuicConnection,Dispatch}` 接入 `MarketQuery` / `MarketAction` 分发、成交后自动推送 `MarketResult` + 最新 `WalletState` + `0x81` 材料余额帧。

@@ -14,7 +14,8 @@ defmodule WorldServer.Application do
 
     children = [
       {WorldServer.Session, name: WorldServer.Session},
-      {WorldServer.Economy.Reconciler, name: WorldServer.Economy.Reconciler}
+      {WorldServer.Economy.Reconciler, name: WorldServer.Economy.Reconciler},
+      {WorldServer.Market.Maintainer, name: WorldServer.Market.Maintainer}
       | children
     ]
     Supervisor.start_link(children, strategy: :one_for_one, name: WorldServer.Supervisor)

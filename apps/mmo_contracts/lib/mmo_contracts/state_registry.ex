@@ -50,6 +50,13 @@ defmodule MmoContracts.StateRegistry do
       app: :data_service,
       spec: "流通与经济系统决策稿 E1",
       note: "统一基础货币的 PostgreSQL 不可变复式记账账本与托管结算单真值"
+    },
+    %{
+      holder: DataService.Market,
+      state_class: :durable_authoritative,
+      app: :data_service,
+      spec: "流通与经济系统决策稿 E3",
+      note: "区域订单簿市场挂单与待领交付箱（PostgreSQL 真值）"
     }
   ]
 

@@ -33,6 +33,9 @@ defmodule SceneServer.Movement.Scene do
   @doc "经济切片 E2：只读面对面交易统计（活跃数、累计成交/取消/超时）。"
   def observe_trades(scene), do: GenServer.call(scene, :observe_trades)
 
+  @doc "经济切片 E3：只读查询指定会话角色的最新权威观察位置（canonical XYZ 米），供区域市集距离校验。"
+  def player_position(scene, identity), do: GenServer.call(scene, {:player_position, identity})
+
   @doc "从本场景的实际移动与出生配置提供只读设计上下文。"
   def design_context(scene), do: GenServer.call(scene, :design_context)
   @doc "公共水位与20Hz玩家事实缓存；不调用玩家或扫描AOI关系。"
@@ -708,6 +711,16 @@ defmodule SceneServer.Movement.Scene do
       })
 
     {:reply, info, state}
+  end
+
+  def handle_call({:player_position, identity}, _from, state) do
+    reply =
+      case Map.get(state.characters, identity) do
+        %{observation: %{state: %{position: pos}}} when not is_nil(pos) -> {:ok, pos}
+        _ -> {:error, :position_unavailable}
+      end
+
+    {:reply, reply, state}
   end
 
   @impl true

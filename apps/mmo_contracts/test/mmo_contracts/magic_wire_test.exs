@@ -35,11 +35,11 @@ defmodule MmoContracts.MagicWireTest do
              "0000000000000007" <> "00000001" <> "0002" <> "7B7D"
          )
 
-  test "Hello 47 rejects pre-integration wire versions" do
-    assert Session.Codec.protocol_version() == 47
-    hello = %Session.Hello{protocol_version: 47, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+  test "Hello 48 rejects pre-integration wire versions" do
+    assert Session.Codec.protocol_version() == 48
+    hello = %Session.Hello{protocol_version: 48, kernel_id: <<1::256>>, profile_id: <<2::256>>}
     {:ok, packet} = Session.Codec.encode(hello)
-    <<prefix::binary-size(9), 47::16, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), 48::16, tail::binary>> = IO.iodata_to_binary(packet)
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<45::16>> <> tail)
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<44::16>> <> tail)
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<35::16>> <> tail)

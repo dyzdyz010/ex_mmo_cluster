@@ -36,6 +36,7 @@ defmodule GateServer.Session.QuicConnection do
             router: WorldServer.Movement,
             economy_wallet_reader: &DataService.Economy.wallet_state/1,
             economy_settler: &WorldServer.Economy.settle/1,
+            market_mod: WorldServer.Market,
             streams: %{},
             purposes: %{},
             max_datagram: 0,
@@ -83,6 +84,7 @@ defmodule GateServer.Session.QuicConnection do
        economy_wallet_reader:
          Keyword.get(opts, :economy_wallet_reader, &DataService.Economy.wallet_state/1),
        economy_settler: Keyword.get(opts, :economy_settler, &WorldServer.Economy.settle/1),
+       market_mod: Keyword.get(opts, :market_mod, WorldServer.Market),
        reliable: %{1 => :queue.new(), 2 => :queue.new()},
        busy: MapSet.new(),
        pending_datagrams: :gb_trees.empty()
@@ -715,6 +717,7 @@ defmodule GateServer.Session.QuicConnection do
       scene_ref: state.route.scene_ref,
       economy_wallet_reader: state.economy_wallet_reader,
       economy_settler: state.economy_settler,
+      market_mod: state.market_mod,
       identity: state.identity,
       cid: state.cid,
       received_us: queued_at,
@@ -906,6 +909,45 @@ defmodule GateServer.Session.QuicConnection do
       })
     else
       enqueue_edit(state, {:trade_action, request})
+    end
+  end
+
+  defp control(%{identity: identity} = state, %Session.MarketQuery{} = request)
+       when identity != nil do
+    cond do
+      request.identity != identity ->
+        %{state | stale_identity: state.stale_identity + 1}
+
+      state.pending_transfer != nil ->
+        state
+
+      true ->
+        enqueue_edit(state, {:market_query, request})
+    end
+  end
+
+  defp control(%{identity: identity} = state, %Session.MarketAction{} = request)
+       when identity != nil do
+    reason =
+      cond do
+        request.identity != identity -> "invalid_session"
+        state.pending_transfer != nil -> "transfer_in_progress"
+        true -> nil
+      end
+
+    if reason do
+      send_message(state, 1, %Session.MarketResult{
+        identity: identity,
+        request_id: request.request_id,
+        status: 1,
+        reason: reason,
+        order_id: 0,
+        filled_qty: 0,
+        balance: 0,
+        world_seq: 0
+      })
+    else
+      enqueue_edit(state, {:market_action, request})
     end
   end
 

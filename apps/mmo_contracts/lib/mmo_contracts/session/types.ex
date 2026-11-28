@@ -299,3 +299,90 @@ defmodule MmoContracts.Session.TradeResult do
   @enforce_keys [:identity, :request_id, :trade_id, :status, :reason, :world_seq]
   defstruct @enforce_keys
 end
+
+defmodule MmoContracts.Session.MarketOrderEntry do
+  @moduledoc """
+  全局经济 Hello48：区域订单簿单条挂单快照。
+  side: 1=buy, 2=sell；asset_kind: 1=material；owner_kind: 1=character, 2=npc_seed。
+  """
+  @enforce_keys [
+    :order_id,
+    :side,
+    :asset_kind,
+    :asset_id,
+    :unit_pack,
+    :unit_price,
+    :qty_remaining,
+    :owner_kind,
+    :expires_at_ms
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.MarketDeliveryEntry do
+  @moduledoc """
+  全局经济 Hello48：区域市集待领交付箱单条条目。
+  source_kind: 1=buy_fill, 2=sell_cancel, 3=sell_expired, 4=sell_refund。
+  """
+  @enforce_keys [:delivery_id, :asset_kind, :asset_id, :amount, :source_kind]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.MarketQuery do
+  @moduledoc "全局经济 Hello48：查询指定枢纽的订单簿、本人挂单与待领交付箱；asset_kind=0 表示不过滤。"
+  @enforce_keys [:identity, :request_id, :hub_id, :asset_kind, :asset_id]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.MarketView do
+  @moduledoc "全局经济 Hello48：区域市集盘口与个人待领交付箱快照。"
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :hub_id,
+    :buy_orders,
+    :sell_orders,
+    :my_orders,
+    :deliveries,
+    :broker_fee_bps,
+    :sales_tax_bps
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.MarketAction do
+  @moduledoc """
+  全局经济 Hello48：区域订单簿市场上行操作。
+  action: 1=place_buy, 2=place_sell, 3=instant_buy, 4=instant_sell, 5=cancel_order, 6=claim_delivery。
+  """
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :hub_id,
+    :action,
+    :order_id,
+    :asset_kind,
+    :asset_id,
+    :unit_price,
+    :quantity
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.MarketResult do
+  @moduledoc """
+  全局经济 Hello48：与 MarketAction.request_id 关联的受理/成交回执。
+  status: 0=ok, 1=rejected, 2=failed。
+  """
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :status,
+    :reason,
+    :order_id,
+    :filled_qty,
+    :balance,
+    :world_seq
+  ]
+  defstruct @enforce_keys
+end

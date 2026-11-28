@@ -206,6 +206,110 @@ defmodule GateServer.Session.Dispatch do
     {:ok, state}
   end
 
+  # 经济 E3：EVE 式区域订单簿市场查询（校验同 Scene 与权威位置后返回盘口与个人待领交付箱）。
+  def handle({:market_query, request}, %{status: :in_scene, cid: cid} = state) do
+    market_mod = Map.get(state, :market_mod, WorldServer.Market)
+    {gate, _} = state.sink.ref
+
+    opts =
+      [
+        asset_kind: request.asset_kind,
+        asset_id: request.asset_id,
+        scene_id: state.identity.scene_id
+      ] ++ player_position_opt(state)
+
+    case market_mod.query(request.hub_id, cid, opts) do
+      {:ok, view} ->
+        send_market_view(gate, state.identity, request.request_id, view)
+
+      {:error, reason} ->
+        send_market_result(gate, state.identity, request.request_id, 1, to_string(reason), 0, 0, 0)
+    end
+
+    {:ok, state}
+  end
+
+  # 经济 E3：区域市场动作（挂限价买/卖单、即时吃买/卖单、撤单、领取待领交付箱）。
+  def handle({:market_action, request}, %{status: :in_scene, cid: cid} = state) do
+    market_mod = Map.get(state, :market_mod, WorldServer.Market)
+    {gate, _} = state.sink.ref
+
+    opts =
+      [
+        scene_id: state.identity.scene_id,
+        world_ref: Map.get(state, :world_ref),
+        world_mod: Map.get(state, :world_mod, VoxelRegion.World)
+      ] ++ player_position_opt(state)
+
+    req_map = %{
+      hub_id: request.hub_id,
+      cid: cid,
+      request_id: request.request_id,
+      action: request.action,
+      order_id: request.order_id,
+      asset_kind: request.asset_kind,
+      asset_id: request.asset_id,
+      unit_price: request.unit_price,
+      quantity: request.quantity
+    }
+
+    case market_mod.execute(req_map, opts) do
+      {:ok, res} ->
+        send_market_result(
+          gate,
+          state.identity,
+          request.request_id,
+          0,
+          "ok",
+          res.order_id,
+          res.filled_qty,
+          res.balance,
+          res.world_seq
+        )
+
+        # 成功后向本端回推最新钱包余额、变动后的材料余额（若涉及 World）与刷新盘口。
+        %{balance: bal, revision: rev} = read_wallet(state, cid)
+
+        Sink.reliable(gate, state.identity, :control, %MmoContracts.Session.WalletState{
+          identity: state.identity,
+          balance: bal,
+          revision: rev
+        })
+
+        if res.world_seq > 0 and Map.get(state, :world_ref) != nil do
+          world_mod = Map.get(state, :world_mod, VoxelRegion.World)
+
+          for row <- world_mod.material_balances(state.world_ref, cid) do
+            send_encoded(state, {:voxel_material_balance, Map.put(row, :request_id, request.request_id)})
+          end
+        end
+
+        emit(state, "economy.market_result", %{
+          request_id: request.request_id,
+          hub_id: request.hub_id,
+          action: request.action,
+          status: :ok,
+          order_id: res.order_id,
+          filled_qty: res.filled_qty,
+          world_seq: res.world_seq
+        })
+
+      {:error, reason} ->
+        reason_str = to_string(reason)
+        send_market_result(gate, state.identity, request.request_id, 1, reason_str, 0, 0, 0)
+
+        emit(state, "economy.market_result", %{
+          request_id: request.request_id,
+          hub_id: request.hub_id,
+          action: request.action,
+          status: :rejected,
+          reason: reason_str
+        })
+    end
+
+    {:ok, state}
+  end
+
   # 只读余额取已鉴权的角色身份，不依赖移动 Ready 握手。
   def handle(
         {:voxel_production_intent, %{action: 0} = request},
@@ -614,5 +718,87 @@ defmodule GateServer.Session.Dispatch do
     end
 
     :ok
+  end
+
+  defp player_position_opt(%{scene: scene_mod, scene_ref: scene_ref, identity: identity})
+       when is_atom(scene_mod) and not is_nil(scene_ref) do
+    if function_exported?(scene_mod, :player_position, 2) do
+      try do
+        case scene_mod.player_position(scene_ref, identity) do
+          {:ok, pos} -> [position: pos]
+          _ -> []
+        end
+      catch
+        :exit, _ -> []
+      end
+    else
+      []
+    end
+  end
+
+  defp player_position_opt(_), do: []
+
+  defp send_market_view(gate, identity, request_id, view) do
+    Sink.reliable(gate, identity, :control, %MmoContracts.Session.MarketView{
+      identity: identity,
+      request_id: request_id,
+      hub_id: view.hub_id,
+      buy_orders: Enum.map(view.buy_orders, &to_wire_order/1),
+      sell_orders: Enum.map(view.sell_orders, &to_wire_order/1),
+      my_orders: Enum.map(view.my_orders, &to_wire_order/1),
+      deliveries: Enum.map(view.deliveries, &to_wire_delivery/1),
+      broker_fee_bps: view.broker_fee_bps,
+      sales_tax_bps: view.sales_tax_bps
+    })
+  end
+
+  defp send_market_result(gate, identity, request_id, status, reason, order_id, filled_qty, balance, world_seq \\ 0) do
+    Sink.reliable(gate, identity, :control, %MmoContracts.Session.MarketResult{
+      identity: identity,
+      request_id: request_id,
+      status: status,
+      reason: reason,
+      order_id: order_id,
+      filled_qty: filled_qty,
+      balance: balance,
+      world_seq: world_seq
+    })
+  end
+
+  defp to_wire_order(order) do
+    %MmoContracts.Session.MarketOrderEntry{
+      order_id: order.order_id,
+      side: if(order.side in ["buy", :buy, 1], do: 1, else: 2),
+      asset_kind: order.asset_kind,
+      asset_id: order.asset_id,
+      unit_pack: order.unit_pack,
+      unit_price: order.unit_price,
+      qty_remaining: order.qty_remaining,
+      owner_kind: if(order.owner_kind in ["npc_seed", :npc_seed, 2], do: 2, else: 1),
+      expires_at_ms:
+        case Map.get(order, :expires_at) do
+          %DateTime{} = dt -> DateTime.to_unix(dt, :millisecond)
+          ms when is_integer(ms) -> ms
+          _ -> 0
+        end
+    }
+  end
+
+  defp to_wire_delivery(d) do
+    source_code =
+      case d.source_kind do
+        s when s in ["buy_fill", :buy_fill, 1] -> 1
+        s when s in ["sell_cancel", :sell_cancel, 2] -> 2
+        s when s in ["sell_expired", :sell_expired, 3] -> 3
+        _ -> 4
+      end
+
+    %MmoContracts.Session.MarketDeliveryEntry{
+      delivery_id: d.delivery_id,
+      asset_kind: d.asset_kind,
+      asset_id: d.asset_id,
+      amount: d.amount,
+      source_kind: source_code
+    }
   end
 end

@@ -61,20 +61,20 @@ defmodule MmoContracts.OreSortWireTest do
     assert {:error, :invalid_message} = Voxel.Codec.decode(head <> <<8>> <> rest)
   end
 
-  test "Hello 47：Hello 43/44/45 在线边界拒绝" do
-    assert Session.Codec.protocol_version() == 47
+  test "Hello 48：Hello 43/44/45 在线边界拒绝" do
+    assert Session.Codec.protocol_version() == 48
 
     {:ok, packet} =
       Session.Codec.encode(%Session.Hello{
-        protocol_version: 47,
+        protocol_version: 48,
         kernel_id: <<1::256>>,
         profile_id: <<2::256>>
       })
 
-    <<prefix::binary-size(9), 0x00, 0x2F, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), 0x00, 0x30, tail::binary>> = IO.iodata_to_binary(packet)
 
-    assert {:ok, %Session.Hello{protocol_version: 47}} =
-             Session.Codec.decode(prefix <> <<47::16>> <> tail)
+    assert {:ok, %Session.Hello{protocol_version: 48}} =
+             Session.Codec.decode(prefix <> <<48::16>> <> tail)
 
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<45::16>> <> tail)
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<44::16>> <> tail)
