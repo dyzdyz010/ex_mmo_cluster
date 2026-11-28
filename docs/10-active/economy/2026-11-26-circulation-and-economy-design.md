@@ -266,3 +266,6 @@ sequenceDiagram
     - `world_server`：新增 `WorldServer.Market`（默认「青岚市集」`qinglan_market`、XYZ 6m 距离校验、声望减免费率钩子、跨 World `settle_trade` 编排与 `claim_delivery` 幂等领取）与 `WorldServer.Market.Maintainer`（挂入 `WorldServer.Application` 定期补货与过期回收），以及真实 PG + 真实 `VoxelRegion.World` 集成测试 `market_order_book_integration_test.exs`（含崩溃注入幂等领取与 `audit_zero_sum` 守恒核验）；
     - `mmo_contracts`：升 Hello 47 → 48，追加 `23 MarketQuery` / `24 MarketView` / `25 MarketAction` / `26 MarketResult` 与 `MarketOrderEntry` / `MarketDeliveryEntry`（G0 31 个冻结字节原样保留）及手写跨端字节 golden `market_wire_test.exs`；
     - `scene_server` & `gate_server`：`Movement.Scene` 新增 `player_position/2` 权威坐标查询；`GateServer.Session.{QuicConnection,Dispatch}` 接入 `MarketQuery` / `MarketAction` 分发、成交后自动推送 `MarketResult` + 最新 `WalletState` + `0x81` 材料余额帧。
+- **2026-11-27（切片 E3 双端收口提交）**：
+  - 服务端切片 E3 提交于 `ex_mmo_cluster` (`c5429dbf`)；
+  - Voxim 客户端切片 E3 提交于 `Voxim` (`1a73d60e`)：升级 Hello 48（38 份 `movement-wire-v48` 双端黄金字节逐字节一致）、`FVoxelM1Client` 市集盘口与待领交付箱运行时、`[F]` 靠近「青岚市集」打开入口、9 条 `Voxel.Market.*` CLI 命令、定稿三栏订单簿 `UVoximMarketPanel` 与作者脚本 `Docs/UI/tools/author_market_panel.py`；UE Automation 全套 48/48 通过（0 失败，0 排除）。
