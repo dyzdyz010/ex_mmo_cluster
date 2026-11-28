@@ -1,7 +1,7 @@
 # 流通与经济系统设计决策稿（货币账本、面对面交易、EVE 式订单簿市场）
 
 日期：2026-11-26。分类：**Global system 设计**；验收夹具、Demo 市场种子配置与测试驱动属于 Test-only。
-状态：**方向与货币名已由用户拍板（2026-11-26，玩家层默认显示名「维尔 / Vael」，底层字段中性 `currency`）；切片 E1（服务端 + Voxim 客户端钱包）已完成提交；切片 E2 服务端（Hello 47 面对面交易协议、`SceneServer.Trade` 纯状态机与 `Movement.Scene` 活性接入、Gate 分发与双端结算刷新）已完成并实跑验收，待接续 Voxim E2 面对面交易客户端 UI 设计与接入**。
+状态：**切片 E1（货币账本 + 钱包）、切片 E2（面对面安全交易 + 给予）、切片 E3（EVE 式区域订单簿市集 + NPC 种子单 + 待领交付箱）双端代码、Hello 48 跨端黄金字节、全套 UMG 资产（`WBP_Inventory` / `WBP_Hud` / `WBP_Trade*` / `WBP_Market*` / `WBP_NearbyRow` + `L_GameplayDemo` 接线）与自动化测试均已收口并提交于隔离分支 `dyzdyz010/economy-e1`**；真机双客户端 QUIC 联调、青岚分发集成与后续 E4（合约/公会税/声望折扣）待独立安排。
 
 相关真相源与设计前提：
 - [Voxim 运行时边界](../../00-current-truth/design/server/voxim-runtime.md)
@@ -160,7 +160,7 @@ sequenceDiagram
 
 ## 6. 线协议扩展规划
 
-- 现行版本：[Session.Codec](file:///D:/hemifuture/ex_mmo_cluster/apps/mmo_contracts/lib/mmo_contracts/session/codec.ex#L2) 为 **Hello 45**，kind 1..17 已占用。
+- 现行版本：[Session.Codec](file:///D:/hemifuture/ex_mmo_cluster/apps/mmo_contracts/lib/mmo_contracts/session/codec.ex#L2) 已随切片 E1→E2→E3 逐次升至 **Hello 48**（E1=46、E2=47、E3=48），kind 1..26 均已定型并落入两端手写跨端字节 golden 与 `movement-wire-v48`（38/38 逐字节一致）。
 - **原则**：严格只追加新消息 kind，不修改既有 1..17 字段，不重捕获 G0 31 个冻结字节样本。
 - 建议按切片逐次升版本，或按以下编号预留：
   - **切片 E1（钱包）**：
@@ -192,8 +192,8 @@ sequenceDiagram
    - `DataService.Economy.balance/1`、`DataService.Economy.recent_entries/2`。
    - `SceneServer.Movement.Scene.observe_trades/1`：当前活跃面对面交易数、累计成交/取消/超时统计。
 3. **客户端 CLI + 真实 UI 三入口**：
-   - 钱包余额显示在背包/HUD；面对面交易与 NPC 商人均通过既有“附近交互列表 F / 目标交互”打开 UMG 面板。
-   - 等价 CLI 命令（`Voxel.Economy.Wallet`、`Voxel.Trade.*`、`Voxel.NpcShop.*`）与结构化 observe 日志写入 `.demo/observe/economy/`。
+   - 钱包余额显示在背包/HUD；面对面交易与区域市集均通过既有「附近交互列表 `[F]`」打开 UMG 面板（`WBP_TradePanel` / `WBP_MarketPanel`）。
+   - 等价 CLI 命令：`Voxel.Economy.Wallet`、`Voxel.Trade.{Invite,Accept,Offer,Lock,Confirm,Cancel,Status}`、`Voxel.Market.{Open,Query,BuyLimit,SellLimit,BuyNow,SellNow,Cancel,Claim,Status}`，均输出结构化 `economy.*` 事件日志。
 
 ---
 
@@ -269,3 +269,8 @@ sequenceDiagram
 - **2026-11-27（切片 E3 双端收口提交）**：
   - 服务端切片 E3 提交于 `ex_mmo_cluster` (`c5429dbf`)；
   - Voxim 客户端切片 E3 提交于 `Voxim` (`1a73d60e`)：升级 Hello 48（38 份 `movement-wire-v48` 双端黄金字节逐字节一致）、`FVoxelM1Client` 市集盘口与待领交付箱运行时、`[F]` 靠近「青岚市集」打开入口、9 条 `Voxel.Market.*` CLI 命令、定稿三栏订单簿 `UVoximMarketPanel` 与作者脚本 `Docs/UI/tools/author_market_panel.py`；UE Automation 全套 48/48 通过（0 失败，0 排除）。
+- **2026-11-28（E1–E3 全套 UMG 资产落盘与里程碑收口）**：
+  - Voxim 客户端提交于 `Voxim` (`9a5b125a`)：在隔离工作区独立 Editor MCP（端口 `8015`）串行落盘全部经济 UMG 蓝图（新建 `Content/UI/Economy/WBP_{TradeSlot,TradePanel,MarketRow,MarketPanel}.uasset`，更新 `WBP_Inventory.uasset` / `WBP_Hud.uasset` / `WBP_NearbyRow.uasset`，接线 `L_GameplayDemo.umap` 的 `TradePanelClass` / `MarketPanelClass`，并同步至 `Docs/Playtest/tools/integrate_current.py`）；新增运行时资产加载校验用例 `Voxim.Economy.UiAssets`，`run_tests.py` 实跑 `Voxim.Economy.+Voxim.Inventory.+Voxim.Gameplay.Inventory+Voxim.Interaction.Nearby` **31/31 通过（0 失败，0 排除，rc=0）**。
+  - **收口边界与后续接力**：
+    - `ex_mmo_cluster` (`dyzdyz010/economy-e1`) 与 `Voxim` (`dyzdyz010/economy-e1`) 工作区均已提交干净，主工作区未动；
+    - 待后续安排：真机双客户端 QUIC 在线联调与视觉截图验收、合并入主分支及运行 `integrate_current.py` 同步至青岚分发、以及切片 E4（多物料合约 / 公会税 / 声望减免费率）。
