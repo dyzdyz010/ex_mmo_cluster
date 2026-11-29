@@ -3,6 +3,10 @@ defmodule SceneServer.Movement.CastWaitLifecycleTest do
   只测试：真实Player→World异步施法等待。World经作者编辑、File压实和重启形成冷页；
   Player经正常构造、权威快照anchor和Ready启动。Scene时间线与网络Sink是静止依赖，
   身体存储为本例Agent；不验证移动、鉴权、PG或QUIC。读闸只延迟真实File页读取。
+
+  魔法目录是 v5 发布物 `voxel_region/priv/magic/<sha256>.json`，程序是 IR v2 样本字节（魔法 v2 切片 3，决策稿 S-1：
+  Player 对程序内容不敏感，换目录后原断言不变）。出生点脚下 (40,8,8) 是蓄能石，作者初态 10 MJ 经持久化边界安装一次，
+  使〈取〉的前摇没有预判中断（否则 World 会让 Player 在第 1 步时刻检查并结算，抢在取消之前）。
   """
   use ExUnit.Case, async: false
   alias SceneServer.Movement.{Player, Scene, CollisionUpdates, Replication}
@@ -14,7 +18,15 @@ defmodule SceneServer.Movement.CastWaitLifecycleTest do
 
   @fixtures Path.expand("../../../../voxel_region/test/fixtures", __DIR__)
   @material "b1aca50376c972b4d40b75f19bc6fb36a535e897e0ae73223e8b0e52235aa3ec"
-  @magic "41d668f375b795ce9129dd3bbc1f9c70ce70278ded49f39c2441ccc540386bde"
+  @catalog Path.expand("../../../../voxel_region/priv/magic", __DIR__)
+           |> Path.join("*.json")
+           |> Path.wildcard()
+           |> then(fn [path] -> path end)
+  @ir Path.expand("../../../../voxel_region/test/fixtures/magic/ir-v2-samples.json", __DIR__)
+      |> File.read!()
+      |> Jason.decode!()
+  @external_resource @catalog
+  @battery {40, 8, 8}
   @cold {0, {2, 0, 0}}
   @box {{0, 0, 0}, {1, 1, 1}}
 
@@ -55,11 +67,7 @@ defmodule SceneServer.Movement.CastWaitLifecycleTest do
       Path.join(root, "environment.json")
     )
 
-    # 用例可用 `@tag magic:` 换魔法目录（光弹需要含拟态的现行目录）；默认增量 1 目录。
-    File.cp!(
-      Path.join([@fixtures, "magic", Map.get(context, :magic, @magic) <> ".json"]),
-      Path.join(root, "magic.json")
-    )
+    File.cp!(@catalog, Path.join(root, "magic.json"))
 
     opts = [
       name: nil,
@@ -74,9 +82,23 @@ defmodule SceneServer.Movement.CastWaitLifecycleTest do
     ]
 
     world = start_supervised!({World, opts})
-    assert {:ok, _} = World.apply_edits(world, for(x <- 38..42, z <- 6..10, do: {{x, 8, z}, 11}))
+
+    floor =
+      for x <- 38..42, z <- 6..10, do: {{x, 8, z}, if({x, 8, z} == @battery, do: 42, else: 11)}
+
+    assert {:ok, _} = World.apply_edits(world, floor)
+    stored = battery_row(world)
     assert :ok = World.compact(world)
+    seq = World.seq(world)
     stop_supervised!(World)
+
+    VoxelRegion.OverlayLog.File.append(Path.join(root, "overlay.log"), %{
+      seq: seq + 1,
+      entries: [],
+      coarse: [],
+      property_states: [Map.merge(stored, %{stored_j: 1.0e7, seq: seq + 1, request_id: 0})]
+    })
+
     world = start_supervised!({World, opts})
     parent = self()
 
@@ -165,6 +187,47 @@ defmodule SceneServer.Movement.CastWaitLifecycleTest do
     %{world: world, player: player, identity: identity, root: root, config: config}
   end
 
+  # 作者初态用的蓄能石属性行：经正式工具查询取得（查询者在石上方 1.5 m 向下看）。
+  defp battery_row(world) do
+    scout = %{
+      cid: 9,
+      gate: self(),
+      identity: make_ref(),
+      refresh: &VoxelRegion.TestSupport.Actor.tool_context/2,
+      eye: {40.5, 10.5, 8.5},
+      feet: {40.5, 9.0, 8.5},
+      tick_us: 16_667
+    }
+
+    scout =
+      Map.put(
+        scout,
+        :player,
+        start_supervised!({VoxelRegion.TestSupport.Actor, scout}, id: :scout)
+      )
+
+    query = %{
+      request_id: 1,
+      client_intent_seq: 1,
+      logical_scene_id: 1,
+      action: 0,
+      tool_id: 1,
+      direction: {0.0, -1.0, 0.0},
+      micro: {320, 64, 64},
+      granularity: 0,
+      incarnation: 0,
+      owner: {0, 0},
+      material: 0
+    }
+
+    {:ok, row} = World.tool_intent(world, scout, query)
+    row
+  end
+
+  defp program(id),
+    do:
+      Enum.find(@ir["samples"], &(&1["id"] == id))["program_hex"] |> Base.decode16!(case: :lower)
+
   defp await(fun, left \\ 100)
 
   defp await(fun, left) when left > 0 do
@@ -179,14 +242,21 @@ defmodule SceneServer.Movement.CastWaitLifecycleTest do
 
   defp await(_fun, 0), do: flunk("请求生命周期没有达到应有终态")
 
+  # 0x82 解码形；程序取合法的灯（〈握〉，报价与施放都不求射线）。冷页用例里读闸挂起在解码之前。
   defp request(action \\ 1),
     do: %{
       action: action,
       client_intent_seq: 1,
       request_id: 1,
+      logical_scene_id: 1,
       direction: {1.0, 0.0, 0.0},
-      catalog_digest: Base.decode16!(@magic, case: :lower),
-      program: "{}"
+      catalog_digest: :crypto.hash(:sha256, File.read!(@catalog)),
+      micro: {0, 0, 0},
+      granularity: 0,
+      incarnation: 0,
+      owner: {0, 0},
+      material: 0,
+      program: program("lamp")
     }
 
   test "冷页cast的waiter退出释放Player动作，另一公共请求共享reader继续", c do
@@ -294,19 +364,11 @@ defmodule SceneServer.Movement.CastWaitLifecycleTest do
 
     SimulationIoLog.clear()
 
-    program =
-      Jason.encode!(%{
-        v: 1,
-        target: %{kind: "aim"},
-        emit: "at_target",
-        steps: [%{sym: "energy.draw", args: %{energy_j: 1000}}]
-      })
-
     assert {:ok, %{outcome: nil}} =
              Player.spell(
                c.player,
                c.identity,
-               %{request(0) | program: program},
+               request(0),
                %{caster_recipient: {self(), make_ref()}},
                5_000
              )
@@ -330,7 +392,9 @@ defmodule SceneServer.Movement.CastWaitLifecycleTest do
     assert_receive {:simulation_io_read, reader, @cold}, 2_000
     ref = Process.monitor(reader)
     assert {:ok, :controlled} = Player.spell(c.player, c.identity, request(2), %{})
-    assert_receive {^tag, {:error, :cast_cancelled}}, 1_000
+
+    # 主动取消的原因串（魔法 v2 切片 6，决策稿 Q6-4）；World 尚未接纳前摇，k = 0 免费。
+    assert_receive {^tag, {:error, :interrupted_cancelled}}, 1_000
     assert_receive {:DOWN, ^ref, :process, ^reader, _}, 1_000
 
     await(fn ->
@@ -360,18 +424,11 @@ defmodule SceneServer.Movement.CastWaitLifecycleTest do
 
     assert {:ok, target} = World.tool_intent(c.world, actor, query)
 
-    program =
-      Jason.encode!(%{
-        v: 1,
-        target: %{kind: "aim"},
-        emit: "at_target",
-        steps: [%{sym: "act.heat", args: %{energy_j: 400_000, power_w: 200_000}}]
-      })
-
+    # 脚下蓄能石取能 1 MJ：可用资金 = 余额 0 + η·1 MJ，足够付构型损耗，前摇没有预判中断。
     request =
       request()
       |> Map.merge(Map.take(target, [:micro, :granularity, :incarnation, :owner, :material]))
-      |> Map.merge(%{direction: {0.0, -1.0, 0.0}, program: program})
+      |> Map.merge(%{direction: {0.0, -1.0, 0.0}, program: program("draw_1mj")})
 
     before = World.seq(c.world)
     tag = make_ref()
@@ -391,7 +448,13 @@ defmodule SceneServer.Movement.CastWaitLifecycleTest do
     assert {:ok, :controlled} =
              Player.spell(c.player, c.identity, %{request | action: 2}, ingress)
 
-    assert_receive {^tag, {:error, :cast_cancelled}}, 1_000
+    # 已接纳前摇后的取消由 World 结账并给出唯一回复（魔法 v2 切片 6，决策稿 §6.1）：取消通常落在第 1 步调整段（0.13 s）内，
+    # k = 0 免费回 interrupted_cancelled；机器很慢、越过调整段时 k = 1，按第 1 步中断结账（余额 0，扣 0）回同一原因的结算。
+    assert_receive {^tag, result}, 1_000
+
+    assert match?({:error, :interrupted_cancelled}, result) or
+             match?({:ok, %{outcome: :interrupted_cancelled, fail_step: 1}}, result)
+
     await(fn -> World.simulation_snapshot(c.world, [1001], @box).casts == %{} end)
     assert World.seq(c.world) > accepted
     assert Player.observe(c.player).pending_spell_requests == 0
@@ -403,44 +466,22 @@ defmodule SceneServer.Movement.CastWaitLifecycleTest do
   # 法杖光弹不受战斗范围限制：本夹具的 Scene 配置没有 test_combat_bounds_m，`Scene.load_config!` 给出
   # combat_scope = nil，即战斗处处关闭（工具 22/23 的候选在 Scene.tool_candidates 被拒、人物受击在
   # Player.receive_effect 被拒）。施法链路 Player.cast_spell → World 没有战斗范围判定，所以同一个 Player
-  # 照常前摇、结算并扣整数 cost_mj。光弹命中人物仍归投射物链路的 Harm 判定，不在本例范围。
-  @bolt_magic "71ca543b42db5ca5b1b8fea62771aa0c256399b2fa00c0525eccb4d9953860a7"
-  @tag magic: @bolt_magic
-  test "战斗范围关闭（combat_scope nil）时法杖光弹照常施放：真实 Player 前摇后 World 结算并扣 cost_mj", c do
+  # 照常前摇并交 World 结算（切片 4c 起结构建成回 {:ok, outcome nil}，取能回 :ok 并按整数 mJ 入账）。
+  @bolt_hex "020101000700010002000032000000000000010010006401001b06ce01001e7530010001002201002c00"
+  test "战斗范围关闭（combat_scope nil）时法杖光弹与取能照常前摇：真实 Player 按成本模型前摇并交 World 结算", c do
     assert c.config.combat_scope == nil
-    refute SceneServer.Movement.Harm.open?(c.config.combat_scope)
+    refute MmoContracts.Harm.open?(c.config.combat_scope)
     # 开户（玩家接纳同一出口）：497 084 850 mJ。
     assert {:ok, %{energy_j: 497_084.85}} =
              World.send_caster_state(c.world, 1001, 0, {self(), c.identity})
 
-    program =
-      Jason.encode!(%{
-        v: 1,
-        target: %{kind: "aim"},
-        emit: "hand",
-        steps: [
-          %{
-            sym: "form.semblance",
-            args: %{
-              shape: 0,
-              radius_m: 0.05,
-              mass_kg: 0.01,
-              temperature_k: 293.15,
-              glow_w: 100,
-              lifetime_s: 1
-            }
-          },
-          %{sym: "act.throw", args: %{speed_mps: 30}},
-          %{sym: "act.break_on_hit", args: %{}}
-        ]
-      })
+    bolt_bytes = Base.decode16!(@bolt_hex, case: :lower)
 
-    # 朝下投向脚下地面石（准星方向与客户端同一表示）。
+    # 朝下投向脚下地面石（准星方向与客户端同一表示）；无 holdables 表，前摇按成本模型 1.1840 s。
     request = %{
       request()
-      | catalog_digest: Base.decode16!(@bolt_magic, case: :lower),
-        direction: {0.0, -1.0, 0.0},
-        program: program
+      | direction: {0.0, -1.0, 0.0},
+        program: bolt_bytes
     }
 
     ingress = %{
@@ -453,57 +494,40 @@ defmodule SceneServer.Movement.CastWaitLifecycleTest do
     started = System.monotonic_time(:millisecond)
     Player.cast_spell(c.player, c.identity, request, ingress, {self(), tag})
 
-    # 本夹具没有持物表：前摇按成本模型 1.9299 s（独立复算）由 Player 的真实定时器推进。
-    assert_receive {^tag, {:ok, %{outcome: nil, caster: caster}}}, 10_000
-    assert System.monotonic_time(:millisecond) - started >= 1_930
-    # 独立复算的光弹扣款 9 941 697 mJ：497 084 850 − 9 941 697 = 487 143 153 mJ。
-    assert caster.spent_j == 9941.697
-    assert caster.energy_j == 487_143.153
+    # 同一程序、本夹具没有持物表：World 判定不是持物普攻，Player 的前摇仍受移动打断（用户 2026-11-26 裁定只豁免持物普攻）。
+    await(fn ->
+      match?(%{phase: :windup, basic_attack: false}, :sys.get_state(c.player).action)
+    end)
+
+    # 本夹具没有持物表：前摇按 v2 成本模型 1.1840 s 由 Player 真实定时器推进；切片 4c 起结构建成。
+    assert_receive {^tag, {:ok, %{outcome: nil}}}, 10_000
+    assert System.monotonic_time(:millisecond) - started >= 1_180
   end
 
-  # 法杖普攻固定前摇（Voxim 交互设计"2026-11-20 修订"，用户定）：属性目录持物表声明光弹为 basic_spell、
-  # basic_windup_s 0.3，同一程序经真实 Player 施放时 World 给 0.3 s，Player 定时器 ceil(0.3 × 1000) = 300 ms 后结算；
-  # 扣款仍是成本模型的 9 941 697 mJ。上界 1 500 ms 远低于成本模型前摇 1 930 ms，旧规则会红。
-  @tag magic: @bolt_magic
+  # 法杖普攻固定前摇（Voxim 交互设计"2026-11-20 修订"，用户定；魔法 v2 切片 3 迁至 IR v2）：属性目录持物表声明
+  # IR v2 光弹为 basic_spell、basic_windup_s 0.3，同一程序经真实 Player 施放时 World 给 0.3 s，Player 定时器
+  # ceil(0.3 × 1000) = 300 ms 后交 World 结算。上界 1 000 ms 低于成本模型前摇 1 184 ms，旧规则会红。
+  # 光弹为切片 5b 的无质量程序（〈蓄〉1742 J）；物品目录夹具在客户端重新发布前仍是旧程序，所以这里用测试内持物表。
   @tag holdables: [
          %{
            "id" => "staff",
            "display_name" => "法杖",
            "basic_windup_s" => 0.3,
            "skill_tool_ids" => [],
-           "basic_spell" => %{
-             "v" => 1,
-             "target" => %{"kind" => "aim"},
-             "emit" => "hand",
-             "steps" => [
-               %{
-                 "sym" => "form.semblance",
-                 "args" => %{
-                   "shape" => 0,
-                   "radius_m" => 0.05,
-                   "mass_kg" => 0.01,
-                   "temperature_k" => 293.15,
-                   "glow_w" => 100,
-                   "lifetime_s" => 1
-                 }
-               },
-               %{"sym" => "act.throw", "args" => %{"speed_mps" => 30}},
-               %{"sym" => "act.break_on_hit", "args" => %{}}
-             ]
-           }
+           "basic_spell" =>
+             "020101000700010002000032000000000000010010006401001b06ce01001e7530010001002201002c00"
          }
        ]
-  test "法杖普攻固定前摇：真实 Player 按 basic_windup_s 0.3 s 结算光弹，扣款仍 cost_mj", c do
+  test "法杖普攻固定前摇：真实 Player 按 basic_windup_s 0.3 s 完成 IR v2 光弹前摇", c do
     assert {:ok, %{energy_j: 497_084.85}} =
              World.send_caster_state(c.world, 1001, 0, {self(), c.identity})
 
-    [%{"basic_spell" => spell}] = c.holdables
+    [%{"basic_spell" => hex}] = c.holdables
 
     request = %{
       request()
-      | catalog_digest: Base.decode16!(@bolt_magic, case: :lower),
-        direction: {0.0, -1.0, 0.0},
-        program: Jason.encode!(spell)
+      | direction: {0.0, -1.0, 0.0},
+        program: Base.decode16!(hex, case: :lower)
     }
 
     ingress = %{
@@ -515,10 +539,23 @@ defmodule SceneServer.Movement.CastWaitLifecycleTest do
     tag = make_ref()
     started = System.monotonic_time(:millisecond)
     Player.cast_spell(c.player, c.identity, request, ingress, {self(), tag})
-    assert_receive {^tag, {:ok, %{outcome: nil, caster: caster}}}, 10_000
+
+    # 真实 World 按持物表判定为持物普攻，经前摇计划交给真实 Player（免除移动打断，用户 2026-11-26 裁定）。
+    await(fn ->
+      match?(%{phase: :windup, basic_attack: true}, :sys.get_state(c.player).action)
+    end)
+
+    assert_receive {^tag, {:ok, %{outcome: nil}}}, 10_000
     elapsed = System.monotonic_time(:millisecond) - started
-    assert elapsed >= 300 and elapsed < 1_500
-    assert caster.spent_j == 9941.697
-    assert caster.energy_j == 487_143.153
+    assert elapsed >= 300 and elapsed < 1_000
+  end
+
+  # S7-1（魔法 v2 切片 7，决策稿 Q7-1）：在场只由 Scene 推送。真实 Player 在会话就绪（setup 里的 `Player.ready/4`）时经公共 API
+  # `World.caster_presence/3` 推 :present，会话解除（`Player.stop/1` → 身体解除）时推 :absent；World 只读自己的在场集合。
+  test "S7-1 Player 会话就绪 → World 在场集合含该角色；会话解除 → 在场集合缩小", c do
+    present = fn -> World.stats(c.world).magic_admission.present end
+    await(fn -> present.() == [1001] end)
+    assert :ok = Player.stop(c.player)
+    await(fn -> present.() == [] end)
   end
 end

@@ -518,10 +518,35 @@ defmodule VoxelRegion.World.Canonical do
       end
 
     # 整件 HP 记录上的环境值仅声明附件默认温度；命中槽的确认温度由 granularity 4 覆盖。
-    if state.thermal && target.granularity == 3 && Map.has_key?(m, "heat_capacity_per_macro"),
-      do: Map.put(row, :temperature_kelvin, ambient_at(state, Damage.macro(target))),
-      else: row
+    row =
+      if state.thermal && target.granularity == 3 && Map.has_key?(m, "heat_capacity_per_macro"),
+        do: Map.put(row, :temperature_kelvin, ambient_at(state, Damage.macro(target))),
+        else: row
+
+    attach_anima(state, target, row)
   end
+
+  @doc """
+  从唯一真值 `state.anima` 派生整宏格的灵炁三元组并附到属性行（Hello 47 `0x7E` 后缀）。
+  仅在灵炁场已启用（`state.magic.anima != nil`）且目标为未细分整宏格（`granularity == 0`）时附加；
+  未启用灵炁场时原样返回，确保既有无灵炁测试与旧世界零改动。
+  """
+  def attach_anima(%{magic: %{anima: params}} = state, %{granularity: 0} = target, row)
+      when params != nil do
+    cell = Damage.macro(target)
+    mu = Damage.anima_capacity(state.properties, target.material)
+    rest_j = VoxelRegion.AnimaField.rest_j(params, mu) * 1.0
+
+    case Map.fetch(Map.get(state, :anima, %{}), cell) do
+      {:ok, %{a_j: a, at_us: at}} ->
+        Map.merge(row, %{anima_j: a * 1.0, anima_at_us: at, anima_rest_j: rest_j})
+
+      :error ->
+        Map.merge(row, %{anima_j: rest_j, anima_at_us: 0, anima_rest_j: rest_j})
+    end
+  end
+
+  def attach_anima(_state, _target, row), do: row
 
   @doc "部件全部微格的最大 HP 之和。"
   def component_max_hp(state, owner) do
@@ -612,4 +637,81 @@ defmodule VoxelRegion.World.Canonical do
 
   @doc "单个宏格的数量容量。"
   def liquid_capacity(state), do: state.material_units_per_micro * @micro * @micro * @micro
+
+  # ---- 灵炁场有效聚灵系数 μ_eff 与静息移位（唯一实现，决策稿 §2.1、§2.3）
+
+  @doc "宏格有效聚灵系数 μ_eff：细化宏格或无属性目录取 1.0，未细分整宏格取材料 `anima_capacity`（缺省 1.0）。"
+  def anima_mu(%{properties: nil} = state, _cell), do: {1.0, state}
+
+  def anima_mu(state, cell) do
+    if Map.has_key?(state.refined, cell) do
+      {1.0, state}
+    else
+      {:ok, {material, _}, state} = cell_value(state, 0, cell)
+      {Damage.anima_capacity(state.properties, material), state}
+    end
+  end
+
+  @doc "批量求宏格有效聚灵系数 `%{cell => mu}`（去重遍历，保留基线解码缓存）。"
+  def anima_mu_map(state, cells) do
+    Enum.reduce(Enum.uniq(cells), {%{}, state}, fn cell, {acc, s} ->
+      {mu, s} = anima_mu(s, cell)
+      {Map.put(acc, cell, mu), s}
+    end)
+  end
+
+  @doc """
+  提交前核对变动宏格的 `μ_eff` 变化并应用静息移位（灵炁归空间格不归材料实例，保持 A 不变）。
+  未启用灵炁场、无变动格或全部格 `μ_eff` 未变（普通 μ = 1 材料互换）时零开销，不写记录、返回 `{state, %{}}`。
+  """
+  def apply_anima_rest_shifts(_before, %{magic: nil} = state, _cells), do: {state, %{}}
+  def apply_anima_rest_shifts(_before, %{magic: %{anima: nil}} = state, _cells), do: {state, %{}}
+  def apply_anima_rest_shifts(_before, state, []), do: {state, %{}}
+
+  def apply_anima_rest_shifts(before, state, cells) do
+    # 借用本笔已解码的不可变源基线，避免对提交前状态重复解码。
+    before_read = %{before | decoded: Map.merge(state.decoded, before.decoded)}
+
+    {shifts, _before_read, state} =
+      cells
+      |> Enum.uniq()
+      |> Enum.sort()
+      |> Enum.reduce({[], before_read, state}, fn cell, {shifts, b, s} ->
+        {old_mu, b} = anima_mu(b, cell)
+        {new_mu, s} = anima_mu(s, cell)
+        if old_mu == new_mu, do: {shifts, b, s}, else: {[{cell, old_mu, new_mu} | shifts], b, s}
+      end)
+
+    case shifts do
+      [] ->
+        {state, %{}}
+
+      shifts ->
+        now_us = MmoContracts.ServerTime.server_us(state.server_clock)
+
+        change =
+          VoxelRegion.AnimaField.shift_rest(
+            state.anima,
+            Enum.reverse(shifts),
+            state.magic.anima,
+            now_us
+          )
+
+        ledger =
+          Map.merge(state.anima_ledger, %{
+            field_background_j:
+              Map.get(state.anima_ledger, :field_background_j, 0.0) + change.background_j,
+            anima_rest_shift_j:
+              Map.get(state.anima_ledger, :anima_rest_shift_j, 0.0) + change.rest_shift_j
+          })
+
+        next = %{
+          state
+          | anima: VoxelRegion.AnimaField.apply_delta(state.anima, change.delta),
+            anima_ledger: ledger
+        }
+
+        {next, %{anima: change.delta, anima_ledger: ledger}}
+    end
+  end
 end

@@ -167,8 +167,16 @@ defmodule SceneServer.Movement.PlayerWire do
           epochs: epochs,
           states: states,
           protection: Voxel.Codec.encode_protection(Map.get(value, :protection, %{})),
-          semblances: Voxel.Codec.encode_semblances(Map.get(value, :semblances, %{})),
-          casts: Voxel.Codec.encode_casts(Map.get(value, :casts, %{}))
+          # 结构记录 v2（160 B）与状态增量（20 B）：World 的结构增量（`VoxelRegion.World.Structures`，魔法 v2 切片 4c）。
+          # 状态增量随完整记录运输（窗口投影按位置筛选），在这里投影成 20 B（`Codec.structure_state/1` 唯一定义量化）。
+          structures: Voxel.Codec.encode_structures(Map.get(value, :structures, %{})),
+          casts: Voxel.Codec.encode_casts(Map.get(value, :casts, %{})),
+          structure_states:
+            Voxel.Codec.encode_structure_states(
+              Map.new(Map.get(value, :structure_states, %{}), fn {id, record} ->
+                {id, Voxel.Codec.structure_state(record)}
+              end)
+            )
         }
 
         stats = %{

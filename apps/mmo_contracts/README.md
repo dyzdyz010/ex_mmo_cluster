@@ -31,6 +31,7 @@ Test-only 回归：本 app 的 `voxel_material_catalog_test.exs`，voxel_region 
 | `MmoContracts.VoxelSpatialContract` | 完整 XYZ tile/near window 与 full32km pack 边界的共享纯空间契约 | AUTH-2、VOXEL baseline gate |
 | `MmoContracts.WorldPackIndex` | 32km full-authority baseline pack/index 覆盖校验、payload shard grid / 线性全 shard 摘要 / 单 shard 计划与 radius 滑动窗口数学 | AUTH-2、PERS-5、VOXEL baseline gate |
 | `MmoContracts.WorldPackShard` | `.vxpack` payload shard footer-table 编码、按 local coord 读取、footer entry 覆盖摘要 | AUTH-2、VOXEL baseline payload |
+| `MmoContracts.Harm` | 角色来源作用的唯一许可判断（显式战斗范围 `{下界, 上界)`，`nil` = 本场禁伤）。纯值校验，无运行时状态。魔法 v2 切片 6 由 `SceneServer.Movement.Harm` 迁入：Scene 的工具候选、投射物采样与 Player 接纳，以及 World 的驱散脉冲（作用于他人结构与他人前摇）共用这一份规则，World 不调用 scene_server（铁律 6） | 落地稿 D6、决策稿 Q6-3、设计 §14.0 Q7 |
 
 ## 纪律
 
@@ -40,7 +41,9 @@ Test-only 回归：本 app 的 `voxel_material_catalog_test.exs`，voxel_region 
 
 ## 测试
 
-当前物品线工作区 Hello 为 44，唯一版本来源为 [`Session.Codec.protocol_version/0`](lib/mmo_contracts/session/codec.ex)，在线只接纳该版本；这表示源码状态，不代表已发布或完成真实客户端验收。
+当前分支 `magic-v2-p1` 的 Hello 为 46（顺延自 master Hello 45 拟态去重力 `flags` 位掩码），唯一版本来源为 [`Session.Codec.protocol_version/0`](lib/mmo_contracts/session/codec.ex)，在线只接纳该版本；这表示源码状态，不代表已发布或完成真实客户端验收（分支开发服为 probe，P1 闭环后与 Voxim 同版本合入 master）。
+Hello 46 是魔法 v2 切片 3 的线协议：0x82 v2 删去偏移 125–136 的 12 B 拟态 id（127 + n B，程序为 IR v2）、0x83 v2 为 161 B（偏移 33 改报 Ω_eff `resolution_eff`、49 改报 S·P，73 起 11 个 f64 报价扩展）、施放记录 v2 加 `fail_step` 与每步 `part_index`；布局与位序见 [切片 3 决策稿 §3](../../docs/10-active/magic/2026-11-19-slice3-protocol.md)，冻结样本 `test/fixtures/wire-v2-samples.json` 与 Voxim 测试共读（`test/mmo_contracts/magic_wire_test.exs`）。
+切片 4a（仍为 Hello 46）一次定型结构字节：PropertyBatch 的 `semblances` 字段改名 `structures`，135 B 拟态记录换成 160 B 结构记录 v2（前 135 B 偏移不变，`flags` 第 0 位 `ends_on_contact`、第 1 位 `massless`，`live` 0 删除 / 1 存在 / 2–6 终止事件，≥ 7 拒绝），并在 `casts` 之后追加 `structure_states`（20 B 状态增量，只在增量批出现、与同批结构记录不重 id）；不保留旧记录的兼容解码。布局见 [切片 4 决策稿 §3](../../docs/10-active/magic/2026-11-26-p1-closure-slices4-8.md)，字段值样本 `voxel_region/test/fixtures/magic/structure-v2-samples.json` 由服务端产品函数产出，线字节仍在 `wire-v2-samples.json`。
 Hello 44 新增生产 action 6 徒手分选、7 取消（8 保留且拒绝），工具 24 `ore.sort`；Hello 42 追加公共生命字段，43 调整 g=6 区域战斗工具语义，见 [M1 唯一规范 §2.1](../../../Voxim/Docs/M1/plan.md#21-身份时间与-wire) 与 [交互设计 §6.3–6.4](../../../Voxim/Docs/Interaction-Targeting-Design.md)。
 
 R7-B6（Global system，Hello 9 时引入的增量字节）：`voxel_property_state` 在温度与可选电路后追加

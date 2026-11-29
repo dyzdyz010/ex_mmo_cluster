@@ -302,6 +302,48 @@ waiter退出、公共`spell/5`显式等待超时或正常准备前取消会携�
 `Player.observe.pending_spell_requests`及`voxel_player_spell_wait request/status/reason`报告等待生命周期，World的page_waiters包含受管Player请求。
 真实Player＋File World六例和原动作回调七例覆盖冷页取消、quote、活caller超时、准备前退出与已接纳取消；不是鉴权／QUIC／UE验收。
 
+## 2026-11-20 前摇的第 k 步检查（魔法 v2 切片 3，设计 v2.11 W1）
+
+Global system：Player 仍是前摇计时器的唯一 owner（落地稿 D7），World 只回判定结果。World 接纳前摇后发
+`{:cast_prepared, key, %{windup_s, checkpoint_s}}`：`checkpoint_s` 非 nil 表示 World 按当时 Ω_eff 与余额预判出第 k 步中断，
+Player 先把计时器设在 t_k，到时以当前 `actor_context` 发 `{:check_cast, key, actor, request}`（动作进入 `:checking`，
+观察事件 `cast_checkpoint`）。World 回 `{:cast_checked, key, :continue}` 时 Player 按剩余前摇（整毫秒，
+`ceil(windup) − ceil(t_k)`）再计时，到终点照常 `authorize_cast`；回 `:ended` 表示 World 已在第 k 步结算（结果经原请求
+relay 先到）或这次施放已不存在，动作槽清空。没有预判时计时器直接设在前摇终点，与以前相同。（切片 6 起移动会打断前摇，见下节。）
+`cast_action_test` 覆盖检查、继续与结束三种消息；World 侧判定见 `voxel_region` 的 `world/README.md`。
+
+## 2026-11-26 前摇打断与取消结账（魔法 v2 切片 6，设计 §5.5 打断行、§14.0 Q6）
+
+Global system：Player 是前摇打断的唯一 owner（落地稿 D7）。施法动作槽带 `kind: :spell` 与前摇起点 `origin`（发出
+`prepare_cast` 时的位置，与 World 收到的施法者快照同一时刻）；`cast_prepared` 的计划多一项 `steps`（各步 {调整, 注能} 秒，
+与施放记录同一份），Player 同时记下前摇开始的单调时刻。打断来源与原因（决策稿 Q6-4，原因即 0x68 原因串）：
+
+| 来源 | 判定 | 原因 |
+|---|---|---|
+| 主动取消 | 0x82 action 2（与 NPC `cancel_cast` 同一入口） | `interrupted_cancelled` |
+| 移动 | 前摇中（`:windup` / `:checking`）离开起点超过 0.25 m（与信标、分选同一 `@channel_interrupt_m`） | `interrupted_moved` |
+| 伤口事件 | `receive_effect` 后 Body 的 `traumas` 改变（工具冲击新增创伤；投射物热不改创伤、不算；Q6-5 手感项，8b 实跑请用户确认，见 `docs/10-active/magic/2026-11-26-p1-closure-slices4-8.md` §11.3 #30） | `interrupted_wounded` |
+| 干预剂量 | World 报来 `{:windup_disrupted, key, dose}`（施法者处累计扰乱量首次 ≥ 0.3），且仍在前摇 | `interrupted_disrupted` |
+
+前摇中（World 已接纳）打断时，`step_in_progress/2` 按已流逝时间对照 `steps` 求进行中的步 k（仍在第 1 步调整段即第一笔注能前，
+k = 0；之后取所在步，各步之后的出手前置段算最后一步），发 `{:cancel_cast, key, reason, k}`，动作槽立即释放（输入限幅恢复），
+观察事件 `cast_interrupted %{client_intent_seq, reason, k, elapsed_s}`。这次施放的唯一回复归 World：k = 0 免费回 `{:error, reason}`，
+k ≥ 1 按第 k 步中断结账回 `{:ok, %{outcome: reason, fail_step: k, …}}`，经原请求 relay 转交一次，本进程不自行回复等待方。
+World 尚未接纳前摇（`:preparing`）时仍按原取消路径由本进程回复（k = 0）。系统撤销（下线、移交 seal、等待者退出、到期时已死亡或
+会话失败）不是玩家的打断，照旧回 `cast_cancelled`、k = 0 免费。
+
+**持物普攻不受移动打断**（用户 2026-11-26 以设计方身份裁定：已验收的法杖演示含跑动连射）：World 在前摇开始时按
+`match_basic_spell/2`（程序与已发布属性目录某持物的 `basic_spell` 字节相等，即前摇取作者值 `basic_windup_s` 的那次施放）判一次，
+随计划 `cast_prepared %{…, basic_attack: true}` 交给本进程；本进程只读这一位（不解析程序、不查持物表），`basic_attack` 为真时
+`interrupt_channel/1` 不判距离。受伤、驱散剂量与主动取消照样打断；其余施法（含同一程序但不是持物普攻）仍受移动打断。验证：`cast_action_test`（k 的步界、主动取消与剂量通知）、`beacon_travel_test`
+（真实 Player 的移动打断与伤口事件）、`cast_wait_lifecycle_test`（真实 World 的取消原因）。
+
+**施法者身份与在场（魔法 v2 切片 7，决策稿 Q7-1、Q7-2）**：施法快照（`actor_context/1`）带 `controller`——由 `Scene.join`
+映射的角色 kind 给出（0 → `:player`，1 → `:npc`；客户端不能自报），World 的分区准入据此区分玩家与 NPC 配额。玩家 Player
+（kind 0）在会话就绪（`ready`）与移交激活（`activate`）时调 `VoxelRegion.World.caster_presence(world, cid, :present)`，会话解除
+（身体解除 `begin_body_detach`）时推 `:absent`；NPC 不推送。World 监视推送进程、退出即移出，所以本进程不做重试或兜底。
+验证：`cast_wait_lifecycle_test` S7-1（真实 Player + 真实 World 经 `World.stats/1` 观察在场集合）。
+
 ## 2026-10-08 碰撞基线前的 timeline（NPC 落位 M3）
 
 Global system：Player 在碰撞基线装好之前（非流送：Scene 发来的 `{:anchor, ...}`；流送：首个 `CollisionStream` 窗口）
@@ -371,7 +413,7 @@ Test-only：`dialogue_test.exs` 用受控时钟证明文本、三维距离、限
 
 ## 角色作用的投递与许可（2026-10-15）
 
-Global system：工具冲击与投射物热经同一入口 `Player.receive_effect/2`，目标 owner 统一去重、复核生命代次／会话身份／owner 状态与作用许可，回执 `effect_receipts` 随身体存档（版本 3，兼容读取版本 2 的投射物收据）与 Scene 移交，复活不清空。作用许可只在 `SceneServer.Movement.Harm` 判断，候选筛选、投射物扫掠和目标提交共用；当前语义仍是显式战斗范围。进入身体的热只经 `absorb_heat` 累计，投射物与 World 接触热共用。分层依据见 Voxim `Docs/Combat-Action-Design.md` §1.1；接触热仍走 World 的 `{:body_heat}` 通量路径，未带来源、不查许可。
+Global system：工具冲击与投射物热经同一入口 `Player.receive_effect/2`，目标 owner 统一去重、复核生命代次／会话身份／owner 状态与作用许可，回执 `effect_receipts` 随身体存档（版本 3，兼容读取版本 2 的投射物收据）与 Scene 移交，复活不清空。作用许可只在 `MmoContracts.Harm` 判断（魔法 v2 切片 6 由 `SceneServer.Movement.Harm` 迁入 mmo_contracts，World 的驱散脉冲同用一份规则），候选筛选、投射物扫掠、目标提交与 World 的魔法干预共用；当前语义仍是显式战斗范围。进入身体的热只经 `absorb_heat` 累计，投射物与 World 接触热共用。分层依据见 Voxim `Docs/Combat-Action-Design.md` §1.1；接触热仍走 World 的 `{:body_heat}` 通量路径，未带来源、不查许可。
 
 2026-11-01 候选整合：`effects-layer@b65b1904` 与启动短命任务、World 授权、可读性三分支一起从 `master@0dcb1457` 正常 merge，未移动 master、未部署。角色作用许可仍只归 `Harm`，不与 `VoxelRegion.Access` 的 World 写权限混合；保留当前 Player 三张移交字段清单 SSOT，仅把 `body_hits/projectile_hits` 替换为 `effect_receipts`。Snapshot v3 是身体持久化格式，不是 Session/Voxel wire 变更；v2 只迁移已有投射物收据，不凭空恢复旧版未保存的工具回执。依据沿用本节既有作用设计与唯一 owner 合同，不新增玩法或备用入口。
 

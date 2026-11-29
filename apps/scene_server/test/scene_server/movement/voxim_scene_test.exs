@@ -1113,15 +1113,15 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
     parsed = Scene.load_config!(path)
     assert %Session.Profile{fixed_hz: 60} = parsed.profile
 
-    # 91 项现行材料（id 0..90，含 supports_attachments）的 blocking SHA256 为 b413f858…5cf1；
+    # 92 项现行材料（id 0..91，含聚灵石 91 与 supports_attachments）的 blocking SHA256 为 e71305c2…b3fa；
     # profile_id = SHA256("voxim-profile-v1" LF || 15 个 f64 BE || 60Hz u16 BE || blocking_hash)。
     # 按 Docs/M1/plan.md 的字段次序，用独立 Python struct/hashlib 重算，不调用本实现。
-    # 此处证明新增混合矿后的身份；不声称旧客户端 session.json 已重新发布。
+    # 此处证明新增聚灵石后的身份；不声称旧客户端 session.json 已重新发布。
     assert Session.Codec.profile_id(
              parsed.profile,
              MmoContracts.VoxelMaterialCatalog.blocking_hash()
            ) ==
-             Base.decode16!("F45B1CAA7D2048634496829D3367DABFE3DAAC4BBDA6C5BE8BED4B6225484DF1")
+             Base.decode16!("85E41DAE3393C5E7D918817281625E3355409DCA88E7EF11E53F64DF026A9F9E")
 
     assert parsed.l0 == {{-1, 7, -1}, {1, 9, 1}} and tuple_size(parsed.profile_tuple) == 15
     File.write!(path, Jason.encode!(Map.delete(config(), "profile")))

@@ -40,6 +40,46 @@ Replica 物化边界：kind2 和 nil 都从副本存活表删除；原始 kind2 
 
 正式镜像 `voxim-server:20261005-combat-projectile`，image id `sha256:5e23de6321af5edcc8fa18e6eb5ef5a566fc036a1b94e7827f60299cdb57e30a`，构建 exit0，日志 `combat-server-build.log`；Hello37，UE 目录 `71ca543b42db5ca5b1b8fea62771aa0c256399b2fa00c0525eccb4d9953860a7`。没有修改魔法 Cost 或目录参数。实际正式 Cost 对比由 `combat_speed_quote.exs` 执行：fireball 前摇 2.9759839847→2.0762897908 s，报价 445361.3299→438968.3333 J，日志 `combat-speed-quote.log`。镜像已交 Voxim 主任务开始真实双客户端闭环；本记录不把构建/模块绿灯写成双端或分发验收。
 
+## 飞行合同改为结构飞行（魔法 v2 切片 5，2026-11-26，服务端已实现；双端未跑）
+
+Global system。决策稿 [`2026-11-26-p1-closure-slices4-8.md`](2026-11-26-p1-closure-slices4-8.md) §5、§14（用户答复为准）。上文“飞行期间命中人物”的 v1 合同（拟态、寿命端点、`lifetime_s`）由下面替换；World 冻结 → Player 接纳 → kind14 回执的链路、108 B ProjectileHit 布局、两个 Harm 判定点不变。
+
+- **谁飞**：带〈投〉的结构一律由 World 的 `World.Projectiles` 按墙钟 50 ms 拍逐段飞行（不再只限 v1〈触散〉）；施放时对当时世界的求交只作预测。
+- **终点**：没有寿命也没有射程终点（切片 5b：用户 2026-11-26 批准对有质量者同样适用）。无质量结构（flags 第 1 位，Q17(a)）直线匀速、有质量结构按弹道，飞到接触（〈遇〉→〈散〉，live 2）、落地（之后作为静止结构接入热内核）或在飞行中于热拍衰竭（live 3）。不在端点悬停。射程与距离衰减由能量账推导；目录 `limits.range_m`（30 m）只作施法域（准星、形成位置、〈附〉格面、`:no_target`）。
+- **预计飞行时长（切片 5b）**：T = (⌊life_s / 0.5 s⌋ + 1) × 0.5 s，有质量者再取 min(T, t_fall)，t_fall = (v_y + √(v_y² + 2gD))/g，D 为出发点高出施法者脚下支撑格底面的高度（至少 1 m）。T 只限定施放时的弹道预测与出手读取闭包的飞行走廊，不截断飞行。
+- **线上记录（客户端须改插值）**：飞行中的结构记录带 `flying` 状态位，`flight_s`/`rest` 是施放时到预计飞行时长为止的预测；客户端在 `flying` 位置位时按 `p(τ) = origin + v·τ（有质量者 − ½gτ²ŷ）`、`τ = (服务端时钟 − t0_us)/1e6` 外推，**不再按 `flight_s` 截断**。飞行结束一定有一条新记录：停住的 live 1（无 `flying`）或 live 2–6 终态快照，其 `flight_s` 是真实飞行时长、`rest` 是真实落点。
+- **人物采样**：只对 `ends_on_contact` 结构（Q5-4），且施法者是 Player（带生命代次，沿 v1）。命中时按 `last_tick + 1` 求值〈遇〉：触发则冻结交付（先广播停在命中点的 live 1），Player 接纳后发 live 2 与 kind14；`q_j` 改为 Q5-2 口径——E_op 热半 + 热份额（至多把组织块加热到 T_port）+ 动能，辐射半只记账（`Player.hit_context` 新增组织块温度与热容供 World 求上限）。
+- **账目**：接纳的 q 记 `structure_body_mj`（并沿 v1 记分项 `projectile_body_j` 与 `body_exchange_j`），未接纳散入空气记 `projectile_rejected_j`。
+- **恢复与越界**：冷重启时仍在飞行的结构以 live 3 散解，不采样；冻结交付照常重投。飞进 World 读不出 canonical 的 region（`Canonical.decoded/3` 失败）时在该弦段起点以 live 3 散解，日志 `voxel_structure_out_of_domain`（显式终止规则；已定：实现决策，见 P1 收口决策稿 §11.3 #14）。
+- **法杖光弹**（切片 5b 改〈蓄〉，用户选“保证够到 30 m”）：程序无质量（`mass_g` 0000）、〈蓄〉1742 J，hex `020101000700010002000032000000000000010010006401001b06ce01001e7530010001002201002c00`；以 30 m/s 射出，在第 3 个热拍于飞行中衰竭。第一个热拍在出生后墙钟 (0, 0.5] s 内到来，所以实际飞行 (1.0, 1.5] s、路程 (30, 45] m；报价 10 235.708 J，前摇仍 0.3 s。命中人物进组织：第一拍前 871 J（组织块升温约 4.16 K），第 2 拍后 573.94 J（约 2.74 K），近大远小来自维持出账，没有距离衰减规则。客户端须改 `author_holdable.py` 的 `basic_spell` 并重新发布物品目录。（切片 5 的 1444 J、hex `…001b05a4…` 作废。）
+- 验证：`apps/voxel_region/test/magic_structure_world_test.exs`（W5-1–W5-5、越界、W4-6、W4-7、A1、A3、A5）；`apps/world_server/test/world_server/movement/p0_body_world_test.exs`（后端按 v2 飞行体形状采样）。
+
+## 前摇打断、取消结账与驱散脉冲（魔法 v2 切片 6，2026-11-26，服务端已实现；双端未跑）
+
+Global system。决策稿 [`2026-11-26-p1-closure-slices4-8.md`](2026-11-26-p1-closure-slices4-8.md) §6、Q6-1–Q6-5；设计 §5.5 打断行、§7.3。
+上文“World 保持一次支付与现有取消语义”（取消一律免费）由下面替换。
+
+- **前摇打断（Player 唯一 owner，落地稿 D7）**：主动取消、离开前摇起点 > 0.25 m、Body 新增创伤、World 报来施法者处扰乱量
+  ≥ 0.3，原因依次为 `interrupted_cancelled / moved / wounded / disrupted`（Q6-4）。Player 按已流逝时间对照 World 广播的各步
+  {调整, 注能} 求进行中的步 k（第 1 步调整段内为 0），发 `{:cancel_cast, key, reason, k}`。
+- **取消结账（Q6-1，手感项，8b 实跑请用户确认，见 P1 收口决策稿 §11.3 #29）**：k = 0（第一笔注能前）免费，施放记录 outcome 2，0x68 rejected `":interrupted_*"`；
+  k ≥ 1 与分阶段失败同一结算：扣第 1..k 步累计支出（付到余额为止），支出落在形成位置（W7，`cast_interrupt_heat_j` /
+  `cast_interrupt_radiation_j`），施放记录 outcome 1、`fail_step = k`，先 0x83（`spent_j` = 实际扣除）后 0x68 accepted
+  `"interrupted_*"`（result_ref = seq）。系统撤销（下线、移交、等待者退出）照旧 `cast_cancelled`、免费。
+- **结算回复带 `fail_step`**：`{:ok, %{seq, outcome, fail_step, caster}}`（建成 0），NPC 的 Outcome 原样拿到（切片 3 残余 R2）。
+- **驱散脉冲**：〈乱〉结构在每个热拍拍首按自身拍首 E_op 预付活动，半径内其余结构（含施法者自己的，不含发出者）按
+  (1 − d/r)² 收到干预场；作用于他人结构与他人前摇前按发出者施放时的战斗范围判 `MmoContracts.Harm`（Q6-3）。被干预打到相干跌破、
+  且干预欠账占一半以上的结构以 **live 5（驱散）** 终止；施法者处剂量按“单位精度、零装载”累计（Q6-2：位置取前摇快照）。
+- **客户端须配合**：live 5 驱散光尘；四条打断原因的文案（accepted 与 rejected 两种形式各四条）；中断回执显示第 k 笔碎裂
+  （施放记录 outcome 1 由取消产生时同样带 `fail_step`）；移动施法会被打断（前摇期间输入限幅 0.35，按住移动可能在前摇内走出 0.25 m）。
+- **持物普攻免除移动打断（用户 2026-11-26 以设计方身份裁定）**：只有命中持物 `basic_spell`、前摇取 `basic_windup_s` 的那条普攻程序免除；
+  由 World 在前摇开始时判一次（`Casting.match_basic_spell/2`，与固定前摇同一判定），随 `cast_prepared` 的 `basic_attack` 交给 Player。
+  受伤、驱散剂量、主动取消照样打断；其余施法仍受移动打断。理由：已验收的法杖演示含跑动连射（0.3 s 前摇 + 施法 35% 移速）。
+- 验证：`voxel_region` 的 `magic_structure_world_test.exs`（W6-1–W6-4：A.4 对拍、Harm、施法者处剂量）、`magic_world_test.exs`
+  （W6-5、W6-6、验收第 3 条）、`magic_windup_world_test.exs`；`scene_server` 的 `cast_action_test.exs`、`beacon_travel_test.exs`
+  （真实 Player 的移动与伤口打断）、`cast_wait_lifecycle_test.exs`；`gate_server` 的 `voxim_spell_dispatch_test.exs`（G6-1 原因串）；
+  `npc_server` 的 `npc_cast_world_test.exs`（Outcome 带 `fail_step`）。
+
 ## 法杖光弹：整数 mJ 施法者账与开户充能（2026-11-20，服务端已实现；单客户端已实跑，待用户验收；双端未跑）
 
 Global system。法杖的能量就是既有的每角色施法者账 `World.caster_energy`，只有这一本账，不另设法杖账。

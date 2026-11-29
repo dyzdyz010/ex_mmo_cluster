@@ -1,5 +1,6 @@
 defmodule MmoContracts.Session.Codec do
-  @protocol_version 45
+  # Hello 47：灵炁场与聚灵石材料 91，0x7E flags 位 4 新增 24 B 灵炁后缀（顺延自 Hello 46 魔法 v2 切片 3）。
+  @protocol_version 47
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
   def protocol_version, do: @protocol_version
