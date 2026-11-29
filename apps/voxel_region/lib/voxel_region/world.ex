@@ -55,7 +55,6 @@ defmodule VoxelRegion.World do
   @max_level VoxelRegion.Spatial.max_level()
   @default_cache_bytes 512 * 1024 * 1024
   # 魔法增量 1：登录下发与无报价时的报价字段。
-  @no_quote %{total_j: 0.0, structure: 0.0}
   @name __MODULE__
 
   # ---- API
@@ -523,21 +522,33 @@ defmodule VoxelRegion.World do
   end
 
   @doc """
-  全局系统功能（魔法增量 1）：施法意图。action 0 = 报价（只算成本，不改世界）；1 = 施放。
-  返回 `{:ok, %{seq, outcome, caster}}`（outcome：nil 正常 / `:misfire_energy` / `:misfire_coherence`，
-  走火也是一笔已提交事务）或 `{:error, reason}`（不扣能量、不改世界）。
-  施放（action 1）通过立即校验后先进入前摇（Voxim Docs/Magic.md §13.6），本调用在前摇结束、结算完成后才返回；
-  前摇中同一施法者再施放立即返回 `{:error, :cast_too_soon}`。
+  全局系统功能（魔法 v2，切片 3–4）：施法意图（0x82，程序为 IR v2）。action 0 = 报价（不改世界，回 0x83 v2 全字段）；
+  1 = 施放。返回 `{:ok, %{seq, outcome, fail_step, caster}}`（outcome：nil 建成 / `:interrupted_omega` / `:interrupted_energy`，
+  第 k 步中断也是一笔已提交事务，`fail_step` = k、建成为 0；切片 6 起前摇进行到第 k ≥ 1 步时被取消或打断，outcome 为
+  `:interrupted_cancelled | :interrupted_moved | :interrupted_disrupted | :interrupted_wounded`，第一笔注能前取消或打断回
+  `{:error, 同一原因}`）或 `{:error, reason}`（不扣能量、不改世界；数值检查违规为 `{:rejects, [检查名]}`，
+  射线落空为 `:no_target`，报价超频为 `:quote_rate`；切片 7 的准入拒绝为 `:structure_quota`、`:flight_quota`、`:region_budget`，
+  见 `VoxelRegion.World.MagicAdmission`）。结构建成后由热提交逐拍
+  步进（`VoxelRegion.World.Structures`）。
+  施放通过立即校验后先进入前摇，本调用在结算完成后才返回；前摇中同一施法者再施放立即返回 `{:error, :cast_too_soon}`。
+  流程与结算口径见 `VoxelRegion.World.Casting`。
   """
   def spell_intent(server, actor, request) do
-    # 冷区域生成留在调用方进程；施法者射线在 owner 内对当时世界重新求交。
-    keys = with 1 <- request.action, range when is_number(range) <- VoxelRegion.World.PageLoad.call(server, :magic_range, 300_000) do
-      Tools.tool_regions(actor, range)
-    else
-      _ -> []
+    # 冷区域生成留在调用方进程；报价与施放都要按射程求施法者射线（〈取〉〈附〉的目标与形成距离），在 owner 内对当时世界求交。
+    keys = case VoxelRegion.World.PageLoad.call(server, :magic_range, 300_000) do
+      range when is_number(range) -> Tools.tool_regions(actor, range)
+      nil -> []
     end
     prepare(server, keys, fn -> VoxelRegion.World.PageLoad.call(server, {:spell_intent, actor, request}, 300_000) end)
   end
+
+  @doc """
+  全局系统功能（魔法 v2 切片 7，决策稿 Q7-1）：玩家施法者在场变化，由角色 owner（Player）在会话就绪时推 `:present`、
+  会话解除时推 `:absent`；调用进程即登记的会话 owner（World 监视它，退出即移出）。异步、无回复：在场只影响分区拥挤时的
+  准入份额（`VoxelRegion.World.MagicAdmission`），World 不向 Scene 拉取（设计 §5.6）。NPC 不推送、不计入在场。
+  """
+  def caster_presence(server, cid, status) when status in [:present, :absent],
+    do: send(server, {:caster_presence, cid, self(), status})
 
   @doc "全局系统功能（魔法增量 1）：施法者状态（登录时下发一次）；世界未配置魔法目录时 `{:error, :magic_unavailable}`。"
   def caster_state(server, cid), do: VoxelRegion.World.PageLoad.call(server, {:caster_state, cid}, 300_000)
@@ -823,12 +834,18 @@ defmodule VoxelRegion.World do
           thermal_quiet_seq: nil,
           # 进行中的分步热提交；nil 表示两次提交之间。
           thermal_run: nil,
+          # 飞行中结构的墙钟飞行驱动（魔法 v2 切片 5，`World.Projectiles`）：人物采样后端（生产为
+          # `WorldServer.Movement.Projectile`；nil 时只求地形、不采样人物）、50 ms 投射物拍的定时器与在途采样任务。
           projectile_backend: Keyword.get(opts, :projectile_backend, Application.get_env(:voxel_region, :projectile_backend)),
           projectile_timer: nil,
           projectile_task: nil,
           material_balances: %{},
           # 魔法增量 1：施法者能量（cid => J）是权威真值，随日志／检查点持久化；不自动回复。
           caster_energy: %{},
+          # 灵炁场 S1（`VoxelRegion.AnimaField`）：偏离静息的宏格记录（cell => %{a_j, at_us}）是权威真值，按 16³ 子块进页、随日志／检查点持久化；
+          # 场账（field_taken_mj / field_loss_radiated_mj / field_background_j）进全局行。没有记录的格即静息量。
+          anima: %{},
+          anima_ledger: %{},
           # Scene 每秒报来的施法者相干度系数（cid => {identity, factor}）；identity 只界定派生状态推送的去重范围。
           # 相干度 = 目录相干度 × 它（`coherence/2`）；派生、不持久化，未报过按 1.0。
           caster_coherence: %{},
@@ -839,6 +856,11 @@ defmodule VoxelRegion.World do
           # 施放前摇（Voxim Docs/Magic.md §13.6）：待施放（cid => 广播记录、调用方与开始时捕获的施法者、
           # 意图、程序、报价），每施法者至多一条；不持久化，冷重启即丢（未扣能）。
           pending_casts: %{},
+          # 报价限频（决策稿 P7）：cid => 最近 1 s 内已接纳报价的 World 单调时刻（ms），每施法者至多目录限额个；不持久化。
+          quote_admissions: %{},
+          # 魔法 v2 切片 7：在场的玩家施法者（cid => %{pid, monitor}），只由 Scene 推送（`caster_presence/3`），World 监视推送者，
+          # 进程退出即移出；派生、不持久化（`World.MagicAdmission`）。
+          magic_presence: %{},
           # 魔法增量 4：Scene 每秒报来的身体接触（cid => 几何、皮肤温度与本次接触边），派生、不持久化；
           # 过期（2.5 s 未续报）即丢。身体真值在 Scene（SceneServer.Body）。
           bodies: %{},
@@ -937,6 +959,8 @@ defmodule VoxelRegion.World do
         state = Catalogs.environment_tolerance(state, Catalogs.load_thermal_environment(opts))
         # 施法的热只经有限热源进世界：有魔法目录的世界必须有热环境。
         true = state.magic == nil or state.thermal != nil
+        # 持久化的结构记录一次校验换回运行值（魔法 v2 切片 4c，Q4-7）；须先于本回合任何写日志的事务。
+        state = VoxelRegion.World.Structures.restore(state)
 
         state =
           if state.seq == 0,
@@ -971,6 +995,9 @@ defmodule VoxelRegion.World do
 
         state = Liquids.schedule_liquid(state)
         state = Thermal.wake(state)
+        # 旧存档拟态一次散解（决策稿 Q4-6）；之后运行时不再有拟态。
+        state = VoxelRegion.World.SemblanceMigration.migrate(state)
+        # 冷重启时仍在飞行的结构以 live 3 散解（决策稿 W5-5）；冻结的人物命中交付照常重投。
         state = state |> VoxelRegion.World.Projectiles.settle_restored() |> VoxelRegion.World.Projectiles.wake()
         {:ok, state}
 
@@ -994,7 +1021,7 @@ defmodule VoxelRegion.World do
   # 热提交进行中，原生热域可能有尚未写回的节点：调用先写回属性记录（唯一真值），读到的与逐步写回时相同。
   # 豁免的消息整条处理链都不读写属性记录（区域载荷、工具目录、版本号），不必写回；身体接触只读脚格温度，
   # 由 Thermal.body_contacts 直接读原生侧当前值。
-  @unflushed [:serve_item, :serve_result, :tool_definition, :content_version, :seq, :body_coherence, :body_contact, :interactions_since,
+  @unflushed [:serve_item, :serve_result, :tool_definition, :content_version, :seq, :body_coherence, :caster_presence, :body_contact, :interactions_since,
     :window_input, :window_geometry, :window_finished, :simulation_windows]
 
   # 装页任务与 World 的往来（M2b `World.PageLoad`）：不过闸、不写回热域。
@@ -1301,7 +1328,8 @@ defmodule VoxelRegion.World do
       material_balances: Observation.balance_projection(state.material_balances, characters),
       liquid_quantities: Map.filter(state.liquid_units, fn {cell, _} -> in_box.(cell) end),
       phase_inventory: Map.filter(state.phase_inventory, fn {{cid, _}, _} -> cid in characters end),
-      thermal_accounting: Observation.thermal_accounting(state.thermal, in_box)
+      thermal_accounting: Observation.thermal_accounting(state.thermal, in_box),
+      anima_accounting: Observation.anima_accounting(state, in_box)
     })
     {:reply, snapshot, state}
   end
@@ -1371,11 +1399,11 @@ defmodule VoxelRegion.World do
       else: Claims.commit_protection(state, state, :operator, Map.new(delta))
   end
 
-  defp call(:magic_range, _, state), do: {:reply, state.magic && state.magic.range_m, state}
+  defp call(:magic_range, _, state), do: {:reply, state.magic && state.magic.limits.range_m, state}
   defp call(:magic_digest, _, state), do: {:reply, state.magic && state.magic.digest, state}
 
   defp call({:caster_state, cid}, _, state) do
-    reply = if state.magic, do: {:ok, Casting.caster_view(state, cid, @no_quote, 0, 0.0)}, else: {:error, :magic_unavailable}
+    reply = if state.magic, do: {:ok, Casting.caster_status(state, cid)}, else: {:error, :magic_unavailable}
     {:reply, reply, state}
   end
 
@@ -1684,6 +1712,7 @@ defmodule VoxelRegion.World do
         residency: Residency.observe(state),
         simulation_progress: %{thermal: Thermal.progress(state), liquid: VoxelRegion.World.Liquids.progress(state),
           projectiles: VoxelRegion.World.Projectiles.progress(state)},
+        magic_admission: VoxelRegion.World.MagicAdmission.observe(state),
         entries: Cache.stats(state.cache).namespaces.payload.entries,
         shared_cache: Cache.stats(state.cache),
         prefab_residency: %{definitions: map_size(state.prefabs), preparing: map_size(state.prefab_requests),
@@ -1977,7 +2006,7 @@ defmodule VoxelRegion.World do
 
   # Player / Scene 发来、要读页的异步消息（M2b）：过读取闭包的闸，缺页即挂起、装完重放。
   # 施法授权带最终姿态，结算重新求射线：同样过闸（评审 A2）。
-  @paged_infos [:prepare_cast, :quote_cast, :authorize_cast, :prepare_beacon, :commit_beacon, :body_contact, :body_death]
+  @paged_infos [:prepare_cast, :quote_cast, :authorize_cast, :check_cast, :prepare_beacon, :commit_beacon, :body_contact, :body_death]
 
   @impl true
   def handle_info({:player_spell_request, request, from, message}, state) do
@@ -2013,7 +2042,7 @@ defmodule VoxelRegion.World do
 
   defp gated_info(message, state, attempt) do
     if physical_input?(message) or VoxelRegion.World.PageLoad.order_key(message) != nil or
-         (is_tuple(message) and elem(message, 0) in @paged_infos) or projectile_result?(message, state),
+         (is_tuple(message) and elem(message, 0) in @paged_infos),
       do: gate_input(Admission.input({:info, message}, Clock.monotonic(state)), state, attempt),
       else: info(message, state)
   end
@@ -2069,6 +2098,7 @@ defmodule VoxelRegion.World do
       do: {:noreply, VoxelRegion.World.PageCut.handle(state, message)}
 
 
+  # 投射物拍（魔法 v2 切片 5）：先把进行中的热提交走完（结构值不被两处同时改），再开始一轮采样。
   defp info(:projectile_tick, state) do
     state = drain_thermal(state)
     {:noreply, VoxelRegion.World.Projectiles.poll(%{state | projectile_timer: nil})}
@@ -2126,11 +2156,15 @@ defmodule VoxelRegion.World do
     state = %{state | caster_coherence: Map.put(state.caster_coherence, cid, value)}
 
     if changed and state.magic != nil do
-      Casting.publish_caster_state({gate, identity}, 0, Casting.caster_view(state, cid, @no_quote, 0, 0.0))
+      Casting.publish_caster_state({gate, identity}, 0, Casting.caster_status(state, cid))
     end
 
     {:noreply, state}
   end
+
+  # 魔法 v2 切片 7：在场集合只读写派生状态，不读写属性记录（所以在 @unflushed 里）。
+  defp info({:caster_presence, cid, pid, status}, state),
+    do: {:noreply, VoxelRegion.World.MagicAdmission.presence(state, cid, pid, status)}
 
   # 身体闭环 H2：角色死亡（Scene 送来脚位），按 `death_drop/3` 裁决掉落并记账。
   defp info({:body_death, cid, feet}, state) do
@@ -2161,17 +2195,46 @@ defmodule VoxelRegion.World do
       pending ->
         # 授权快照来自角色 owner，同一消息携带姿态与 Body；不再同步回调 Player。
         Process.demonitor(pending.monitor, [:flush])
-        current = Map.merge(pending.actor, actor)
-        pending = %{pending | actor: current, request: %{pending.request | direction: request.direction}}
+        pending = Casting.refresh_pending(pending, actor, request)
         next = %{state | pending_casts: Map.delete(state.pending_casts, actor.cid),
           caster_coherence: Map.put(state.caster_coherence, actor.cid, {actor.identity, actor.coherence_factor})}
-        {reply, next} = Casting.settle_cast(next, pending)
+        {reply, next} = Casting.settle_cast(next, pending, nil)
         Casting.publish_cast_reply(pending.actor, pending.request, reply)
         GenServer.reply(pending.from, reply)
         {:noreply, next}
     end
   end
-  defp info({:cancel_cast, key, reason}, state), do: {:noreply, Casting.cancel_pending_cast(state, key, reason)}
+
+  # 第 k 步检查（设计 v2.11 W1）：前摇开始时预判出第 k 步中断，Player 在 t_k 发来当前快照；World 用当时的值只重判
+  # 第 1..k 步。仍中断即在首个失败步结算并回 :ended，全部通过回 :continue（Player 为剩余前摇重设计时器）。
+  # 计时器只归 Player（落地稿 D7），World 只回判定结果；待施放已不存在时也回 :ended，Player 据此收尾动作槽。
+  defp info({:check_cast, key, actor, request}, state) do
+    case Casting.authorized_pending(state, key, actor) do
+      nil ->
+        send(actor.player, {:cast_checked, key, :ended})
+        {:noreply, state}
+
+      pending ->
+        pending = Casting.refresh_pending(pending, actor, request)
+        state = %{state | caster_coherence: Map.put(state.caster_coherence, actor.cid, {actor.identity, actor.coherence_factor})}
+
+        case Casting.settle_cast(state, pending, pending.checkpoint) do
+          {:continue, next} ->
+            send(actor.player, {:cast_checked, key, :continue})
+            {:noreply, %{next | pending_casts: Map.put(next.pending_casts, actor.cid, %{pending | checkpoint: nil})}}
+
+          {reply, next} ->
+            Process.demonitor(pending.monitor, [:flush])
+            next = %{next | pending_casts: Map.delete(next.pending_casts, actor.cid)}
+            Casting.publish_cast_reply(pending.actor, pending.request, reply)
+            GenServer.reply(pending.from, reply)
+            send(actor.player, {:cast_checked, key, :ended})
+            {:noreply, next}
+        end
+    end
+  end
+  # 前摇取消与打断（切片 6，决策稿 §6.1）：Player 给出原因与进行中的步号 k（k = 0 免费，k ≥ 1 按第 k 步中断结账）。
+  defp info({:cancel_cast, key, reason, k}, state), do: {:noreply, Casting.cancel_pending_cast(state, key, reason, k)}
 
   # 传送信标：Player 是读条 owner；World 只在开始与结束各校验一次，结果异步回给 Player（不回调 Player，避免互等）。
   defp info({:prepare_beacon, key, actor, request}, state) do
@@ -2258,6 +2321,7 @@ defmodule VoxelRegion.World do
 
   defp info({:DOWN, _ref, :process, pid, _reason}, state) do
     state = state |> VoxelRegion.World.PageLoad.release_preparations(pid) |> Residency.request()
+    state = VoxelRegion.World.MagicAdmission.down(state, pid)
     {windows, changed} = VoxelRegion.World.SimulationWindows.remove(state.simulation_windows, pid)
     if changed, do: Logger.info("voxel_simulation_windows source=#{inspect(pid)} reason=down sources=#{map_size(windows)} windows=0")
     state = if changed,
@@ -2304,7 +2368,7 @@ defmodule VoxelRegion.World do
 
   defp info(_msg, state), do: {:noreply, state}
 
-  # 投射物采样结果（`Projectiles.poll/1` 的任务回复）要按飞行段读世界：同样过闸。
+  # 投射物采样结果（`Projectiles.poll/1` 的任务回复）要按飞行弦段读世界：同样过闸。
   defp projectile_result?({ref, _results}, %{projectile_task: %Task{ref: ref}}), do: true
   defp projectile_result?(_message, _state), do: false
 
@@ -2350,6 +2414,13 @@ defmodule VoxelRegion.World do
   # 授权时待施放已建立：按取消收尾（不扣能，调用方收到错误）。
   defp page_failed({:authorize_cast, key, _actor, _request}, error, state), do: Casting.cancel_pending_cast(state, key, error)
 
+  # 第 k 步检查同理按取消收尾，并告知 Player 这次施放已结束（它正等检查结果）。
+  defp page_failed({:check_cast, key, actor, _request}, error, state) do
+    state = Casting.cancel_pending_cast(state, key, error)
+    send(actor.player, {:cast_checked, key, :ended})
+    state
+  end
+
   defp page_failed({:prepare_beacon, key, actor, _request}, error, state) do
     send(actor.player, {:beacon_prepared, key, {:error, error}})
     state
@@ -2370,13 +2441,13 @@ defmodule VoxelRegion.World do
     state
   end
 
-  # 投射物采样：放掉这次采样（与年龄不符的旧采样同样处理），任务位清空、下一拍重新采样，不让死任务封住投射物。
+  # 身体接触每秒续报，下一次报告即重来；其余消息不带业务回复。
+  # 投射物采样：放掉这次结果（与进度不符的旧结果同样处理），任务位清空、下一拍重新采样，不让死任务封住飞行。
   defp page_failed({ref, _results}, _error, %{projectile_task: %Task{ref: ref}} = state) do
     Process.demonitor(ref, [:flush])
     VoxelRegion.World.Projectiles.wake(%{state | projectile_task: nil})
   end
 
-  # 身体接触每秒续报，下一次报告即重来；其余消息不带业务回复。
   defp page_failed(_message, _error, state), do: state
 
   defp replay(entry, state, attempt \\ 0)
@@ -2391,7 +2462,7 @@ defmodule VoxelRegion.World do
   defp physical_input?(message) when is_tuple(message) do
     tag = elem(message, 0)
     tag in (@commit_calls -- [:material_supply]) ++ [:prepare, :adopt_liquid, :prepare_intent, :prepared_intent,
-      :body_tool, :body_contact, :body_detach, :body_death, :prepare_cast, :authorize_cast,
+      :body_tool, :body_contact, :body_detach, :body_death, :prepare_cast, :authorize_cast, :check_cast,
       :prepare_beacon, :commit_beacon, :prepare_sort, :commit_sort] or is_reference(tag)
   end
   defp physical_input?(_), do: false
@@ -2421,9 +2492,8 @@ defmodule VoxelRegion.World do
   end
 
   defp halt_simulation_io(state) do
-    for timer <- [state.thermal_timer, state.liquid_timer], timer != nil,
+    for timer <- [state.thermal_timer, state.liquid_timer, state.projectile_timer], timer != nil,
       do: Clock.cancel_timer(state, timer)
-    if state.projectile_timer, do: Process.cancel_timer(state.projectile_timer)
     %{state | thermal_timer: nil, liquid_timer: nil, projectile_timer: nil}
   end
 

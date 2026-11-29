@@ -6,7 +6,8 @@ defmodule VoxelRegion.World.Pages do
 
   **单元**（写回与抽取的最小粒度）：
   - `{:chunk, 段, 子块}`：L0 逐格段按 16³ 子块（`CollisionSource.chunk_coord/1`）——overlay、refined、attachments（按锚点宏格）、
-    liquid_units、liquid_active、epochs、placed_by、macro_owners、sources、damage（g=0/1/4，按 `Damage.macro/1`）；
+    liquid_units、liquid_active、epochs、placed_by、macro_owners、sources、damage（g=0/1/4，按 `Damage.macro/1`）、
+    anima（灵炁场 S1：偏离静息的宏格记录）；
   - `{:page, 段, {level, region}}`：`:base`（`region_bases`）、`:coarse_overlay`（L1+ 稀疏格）、`:identity`（L0 页：home 在本页的实例、
     有主附件 id 与 g=2/3 属性行）、`:covers`（M2b：home 在本页的根实例的整树覆盖页集合）、`:activity`（M2b：本页是否有进行中的过程）；
   - `{:fragment, 段, {level, L0 页}}`（M2b，拆分稿 §5 e 的 `(level, L0 页)` 行键）：`:structure`（L1–L5 structure 中格落在该 L0 页的项）、
@@ -17,7 +18,7 @@ defmodule VoxelRegion.World.Pages do
   **判脏**分三类，在线提交与启动回放同一规则：
   1. 唯一写入口登记：`Edits.put_overlay`、`Canonical.put_refined / put_attachments / drop_attachments / put_liquid / put_macro_owner / put_structure`、
      `Log.rebase_region`、`Canopy.refresh` 各自调用 `mark/2`（失败意图的 state 被丢弃，登记随之丢弃）；
-  2. 事务自带的键（`remember/2`）：epochs、placed_by、property_states——日志回放本来就要求事务完整描述它们；
+  2. 事务自带的键（`remember/2`）：epochs、placed_by、property_states、anima——日志回放本来就要求事务完整描述它们；
   3. 整表值与上次记住的值按引用比较（`remember/2`）：instances、attachment_owners、liquid_active、thermal.sources。
      `append_log` 只在日志副本里写实例 / 归属增量，在线事务不带，所以不按事务字段判（评审 R1）。
   覆盖页集合由写入口登记的“碰过的身份”（`touch/2`）在 `remember/2` 里按根重算，变了才判脏；活动单元在开切点时按本批涉及的页补入（`with_activity/1`）。
@@ -274,6 +275,7 @@ defmodule VoxelRegion.World.Pages do
       aid_regions: aid_regions,
       instances: Map.drop(state.instances, instances), attachment_owners: Map.drop(state.attachment_owners, aids),
       epochs: Map.drop(state.epochs, chunks), placed_by: Map.drop(state.placed_by, chunks), damage: Map.drop(state.damage, damage), pages: index,
+      anima: Map.reject(state.anima, fn {cell, _} -> MapSet.member?(l0, region_of(cell)) end),
       structure: Map.drop(state.structure, structure), structure_pages: Map.drop(state.structure_pages, fragments), canopy: Map.drop(state.canopy, fragments)}
     dead = Enum.reject(refined_ids, &Map.has_key?(owners, &1))
     state = Map.update(state, :component_cache, %{}, &Map.drop(&1, dead))
@@ -327,6 +329,7 @@ defmodule VoxelRegion.World.Pages do
         l0.(Map.keys(Map.get(txn, :macro_owners, %{}))),
         l0.(Map.get(txn, :liquid_active, [])),
         l0.(if(thermal = Map.get(txn, :thermal), do: Map.keys(thermal.sources), else: [])),
+        l0.(Map.keys(Map.get(txn, :anima, %{}))),
         for({_, %{} = i} <- deltas, do: {0, instance_home(i)})
       ])
 
@@ -350,6 +353,7 @@ defmodule VoxelRegion.World.Pages do
     dirty = Map.get(state, :page_dirty, MapSet.new())
     dirty = Enum.reduce(Map.keys(Map.get(txn, :epochs, %{})), dirty, &MapSet.put(&2, cell_unit(:epochs, &1)))
     dirty = Enum.reduce(Map.keys(Map.get(txn, :placed_by, %{})), dirty, &MapSet.put(&2, cell_unit(:placed_by, &1)))
+    dirty = Enum.reduce(Map.keys(Map.get(txn, :anima, %{})), dirty, &MapSet.put(&2, cell_unit(:anima, &1)))
     old_instances = index.remembered.instances || %{}
     old_owners = index.remembered.attachment_owners || %{}
 
@@ -597,6 +601,7 @@ defmodule VoxelRegion.World.Pages do
       :attachments -> for {slot, value} <- Map.get(state.attachment_regions, region, %{}), slot_unit(slot) == {:chunk, :attachments, chunk}, into: %{}, do: {slot, value}
       :liquid_active -> MapSet.filter(state.liquid_active, in_chunk)
       :sources -> if state.thermal, do: Map.filter(state.thermal.sources, fn {cell, _} -> in_chunk.(cell) end), else: %{}
+      :anima -> Map.filter(state.anima, fn {cell, _} -> in_chunk.(cell) end)
       :epochs -> Map.get(state.epochs, chunk, VoxelRegion.EpochChunk.empty(chunk))
       :placed_by -> Map.get(state.placed_by, chunk, %{})
       :damage -> Map.take(state.damage, MapSet.to_list(Map.get(state.pages.unit_damage, {:chunk, :damage, chunk}, MapSet.new())))
@@ -656,6 +661,7 @@ defmodule VoxelRegion.World.Pages do
       Enum.map(Map.keys(state.attachments), &slot_unit/1),
       l0.(:liquid_active, MapSet.to_list(state.liquid_active)),
       l0.(:sources, if(state.thermal, do: Map.keys(state.thermal.sources), else: [])),
+      l0.(:anima, Map.keys(state.anima)),
       for({chunk, _} <- state.epochs, do: {:chunk, :epochs, chunk}),
       for({chunk, _} <- state.placed_by, do: {:chunk, :placed_by, chunk}),
       Map.keys(state.pages.unit_damage),
@@ -687,8 +693,9 @@ defmodule VoxelRegion.World.Pages do
 
   # ---- 存储行（段编码的唯一定义；后端只存取行）
 
+  # anima 11（灵炁场 S1）：旧库没有该段即没有记录（处处静息），不升页格式；回滚到不认识 11 的旧版本时读行显式失败。
   @segment_codes %{overlay: 1, refined: 2, attachments: 3, liquid_units: 4, liquid_active: 5, epochs: 6, placed_by: 7,
-    macro_owners: 8, sources: 9, damage: 10, base: 20, coarse_overlay: 21, identity: 22, covers: 23, activity: 24,
+    macro_owners: 8, sources: 9, damage: 10, anima: 11, base: 20, coarse_overlay: 21, identity: 22, covers: 23, activity: 24,
     structure: 30, canopy: 31}
   @segments Map.new(@segment_codes, fn {k, v} -> {v, k} end)
   @fragment_segments [:structure, :canopy]
@@ -702,8 +709,9 @@ defmodule VoxelRegion.World.Pages do
   # 页存储格式：2 = M2b（覆盖页、活动、粗层片段、定位行）。M2a 写的库缺这些段，读到即显式失败。
   @page_format 2
 
-  # 全局账：每个切点一行（m2a §3）；thermal 去掉逐格的 sources（进页）。
-  @globals [:seq, :material_balances, :caster_energy, :material_supplies, :trade_receipts, :craft_ledger, :food_ledger, :food_receipts,
+  # 全局账：每个切点一行（m2a §3）；thermal 去掉逐格的 sources（进页）。灵炁场账在这里，逐格记录进页（段 anima）。
+  # 旧库的全局行没有 anima_ledger / trade_receipts：装入时保留构造时的空账。
+  @globals [:seq, :material_balances, :caster_energy, :anima_ledger, :material_supplies, :trade_receipts, :craft_ledger, :food_ledger, :food_receipts,
     :beacons, :beacon_attunements, :phase_inventory, :attachment_serial, :material_units_per_micro, :interaction_history, :interaction_floor]
 
   @doc "单元与值 → 存储行（`term_to_binary` 压缩；空值也写，表示该单元已清空，不以缺行表示）。已删除身份的定位单元返回 nil（不写）。"
@@ -756,13 +764,14 @@ defmodule VoxelRegion.World.Pages do
   @doc "切点冻结的持久字段引用（同进程零拷贝；不钉住订阅、保留历史与任务，评审 A4.1）。"
   def frozen(state),
     do: Map.take(state, [:overlay, :overlay_regions, :refined_regions, :liquid_regions, :macro_owner_regions, :attachment_regions,
-      :liquid_active, :thermal, :epochs, :placed_by, :damage, :pages, :region_bases, :instances, :attachment_owners, :protection,
+      :liquid_active, :thermal, :anima, :epochs, :placed_by, :damage, :pages, :region_bases, :instances, :attachment_owners, :protection,
       :structure, :structure_pages, :canopy, :properties | @globals])
 
   @doc "冻结状态的全局账行。"
   def globals(state) do
     encode(state |> Map.take(@globals) |> Map.put(:protection, state.protection.regions)
-      |> Map.put(:thermal, state.thermal && Map.delete(state.thermal, :sources)) |> Map.put(:page_format, @page_format))
+      |> Map.put(:thermal, state.thermal && VoxelRegion.World.Structures.persisted_thermal(Map.delete(state.thermal, :sources)))
+      |> Map.put(:page_format, @page_format))
   end
 
   defp encode(value), do: :erlang.term_to_binary(%{format: 1, value: value}, compressed: 6)
@@ -989,6 +998,7 @@ defmodule VoxelRegion.World.Pages do
   defp put_unit(s, {:chunk, :macro_owners, _}, cells), do: cells |> Enum.reduce(s, fn {cell, o}, s -> Canonical.put_macro_owner(s, cell, o) end) |> snapshot(Map.keys(cells))
   defp put_unit(s, {:chunk, :liquid_active, _}, cells), do: %{s | liquid_active: MapSet.union(s.liquid_active, cells)}
   defp put_unit(s, {:chunk, :sources, _}, cells), do: %{s | thermal: %{s.thermal | sources: Map.merge(s.thermal.sources, cells)}}
+  defp put_unit(s, {:chunk, :anima, _}, cells), do: %{s | anima: Map.merge(s.anima, cells)}
   defp put_unit(s, {:chunk, :epochs, chunk}, %VoxelRegion.EpochChunk{count: count} = cells) when count > 0,
     do: %{s | epochs: Map.put(s.epochs, chunk, cells)}
   defp put_unit(s, {:chunk, :placed_by, chunk}, cells) when map_size(cells) > 0, do: %{s | placed_by: Map.put(s.placed_by, chunk, cells)}

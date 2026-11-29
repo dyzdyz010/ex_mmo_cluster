@@ -8,7 +8,7 @@ defmodule VoxelRegion.World.Closure do
   这样接纳时按当前状态重算即是父稿 P4 的“按依赖版本复核”；P1仅按仍有owner的需求保留驻留。
   """
   alias VoxelRegion.{Attachments, CollisionSource}
-  alias VoxelRegion.World.{Edits, Pages, Prefabs, Tools}
+  alias VoxelRegion.World.{Casting, Edits, Pages, Prefabs, Tools}
   import VoxelRegion.World.Canonical, only: [region_of: 1]
 
   @doc "开发期登记的 World 消息形状，区分页需求与显式无页；原子长度为 0，任务引用为 `:reference`。"
@@ -23,7 +23,7 @@ defmodule VoxelRegion.World.Closure do
       {:replacement_cells, 3}, {:place_prefab, 5}, {:prefab_intent, 5}, {:remove_prefab, 2},
       {:replace_prefab, 3}, {:serve_item, 4}, {:apply_edit, 4}, {:canonical_snapshot, 5}, {:canonical_snapshot, 6},
       {:replica_snapshot, 3}, {:apply_edits, 3}, {:reference, 2}, {:body_contact, 4},
-      {:body_death, 3}, {:quote_cast, 4}, {:prepare_cast, 5}, {:authorize_cast, 4},
+      {:body_death, 3}, {:quote_cast, 4}, {:prepare_cast, 5}, {:authorize_cast, 4}, {:check_cast, 4},
       {:prepare_beacon, 4}, {:commit_beacon, 4}, {:liquid_commit, 0}, {:thermal_commit, 0}
     ]
 
@@ -39,8 +39,8 @@ defmodule VoxelRegion.World.Closure do
       {:publish_prefab, 4}, {:stats, 0}, {:residency_status, 0}, {:maintain_residency, 0}, {:subscribe, 5},
       {:entries_after, 2}, {:window_input, 2}, {:window_finished, 4}, {:window_geometry, 3}, {:serve_result, 6},
       {:compact, 0}, {:timeout, 3}, {:projectile_tick, 0}, {:thermal_tick, 0}, {:thermal_tick, 2}, {:input_continue, 0}, {:retry_death_drop, 2},
-      {:liquid_tick, 2}, {:body_detach, 4}, {:body_coherence, 5},
-      {:cancel_cast, 3}, {:thermal_step, 2}, {:DOWN, 5}, {:prepare_sort, 4}, {:commit_sort, 4},
+      {:liquid_tick, 2}, {:body_detach, 4}, {:body_coherence, 5}, {:caster_presence, 4},
+      {:cancel_cast, 4}, {:thermal_step, 2}, {:DOWN, 5}, {:prepare_sort, 4}, {:commit_sort, 4},
       {:simulation_windows, 4}, {:settle_trade, 4}, {:cancel_trade_receipt, 2}
     ]
 
@@ -101,7 +101,7 @@ defmodule VoxelRegion.World.Closure do
   end
 
   defp seeds(_state, {:body_tool, actor, _request, distance}), do: {Tools.tool_regions(actor, distance), []}
-  defp seeds(state, {:spell_intent, actor, %{action: 1}}), do: magic(state, actor)
+  defp seeds(state, {:spell_intent, actor, _request}), do: magic(state, actor)
   defp seeds(state, {:place_prefab, _id, anchor, orientation, geometry}), do: definition(state, geometry, anchor, orientation)
 
   defp seeds(state, {:prefab_intent, _actor, :voxel_prefab_place_v1, r, geometry}), do: definition(state, geometry, r.anchor, r.orientation)
@@ -155,21 +155,13 @@ defmodule VoxelRegion.World.Closure do
   defp seeds(_state, {:body_death, _cid, feet}), do: {Edits.edit_keys([meters(feet)]), []}
   # 已取消 / 已结算的旧授权在入口是空操作，不读页；否则前摇取消后施法区域已退休，旧授权会白白起一个冷装页任务。
   # 同序排队先于闭包（`PageLoad.held?/2`），挂起中的准备之后到达的授权仍排在其后，不会因这里返回 :none 越过它。
-  defp seeds(state, {:authorize_cast, key, actor, _request}) do
-    if VoxelRegion.World.Casting.authorized_pending(state, key, actor), do: magic(state, actor), else: :none
-  end
+  defp seeds(state, {:authorize_cast, key, actor, request}), do: pending_cast(state, key, actor, request)
+  # 第 k 步检查（设计 v2.11 W1）同出手：按当时射线重判，读同一施法域与飞行走廊。
+  defp seeds(state, {:check_cast, key, actor, request}), do: pending_cast(state, key, actor, request)
 
-  # 投射物采样结果：飞行段两端所在区域（`Projectiles.apply_result/4` 沿段求交）。
-  defp seeds(state, {ref, results}) when is_reference(ref) do
-    semblances = VoxelRegion.World.Thermal.semblances(state)
-
-    keys =
-      for {id, _age, {:sample, age, _actor, _target, _at}} <- results, s = Map.get(semblances, id), s != nil,
-          {_, _, a, b} <- VoxelRegion.Magic.Semblance.flight_segments(s, age), point <- [a, b], uniq: true,
-          do: {0, region_of(meters(point))}
-
-    {Pages.with_ancestors(keys), []}
-  end
+  # 投射物采样结果（魔法 v2 切片 5）：本轮飞行弦段两端所在区域（`Projectiles.accept/2` 沿段求地形）。
+  defp seeds(%{projectile_task: %Task{ref: ref}} = state, {ref, results}),
+    do: {Pages.with_ancestors(VoxelRegion.World.Projectiles.result_keys(state, results)), []}
 
   defp seeds(_state, _message), do: :none
 
@@ -182,10 +174,23 @@ defmodule VoxelRegion.World.Closure do
     end
   end
 
+  # 出手会建成结构并做弹道预测：施法域之外再加飞行走廊（魔法 v2 切片 5b：投掷结构没有射程终点，走廊长度由报价推导，
+  # `Casting.flight_keys/4`）。走廊之后的飞行由 `World.Projectiles` 的页闸按段装入，不在这里装。
+  defp pending_cast(state, key, actor, request) do
+    with %{} = pending <- Casting.authorized_pending(state, key, actor),
+         {keys, ids} <- magic(state, actor) do
+      # 与结算同一份当前 actor / 方向（`refresh_pending/3`），走廊与出手时的预测同源。
+      pending = Casting.refresh_pending(pending, actor, request)
+      {keys ++ Casting.flight_keys(state, pending, pending.actor, pending.request), ids}
+    else
+      _ -> :none
+    end
+  end
+
   defp magic(state, actor) do
     case state.magic do
-      # 施法会提交（扣能、作用格、走火落地）：射程区域带粗层祖页。
-      %{range_m: range} -> {Pages.with_ancestors(Tools.tool_regions(actor, range)), []}
+      # 施法会提交（扣能、作用格、中断支出落地）：施法域（目录 v5 `limits.range_m`：准星射线、形成位置、〈附〉格面）带粗层祖页。
+      %{limits: %{range_m: range}} -> {Pages.with_ancestors(Tools.tool_regions(actor, range)), []}
       _ -> :none
     end
   end

@@ -1,19 +1,29 @@
 defmodule VoxelRegion.World.Thermal do
   @moduledoc """
-  全局系统功能：World 的热模拟编排——定时热提交、内核步、电路段、拟态与身体节点、辐射视线与受保护区域边界。
+  全局系统功能：World 的热模拟编排——定时热提交、内核步、电路段、结构与身体节点、辐射视线与受保护区域边界。
+
+  魔法 v2 切片 4c：带〈热〉且已落地的结构是内核的受限外部节点（`{Φ_cap, t_lo, t_hi}`，设计 §5.3.1），每次内核调用按
+  T_port = T_ref + (E_th + 本拍已累计净热)/C_th 取节点温度，调用后的净热累加到 `thermal_run.structure_heat`，连上过导热边
+  （接触边，对端是世界节点或身体组织块）的结构累计到 `thermal_run.structure_edges`（〈遇〉的首次导热边，决策稿 §11.3 #16）；
+  一次提交的全部内核调用走完后（`settle_run/2`），`World.Structures.tick/4` 按 id 升序步进全部结构，热提交拍号
+  `thermal.commit_tick` 加 1（Q4-9）。限流计数按调用汇总成 `voxel_thermal_throttle`（子步数相加、节点数取最大、最小缩放比取最小）。
 
   温度、HP、燃料等真值仍是 World 的稀疏属性记录；本模块在 World 状态上推进模拟，只经
   `VoxelRegion.World.Canonical` 读取 canonical 占用，派生工作集在 `VoxelRegion.ThermalWork`。
   一次提交完成时把待提交的记录交回 World，由 World 写日志、下发与处理几何后果。
   """
-  alias VoxelRegion.{Combustion, Damage, Magic, Phase, Prefab, Protection, ThermalDomain, ThermalRecord,
+  alias VoxelRegion.{Combustion, Damage, Phase, Prefab, Protection, ThermalDomain, ThermalRecord,
     ThermalWork}
   import VoxelRegion.World.Canonical
   alias VoxelRegion.World.Clock
-  alias VoxelRegion.World.{CircuitGraph, Pages}
+  alias VoxelRegion.World.{CircuitGraph, Pages, Structures}
+  alias VoxelRegion.Magic.Semblance
   require Logger
 
   @micro VoxelRegion.Spatial.micro_resolution()
+  # 热提交拍长：唯一定义在 `Magic.Structure.tick_ms/0`（设计 v2.7 R9、决策稿 Q4-9）；定时间隔与每次提交的模拟时长都取它。
+  @tick_ms VoxelRegion.Magic.Structure.tick_ms()
+  @tick_s @tick_ms / 1000
   # 施法留热、走火与取能损耗以有限热源落地，在一个 500 ms 热提交内放完（热源机制要求有限功率）。
   @deposit_seconds 0.5
 
@@ -24,7 +34,7 @@ defmodule VoxelRegion.World.Thermal do
   def schedule(state) do
     if state.thermal_timer, do: Clock.cancel_timer(state, state.thermal_timer)
     now = Clock.monotonic(state)
-    due = state.thermal_due || now + 500
+    due = state.thermal_due || now + @tick_ms
     %{state | thermal_due: due, thermal_timer: Clock.send_after(state, self(), {:thermal_tick, due}, max(due - now, 0))}
   end
 
@@ -83,8 +93,9 @@ defmodule VoxelRegion.World.Thermal do
         |> Enum.flat_map(fn key -> case Map.fetch(state.damage, key) do {:ok, row} -> [row]; :error -> [] end end)
       burning = work.burning || for({key, row} <- state.damage, Map.get(row, :burning, false), into: %{}, do: {key, ThermalWork.cells(row)})
       bodies = for {_, body} <- state.bodies, {kind, _, cell, _} <- body.contacts, kind in [:node, :wet], do: cell
-      fixed = for {_, s} <- semblances(state), not Map.has_key?(s, :projectile_source), cell <- Magic.Semblance.span(s), do: cell
-      contacts = for {_, %{contact: %{target: target}}} <- semblances(state), do: target
+      # 结构：落点包围盒覆盖的宏格（飞行中的结构也保有未来落点）与接触格；接触格按身份保有。
+      fixed = for {_, %{body: body}} <- Structures.all(state), cell <- Semblance.span(body), do: cell
+      contacts = for {_, %{body: %{contact: %{target: target}}}} <- Structures.all(state), do: target
       cells = Enum.concat([work.hot, Map.keys(state.thermal.sources), bodies, fixed, held_cells(state),
         Enum.flat_map(burning, &elem(&1, 1)), Enum.flat_map(rows ++ contacts, &ThermalWork.cells/1)])
       keys = cells |> Enum.map(&{0, region_of(&1)}) |> Enum.uniq() |> Pages.with_ancestors()
@@ -108,9 +119,10 @@ defmodule VoxelRegion.World.Thermal do
 
   defp domain_cells(work), do: Enum.concat(work.cells, Map.keys(Map.get(work.domain, :cells, %{})))
 
-  # 下一次定时提交是否会真正开始（`begin/1` 的唯一判定）：热活动、拟态、身体接触，或自上次零功率提交后有新事务的电路种子。
+  # 下一次定时提交是否会真正开始（`begin/1` 的唯一判定）：热活动、运行中的结构、身体接触，或自上次零功率提交后有新事务的
+  # 电路种子。结构存在即推进：它们按热提交拍号出账（设计 §5.8）。
   defp continues?(state) do
-    state.thermal.active or semblances(state) != %{} or state.bodies != %{} or
+    state.thermal.active or Structures.all(state) != %{} or state.bodies != %{} or
       (state.thermal_quiet_seq != state.seq and circuit_seeds(state, []) != [])
   end
 
@@ -184,7 +196,7 @@ defmodule VoxelRegion.World.Thermal do
   end
 
   @doc """
-  开始一次 0.5 模拟秒的定时提交：先移除 2.5 s 未更新的身体接触；无热活动、拟态、身体接触，且电路要么没有种子、
+  开始一次 0.5 模拟秒的定时提交：先移除 2.5 s 未更新的身体接触；无热活动、结构、身体接触，且电路要么没有种子、
   要么自上次零功率提交以来没有新事务（`thermal_quiet_seq`）时不开提交（`thermal_run` 仍为 nil）。
   电路种子（有储能的蓄能石、带温度记录的热电石）本身不推进：零功率网络的解只随事务（开关、编辑、温度写回）变化。
   scheduled_due只由到期事件传入；既有显式强制提交省略它，同一内核推进但不消费未来定时事件。
@@ -197,9 +209,9 @@ defmodule VoxelRegion.World.Thermal do
     state = %{state | bodies: bodies}
 
     if continues?(state) do
-      run = %{ref: make_ref(), scheduled_due: scheduled_due, damage: state.damage, semblances: semblances(state), visited: MapSet.new(),
-        remaining: 0.5, segment: nil, seq: state.seq, busy_us: 0, steps: 0, impacts: %{},
-        started: System.monotonic_time(:microsecond), powered: false, disturbed: false}
+      run = %{ref: make_ref(), scheduled_due: scheduled_due, damage: state.damage, visited: MapSet.new(),
+        remaining: @tick_s, segment: nil, seq: state.seq, busy_us: 0, steps: 0, structure_heat: %{}, structure_edges: %{},
+        kernel: nil, started: System.monotonic_time(:microsecond), powered: false, disturbed: false}
       # 燃烧行在提交之间可被工具、放置等事务改写（已由 touch 并入）或删除：首轮按当前记录过滤。
       work = state.thermal_work
       %{state | thermal_run: run, thermal_work: %{work | builds: 0, burning: ThermalWork.live_burning(work.burning, state.damage)}}
@@ -213,7 +225,7 @@ defmodule VoxelRegion.World.Thermal do
 
   @doc """
   推进进行中的提交：纯热段一个内核步，电路段一整段。未完成时 `{:more, state}`；0.5 模拟秒走完时
-  `{:done, state, commit}`，`commit` 是本次提交的属性记录、归零记录、相变数量与拟态变化，由 World 写成一笔事务；
+  `{:done, state, commit}`，`commit` 是本次提交的属性记录、归零记录、相变数量与随同事务的附加字段（`extra`），由 World 写成一笔事务；
   `commit.quiet` 表示本次提交的电路全程零功率、步间没有其他事务且没有改写任何记录。
   """
   def tick(state) do
@@ -236,12 +248,14 @@ defmodule VoxelRegion.World.Thermal do
   defp finish_tick(state, run, started) do
     # 电路段与点燃可直接产生属性行；返回消息循环前，让同一页索引反映这些 canonical 写入。
     state = Pages.index_live_damage(state, run.visited)
-    run = %{run | seq: state.seq, steps: run.steps + 1, impacts: state.thermal_run.impacts,
+    # 结构净热、导热边与内核计数在 `thermal_step/3` 里随 state.thermal_run 累计（本函数的 run 是步前取出的副本）。
+    run = %{run | seq: state.seq, steps: run.steps + 1, structure_heat: state.thermal_run.structure_heat,
+      structure_edges: state.thermal_run.structure_edges, kernel: state.thermal_run.kernel,
       busy_us: run.busy_us + System.monotonic_time(:microsecond) - started}
 
     if run.remaining < 1.0e-12 do
       # 显式强制步与到期步共用内核；只有到期步完成才消费相应墙钟事件。
-      state = if run.scheduled_due, do: %{state | thermal_due: run.scheduled_due + 500}, else: state
+      state = if run.scheduled_due, do: %{state | thermal_due: run.scheduled_due + @tick_ms}, else: state
       {state, commit} = settle_run(%{state | thermal_run: nil}, run)
       {:done, state, commit}
     else
@@ -328,7 +342,7 @@ defmodule VoxelRegion.World.Thermal do
     scanned = System.monotonic_time(:microsecond)
 
     Logger.info(
-      "voxel_thermal_sim steps_us=#{run.busy_us} scan_us=#{scanned - stepped} damage_rows=#{map_size(state.damage)} simulated_s=0.5 max_step_ms=50 elapsed_us=#{run.busy_us + System.monotonic_time(:microsecond) - stepped} wall_us=#{System.monotonic_time(:microsecond) - run.started} kernel_steps=#{run.steps} hot=#{MapSet.size(work.hot)} candidates=#{MapSet.size(work.cells)} geometry_builds=#{work.builds}"
+      "voxel_thermal_sim steps_us=#{run.busy_us} scan_us=#{scanned - stepped} damage_rows=#{map_size(state.damage)} simulated_s=#{@tick_s} max_step_ms=50 elapsed_us=#{run.busy_us + System.monotonic_time(:microsecond) - stepped} wall_us=#{System.monotonic_time(:microsecond) - run.started} kernel_steps=#{run.steps} hot=#{MapSet.size(work.hot)} candidates=#{MapSet.size(work.cells)} geometry_builds=#{work.builds}"
     )
 
     # 步间编辑可能已删除记录；已被编辑改写的记录按当前值随本事务再发一次。
@@ -353,11 +367,28 @@ defmodule VoxelRegion.World.Thermal do
     # `settled`：交给提交后的转化重判的行键。
     quiet = not run.powered and not run.disturbed and rows == [] and phase_changes == %{}
     state = if quiet, do: put_in(state.thermal_work.circuit, nil), else: state
+    # 结构步进（设计 §5.3 第 1–13 步）：本次提交即热提交拍 tick；沉积请求作为有限热源随同一笔事务提交。
+    # 拍号只在有结构时推进（拍号的唯一读者是结构；没有结构的世界热状态与引入结构前逐位相同）。
+    tick = Structures.commit_tick(state) + 1
+    log_throttle(tick, run.kernel)
+    {state, extra} = Structures.tick(state, tick, run.structure_heat, run.structure_edges)
+    state = if Structures.all(state) != %{} or extra != %{},
+      do: %{state | thermal: Map.put(state.thermal, :commit_tick, tick)}, else: state
     {state, %{rows: rows, phase_changes: phase_changes, settled: settled,
       quiet: quiet,
       dead: Enum.filter(rows, &(&1.hp == 0.0 and not phase_target?(state, &1))),
-      semblances: semblance_txn(run.semblances, state, run.impacts),
+      extra: extra,
       busy_us: run.busy_us + System.monotonic_time(:microsecond) - stepped, started: run.started, steps: run.steps}}
+  end
+
+  # 限流计数（决策稿 4b 留给 4c）：一次提交的各次内核调用汇总，只在有受限节点参与时记一行。
+  defp log_throttle(_tick, nil), do: :ok
+
+  defp log_throttle(tick, kernel) do
+    Logger.info(
+      "voxel_thermal_throttle tick=#{tick} throttled_nodes=#{kernel.throttled_nodes} clamped_nodes=#{kernel.clamped_nodes} " <>
+        "min_scale=#{kernel.min_scale} kernel_steps=#{kernel.steps} calls=#{kernel.calls}"
+    )
   end
 
   # 一个电路段：按段起点求解功率，段内内核步连续执行，段末写入发光与电源观察行；另返回本段是否有非零功率。
@@ -466,21 +497,13 @@ defmodule VoxelRegion.World.Thermal do
   end
 
   defp thermal_step(state, duration, powers) do
-    # A zero-flight hit is published at creation, then released before any simulated
-    # time passes, so observers receive its impact geometry without a glow/heat step.
-    # 释放逐个沉积热与记账（浮点）：按拟态 id 序（同下方步进），不取 map 遍历次序。
-    state = semblances(state)
-      |> Enum.filter(fn {_, s} -> not Map.has_key?(s, :projectile_source) and Magic.Semblance.break_on_hit?(s) end)
-      |> Enum.sort()
-      |> Enum.reduce(state, fn {id, s}, state -> release_semblance(state, id, s, not Magic.Semblance.expired?(s)) end)
     started = System.monotonic_time(:microsecond)
     config = state.thermal.config
     state = refresh_native(state)
 
-    # 魔法增量 2：已落地拟态的接触候选宏格（包围立方体覆盖或贴面）与热源同为热种子（plan 只读键）。
-    contacts = for {_, s} <- semblances(state), not Map.has_key?(s, :projectile_source), Magic.Semblance.landed?(s), cell <- Magic.Semblance.span(s),
-      into: %{}, do: {cell, nil}
-    # 魔法增量 4：身体接触的世界格同为热种子。
+    # 已落地的热结构的接触候选宏格（包围盒覆盖或贴面）与热源同为热种子；身体接触的世界格同为热种子（plan 只读键）。
+    structures = Structures.heat_nodes(state)
+    contacts = for {_, %{body: body}} <- structures, cell <- Semblance.span(body), into: %{}, do: {cell, nil}
     contacts = for {_, b} <- state.bodies, {kind, _key, cell, _g} <- b.contacts, kind in [:node, :wet], into: contacts,
       do: {cell, nil}
     plan = ThermalWork.plan(state.thermal_work, Map.merge(contacts, state.thermal.sources), powers, state.damage)
@@ -548,27 +571,26 @@ defmodule VoxelRegion.World.Thermal do
         end)
       end)
 
-    semblances = semblances(state) |> Enum.reject(fn {_, s} -> Map.has_key?(s, :projectile_source) end) |> Enum.sort()
-    duration = Magic.Semblance.cap(Enum.map(semblances, &elem(&1, 1)), duration)
-
-    # 拟态是内核外部节点：接在世界节点之后，接触边与辐射项按同一下标追加；结果按世界节点数切分。
+    # 外部节点接在世界节点之后（结构在前、身体在后），接触边与辐射项按同一下标追加；结果按世界节点数切分。
     count = length(ordered)
-    {extra, edges, radiation} = semblance_terms(state, semblances, ordered, count, {[], []})
+    heat = state.thermal_run.structure_heat
+    {extra, edges, radiation} = structure_terms(state, structures, heat, ordered, count, {[], []})
     bodies = Enum.sort(state.bodies)
     # 身体接触的世界节点下标按键向热域查询（通常为空）。
     positions = ThermalDomain.positions(work.domain,
       for({_, b} <- bodies, key <- [b.sole | for({kind, key, _, _} <- b.contacts, kind in [:node, :wet], do: key)],
         key != nil, do: key))
-    {body_nodes, body_edges} = body_terms(bodies, positions, semblances, count)
+    structure_index = structures |> Enum.with_index(count) |> Map.new(fn {{id, _}, i} -> {id, i} end)
+    {body_nodes, body_edges} = body_terms(bodies, positions, structure_index, count + length(structures))
     requested = Enum.uniq(for {j, _i, _g} <- body_edges, j < count, do: j)
-    # 逐节点环境温度：拟态按所在宏格，身体两节点（暴露面积 0、恒为种子）取全局值不影响数值。
+    # 逐节点环境温度：结构按落点所在宏格，身体两节点（暴露面积 0、恒为种子）取全局值不影响数值。
     ambient =
-      Enum.map(semblances, fn {_, s} -> ambient_at(state, Magic.Semblance.macro(Magic.Semblance.current(s))) * 1.0 end) ++
+      Enum.map(structures, fn {_, %{body: body}} -> ambient_at(state, Semblance.macro(body.rest)) * 1.0 end) ++
       Enum.flat_map(bodies, fn _ -> [config["ambient_kelvin"] * 1.0, config["ambient_kelvin"] * 1.0] end)
 
     prepared = System.monotonic_time(:microsecond)
 
-    # 世界节点在原生热域里组装、演进并结算；拟态／身体的接触追加其后，拟态辐射项排在世界辐射项之前。
+    # 世界节点在原生热域里组装、演进并结算；结构与身体的接触追加其后，结构辐射项排在世界辐射项之前。
     {domain, step} =
       ThermalDomain.step(work.domain, duration, config["environment_w_per_m2_k"] * 1.0,
         config["tolerance_kelvin"] * 1.0,
@@ -578,7 +600,7 @@ defmodule VoxelRegion.World.Thermal do
     work = %{work | domain: domain}
     calculated = System.monotonic_time(:microsecond)
     done = step.elapsed
-    {semblance_result, body_result} = Enum.split(step.extra, length(semblances))
+    {structure_result, body_result} = Enum.split(step.extra, length(structures))
     sources = for {cell, rest} <- step.sources, into: %{}, do: {cell, %{Map.fetch!(sources, cell) | remaining_j: rest}}
 
     # 共享完整度损失按内核次序累计到部件／附件池（同原结算的算式与次序），在部件记录上扣减。
@@ -646,14 +668,15 @@ defmodule VoxelRegion.World.Thermal do
           touched: work.touched, burning: %{}, pending: work.pending, due: work.due, electric: work.electric,
           circuit: work.circuit}}
 
-    state = advance_semblances(state, semblances, semblance_result, done)
+    state = accumulate_structures(state, structures, extra, structure_result, step.kernel)
+    state = accumulate_edges(state, structures, count, edges, body_edges)
     temperatures = Map.new(Enum.zip(requested, step.temperatures) ++
-      Enum.with_index(Enum.map(semblance_result, &elem(&1, 0)), &{&2 + count, &1}))
-    state = exchange_bodies(state, bodies, body_edges, body_result, count + length(semblances), temperatures, positions, done)
+      Enum.with_index(Enum.map(structure_result, &elem(&1, 0)), &{&2 + count, &1}))
+    state = exchange_bodies(state, bodies, body_edges, body_result, count + length(structures), temperatures, positions, done)
     state = seen(state)
 
     Logger.info(
-      "voxel_thermal_kernel simulated_s=#{done} nodes=#{count + length(extra) + length(body_nodes)} edges=#{work.domain.edges} radiation_pairs=#{work.domain.pairs + length(elem(radiation, 0))} sky_faces=#{work.domain.sky + length(elem(radiation, 1))} prepare_us=#{prepared - started} nif_us=#{calculated - prepared} accept_us=#{System.monotonic_time(:microsecond) - calculated}"
+      "voxel_thermal_kernel simulated_s=#{done} nodes=#{count + length(extra) + length(body_nodes)} edges=#{work.domain.edges} radiation_pairs=#{work.domain.pairs + length(elem(radiation, 0))} sky_faces=#{work.domain.sky + length(elem(radiation, 1))} prepare_us=#{prepared - started} nif_us=#{calculated - prepared} accept_us=#{System.monotonic_time(:microsecond) - calculated} kernel_steps=#{step.kernel.steps}"
     )
 
     Logger.info(
@@ -723,26 +746,21 @@ defmodule VoxelRegion.World.Thermal do
     {ThermalRecord.static(node, ambient, phase?), ThermalRecord.dynamic(row, ambient, node.material, volume)}
   end
 
-  # ---- 魔法增量 2：拟态作为热内核外部节点（Voxim Docs/Magic.md §3；纯规则在 Magic.Semblance）
-  # 节点 {T,1,1,C,k_s,1e6,暴露面积,0,0,true}；已落地时按当前世界与本次域内每个贴面 / 重叠的实占用节点各连一条接触边
-  # （面积与法向按真实几何，Magic.Semblance.contact/2；串联导热同 ThermalGeometry），与接触节点按角系数互换辐射、
-  # 按接触面积比例分摊，其余对天空；受保护区域 / 气候区边界同 protected_contacts：拟态所在格与接触格持有者不同则不连。
-
-  @doc "在册拟态（id => 拟态）。"
-  def semblances(%{thermal: nil}), do: %{}
-
-  def semblances(state), do: Map.get(state.thermal, :semblances, %{})
-
-  defp semblance_terms(_state, [], _samples, _count, radiation), do: {[], [], radiation}
+  # ---- 魔法 v2 切片 4c：带〈热〉且已落地的结构作为热内核的受限外部节点（几何规则在 Magic.Semblance）
+  # 节点 {T_port,1,1,C_th,k_s,1e6,暴露面积,0,0,true} + 限流 {Φ_cap, t_lo, t_hi}；按当前世界与本次域内每个贴面 / 重叠的实占用
+  # 节点各连一条接触边（面积与法向按真实几何，串联导热同 ThermalGeometry），与接触节点按角系数互换辐射、按接触面积比例分摊，
+  # 其余对天空；受保护区域 / 气候区边界同 protected_contacts：结构所在格与接触格持有者不同则不连。
 
   # 世界节点的内核下标即其在内核次序节点列表中的序号；相态宏格按有限体积定盒。
-  defp semblance_terms(state, semblances, ordered, count, {pairs, sky}) do
+  defp structure_terms(_state, [], _heat, _ordered, _count, radiation), do: {[], [], radiation}
+
+  defp structure_terms(state, structures, heat, ordered, count, {pairs, sky}) do
     config = state.thermal.config
-    conductivity = state.magic.semblance.conductivity
+    conductivity = state.magic.semblance.thermal_conductivity_w_per_m_k
     emissivity = if VoxelRegion.ThermalRadiation.enabled?(config), do: config["emissivity"] * 1.0, else: 0.0
     bounded = thermal_bounded?(state)
-    # 候选宏格里的实占用节点（附件槽不与拟态接触）；有限液柱按实际液位定盒。
-    wanted = for {_, s} <- semblances, Magic.Semblance.landed?(s), cell <- Magic.Semblance.span(s), into: MapSet.new(), do: cell
+    # 候选宏格里的实占用节点（附件槽不与结构接触）；有限液柱按实际液位定盒。
+    wanted = for {_, %{body: body}} <- structures, cell <- Semblance.span(body), into: MapSet.new(), do: cell
     by_cell = for {{_key, n}, j} <- Enum.with_index(ordered), n.target.granularity != 4,
                   MapSet.member?(wanted, n.cell),
                   volume <- [if(phase_target?(state, n.target), do: finite_volume(state, n.target))],
@@ -751,114 +769,83 @@ defmodule VoxelRegion.World.Thermal do
     end
 
     {extra, edges, pairs, sky} =
-      semblances
+      structures
       |> Enum.with_index(count)
-      |> Enum.reduce({[], [], pairs, sky}, fn {{_id, s}, i}, {extra, edges, pairs, sky} ->
+      |> Enum.reduce({[], [], pairs, sky}, fn {{id, %{structure: s, body: body}}, i}, {extra, edges, pairs, sky} ->
+        holder = bounded and thermal_holder(state, Semblance.macro(body.rest))
+
         touching =
-          if Magic.Semblance.landed?(s) do
-            holder = bounded and thermal_holder(state, Magic.Semblance.macro(s.rest))
-            for cell <- Magic.Semblance.span(s), not bounded or thermal_holder(state, cell) == holder,
-                {j, n, volume} <- Map.get(by_cell, cell, []),
-                {lo, hi} = box <- [VoxelRegion.ThermalGeometry.bounds(n.target, volume || 1.0)],
-                {area, axis} <- List.wrap(Magic.Semblance.contact(s, box)),
-                do: {j, area, Magic.Semblance.conductance(s, conductivity, n.material["thermal_conductivity"],
-                  (elem(hi, axis) - elem(lo, axis)) / 2, area)}
-          else
-            []
-          end
+          for cell <- Semblance.span(body), not bounded or thermal_holder(state, cell) == holder,
+              {j, n, volume} <- Map.get(by_cell, cell, []),
+              {lo, hi} = box <- [VoxelRegion.ThermalGeometry.bounds(n.target, volume || 1.0)],
+              {area, axis} <- List.wrap(Semblance.contact(body, box)),
+              do: {j, area, Semblance.conductance(body, axis, conductivity, n.material["thermal_conductivity"],
+                (elem(hi, axis) - elem(lo, axis)) / 2, area)}
 
         total = Enum.sum(Enum.map(touching, &elem(&1, 1))) * 1.0
-        {mutual, open} = Magic.Semblance.radiation(s, emissivity, total)
+        {mutual, open} = Semblance.radiation(body, emissivity, total)
         edges = Enum.reduce(touching, edges, fn {j, _area, g}, edges -> [{j, i, g} | edges] end)
         pairs = if mutual > 0, do: Enum.reduce(touching, pairs, fn {j, area, _g}, pairs -> [{i, j, mutual * area / total} | pairs] end), else: pairs
         sky = if open > 0, do: [{i, open} | sky], else: sky
-        {[Magic.Semblance.node(s, conductivity, total) | extra], edges, pairs, sky}
+        {temperature, limits} = Structures.port(s, Map.get(heat, id, 0.0), state.magic)
+        node = Semblance.node(body, temperature, s.c_th_j_per_k * 1.0, conductivity * 1.0, total)
+        {[{node, {nil, nil, false}, limits} | extra], edges, pairs, sky}
       end)
 
     {Enum.reverse(extra), Enum.reverse(edges), {pairs, sky}}
   end
 
-  # 一段演进后：写回温度、计光与流出账；到达落点转内能；寿命到期或触散命中时移除并把剩余能量作为有限热源释放。
-  defp advance_semblances(state, [], _result, _done), do: state
+  # 一次内核调用之后：各结构节点本次的净热 C_th·(T_后 − T_前) 累加到本拍（J，f64；换算 mJ 在 `Structure.step/4`），
+  # 内核限流计数按调用汇总（子步数相加、节点数取最大、最小缩放比取最小）。
+  defp accumulate_structures(state, [], _nodes, _result, _kernel), do: state
 
-  defp advance_semblances(state, semblances, result, done) do
-    {kept, thermal} =
-      Enum.zip(semblances, result)
-      |> Enum.reduce({Map.drop(semblances(state), Enum.map(semblances, &elem(&1, 0))), state.thermal}, fn {{id, s}, {temperature, _, _}}, {kept, thermal} ->
-        {s, light, exchanged} = Magic.Semblance.step(s, temperature, done)
-        thermal = thermal |> ledger(:semblance_light_j, light) |> ledger(:semblance_exchanged_j, exchanged)
-        {Map.put(kept, id, s), thermal}
+  defp accumulate_structures(state, structures, nodes, result, kernel) do
+    heat =
+      Enum.zip([structures, nodes, result])
+      |> Enum.reduce(state.thermal_run.structure_heat, fn {{id, %{structure: s}}, {{before, _, _, _, _, _, _, _, _, _}, _, _}, {after_k, _, _}}, heat ->
+        Map.update(heat, id, s.c_th_j_per_k * (after_k - before), &(&1 + s.c_th_j_per_k * (after_k - before)))
       end)
 
-    state = %{state | thermal: Map.put(thermal, :semblances, kept)}
+    total =
+      case state.thermal_run.kernel do
+        nil -> Map.put(kernel, :calls, 1)
+        t -> %{steps: t.steps + kernel.steps, throttled_nodes: max(t.throttled_nodes, kernel.throttled_nodes),
+                clamped_nodes: max(t.clamped_nodes, kernel.clamped_nodes), min_scale: min(t.min_scale, kernel.min_scale),
+                calls: t.calls + 1}
+      end
 
-    kept
-    |> Enum.filter(fn {_, s} ->
-      not Map.has_key?(s, :projectile_source) and
-        (Magic.Semblance.expired?(s) or Magic.Semblance.break_on_hit?(s) or Magic.Semblance.spent?(s))
-    end)
-    |> Enum.sort()
-    |> Enum.reduce(state, fn {id, s}, state ->
-      release_semblance(state, id, s, Magic.Semblance.break_on_hit?(s) and not Magic.Semblance.expired?(s))
-    end)
+    %{state | thermal_run: %{state.thermal_run | structure_heat: heat, kernel: total}}
   end
 
-  # 移除拟态（寿命到期、驱散、触散命中或未命中投掷到达射程端点）：剩余能量（显热 + 飞行动能 + 发光余量）记 semblance_released_j；已落地且接触宏格仍是
-  # 同一未细分热节点时作为有限热源落入该格（0.5 s 放完），否则（飞行中、无接触、接触格已变）散入空气。
-  defp release_semblance(state, id, s, impact?) do
-    {cell, state} = release_cell(state, s)
-    state = %{state | thermal: release(state.thermal, id, s, cell)}
-    # Immutable removal artifact for this commit only, never a live object or
-    # persistent thermal truth. It remains self-contained if create is coalesced.
-    if impact?, do: put_in(state.thermal_run.impacts[id], Map.put(s, :live, 2)), else: state
-  end
+  # 〈遇〉的“热拍中本节点首次出现导热边”（设计 §5.4，决策稿 §11.3 #16）：本次内核调用里连上接触边的结构及对端种类，
+  # 按提交累计到 `thermal_run.structure_edges`（id => [:cell | :body]），提交末交给 `Structures.tick/4` 判“首次”。
+  # 导热边即内核的接触边（§5.3.1 第一类热流）：结构与世界节点的边（`structure_terms/6`，下标 i 是结构），以及身体组织块
+  # 触碰结构的边（`body_terms/4`，结构下标在 [count, count + 结构数)）；互见辐射、对天空与对流不是导热边。
+  defp accumulate_edges(state, [], _count, _edges, _body_edges), do: state
 
-  @doc "移除拟态并把剩余能量记账；给出落点时作为有限热源落入该格。"
-  def release(thermal, id, s, cell) do
-    energy = Magic.Semblance.stored_j(s, thermal.config["ambient_kelvin"])
+  defp accumulate_edges(state, structures, count, edges, body_edges) do
+    ids = structures |> Enum.map(&elem(&1, 0)) |> List.to_tuple()
+    last = count + tuple_size(ids)
 
-    thermal =
-      thermal
-      |> Map.update!(:semblances, &Map.delete(&1, id))
-      |> ledger(:semblance_released_j, energy)
+    peers =
+      for({_j, i, _g} <- edges, do: {i, :cell}) ++
+        for({j, _node, _g} <- body_edges, j >= count and j < last, do: {j, :body})
 
-    if cell, do: deposit_heat(%{thermal | active: true}, cell, energy), else: thermal
-  end
+    acc =
+      Enum.reduce(peers, state.thermal_run.structure_edges, fn {i, kind}, acc ->
+        Map.update(acc, elem(ids, i - count), [kind], &Enum.uniq([kind | &1]))
+      end)
 
-  @doc "拟态剩余能量可落入的未细分热宏格；飞行中或接触格已变时为 nil。"
-  def release_cell(state, %{contact: %{target: %{granularity: 0} = target}} = s) do
-    if Magic.Semblance.landed?(s) do
-      {current, state} = target_at(target.micro, state)
-      {if(current && same_target?(current, target) && heat_node?(state, current), do: current), state}
-    else
-      {nil, state}
-    end
-  end
-
-  def release_cell(state, _s), do: {nil, state}
-
-  # 拟态表的变化随同一事务下发（按 id：新值或 nil 删除）；持久化靠事务里的 thermal（含整张表）。
-  @doc "相对 `before` 的拟态变化；碰撞结束以本次提交的最终快照覆盖普通删除（不进入存活表）。"
-  def semblance_txn(before, state, impacts \\ %{}) do
-    after_map = semblances(state)
-
-    delta =
-      for id <- Enum.uniq(Map.keys(before) ++ Map.keys(after_map)),
-          Map.get(before, id) != Map.get(after_map, id),
-          into: %{},
-          do: {id, Map.get(after_map, id)}
-
-    delta = Map.merge(delta, impacts)
-    if delta == %{}, do: %{}, else: %{semblances: delta}
+    put_in(state.thermal_run.structure_edges, acc)
   end
 
   # ---- 魔法增量 4：身体皮肤与局部接触组织块作为热内核外部节点（接触规则在 BodyContact；身体真值在 Scene）
-  # 每个身体两节点接在拟态之后：皮肤 {T_skin, 1, 1, C_skin, 0, 1e6, 暴露 0, 0, 0, true} 与组织块 {T_tissue, …, C_tissue, …}，
-  # 两者之间一条内部边（Scene 报的 G = 组织块面积 × 核心-皮肤导热）。鞋底与触碰拟态接组织块，浸没（大面积分布接触）接皮肤；
-  # 接触边只连本次域内的世界节点与在册拟态。
+  # 每个身体两节点接在结构之后：皮肤 {T_skin, 1, 1, C_skin, 0, 1e6, 暴露 0, 0, 0, true} 与组织块 {T_tissue, …, C_tissue, …}，
+  # 两者之间一条内部边（Scene 报的 G = 组织块面积 × 核心-皮肤导热）。鞋底与触碰结构接组织块，浸没（大面积分布接触）接皮肤；
+  # 接触边只连本次域内的世界节点与作为热节点的结构。
 
-  # 本次报告的接触：脚下偏离环境的实体格、脚所在列与身体竖向重叠的液体格（浸没比例一并回传）、碰到的已落地拟态。
-  @doc "身体本次报告的热接触：脚下偏离环境的实体格、浸没液体格、碰到的已落地拟态。"
+  # 本次报告的接触：脚下偏离环境的实体格、脚所在列与身体竖向重叠的液体格（浸没比例一并回传）、碰到的已落地热结构。
+  @doc "身体本次报告的热接触：脚下偏离环境的实体格、浸没液体格、碰到的已落地热结构。"
   def body_contacts(state, %{feet: {fx, fy, fz} = feet, height: height, radius: radius, area: area}) do
     config = state.thermal.config
 
@@ -896,10 +883,12 @@ defmodule VoxelRegion.World.Thermal do
         end
       end)
 
+    # 结构按包围盒的最大半尺寸当作球处理（`BodyContact` 的接触判据与导热都按半径）。可触碰的除热内核节点外，还有仍在等
+    # 首次导热边的休眠〈遇〉结构：碰到即接触开始，下一次组装内核节点时被唤醒（`Structures.touchable/1`，决策稿 §11.3 #16）。
     touched =
-      for {id, s} <- semblances(state), not Map.has_key?(s, :projectile_source), Magic.Semblance.landed?(s),
-          VoxelRegion.BodyContact.touching?(s.rest, s.radius_m, feet, height, radius),
-          do: {:semblance, id, VoxelRegion.BodyContact.touch(s.radius_m, state.magic.semblance.conductivity)}
+      for {id, %{body: body}} <- Structures.touchable(state), r = body.half |> Tuple.to_list() |> Enum.max(),
+          VoxelRegion.BodyContact.touching?(body.rest, r, feet, height, radius),
+          do: {:structure, id, VoxelRegion.BodyContact.touch(r, state.magic.semblance.thermal_conductivity_w_per_m_k)}
 
     immersed = min(1.0, Enum.sum(Enum.map(wet, &elem(&1, 0))) / height)
     sole_key = Enum.find_value(sole, fn {:node, key, _cell, _g} -> key end)
@@ -926,16 +915,13 @@ defmodule VoxelRegion.World.Thermal do
     end
   end
 
-  defp body_terms([], _indices, _semblances, _count), do: {[], []}
+  defp body_terms([], _indices, _structures, _first), do: {[], []}
 
-  defp body_terms(bodies, indices, semblances, count) do
-    first = count + length(semblances)
-    semblance_index = semblances |> Enum.with_index(count) |> Map.new(fn {{id, _}, i} -> {id, i} end)
-
+  defp body_terms(bodies, indices, structures, first) do
     edges =
       for {{_cid, b}, k} <- Enum.with_index(bodies), skin <- [first + 2 * k],
           edge <- [{skin, skin + 1, b.tissue_g} |
-            for(contact <- b.contacts, j = body_peer(contact, indices, semblance_index), j != nil,
+            for(contact <- b.contacts, j = body_peer(contact, indices, structures), j != nil,
               do: {j, if(elem(contact, 0) == :wet, do: skin, else: skin + 1), elem(contact, tuple_size(contact) - 1)})],
           do: edge
 
@@ -944,17 +930,17 @@ defmodule VoxelRegion.World.Thermal do
     {nodes, edges}
   end
 
-  defp body_peer({kind, key, _cell, _g}, indices, _semblances) when kind in [:node, :wet], do: Map.get(indices, key)
+  defp body_peer({kind, key, _cell, _g}, indices, _structures) when kind in [:node, :wet], do: Map.get(indices, key)
 
-  defp body_peer({:semblance, id, _g}, _indices, semblances), do: Map.get(semblances, id)
+  defp body_peer({:structure, id, _g}, _indices, structures), do: Map.get(structures, id)
 
   # 一段演进后：身体吸热 q = C_skin·ΔT_skin + C_tissue·ΔT_tissue（内部边两端抵消，q 即经接触边进身体的热），记
   # body_exchange_j 并回传 Scene（同一值两端各记一笔）；其中存进组织块的 tissue_j = C_tissue·ΔT_tissue 一并回传，
   # 组织块段末温度留作下一段起点（Scene 下次报告覆盖）。接触温度诊断分两路：鞋底格温度 sole_k 与其余裸接触（浸没液体、
-  # 触碰拟态）最高温度 max_contact_k，某路没有接触时为 nil（只进日志，剂量读组织块温度）。
+  # 触碰结构）最高温度 max_contact_k，某路没有接触时为 nil（只进日志，剂量读组织块温度）。
   defp exchange_bodies(state, [], _edges, _result, _others, _temperatures, _indices, _done), do: state
 
-  # `others` 为世界节点与拟态的数目，`temperatures` 为身体接触所需下标的步末温度。
+  # `others` 为身体之前的外部节点与世界节点数目，`temperatures` 为身体接触所需下标的步末温度。
   defp exchange_bodies(state, bodies, edges, result, others, temperatures, indices, done) do
     bodies
     |> Enum.zip(Enum.chunk_every(result, 2))
@@ -1167,7 +1153,7 @@ defmodule VoxelRegion.World.Thermal do
     now = Clock.monotonic(state)
     due = state.thermal_due
     run = state.thermal_run
-    remaining = if run && run.scheduled_due != nil, do: run.segment || run.remaining, else: 0.5
+    remaining = if run && run.scheduled_due != nil, do: run.segment || run.remaining, else: @tick_s
     through = if due, do: due - round(remaining * 1000)
     reason = cond do
       VoxelRegion.World.PageLoad.failure(state) != nil -> :page_io_failed
@@ -1179,7 +1165,7 @@ defmodule VoxelRegion.World.Thermal do
     end
     %{next_due_ms: due, simulated_through_ms: through, target_through_ms: if(due, do: now),
       lag_ms: if(through, do: max(now - through, 0), else: 0),
-      pending_steps: if(due && now >= due, do: div(now - due, 500) + 1, else: 0),
+      pending_steps: if(due && now >= due, do: div(now - due, @tick_ms) + 1, else: 0),
       remaining_s: if(run, do: run.segment || run.remaining, else: 0.0), wait_reason: reason,
       model_elapsed_s: if(state.thermal, do: state.thermal.elapsed_s, else: 0.0),
       circuit: CircuitGraph.observe(Map.get(state.thermal_work, :circuit))}

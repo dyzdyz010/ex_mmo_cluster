@@ -1,0 +1,1799 @@
+defmodule VoxelRegion.World.Structures do
+  @moduledoc """
+  全局系统功能（魔法 v2 切片 4c）：World 持有的运行中结构——物理体、线上记录、持久化与每拍步进的编排。
+
+  决策稿 `docs/10-active/magic/2026-11-26-p1-closure-slices4-8.md` §2、§4（Q4-3 终止记录、Q4-4 状态增量、Q4-5 每人 6 个、
+  Q4-7 显式字段 map、Q4-8 热账按去向、Q4-9 整数拍号）；设计 TheWorldBook `docs/2026-11-19-glyph-composition-game-design.md`
+  §5.1–5.5、§5.8、§5.9、§11.1–11.3、§12.1 更正 3。
+
+  ## 真值与分工
+
+  - 结构的储能、欠账与规则状态归纯值 `Magic.Structure`（整数 mJ / 1e-6）；本模块只编排：取读数、调用 `step/4` 与
+    `respond/3`、执行它返回的请求、记账、产出线上记录。
+  - 每个结构在 `thermal.structures` 里是一个条目 `%{structure: %Structure{}, body: 物理体, wire: 最近一次的动态字段}`：
+    - 物理体（形状、三轴半尺寸、质量、锚、`ends_on_contact`、运动学弹道与接触格）施放时由程序与当时的世界求出，此后不变；
+      几何规则在 `Magic.Semblance`。
+    - `wire` 是最近一次出生或步进算出的线上动态字段（`Structure.wire/1` 加 World 判定的飞行位），只用于 Q4-4 的
+      “步进前后分箱比较”与观察快照，不是“上次发送值”。
+  - 热提交拍号 `thermal.commit_tick`（Q4-9）：有结构参与的热提交每完成一次 +1；结构的第 k 拍即拍号 `born_tick + k`。
+    没有结构时拍号不推进也不出现（它的唯一读者是结构；无魔法的世界热状态因此与引入结构前逐位相同）。冷重启从持久化的
+    拍号继续，不补算（设计 §5.9）；积压冻结时热提交不开始，结构随之冻结（§5.8）。
+
+  ```mermaid
+  flowchart LR
+    C[World.Casting 结算] -->|new/4 + 物理体| E[thermal.structures]
+    T[World.Thermal 热提交] -->|落地的热结构 = 受限外部节点| K[voxim_thermal]
+    K -->|本拍净热、连上的导热边| T
+    T -->|settle：按 id 升序| S[Structures.tick/4]
+    S -->|step/4 → respond/3| E
+    S -->|沉积请求 → 有限热源 / 辐射账| T
+    S -->|structures + structure_states| B[热事务 → PropertyBatch]
+    S -->|本拍终止 → 释放事件| Q[thermal.structure_releases]
+    P[投射物提交点<br/>land / hit_body / deliver / dissipate] -->|终止 → 释放事件| Q
+    Q -->|下一热拍拍首取走：第 6 步剂量| S
+  ```
+
+  ## 持久化（Q4-7）
+
+  条目随每笔带 `thermal` 的事务落盘；写出前 `persisted_thermal/1` 把条目换成显式字段 map（`Structure.to_record/1` 与物理体、
+  动态字段的普通 map），World 启动恢复后 `restore/1` 一次校验并换回运行值（`Structure.from_record/2`），同时核对
+  `last_tick = commit_tick`（每次提交都步进全部结构，所以这是恢复时必须成立的不变量）。待生效的终止释放队列
+  `thermal.structure_releases`（下节）是普通 map 的列表，随同一份 `thermal` 落盘；为空时不写这个键，所以没有魔法的世界
+  `thermal` 与引入它之前逐位相同；恢复时 `restore/1` 一并校验一次。
+
+  ## 终止释放剂量：下一热拍生效（决策稿 §11.3 #6，用户 2026-11-26 裁定；设计 §5.5 P3-9）
+
+  设计 §5.5：任何结构终止时，对 3 m 内每个其他结构施加剂量 Δdebt = D0·P·(1 + κx²)·a_X·k_rel·(E/1 kJ)·(1 − d/3 m)²
+  （`Structure.step/4` 第 6 步，不计入 `debt_int`）。World 的编排：
+
+  - 每次终止——热拍内（`step_one/9`）、投射物提交点的〈遇〉→〈散〉（`land/5`；`hit_body/5` 触发时先冻结交付，读数丢失时
+    停住，都不是终止）、冻结交付的接纳结果（`deliver/3`）、飞行散解（`dissipate/3`，含冷重启恢复时的散解）——产生一条
+    释放事件，追加到 World 唯一的待生效队列 `thermal.structure_releases`（本模块拥有；不给每个目标各存一份收件箱）。
+  - 下一次结构热拍的第 6 步，按拍首位置（与邻居项、干预场同一快照）对**全部**运行中结构计算剂量，用完清空。连锁因此在
+    下一拍发生，每拍一跳；结果与施放先后、结构 id 无关。
+  - 收件人只限释放时已经存在的结构（id 的创建事务序号 ≤ 释放时的事务序号）；冻结交付中的结构不受剂量（与冻结语义、
+    干预场一致）；作用于他人结构先过 `MmoContracts.Harm`（释放者施放时的战斗范围，与干预场同一判定）。
+  - 结构全部移出时队列一并删除，不留残余；可观测：生效那一拍每条事件一行 `voxel_structure_release sid cid tick energy_mj
+    targets doses=[{目标, 距离, 是否准许}]`。
+
+  依据（已核对原文）：Robert Nystrom《Game Programming Patterns》Double Buffer 一章
+  （<https://gameprogrammingpatterns.com/double-buffer.html>）——就地更新时 “an actor may respond to being slapped in either
+  the same frame as the slap or in the next frame based entirely on how the two actors happen to be ordered on the stage”，
+  双缓冲后 “an actor will only see a slap in the frame after it was actually slapped”、“the actors will behave the same no
+  matter their order in the stage’s array”；Box2D v3 文档 Simulation 页（<https://box2d.org/documentation/md_simulation.html>）
+  ——事件在时间步之后缓冲给出（“Sensor events are available after every call to b2World_Step()”），用户改动在下一步处理
+  （“User operations may cause overlaps to begin or end. These are processed the next time step.”）。这里只用一个队列而不是
+  整份状态双缓冲：拍内其余输入（邻居项、干预场）本来就取拍首快照，只有释放是拍内新产生、要跨结构传播的量。“恰好延迟一个
+  热拍”（0.5 s）是本项目的取舍：同拍生效只能按某种处理顺序，结果取决于施放先后（原实现即如此）。退出条件：设计方要求同拍
+  连锁（例如需要在一拍内传多跳）时，改为拍内迭代到不动点，并重新定义处理顺序无关性。
+
+  ## 沉积去向与保护区（设计 §5.5 释放形态、§12.1 更正 3、Q4-8）
+
+  请求里的热（泄漏批量沉积、终止释放、动能）只能落进结构的接触格：施放时射线命中、落地后仍是同一未细分热节点、且施法者
+  此刻对它可写（执行时复核持有者，`Access.writable?/3`）。否则（手边悬空、飞行中、接触格已变、他人保护区）全部计入灵炁
+  辐射账，不写任何格。热份额按端口温度上限沉积：每格至多加热到 T_port，余下计入辐射账（§5.2）。
+
+  ## 实现决策（决策稿 §11.3 收口，理由见该表）
+
+  - 所在格温度：落地且有接触格时取接触格温度，否则取中心所在格（实占用格取其温度，空气取气候区温度）；
+    泄漏沉积阈值用接触格热容，没有接触格时为 0（每拍沉积，热半落不进格即计入辐射）。（§11.3 #4）
+  - 邻居项的 P_leak 取邻居拍首的运行损耗 `Structure.running_loss_w/3`（与处理顺序无关）。（§11.3 #5）
+  - 邻近终止释放剂量：下一热拍按拍首位置作用于释放时已存在的全部运行中结构（见上节）。（§11.3 #6）
+  - 〈散〉的线上事件按触发它的规则：读〈遇〉的记 live 2，其余记 live 6（Q4-W3）。（§11.3 #10）
+
+  ## 触发预算与热节点休眠（切片 7，规则在 `World.MagicAdmission`）
+
+  - 每拍拍首按（首次推迟拍号, id）为推迟队列预占预算，步进时先执行本结构的预占项，再为新触发取预算，取不到的写进条目
+    `deferred`（随持久化）。投射物提交点上的〈遇〉触发不计入每拍预算。
+  - 已落地的热结构拍末判平静，条目 `calm` 记连续平静拍数，达到 2 拍即休眠：不进热内核（`heat_nodes/1` 按当前接触温度
+    复核唤醒）、线上 status 位 `:asleep`。还在等首次导热边的〈遇〉结构另有一条唤醒：接触开始即唤醒（见下节）。
+
+  ## 〈遇〉：静止结构的首次导热边（决策稿 §11.3 #16；设计 §5.4〈遇〉行、§2.3 `cond.contact`、§13 #10）
+
+  〈遇〉有两个求值点：投射物提交点的命中端点（`land/5`、`hit_body/5`），以及热拍中本节点首次出现导热边。后者的语义
+  （用户 2026-11-26 裁定 ①②③）：
+
+  - 导热边即热内核的接触边：与世界节点（实体、液体、细分构件；受保护区或气候区边界不连边的不算）或人物组织块
+    （身体报告触碰结构）相连的边；互见辐射、对天空与对流不算。`World.Thermal` 每次内核调用记下连上边的结构与对端种类，
+    提交末交给 `tick/4`。
+  - 一生只算一次：条目 `conducted` 记“已出现过”，随持久化；之后边断开再出现、换了对端都不算。出生时就贴着的边（〈附〉贴在
+    格面上）在第 1 拍算首次（②）。投射物落地或命中与之后的首次导热边各算一次（③），`land/5`、`hit_body/5` 不因此改变。
+  - 读数丢失不消费接触（设计 §5.4 R5）：由 `Structure` 的读数待决保持到下一拍，这里只在首次那一拍给 `contact: true`。
+  - 接触开始即唤醒（①）：还在等首次导热边的休眠〈遇〉结构，此刻有世界接触候选或有人物碰到（`touchable/1`）就唤醒，当拍连上
+    边。依据 Box2D v2.4.1 `src/dynamics/b2_contact.cpp` `b2Contact::Update`（接触由无到有时 `SetAwake(true)` 两端）。
+  - 触发后走热拍既有路径：计入每拍触发预算，〈散〉以 live 2 终止，释放只落进接触格（无接触格时计入辐射账）。
+  - 可观测：`voxel_structure_contact sid cid tick peers=cell|body|body,cell woke`（首次导热边那一拍一行）。
+
+  ## 干预场与施法者处剂量（切片 6，决策稿 §6.1；设计 §5.3 第 0′ 步、§7.3）
+
+  每拍在任何结构步进之前，用拍首状态取齐全部干预场：发出者（带〈乱〉、本拍预付存续 t_eff > 0）对半径内其余运行中结构给出
+  `Structure.disruption_field/4`（含施法者自己的其他结构，不含发出者自身 R2，不含冻结交付中的结构）；作用于他人结构前按发出者
+  施放时的战斗范围（物理体 `combat_scope`）判 `MmoContracts.Harm`（Q6-3、设计 §14.0 Q7）。同一拍给前摇中的施法者累计
+  “单位精度、零装载”的扰乱量（`Structure.windup_dose/2`），首次达到 `runtime.windup_interrupt_dose` 时通知前摇 owner（Player，
+  落地稿 D7），由它打断。场与剂量只依赖发出者拍首状态，与处理顺序无关。
+
+  ## 飞行（切片 5，决策稿 §5、§14 用户答复）
+
+  - 带初速的结构出生即在飞行（物理体 `flight = %{age_s, source}`），由 `World.Projectiles` 按墙钟 50 ms 拍逐段推进
+    （设计 §5.8）；施放时的弹道求交只作线上记录里的预测，长度到报价推导的预计飞行时长为止（`flight_horizon_s/4`）。
+    所有投掷结构都没有射程终点（用户 2026-11-26 批准）：无质量者直线匀速、有质量者按弹道，直到接触、落地或飞行中衰竭；
+    射程与距离衰减都由能量账推导，目录 `limits.range_m` 只作施法域（形成位置、准星、〈附〉格面）。
+  - 飞行中照常在热拍步进（不进热内核），位置取已推进到的飞行时长；在飞行中终止（衰竭、〈满〉〈时〉触发等）就地释放，
+    终态快照的落点即该位置，释放落不进格、计入辐射账。
+  - 投射物提交点（`land/5`、`hit_body/5`、`deliver/3`、`dissipate/3`）：动能经 `settle_kinetic/1` 在命中格沉积，〈遇〉按
+    `last_tick + 1` 求值（含读数丢失），〈散〉在同一提交点 `respond/3` 结算；人物命中冻结交付，等 Player 接纳后终止。
+    落地留下的热结构之后在热拍里出现首次导热边时，〈遇〉再求值一次（见上节，裁定 ③）。
+  - 已定（决策稿 §11.3）：Q5-3 命中时不补记不足一拍的维持费（差额随释放入账；实现决策 #13）；离开 World 能读出
+    canonical 的范围时以 live 3 散解（实现决策 #14，`World.Projectiles` moduledoc）；人物命中读数丢失时停在命中点而不是
+    穿过（手感项，8b 实跑请用户确认，#28）。
+  """
+  require Logger
+  alias MmoContracts.Voxel.Codec
+  alias VoxelRegion.{Access, Damage}
+  alias VoxelRegion.Magic.{Catalog, Semblance, Structure}
+  alias VoxelRegion.Magic.Program.Group
+  alias VoxelRegion.World.{MagicAdmission, Thermal}
+  import VoxelRegion.World.Canonical
+
+  # 空间网格边长（m）：每拍开始建一次，邻居查找只看相邻 27 格（设计 §5.3 第 1 步“8 m 空间网格”）。
+  @grid_m 8.0
+  # 账目科目（整数 mJ；舍入残差为浮点 mJ），决策稿 §4.2 按去向记（Q4-8）。
+  # 切片 5 加 `structure_body_mj`：人物命中时进入目标组织的能量（Q5-2），按去向与进格的释放分列。
+  @accounts [
+    :structure_created_mj,
+    :structure_heat_in_mj,
+    :structure_light_mj,
+    :anima_radiated_mj,
+    :structure_leak_heat_mj,
+    :structure_released_mj,
+    :structure_body_mj
+  ]
+
+  @doc "账目科目（整数 mJ），观察快照与热提交日志按这张表列出；另有浮点 `structure_rounding_mj`。"
+  def accounts, do: @accounts
+
+  @doc "运行中结构（id => 条目）；无热环境时为空。"
+  def all(%{thermal: nil}), do: %{}
+  def all(%{thermal: thermal}), do: Map.get(thermal, :structures, %{})
+
+  @doc "热提交拍号（Q4-9）：最近一次完成的热提交；没有提交过为 0。"
+  def commit_tick(%{thermal: thermal}), do: Map.get(thermal, :commit_tick, 0)
+
+  @doc "全部结构的存量（mJ）：账目闭合式的 Δstored 项。"
+  def stored_mj(structures),
+    do:
+      Enum.sum(
+        for {_, %{structure: s}} <- structures,
+            do: s.e_op_mj + s.e_th_mj + s.kinetic_mj + s.pending_leak_mj
+      )
+
+  # ---------------------------------------------------------------------------
+  # 物理体（施放时求出）
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  施放时的发射：按形成锚求出发点并按〈投〉初速求弹道（`Magic.Semblance.trace/8`，对当时世界求交）。
+  〈握〉自手边出发；〈附〉沿眼睛射线在施法域（目录 `limits.range_m`）内命中 `target` 的格面，中心外移该轴半尺寸。
+  弹道预测到报价推导的预计飞行时长为止（`flight_horizon_s/4`，与读取闭包 `flight_plan/5` 同一上界），读不出 canonical
+  的弦段处提前结束（`predict_cast/4`）；它只是线上记录的预测，不截断真实飞行。返回 `{:ok, launch, state}`，〈附〉的射线
+  已不再命中 `target` 时 `{:error, :stale_target, state}`。
+  """
+  def launch(state, actor, request, %Group{} = group, target, quote, %Catalog{} = catalog) do
+    {dx, dy, dz} = direction = request.direction
+    {ex, ey, ez} = eye = actor.eye
+    shape = shape_params(group)
+    half = half(shape)
+    massless = shape["mass_g"] == nil
+    velocity = throw_velocity(group, direction)
+    horizon = fn {_, y, _} -> flight_horizon_s(quote, velocity, massless, drop_m(actor, y)) end
+
+    case group.form_anchor.id do
+      "anchor.hand" ->
+        hand = hand_point(actor, direction)
+
+        {trace, state} =
+          Semblance.trace(
+            eye,
+            hand,
+            velocity,
+            half,
+            horizon.(hand),
+            state,
+            &predict_cast/4,
+            massless
+          )
+
+        {:ok, launch(trace, hand, velocity, massless), state}
+
+      "anchor.surface" ->
+        # 施法域：〈附〉的准星格面只在 `limits.range_m` 内找（与 `World.Casting` 的眼睛射线同一射程）。
+        far =
+          {ex + dx * catalog.limits.range_m, ey + dy * catalog.limits.range_m,
+           ez + dz * catalog.limits.range_m}
+
+        case Semblance.segment(eye, far, half, state, &cast/4) do
+          {{_fraction, point, hit}, state} ->
+            if Damage.key(hit) == Damage.key(target) do
+              # 〈附〉上的〈投〉自格面点抛出（已定：实现决策，见决策稿 §11.3 #8）；无〈投〉时静止在格面上，接触即目标格。
+              {trace, state} =
+                Semblance.trace(
+                  point,
+                  point,
+                  velocity,
+                  half,
+                  horizon.(point),
+                  state,
+                  &predict_cast/4,
+                  massless
+                )
+
+              launch =
+                case trace do
+                  {:free, _} ->
+                    %{
+                      origin: point,
+                      velocity: velocity,
+                      flight_s: 0.0,
+                      rest: point,
+                      contact: contact(hit)
+                    }
+
+                  trace ->
+                    launch(trace, point, velocity, massless)
+                end
+
+              {:ok, launch, state}
+            else
+              {:error, :stale_target, state}
+            end
+
+          {nil, state} ->
+            {:error, :stale_target, state}
+        end
+    end
+    |> then(fn
+      {:ok, launch, state} -> {:ok, Map.put(launch, :direction, direction), state}
+      error -> error
+    end)
+  end
+
+  @doc """
+  预计飞行时长 T（s，纯函数）：施放时的弹道预测（`launch/7`）与读取闭包（`flight_plan/5` → `World.Projectiles.corridor_keys/1`）
+  共用的上界，由报价推导（用户 2026-11-26 批准：投掷结构没有射程终点，射程与距离衰减由能量账推导，`limits.range_m`
+  只作施法域）。T 不是飞行终点——真实飞行到接触、落地或衰竭为止，超出 T 的弦段由飞行驱动的页闸按段装入。
+
+  - 整拍寿命：T_life = (⌊life_s / Δ⌋ + 1)·Δ，Δ = 热拍长 0.5 s，life_s 是报价的能量切片求积寿命。理由：维持在热拍上
+    整拍扣费，drain 随储能升高，拍首储能扣整拍只会比连续积分更早耗尽，所以衰竭拍号 k ≤ ⌊life_s/Δ⌋ + 1；出生后第一个
+    热拍在墙钟 (0, Δ] 内到来，第 k 拍不晚于 k·Δ。法杖光弹一族（〈蓄〉1296–4095 J 与 4.1–41 kJ 共 2862 个取值）用真实
+    `Cost.quote_structure/3` + `Structure.step/4` 逐拍核对，k 均不超过该界（决策稿 §14 切片 5b）。
+  - 有质量（按弹道，Q17(a)）：T = min(T_life, t_fall)，t_fall = (v_y + √(v_y² + 2·g·D))/g 是弹道中心自出发点下降 D 的时刻
+    （抛体落到低于出发点 D 的水平面的标准解，g = 9.81 m/s²）；D = 出发点高出施法者脚下支撑格底面的高度、至少 1 m
+    （`drop_m/2`）。平地上弹道在这之前落地；落进坑谷时预测在 t_fall 截止，真实飞行照常继续。
+    带〈热〉者的 life_s 是寿命下界，T_life 不保证上界，由 t_fall 截住。
+
+  无质量者路程 = |v|·T（直线匀速）；有质量者路程 = ∫₀ᵀ |v(t)| dt（弹道弦长和，`flight_segments/2`）。
+  """
+  def flight_horizon_s(quote, {_, vy, _}, massless, drop_m) do
+    tick_s = Structure.tick_ms() / 1000
+    life = (Float.floor(quote.life_s / tick_s) + 1) * tick_s
+
+    if massless,
+      do: life,
+      else:
+        min(
+          life,
+          (vy + :math.sqrt(vy * vy + 2 * Semblance.gravity() * drop_m)) / Semblance.gravity()
+        )
+  end
+
+  @doc """
+  读取闭包用的飞行计划（纯函数）：没有〈投〉为 nil；否则 `%{starts, velocity, massless, horizon_s}`。〈握〉的出发点是手边；
+  〈附〉的出发点是眼睛射线在施法域 [0, `limits.range_m`] 内的某一格面点，闭包时尚未求交，所以取该线段两端，走廊覆盖
+  两端弹道之间的全部（弹道对出发点是平移，中间出发点的弦段落在两端弦段的包围盒里）；预计飞行时长取两端中较高者的
+  下降高度（t_fall 随 D 单调增，取上界）。与 `launch/7` 的预测同一套公式。
+  """
+  def flight_plan(actor, request, %Group{} = group, quote, %Catalog{} = catalog) do
+    velocity = throw_velocity(group, request.direction)
+
+    if velocity != {0.0, 0.0, 0.0} do
+      massless = shape_params(group)["mass_g"] == nil
+      {ex, ey, ez} = eye = actor.eye
+      {dx, dy, dz} = request.direction
+      range = catalog.limits.range_m
+
+      starts =
+        case group.form_anchor.id do
+          "anchor.hand" -> [hand_point(actor, request.direction)]
+          "anchor.surface" -> [eye, {ex + dx * range, ey + dy * range, ez + dz * range}]
+        end
+
+      top = starts |> Enum.map(&elem(&1, 1)) |> Enum.max()
+
+      %{
+        starts: starts,
+        velocity: velocity,
+        massless: massless,
+        horizon_s: flight_horizon_s(quote, velocity, massless, drop_m(actor, top))
+      }
+    end
+  end
+
+  # 〈投〉初速（m/s）：方向 × speed_mmps / 1000；没有〈投〉为零。
+  defp throw_velocity(group, {dx, dy, dz}) do
+    case Enum.find(group.motion, &(&1.id == "act.throw")) do
+      %{params: %{"speed_mmps" => v}} -> {dx * v / 1000, dy * v / 1000, dz * v / 1000}
+      nil -> {0.0, 0.0, 0.0}
+    end
+  end
+
+  defp hand_point(%{eye: {ex, ey, ez}}, {dx, dy, dz}),
+    do: {ex + dx * hand_reach(), ey + dy * hand_reach(), ez + dz * hand_reach()}
+
+  # 弹道预测的下降高度 D（m）：出发点高出施法者脚下支撑格（与 `Canonical.foot_target/2` 同一格 y = ⌊y_脚 + 0.5⌋ − 1）
+  # 底面的高度，至少 1 m（出发点低于该面时仍预测一格下降）。
+  defp drop_m(%{feet: {_, fy, _}}, y), do: max(y - (floor(fy + 0.5) - 1), 1.0)
+
+  @doc """
+  施放时弹道预测的求交回调：先确认这段弦两端所在 L0 region 都能读出 canonical（与飞行驱动同一判定
+  `World.Projectiles.readable/3`），读不出返回 `:unreadable`（预测在此结束，真实飞行到这里以 live 3 散解），否则同 `cast/4`。
+  """
+  def predict_cast({ox, oy, oz} = origin, {dx, dy, dz} = direction, length, state) do
+    case VoxelRegion.World.Projectiles.readable(
+           state,
+           origin,
+           {ox + dx * length, oy + dy * length, oz + dz * length}
+         ) do
+      {:ok, state} -> cast(origin, direction, length, state)
+      {:error, _reason, state} -> {:unreadable, state}
+    end
+  end
+
+  @doc """
+  弹道求交结果 → 运动字段 `%{origin, velocity, flight_s, rest, contact}`（纯函数；线上记录与样本生成器共用）：
+  `{:free, 点}` 静止在该点；`{:hit, t, 落点, 目标}` 在 t 秒落到落点并以目标为接触格；`{:miss, t}` 预测到 t 为止
+  （预计飞行时长或不可读处）未命中，落点取该时刻的弹道位置。
+
+  切片 5 起，带初速且未在眼 → 手段被挡住（`flight_s > 0`）的结构由 `World.Projectiles` 按墙钟逐段飞行（设计 §5.8），
+  这里的 `flight_s`/`rest` 只是施放时对当时世界、到预计飞行时长为止的**预测**（线上记录的飞行字段，客户端在飞行位置位时
+  不按它截断，见 `body/5`）；真实终点由飞行驱动在接触、衰竭或离开可读范围时写回。
+  """
+  def launch({:free, point}, _from, _velocity, _massless),
+    do: %{origin: point, velocity: {0.0, 0.0, 0.0}, flight_s: 0.0, rest: point, contact: nil}
+
+  def launch({:hit, t, rest, target}, from, velocity, _massless),
+    do: %{origin: from, velocity: velocity, flight_s: t, rest: rest, contact: contact(target)}
+
+  def launch({:miss, t}, from, velocity, massless),
+    do: %{
+      origin: from,
+      velocity: velocity,
+      flight_s: t,
+      rest: Semblance.position(from, velocity, t, massless),
+      contact: nil
+    }
+
+  # 弹道命中的接触格：只认未细分的宏格（落点、释放与热接触都按宏格；细分构件按 g=1 节点身份）。
+  defp contact(target) do
+    node = if target.granularity == 2, do: %{target | granularity: 1}, else: target
+    %{target: target, key: VoxelRegion.ThermalGeometry.key(node), cell: Damage.macro(target)}
+  end
+
+  @doc "手边点到眼睛的距离（m），与 `World.Casting` 的形成位置同一常数。"
+  def hand_reach, do: 0.5
+
+  @doc """
+  由结构组、目录与发射求物理体（纯函数）：形状枚举序号、三轴半尺寸、`size1_m` 与 `size2_mm`/`size3_mm`、质量、无质量位、
+  `ends_on_contact`（有一条读〈遇〉且响应〈散〉的规则，设计 §11.1 v2.11 W5）、耦合位名、锚类型，以及运动字段与 `t0_us`。
+  `combat_scope` 是施放时施法者所在场的战斗范围快照（Player 施法快照给出，缺省 nil = 禁伤；决策稿 §6.1、Q6-3）：本结构
+  若带〈乱〉，作用于他人结构与他人前摇前按它判 `MmoContracts.Harm`。
+  施法者 `%{cid, controller}`：`controller`（`:player | :npc`，切片 7）随物理体持久化，分区准入按它数 NPC 合计
+  （`World.MagicAdmission`）。
+
+  飞行（切片 5）：带初速且 `flight_s > 0` 的发射出生即在飞行，`flight = %{age_s: 0.0, source: nil}`（`age_s` 是飞行驱动
+  已推进到的墙钟飞行时长；`source` 是人物采样的施法者身份，由 `sampled/2` 填入）。飞行中没有接触格（接触在飞行驱动命中时
+  才确定），其余为 `flight = nil`。
+  """
+  def body(
+        %Group{} = group,
+        %Catalog{} = catalog,
+        %{cid: caster, controller: controller},
+        launch,
+        t0_us,
+        combat_scope
+      ) do
+    shape = shape_params(group)
+    flying = launch.velocity != {0.0, 0.0, 0.0} and launch.flight_s > 0
+
+    %{
+      caster: caster,
+      controller: controller,
+      combat_scope: combat_scope,
+      shape: shape_index(catalog, shape["shape"]),
+      half: half(shape),
+      size1_m: shape["size1_mm"] / 1000,
+      size2_mm: shape["size2_mm"],
+      size3_mm: shape["size3_mm"],
+      mass_g: shape["mass_g"],
+      massless: shape["mass_g"] == nil,
+      ends_on_contact:
+        Enum.any?(group.rules, fn rule ->
+          Enum.any?(rule.readings, &(&1.id == "cond.contact")) and
+            Enum.any?(rule.responses, &(&1.id == "resp.release"))
+        end),
+      coupling:
+        for(
+          {name, id} <- [
+            thermal: "cpl.thermal",
+            glow: "cpl.glow",
+            capacity: "cpl.capacity",
+            disrupt: "int.disrupt"
+          ],
+          Enum.any?(group.quality, &(&1.id == id)),
+          do: name
+        ),
+      anchor_type: Map.fetch!(%{"anchor.hand" => 0, "anchor.surface" => 1}, group.form_anchor.id),
+      origin: launch.origin,
+      velocity: launch.velocity,
+      t0_us: t0_us,
+      flight_s: launch.flight_s,
+      rest: launch.rest,
+      contact: if(flying, do: nil, else: launch.contact),
+      flight: if(flying, do: %{age_s: 0.0, source: nil})
+    }
+  end
+
+  @doc """
+  人物采样的来源（决策稿 Q5-4：只对 `ends_on_contact` 结构；沿 v1 只有 Player 形状的施法者——带 `life_generation`——才采样，
+  NPC 与测试施法者不采样）：飞行中的物理体记下施法者的 cid、会话身份、生命代次与施放时位置，采样后端据此找施法者的当前
+  owner 并判战斗范围（`Harm`，设计 §12.1 的 World 侧判定点）。
+  """
+  def sampled(
+        %{flight: %{} = flight, ends_on_contact: true} = body,
+        %{life_generation: _} = actor
+      ),
+      do: %{
+        body
+        | flight: %{
+            flight
+            | source: Map.take(actor, [:cid, :identity, :life_generation, :position])
+          }
+      }
+
+  def sampled(body, _actor), do: body
+
+  @doc "物理体此刻的中心：飞行中取已推进到的飞行时长处的弹道位置，否则取落点。"
+  def position(%{flight: %{age_s: age}} = body),
+    do: Semblance.position(body.origin, body.velocity, age, body.massless)
+
+  def position(%{rest: rest}), do: rest
+
+  @doc "飞行中的结构（不含已冻结人物命中交付的），按 id 升序。"
+  def flights(state),
+    do:
+      all(state)
+      |> Enum.filter(fn {_, e} -> e.body.flight != nil and not Map.has_key?(e, :delivery) end)
+      |> Enum.sort()
+
+  @doc "已冻结、等待目标 Player 接纳的人物命中交付，按 id 升序。"
+  def deliveries(state),
+    do: all(state) |> Enum.filter(fn {_, e} -> Map.has_key?(e, :delivery) end) |> Enum.sort()
+
+  @doc "飞行驱动推进到墙钟飞行时长 `age_s` 且这段无接触：只改内存里的飞行进度，随下一笔带 `thermal` 的事务落盘。"
+  def advance(state, id, age_s),
+    do: update_in(state.thermal.structures[id].body.flight, &%{&1 | age_s: age_s})
+
+  defp shape_params(group), do: Enum.find(group.shape, &(&1.id == "form.semblance")).params
+
+  defp shape_index(catalog, name) do
+    {_, form} = Enum.find(catalog.symbols, fn {_, s} -> s.id == "form.semblance" end)
+    %{enum: names} = Enum.find(form.params, &(&1.name == "shape"))
+    {index, _} = Enum.find(names, fn {_, n} -> n == name end)
+    index
+  end
+
+  # 世界轴 {x, y, z} 上的三轴半尺寸（m）。设计 §11.4.2：块 size1/2/3 = 局部 X/Y/Z 半边长；板 size1 = 局部 X 半边长、
+  # size2 = 局部 Z 半边长、size3 = 局部 Y 半厚（板面法线 +Y）。P1 的局部系取世界轴（+Y 朝上；已定：实现决策，见决策稿
+  # §11.3 #7），与客户端 `FVoxelStructure::HalfExtentsM` 一致：球 {r, r, r}，块 {size1, size2, size3}，板 {size1, size3, size2}。
+  # 体积、表面积、接触上限与朝向无关（`Magic.Cost` 按 size1–3 原值算，不受影响）。
+  defp half(%{"shape" => "sphere", "size1_mm" => r}), do: {r / 1000, r / 1000, r / 1000}
+
+  defp half(%{"shape" => "plate", "size1_mm" => a, "size2_mm" => b, "size3_mm" => c}),
+    do: {a / 1000, c / 1000, b / 1000}
+
+  defp half(%{"size1_mm" => a, "size2_mm" => b, "size3_mm" => c}),
+    do: {a / 1000, b / 1000, c / 1000}
+
+  @doc "新结构的条目：结构值、物理体与出生时的动态字段（`Structure.wire/1` 的出生子句，加飞行位）。"
+  def entry(%Structure{} = s, body, quote) do
+    %{structure: s, body: body, wire: with_flight(Structure.wire({s, quote}), body.flight != nil)}
+  end
+
+  defp with_flight(wire, true), do: %{wire | status: Enum.uniq(wire.status ++ [:flying])}
+  defp with_flight(wire, false), do: %{wire | status: wire.status -- [:flying]}
+
+  # ---------------------------------------------------------------------------
+  # 线上记录（决策稿 §3.1、§3.3；编码 `MmoContracts.Voxel.Codec.encode_structures/1`）
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  一条完整结构记录（`Codec.encode_structures/1` 的输入形状）：物理体的静态与运动字段 + 动态字段 `wire` + `live`。
+  状态位按线上位序排列；P1 的 `proto_id` 为 0、`anchor_ref` 全 0（格面沿用位置字段，设计 §11.1）。
+  """
+  def record(body, wire, live) do
+    %{
+      live: live,
+      caster: body.caster,
+      shape: body.shape,
+      ends_on_contact: body.ends_on_contact,
+      massless: body.massless,
+      size1_m: body.size1_m,
+      size2_mm: body.size2_mm,
+      size3_mm: body.size3_mm,
+      proto_id: 0,
+      coupling: body.coupling,
+      anchor_type: body.anchor_type,
+      anchor_ref: <<0::96>>,
+      origin: body.origin,
+      velocity: body.velocity,
+      t0_us: body.t0_us,
+      flight_s: body.flight_s,
+      rest: body.rest,
+      load: wire.load,
+      coherence: wire.coherence,
+      status: Enum.filter(Codec.structure_status_bits(), &(&1 in wire.status)),
+      failed_segments: wire.failed_segments,
+      temperature_k: wire.temperature_k,
+      glow_w: wire.glow_w
+    }
+  end
+
+  @doc "全部运行中结构的存在记录（live 1），观察快照用。"
+  def records(state), do: Map.new(all(state), fn {id, e} -> {id, record(e.body, e.wire, 1)} end)
+
+  # Q4-4 固定分箱（决策稿 §3.3）：装载、相干各 ⌊v·32⌋（v 取线上 u8 / 255）；温度 ⌊T / 25 K⌋；发光 0 单列，
+  # 其余 ⌊ln(glow) / ln 1.1⌋；状态位与失效段直接比较。
+  defp bins(wire) do
+    {div(wire.load * 32, 255), div(wire.coherence * 32, 255), floor(wire.temperature_k / 25),
+     if(wire.glow_w == 0, do: :dark, else: floor(:math.log(wire.glow_w) / :math.log(1.1))),
+     Enum.sort(wire.status), wire.failed_segments}
+  end
+
+  # ---------------------------------------------------------------------------
+  # 持久化（Q4-7）
+  # ---------------------------------------------------------------------------
+
+  @doc "写出前的 `thermal`：结构条目换成显式字段 map（`Log` 的事务元数据与分页全局行共用）。"
+  def persisted_thermal(%{structures: structures} = thermal),
+    do: %{thermal | structures: Map.new(structures, fn {id, e} -> {id, to_record(e)} end)}
+
+  def persisted_thermal(thermal), do: thermal
+
+  defp to_record(%{structure: s} = entry), do: %{entry | structure: Structure.to_record(s)}
+
+  @doc """
+  World 恢复后一次校验持久化的结构记录并换成运行值（持久化加载是信任边界，AGENTS §2.2-6）。记录损坏、物理体或动态字段
+  不合法、或 `last_tick ≠ commit_tick` 时抛出带原因的错误：恢复出一个与提交拍号不一致的结构就不能“从下一拍继续”。
+  已冻结人物命中交付的结构（条目带 `delivery`）不再步进，拍号停在冻结时，不按这条核对。
+
+  待生效的终止释放队列 `structure_releases`（决策稿 §11.3 #6）同在这里校验一次：可选键，出现时必须是非空列表且有运行中
+  结构（没有收件人的队列在释放时就已删除），每条事件形状合法、`seq` 早于恢复时的事务序号（事件随它自己的终止事务或其后的
+  事务落盘）。不合法时抛出 `voxel_structure_restore_failed releases reason=…`。
+  """
+  def restore(%{thermal: %{structures: records} = thermal, magic: magic} = state) do
+    commit_tick = Map.get(thermal, :commit_tick, 0)
+
+    structures =
+      Map.new(records, fn {id, record} ->
+        case from_record(id, record, magic, commit_tick) do
+          {:ok, entry} ->
+            {id, entry}
+
+          {:error, reason} ->
+            raise "voxel_structure_restore_failed id=#{inspect(id)} reason=#{inspect(reason)}"
+        end
+      end)
+
+    case releases?(Map.get(thermal, :structure_releases), structures, state.seq) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        raise "voxel_structure_restore_failed releases reason=#{inspect(reason)}"
+    end
+
+    Logger.info(
+      "voxel_structure_restored structures=#{map_size(structures)} commit_tick=#{commit_tick} " <>
+        "releases=#{length(Map.get(thermal, :structure_releases, []))}"
+    )
+
+    %{state | thermal: %{thermal | structures: structures}}
+  end
+
+  def restore(%{thermal: %{structure_releases: _}}),
+    do: raise("voxel_structure_restore_failed releases reason=:no_structures")
+
+  def restore(state), do: state
+
+  defp releases?(nil, _structures, _seq), do: :ok
+  defp releases?([_ | _], structures, _seq) when structures == %{}, do: {:error, :no_structures}
+
+  defp releases?([_ | _] = releases, _structures, seq),
+    do: if(Enum.all?(releases, &release?(&1, seq)), do: :ok, else: {:error, :event})
+
+  defp releases?(_, _structures, _seq), do: {:error, :shape}
+
+  defp release?(
+         %{id: {s, n}, position: p, energy_mj: e, caster: c, scope: scope, seq: at} = r,
+         seq
+       )
+       when map_size(r) == 6,
+       do:
+         is_integer(s) and is_integer(n) and vector?(p) and is_integer(e) and e >= 0 and
+           is_integer(c) and scope?(scope) and
+           is_integer(at) and at < seq
+
+  defp release?(_, _seq), do: false
+
+  # 条目的可选键：冻结交付（切片 5）、触发推迟队列与连续平静拍数（切片 7）、〈遇〉结构已出现过首次导热边（决策稿 §11.3
+  # #16；只在为 true 时出现，冷重启后不再把仍在的边当作首次）。
+  @optional_keys [:delivery, :deferred, :calm, :conducted]
+
+  defp from_record(id, %{structure: s, body: body, wire: wire} = record, magic, commit_tick) do
+    delivery = Map.get(record, :delivery)
+
+    with true <-
+           Map.keys(record) -- [:structure, :body, :wire | @optional_keys] == [] or
+             {:error, :record},
+         {:ok, %Structure{id: ^id} = s} <- Structure.from_record(s, magic),
+         true <- s.last_tick == commit_tick or delivery != nil or {:error, :tick_or_id},
+         true <- body?(body) or {:error, :body},
+         true <- wire?(wire) or {:error, :wire},
+         true <- delivery == nil or delivery?(delivery) or {:error, :delivery},
+         true <- deferred?(Map.get(record, :deferred, []), s, commit_tick) or {:error, :deferred},
+         true <- Map.get(record, :calm, 0) in 0..MagicAdmission.sleep_after() or {:error, :calm},
+         true <- Map.get(record, :conducted, true) == true or {:error, :conducted} do
+      {:ok, Map.put(record, :structure, s)}
+    else
+      {:ok, %Structure{}} -> {:error, :tick_or_id}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp from_record(_id, _record, _magic, _tick), do: {:error, :record}
+
+  @body_keys ~w(caster controller combat_scope shape half size1_m size2_mm size3_mm mass_g massless ends_on_contact coupling anchor_type
+               origin velocity t0_us flight_s rest contact flight)a
+
+  defp body?(%{shape: shape, half: {a, b, c}, flight_s: flight, caster: caster} = body) do
+    Enum.sort(Map.keys(body)) == Enum.sort(@body_keys) and shape in 0..2 and
+      Enum.all?([a, b, c], &(is_number(&1) and &1 > 0)) and
+      is_number(flight) and flight >= 0 and is_integer(caster) and
+      body.controller in MagicAdmission.controllers() and
+      Enum.all?([body.origin, body.rest, body.velocity], &vector?/1) and
+      (body.contact == nil or
+         match?(%{target: %{granularity: _}, key: _, cell: {_, _, _}}, body.contact)) and
+      flight?(body.flight) and scope?(body.combat_scope)
+  end
+
+  defp body?(_), do: false
+
+  defp scope?(nil), do: true
+  defp scope?({low, high}), do: vector?(low) and vector?(high)
+  defp scope?(_), do: false
+
+  defp flight?(nil), do: true
+
+  defp flight?(%{age_s: age, source: source} = f) when map_size(f) == 2,
+    do: is_number(age) and age >= 0 and (source == nil or is_map(source))
+
+  defp flight?(_), do: false
+
+  defp delivery?(
+         %{
+           key: {_, _, _},
+           actor: %{},
+           target: %{id: _, life_generation: _},
+           q_mj: q,
+           tick: tick,
+           live: live
+         } = d
+       )
+       when map_size(d) == 8,
+       do:
+         is_integer(q) and q >= 0 and is_integer(tick) and live in [2, 6] and vector?(d.position) and
+           is_integer(d.sampled_us)
+
+  defp delivery?(_), do: false
+
+  defp deferred?(queue, s, commit_tick) when is_list(queue) do
+    Enum.all?(queue, fn
+      %{since: since, rule: rule, outcome: outcome, contact: contact} = item
+      when map_size(item) == 4 ->
+        is_integer(since) and since <= commit_tick and is_integer(rule) and
+          rule in 0..(length(s.rules) - 1)//1 and
+          outcome in [:met, :unmet, :undecidable] and is_boolean(contact)
+
+      _ ->
+        false
+    end) and length(Enum.uniq_by(queue, & &1.rule)) == length(queue)
+  end
+
+  defp deferred?(_, _, _), do: false
+
+  defp vector?({x, y, z}), do: is_number(x) and is_number(y) and is_number(z)
+  defp vector?(_), do: false
+
+  defp wire?(
+         %{load: l, coherence: c, status: status, failed_segments: f, temperature_k: t, glow_w: g} =
+           w
+       )
+       when map_size(w) == 6,
+       do:
+         l in 0..255 and c in 0..255 and is_list(status) and f in 0..255 and is_number(t) and
+           is_number(g)
+
+  defp wire?(_), do: false
+
+  # ---------------------------------------------------------------------------
+  # 热内核外部节点（`World.Thermal` 每次内核调用前取）
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  本次热提交作为内核外部节点的结构（按 id 升序）：带〈热〉（C_th 非空）且已落地。飞行中的结构不进热内核
+  （设计 §5.3 C1-15 跳过第 0、2、11 步），已冻结人物命中交付的结构也不进（冻结期间不换热，沿 v1 合同）。
+  休眠中的结构不进（设计 §5.3.2、切片 7），除非此刻被唤醒（`woken?/3`），每次组装都复核，被唤醒的结构在本次调用就
+  重新参与换热：
+
+  - 任一接触节点与端口温差已 ≥ 5 K（`MagicAdmission.wakes?/3`）；
+  - 接触开始（决策稿 §11.3 #16，用户 2026-11-26 裁定 ①）：只对还在等首次导热边的〈遇〉结构（`awaiting_contact?/1`），
+    此刻有世界接触候选（休眠判定用的接触节点格，`contact_temperatures/2`），或有人物报告碰到它（`Thermal.body_contacts/2`
+    经 `touchable/1` 记下的接触）。依据：Box2D v2.4.1 `src/dynamics/b2_contact.cpp` 的 `b2Contact::Update`，非传感器接触
+    `touching != wasTouching` 时 `SetAwake(true)` 两端（接触由无到有即唤醒休眠的刚体）。其余结构的休眠规则不变。
+  """
+  def heat_nodes(state) do
+    all(state)
+    |> Enum.filter(fn {id, e} ->
+      thermal_node?(e) and (not MagicAdmission.asleep?(e) or woken?(state, id, e))
+    end)
+    |> Enum.sort()
+  end
+
+  @doc """
+  人物可触碰的结构（`World.Thermal.body_contacts/2` 每次身体报告时取用，按 id 升序）：热内核节点，加上仍在等首次导热边的
+  休眠〈遇〉结构——人物碰到它就是接触开始，下一次组装内核节点时 `heat_nodes/1` 据这条接触唤醒它（决策稿 §11.3 #16）。
+  """
+  def touchable(state) do
+    all(state)
+    |> Enum.filter(fn {id, e} ->
+      thermal_node?(e) and
+        (not MagicAdmission.asleep?(e) or awaiting_contact?(e) or woken?(state, id, e))
+    end)
+    |> Enum.sort()
+  end
+
+  # 能作为热内核外部节点的结构：带〈热〉（C_th 非空）、已落地、不在冻结交付中。
+  defp thermal_node?(%{structure: s, body: body} = e),
+    do: s.c_th_j_per_k != nil and body.flight == nil and not Map.has_key?(e, :delivery)
+
+  defp woken?(state, id, %{structure: s, body: body} = e) do
+    temperatures = contact_temperatures(state, body)
+
+    MagicAdmission.wakes?(elem(port(s, 0.0, state.magic), 0), temperatures, state.magic) or
+      (awaiting_contact?(e) and (temperatures != [] or touched_by_body?(state, id)))
+  end
+
+  # 还在等首次导热边的结构：有读〈遇〉的规则，且一生中还没出现过导热边（条目 `conducted`，随持久化）。
+  defp awaiting_contact?(%{structure: s} = e),
+    do:
+      not Map.get(e, :conducted, false) and
+        Enum.any?(s.rules, fn rule -> Enum.any?(rule.readings, &(&1.kind == :contact)) end)
+
+  # 最近一次身体报告记下了与该结构的触碰（`Thermal.body_contacts/2` 的 `{:structure, id, G}`，留到下一次热提交使用）。
+  defp touched_by_body?(state, id),
+    do:
+      Enum.any?(state.bodies, fn {_, b} ->
+        Enum.any?(b.contacts, &match?({:structure, ^id, _}, &1))
+      end)
+
+  # 休眠判定用的接触节点温度：物理体候选宏格里与其包围盒接触、且是未细分热节点的实占用格（与热内核接触边同一候选集；
+  # 细分格不计，近似）。温度取属性记录（提交末已写回原生热域）。
+  defp contact_temperatures(state, body) do
+    for {x, y, z} <- Semblance.span(body),
+        Semblance.contact(body, {{x * 1.0, y * 1.0, z * 1.0}, {x + 1.0, y + 1.0, z + 1.0}}) != nil,
+        {target, _} = target_at({x * 8 + 4, y * 8 + 4, z * 8 + 4}, state),
+        match?(%{granularity: 0}, target) and heat_node?(state, target),
+        do: temperature(state, target)
+  end
+
+  @doc """
+  结构节点在本次内核调用时的端口温度 T_port = T_ref + (E_th + 本拍已累计净热) / C_th（决策稿 §4.1）与限流参数
+  `{Φ_cap, t_lo, t_hi}`（设计 §5.3.1：t_lo = T_ref（P1 只有热端口），t_hi = min(T_ref + (E_cap − E_op)/C_th, T_chk)）。
+  """
+  def port(%Structure{} = s, heat_j, %Catalog{runtime: rt}) do
+    temperature = s.t_ref_k + (s.e_th_mj / 1000 + heat_j) / s.c_th_j_per_k
+
+    t_hi =
+      min(
+        s.t_ref_k + (s.e_cap_mj - s.e_op_mj) / 1000 / s.c_th_j_per_k,
+        rt.thermal_check_temperature_k * 1.0
+      )
+
+    {temperature, {s.phi_cap_w * 1.0, s.t_ref_k * 1.0, t_hi * 1.0}}
+  end
+
+  # ---------------------------------------------------------------------------
+  # 每拍步进（热提交末，`World.Thermal.settle_run/2` 调用）
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  热提交拍 `tick`（= `commit_tick + 1`）的结构步进：拍首取齐干预场与上一热拍以来的终止释放剂量（取走待生效队列，决策稿
+  §11.3 #6），按 id 升序对每个运行中结构取读数、调用 `Structure.step/4`，对触发的〈散〉调用 `respond/3`，执行沉积请求并
+  记账；终止的结构移除、产出终止记录（live 2–6）并把释放事件追加进新的队列（下一热拍生效），其余按 Q4-4 分箱比较决定是否
+  发状态增量。`heat` 是本拍内核给各结构节点的净热（J，`World.Thermal` 按调用累计）；`edges` 是本拍连上过导热边的结构
+  及对端种类（`%{id => [:cell | :body]}`，同样按调用累计），用于〈遇〉的首次导热边（`step_one/9`）。
+
+  返回 `{state, extra}`，`extra` 是随本次热事务下发的 `%{structures: 删除或终止记录, structure_states: 完整记录}`
+  （没有变化的键省略）。调用方负责把 `thermal.commit_tick` 置为 `tick`。
+  """
+  def tick(state, tick, heat, edges) do
+    structures = all(state)
+
+    if structures == %{} do
+      {state, %{}}
+    else
+      started = System.monotonic_time(:microsecond)
+      catalog = state.magic
+
+      # 已冻结人物命中交付的结构不步进（不出账、不计时、不触发），等目标接纳结果在投射物提交点终止（沿 v1 合同）；
+      # 它们也不是干预场的目标（设计 §7.3 末条“冻结期不可驱散”）。
+      ordered =
+        structures |> Enum.reject(fn {_, e} -> Map.has_key?(e, :delivery) end) |> Enum.sort()
+
+      neighbors = neighbor_index(ordered, catalog)
+
+      # 第 0′ 步（设计 §5.3、§7.3）：任何结构步进之前，用拍首状态为全部目标取齐干预场，并给前摇中的施法者累计扰乱量。
+      emitters = emitters(ordered, neighbors, tick, catalog)
+      fields = fields(emitters, ordered, neighbors, tick, catalog)
+      state = windup_doses(state, emitters, tick, catalog)
+
+      # 第 6 步的邻近终止释放剂量（设计 §5.5；决策稿 §11.3 #6）：上一热拍以来的全部释放按拍首位置取齐、用完清空；
+      # 本拍的终止追加进新的队列，下一热拍生效。
+      {releases, state} = take_releases(state)
+      doses = release_doses(releases, ordered, neighbors, tick, catalog)
+
+      # 触发预算（设计 §5.4，规则在 `MagicAdmission`）：拍首先按（首次推迟拍号, id）为推迟队列预占，余下的给本拍新触发。
+      queued =
+        for {id, e} <- ordered, item <- Map.get(e, :deferred, []), do: {id, e.body.caster, item}
+
+      {claimed, budget} =
+        MagicAdmission.claim_deferred(queued, MagicAdmission.trigger_budget(catalog))
+
+      acc = %{
+        state: state,
+        ended: 0,
+        records: %{},
+        states: %{},
+        step_us: [],
+        rounding: 0.0,
+        budget: budget,
+        claimed: claimed,
+        fired: 0,
+        sleep: %{asleep: 0, woke: 0, slept: 0}
+      }
+
+      acc =
+        Enum.reduce(ordered, acc, fn {id, entry}, acc ->
+          step_started = System.monotonic_time(:microsecond)
+          imposed = %{fields: Map.get(fields, id, []), release_doses: Map.get(doses, id, [])}
+
+          acc =
+            step_one(
+              acc,
+              id,
+              entry,
+              tick,
+              Map.get(heat, id, 0.0),
+              Map.get(edges, id),
+              neighbors,
+              imposed,
+              catalog
+            )
+
+          %{acc | step_us: [System.monotonic_time(:microsecond) - step_started | acc.step_us]}
+        end)
+
+      state = acc.state
+      ended = acc.ended
+      log_triggers(state, tick, acc)
+      log_sleep(tick, acc.sleep)
+
+      Logger.info(
+        "voxel_structure_tick tick=#{tick} structures=#{map_size(structures)} awake_nodes=#{map_size(heat)} " <>
+          "step_us_total=#{Enum.sum(acc.step_us)} step_us_max=#{Enum.max(acc.step_us, fn -> 0 end)} ended=#{ended} " <>
+          "deltas=#{map_size(acc.states)} rounding_mj=#{acc.rounding} elapsed_us=#{System.monotonic_time(:microsecond) - started}"
+      )
+
+      extra =
+        [structures: acc.records, structure_states: acc.states]
+        |> Enum.reject(fn {_, m} -> m == %{} end)
+        |> Map.new()
+
+      {state, extra}
+    end
+  end
+
+  defp log_triggers(state, tick, acc) do
+    since = for {_, e} <- all(state), item <- Map.get(e, :deferred, []), do: item.since
+
+    if acc.fired > 0 or since != [],
+      do:
+        Logger.info(
+          "voxel_structure_triggers tick=#{tick} fired=#{acc.fired} deferred=#{length(since)} " <>
+            "oldest_deferred_tick=#{Enum.min(since, fn -> 0 end)} region_left=#{acc.budget.region}"
+        )
+  end
+
+  defp log_sleep(_tick, %{asleep: 0, woke: 0, slept: 0}), do: :ok
+
+  defp log_sleep(tick, sleep),
+    do:
+      Logger.info(
+        "voxel_structure_sleep tick=#{tick} asleep=#{sleep.asleep} woke=#{sleep.woke} slept=#{sleep.slept}"
+      )
+
+  # `peers`：本拍该结构连上过的导热边对端种类（没有为 nil）。`imposed`：拍首为它取齐的外来扰乱——干预场 `fields` 与
+  # 邻近终止释放剂量 `release_doses`（都只依赖拍首状态与上一拍以来的释放，与处理顺序无关）。
+  defp step_one(acc, id, entry, tick, heat_j, peers, neighbors, imposed, catalog) do
+    %{structure: s, body: body} = entry
+    state = acc.state
+    site = site(state, entry, tick)
+
+    # 〈遇〉（设计 §5.4“热拍中本节点首次出现导热边”，决策稿 §11.3 #16）：一生只有一次，出生时就贴着的边在第 1 拍算首次
+    # （用户 2026-11-26 裁定 ②）；投射物命中 / 落地是另一个求值点，之后的首次导热边照样再算一次（裁定 ③）。读数丢失时
+    # 接触由 `Structure` 的读数待决保持到下一拍（R5），这里不重复给。
+    first_edge = peers != nil and awaiting_contact?(entry)
+
+    if first_edge,
+      do:
+        Logger.info(
+          "voxel_structure_contact sid=#{inspect(id)} cid=#{body.caster} tick=#{tick} peers=#{peers |> Enum.sort() |> Enum.join(",")} " <>
+            "woke=#{MagicAdmission.asleep?(entry)}"
+        )
+
+    inputs = %{
+      net_heat_j: heat_j,
+      feed_w: 0,
+      temperature_k: site.temperature_k,
+      cell_heat_capacity_j_per_k: site.cell_c,
+      embedded: site.embedded,
+      neighbors: neighbors_of(neighbors, id, site.position, catalog),
+      fields: imposed.fields,
+      release_doses: imposed.release_doses,
+      contact: first_edge
+    }
+
+    {stepped, out} = Structure.step(s, inputs, tick, catalog)
+
+    # 第 12 步之后（设计 §5.4）：先执行本结构已预占预算的推迟项（按首次推迟拍号），再按优先级为本拍新触发取预算；
+    # 取不到的推迟（同一规则至多一项）。P1 的响应只有〈散〉，执行第一个即终止。读〈遇〉的规则触发记 live 2（投射物命中时
+    # 读数丢失、接触保持待决，在之后的热拍触发），其余记 live 6（设计方答复 Q4-W3）。
+    claimed = Map.get(acc.claimed, id, [])
+    queue = Map.get(entry, :deferred, []) -- claimed
+
+    {final, responded, contact?, budget, queue, fired} =
+      if stepped.status == :running do
+        candidates = Enum.map(claimed, &{:paid, &1}) ++ Enum.map(out.triggered, &{:new, &1})
+        run_triggers(stepped, candidates, acc.budget, queue, body.caster, tick, catalog, 0)
+      else
+        # 本拍先行终止（衰竭等）：预占的预算退回给其后的结构，推迟队列随结构消失。
+        {stepped, nil, false,
+         Enum.reduce(claimed, acc.budget, fn _, b ->
+           MagicAdmission.return_trigger(b, body.caster)
+         end), [], 0}
+      end
+
+    acc = %{acc | budget: budget, fired: acc.fired + fired}
+
+    requests = out.requests ++ if(responded, do: responded.requests, else: [])
+    {state, deposit} = execute(state, site, requests)
+    ledgers = [out.ledger | if(responded, do: [responded.ledger], else: [])]
+    state = account(state, ledgers, deposit)
+    rounding = out.ledger.heat_rounding_mj
+    wire = with_flight(Structure.wire({stepped, out}), body.flight != nil)
+
+    case final.status do
+      :running ->
+        # 第 11 步热节点休眠（设计 §5.3.2、Q7-W2，规则在 `MagicAdmission`）：已落地的热结构拍末判平静，连续计数达到
+        # `sleep_after/0` 即休眠（下一拍起不进热内核、线上 status 位 5）。飞行中与无〈热〉的结构不判，计数为 0。
+        was_asleep = MagicAdmission.asleep?(entry)
+
+        calm =
+          if s.c_th_j_per_k != nil and body.flight == nil do
+            port_k = elem(port(final, 0.0, catalog), 0)
+            net_w = heat_j / (Structure.tick_ms() / 1000)
+
+            calm? =
+              MagicAdmission.calm?(port_k, contact_temperatures(state, body), net_w, catalog)
+
+            MagicAdmission.next_calm(Map.get(entry, :calm, 0), calm?)
+          else
+            0
+          end
+
+        asleep = calm >= MagicAdmission.sleep_after()
+        wire = with_sleep(wire, asleep)
+        acc = %{acc | sleep: sleep_counts(acc.sleep, was_asleep, asleep)}
+        changed = bins(wire) != bins(entry.wire)
+        states = if changed, do: Map.put(acc.states, id, record(body, wire, 1)), else: acc.states
+
+        # 可观测面（AGENTS §3）：随状态增量（分箱改变时，每结构每拍至多一行）记下装载、稳态线与 env，越线可直接对照 x*。
+        if changed,
+          do:
+            Logger.info(
+              "voxel_structure_state sid=#{inspect(id)} tick=#{tick} load=#{out.metrics.load} x_star=#{out.metrics.steady_load} " <>
+                "env=#{out.metrics.env} coherence=#{out.metrics.coherence} status=#{inspect(wire.status)} temperature_k=#{site.temperature_k}"
+            )
+
+        entry =
+          %{entry | structure: final, wire: wire}
+          |> optional(:deferred, queue, [])
+          |> optional(:calm, calm, 0)
+          |> optional(:conducted, Map.get(entry, :conducted, false) or first_edge, false)
+
+        state = put_entry(state, id, entry)
+        %{acc | state: state, states: states, rounding: acc.rounding + rounding}
+
+      {:terminated, type} ->
+        # 终止类型即线上事件（Codec 唯一定义编号）。在飞行中终止（衰竭、〈满〉〈时〉触发的〈散〉等）的结构就地释放：
+        # 终态快照的落点与飞行终点取飞行驱动已推进到的位置（释放落不进格，全部计入辐射账，见 `site/3`）。
+        ending = if contact?, do: :contact, else: type
+        live = Codec.structure_end_live(ending)
+
+        released_mj =
+          Enum.sum(
+            for {:terminated, _, %{released_mj: mj}} <-
+                  out.events ++ if(responded, do: responded.events, else: []),
+                do: mj
+          )
+
+        state = %{state | thermal: Map.update!(state.thermal, :structures, &Map.delete(&1, id))}
+        state = release(state, id, site.position, released_mj, body)
+        {body, flight} = settle_flight(body)
+
+        Logger.info(
+          "voxel_structure_end seq=#{state.seq + 1} sid=#{inspect(id)} cid=#{body.caster} live=#{live} type=#{ending} tick=#{tick} " <>
+            "released_mj=#{released_mj} heat_mj=#{deposit.heat_mj} radiation_mj=#{deposit.radiation_mj} " <>
+            "thermal_mj=#{deposit.thermal_mj} cell=#{inspect(site.deposit && Damage.macro(site.deposit))} protected=#{site.protected}" <>
+            if(flight,
+              do: " in_flight=true flight_s=#{body.flight_s} path_m=#{path_m(body)}",
+              else: ""
+            )
+        )
+
+        %{
+          acc
+          | state: state,
+            records: Map.put(acc.records, id, record(body, with_flight(wire, false), live)),
+            ended: acc.ended + 1,
+            rounding: acc.rounding + rounding
+        }
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # 飞行终点（切片 5，决策稿 §5.1；`World.Projectiles` 在投射物提交点调用）
+  # ---------------------------------------------------------------------------
+
+  @doc """
+  飞行在墙钟飞行时长 `age_s`、中心 `point` 处碰到地形 `target`（canonical 求交的实占用目标）。投射物提交点上依次：
+
+  1. 落地：飞行结束，接触格取命中的未细分宏格（释放、泄漏沉积与热接触都按它，执行时复核持有者）；
+  2. 动能出口 `Structure.settle_kinetic/1`：动能在命中格沉积为热（设计 §5.3.3 R7③）；
+  3. 〈遇〉：按 `last_tick + 1` 调 `Structure.evaluate_rules/4`（含读数丢失）。触发〈散〉即 `respond/3` 就地终止，读〈遇〉的
+     规则记 live 2（终态快照的落点即命中点）；丢失时接触保持待决，结构作为静止结构留下，下一热拍重判（设计 §5.4 R5）。
+
+  Q5-3（已定：实现决策，见决策稿 §11.3 #13）：从上一拍到命中这段不足一拍的维持费不补记，差额随释放入账（账目仍闭合）。
+  返回 `{state, extra}`，`extra` 是这笔投射物提交事务随附下发的结构记录。
+  """
+  def land(state, id, age_s, point, target) do
+    entry = Map.fetch!(all(state), id)
+    body = %{entry.body | flight: nil, flight_s: age_s, rest: point, contact: contact(target)}
+    {s, kinetic} = Structure.settle_kinetic(entry.structure)
+    {s, triggered} = Structure.evaluate_rules(s, %{contact: true}, s.last_tick + 1, state.magic)
+    {site, state} = site_at(state, body)
+    finish_contact(state, id, %{entry | body: body}, s, [kinetic], triggered, site, :terrain)
+  end
+
+  @doc """
+  人物命中（只对 `ends_on_contact` 结构采样，Q5-4）：飞行结束在命中时刻的弹道点，按 `last_tick + 1` 求值〈遇〉。
+
+  - 触发〈散〉：冻结交付。条目记 `delivery`（不可变收据：目标身份与生命、进入组织的能量 `q_mj`、求值拍号、live），结构值
+    停在求值后、不再步进，等目标 Player 接纳（Player 复核会话、生命与战斗范围，Harm 的第二个判定点）。本次提交只下发
+    “停在命中点”的存在记录（live 1，不再飞行），终止记录在接纳结果的提交点下发（沿 v1 合同 `cast-phases-2026-10-05.md`）。
+  - 读数丢失：接触保持待决，结构停在命中点（空气中，无接触格），动能与之后的释放落不进格，计入辐射账；下一热拍重判
+    （手感项，8b 实跑请用户确认，见决策稿 §11.3 #28：丢失时也可以选择穿过人物继续飞，本实现取“命中即飞行终点”，与设计
+    §5.1 飞行终点定义一致）。
+
+  进入组织的部分按 Q5-2（用户以设计方身份答复）：E_op 的热半 + 热份额（至多把组织块加热到 T_port）+ 动能；E_op 的辐射半
+  与热份额中超出部分只记灵炁辐射账。`target` 是采样后端给的命中上下文（含组织块温度 `tissue_k` 与热容 `tissue_c_j_per_k`）。
+  """
+  def hit_body(state, id, age_s, point, hit) do
+    entry = Map.fetch!(all(state), id)
+    body = %{entry.body | flight: nil, flight_s: age_s, rest: point, contact: nil}
+    entry = %{entry | body: body, wire: with_flight(entry.wire, false)}
+    tick = entry.structure.last_tick + 1
+
+    {s, triggered} =
+      Structure.evaluate_rules(entry.structure, %{contact: true}, tick, state.magic)
+
+    case release_trigger(triggered) do
+      {release, contact?} ->
+        {requests, _ledgers, _events} = body_release(s, release, state.magic)
+        {q_mj, _radiation_mj} = tissue_split(requests, hit.target)
+        {seq, n} = id
+
+        delivery = %{
+          key: {state.cv, seq, n},
+          actor: hit.actor,
+          target: Map.take(hit.target, [:id, :identity, :life_generation, :position, :velocity]),
+          q_mj: q_mj,
+          tick: tick,
+          live: Codec.structure_end_live(release_end(contact?)),
+          position: point,
+          sampled_us: hit.sampled_us
+        }
+
+        Logger.info(
+          "voxel_structure_flight sid=#{inspect(id)} cid=#{body.caster} phase=contact target=body t_s=#{age_s} path_m=#{path_m(body)} " <>
+            "reading_lost=false target_id=#{delivery.target.id} target_life=#{delivery.target.life_generation} q_mj=#{q_mj} " <>
+            "tissue_k=#{hit.target.tissue_k} sampled_us=#{hit.sampled_us}"
+        )
+
+        entry = entry |> Map.put(:structure, s) |> Map.put(:delivery, delivery)
+        {put_entry(state, id, entry), %{structures: %{id => record(body, entry.wire, 1)}}}
+
+      nil ->
+        # 丢失：停在命中点、接触待决；动能落不进格（空气），计入辐射账。
+        {s, kinetic} = Structure.settle_kinetic(s)
+        {site, state} = site_at(state, body)
+        finish_contact(state, id, entry, s, [kinetic], [], site, :body)
+    end
+  end
+
+  # 地形落地与人物命中（丢失）的共同收尾：执行动能与（触发时）释放请求、记账，产出终止记录或停住的存在记录。
+  defp finish_contact(state, id, entry, s, outputs, triggered, site, hit) do
+    # `ending` 是终止事件（未触发时为 nil，结构停住）；线上 live 与日志 type 都由它求出。
+    {final, outputs, ending} =
+      case release_trigger(triggered) do
+        {release, contact?} ->
+          {ended, out} = Structure.respond(s, release, state.magic)
+          {ended, outputs ++ [out], release_end(contact?)}
+
+        nil ->
+          {s, outputs, nil}
+      end
+
+    {state, deposit} = execute(state, site, Enum.flat_map(outputs, & &1.requests))
+    state = account(state, Enum.map(outputs, & &1.ledger), deposit)
+    body = entry.body
+    wire = with_flight(entry.wire, false)
+
+    Logger.info(
+      "voxel_structure_flight sid=#{inspect(id)} cid=#{body.caster} phase=#{if body.ends_on_contact, do: "contact", else: "landed"} " <>
+        "target=#{hit} t_s=#{body.flight_s} path_m=#{path_m(body)} reading_lost=#{body.ends_on_contact and ending == nil} " <>
+        "cell=#{inspect(site.deposit && Damage.macro(site.deposit))} kinetic_mj=#{Enum.sum(for o <- outputs, do: o.ledger.out.kinetic_mj)}"
+    )
+
+    if ending == nil do
+      {put_entry(state, id, %{entry | structure: final, wire: wire}),
+       %{structures: %{id => record(body, wire, 1)}}}
+    else
+      released_mj =
+        Enum.sum(for o <- outputs, {:terminated, _, %{released_mj: mj}} <- o.events, do: mj)
+
+      state = %{state | thermal: Map.update!(state.thermal, :structures, &Map.delete(&1, id))}
+      state = release(state, id, body.rest, released_mj, body)
+      log_end(state, id, body, ending, s.last_tick + 1, released_mj, deposit, site, "hit=#{hit}")
+      {state, %{structures: %{id => record(body, wire, Codec.structure_end_live(ending))}}}
+    end
+  end
+
+  @doc """
+  已冻结人物命中交付的接纳结果（投射物提交点，`World.Projectiles`）：结构以冻结时的〈散〉终止，记录 live 2（或 6）。
+  接纳（`{:ok, 收据}`）时进入组织的 `q_mj` 记 `structure_body_mj`（并沿 v1 记分项 `projectile_body_j` 与身体总流入
+  `body_exchange_j`），其余计入辐射账；未接纳（旧生命、旧 owner、战斗范围外等）时全部散入空气（命中点无接触格，计入辐射账），
+  分项记 `projectile_rejected_j`，不转给新生命。返回 `{state, extra, accepted?}`。
+  """
+  def deliver(state, id, result) do
+    %{structure: s, body: body, delivery: delivery} = entry = Map.fetch!(all(state), id)
+    accepted = match?({:ok, _}, result)
+    {release, contact?} = fired_release(s, delivery.tick)
+    {requests, ledgers, events} = body_release(s, release, state.magic)
+    total = Enum.sum(for request <- requests, do: elem(request, 1))
+    into_body = if accepted, do: delivery.q_mj, else: 0
+    deposit = %{leak_mj: 0, heat_mj: 0, thermal_mj: 0, radiation_mj: total - into_body}
+    state = account(state, ledgers, deposit)
+
+    thermal =
+      state.thermal
+      |> Map.update(:structure_body_mj, into_body, &(&1 + into_body))
+      |> then(fn thermal ->
+        if accepted,
+          do:
+            thermal
+            |> Thermal.ledger(:projectile_body_j, delivery.q_mj / 1000)
+            |> Thermal.ledger(:body_exchange_j, delivery.q_mj / 1000),
+          else: Thermal.ledger(thermal, :projectile_rejected_j, delivery.q_mj / 1000)
+      end)
+
+    state = %{state | thermal: Map.update!(thermal, :structures, &Map.delete(&1, id))}
+    released_mj = Enum.sum(for {:terminated, _, %{released_mj: mj}} <- events, do: mj)
+    state = release(state, id, delivery.position, released_mj, body)
+    site = %{deposit: nil, protected: false}
+
+    # 日志的终止事件由冻结规则重放求出，与收据的 live 出自同一规则（`hit_body/5`），线上记录仍按收据。
+    log_end(
+      state,
+      id,
+      body,
+      release_end(contact?),
+      delivery.tick,
+      released_mj,
+      deposit,
+      site,
+      "hit=body accepted=#{accepted} body_mj=#{into_body} target_id=#{delivery.target.id} result=#{inspect(result)}"
+    )
+
+    {state, %{structures: %{id => record(body, entry.wire, delivery.live)}}, accepted}
+  end
+
+  @doc """
+  飞行中的结构就地散解（live 3，`Structure.dissipate/2`）：飞行终点取已推进到的位置，释放落不进格，全部计入辐射账。
+  两处调用（决策稿 §5.1、本片 §14）：冷重启恢复时仍在飞行（W5-5），以及飞行离开 World 能读出 canonical 的范围
+  （`World.Projectiles` 的显式终止规则）。`reason` 进日志。返回 `{state, extra}`。
+  """
+  def dissipate(state, id, reason) do
+    %{structure: s, body: body} = entry = Map.fetch!(all(state), id)
+    {body, _} = settle_flight(body)
+    {ended, out} = Structure.dissipate(s, state.magic)
+    site = %{deposit: nil, protected: false}
+    {state, deposit} = execute(state, site, out.requests)
+    state = account(state, [out.ledger], deposit)
+    state = %{state | thermal: Map.update!(state.thermal, :structures, &Map.delete(&1, id))}
+    {:terminated, type} = ended.status
+    live = Codec.structure_end_live(type)
+    released_mj = Enum.sum(for {:terminated, _, %{released_mj: mj}} <- out.events, do: mj)
+    state = release(state, id, body.rest, released_mj, body)
+
+    Logger.info(
+      "voxel_structure_flight sid=#{inspect(id)} cid=#{body.caster} phase=#{reason} target=none t_s=#{body.flight_s} " <>
+        "path_m=#{path_m(body)} rest=#{inspect(body.rest)}"
+    )
+
+    log_end(state, id, body, type, s.last_tick, released_mj, deposit, site, "reason=#{reason}")
+    {state, %{structures: %{id => record(body, with_flight(entry.wire, false), live)}}}
+  end
+
+  # 冻结的〈散〉在交付结果时重放：settle_kinetic 后 respond（与冻结时求 q 的同一组纯函数，结果逐位相同）。
+  defp body_release(s, release, catalog) do
+    {s, kinetic} = Structure.settle_kinetic(s)
+    {_ended, out} = Structure.respond(s, release, catalog)
+    {kinetic.requests ++ out.requests, [kinetic.ledger, out.ledger], out.events}
+  end
+
+  # 冻结时触发的规则（fired_tick = 求值拍号）里的〈散〉：持久化后重放用，不另存响应符号。
+  defp fired_release(s, tick),
+    do:
+      release_trigger(
+        for rule <- s.rules,
+            rule.fired_tick == tick,
+            do: %{
+              responses: rule.responses,
+              contact: Enum.any?(rule.readings, &(&1.kind == :contact))
+            }
+      )
+
+  # Q5-2：请求 → {进入组织的 mJ, 计入辐射的 mJ}。有限热源（泄漏热半、E_op 热半、动能）整笔进组织；热份额至多把组织块
+  # 加热到端口温度 C_tissue·(T_port − T_tissue)，余下计入辐射。组织块温度与热容取命中采样时的目标上下文。
+  defp tissue_split(requests, target) do
+    Enum.reduce(requests, {0, 0}, fn
+      {:deposit_heat, mj, _cause}, {body, radiation} ->
+        {body + mj, radiation}
+
+      {:release_thermal, mj, port}, {body, radiation} ->
+        cap = max(0, trunc(target.tissue_c_j_per_k * (port - target.tissue_k) * 1000))
+        into = if mj > 0, do: min(mj, cap), else: 0
+        {body + into, radiation + mj - into}
+    end)
+  end
+
+  # 终止日志：`live` 与 `type` 出自同一个终止事件 `ending`（Codec `structure_end_live/1` 的名字，决策稿 §3.2、§4.2）。
+  defp log_end(state, id, body, ending, tick, released_mj, deposit, site, extra) do
+    Logger.info(
+      "voxel_structure_end seq=#{state.seq + 1} sid=#{inspect(id)} cid=#{body.caster} live=#{Codec.structure_end_live(ending)} type=#{ending} tick=#{tick} " <>
+        "released_mj=#{released_mj} heat_mj=#{deposit.heat_mj} radiation_mj=#{deposit.radiation_mj} " <>
+        "thermal_mj=#{deposit.thermal_mj} cell=#{inspect(site.deposit && Damage.macro(site.deposit))} protected=#{site.protected} " <>
+        "rest=#{inspect(body.rest)} flight_s=#{body.flight_s} " <> extra
+    )
+  end
+
+  # 〈散〉触发的终止事件：读〈遇〉的规则为接触终止（live 2），其余为主动终止（live 6，决策稿 §3.2、Q4-W3）。
+  defp release_end(true), do: :contact
+  defp release_end(false), do: :released
+
+  # 第一个带〈散〉的触发：{响应符号, 该规则是否读〈遇〉}，没有时为 nil。
+  # 触发执行（设计 §5.4）：`candidates` 为 `[{:paid | :new, 触发或推迟项}]`，已预占的在前。新触发向预算取一份，取不到就推迟
+  # （`%{since, rule, outcome, contact}`，同一规则在队列里至多一项）。执行第一个带〈散〉的响应即终止，其余已预占的退回预算。
+  # 返回 {结构, respond 输出 | nil, 是否接触触发, 预算, 推迟队列, 本结构执行的触发数}。
+  defp run_triggers(s, [], budget, queue, _caster, _tick, _catalog, fired),
+    do: {s, nil, false, budget, queue, fired}
+
+  defp run_triggers(s, [{kind, item} | rest], budget, queue, caster, tick, catalog, fired) do
+    paid = if kind == :paid, do: {:ok, budget}, else: MagicAdmission.take_trigger(budget, caster)
+
+    case paid do
+      {:ok, budget} ->
+        case Enum.find(
+               Structure.trigger_responses(s, item.rule, item.outcome),
+               &(&1.id == "resp.release")
+             ) do
+          nil ->
+            run_triggers(s, rest, budget, queue, caster, tick, catalog, fired + 1)
+
+          release ->
+            {ended, response_out} = Structure.respond(s, release, catalog)
+
+            budget =
+              Enum.reduce(rest, budget, fn {k, _}, b ->
+                if k == :paid, do: MagicAdmission.return_trigger(b, caster), else: b
+              end)
+
+            {ended, response_out, item.contact, budget, [], fired + 1}
+        end
+
+      :exhausted ->
+        queue =
+          if Enum.any?(queue, &(&1.rule == item.rule)),
+            do: queue,
+            else:
+              queue ++
+                [%{since: tick, rule: item.rule, outcome: item.outcome, contact: item.contact}]
+
+        run_triggers(s, rest, budget, queue, caster, tick, catalog, fired)
+    end
+  end
+
+  # 投射物提交点（〈遇〉命中）：按优先级取第一个带〈散〉的触发。事件驱动、不计入每拍触发预算。
+  defp release_trigger(triggered) do
+    Enum.find_value(triggered, fn trigger ->
+      case Enum.find(trigger.responses, &(&1.id == "resp.release")) do
+        nil -> nil
+        release -> {release, trigger.contact}
+      end
+    end)
+  end
+
+  defp with_sleep(wire, true), do: %{wire | status: Enum.uniq(wire.status ++ [:asleep])}
+  defp with_sleep(wire, false), do: %{wire | status: wire.status -- [:asleep]}
+
+  defp sleep_counts(c, was, now) do
+    %{
+      c
+      | asleep: c.asleep + if(now, do: 1, else: 0),
+        woke: c.woke + if(was and not now, do: 1, else: 0),
+        slept: c.slept + if(now and not was, do: 1, else: 0)
+    }
+  end
+
+  # 条目的可选键只在非缺省值时出现：无推迟、无平静计数的结构条目与切片 4–6 的形状相同。
+  defp optional(entry, key, default, default), do: Map.delete(entry, key)
+  defp optional(entry, key, value, _default), do: Map.put(entry, key, value)
+
+  # 飞行在此刻结束（就地终止）：飞行终点取已推进到的飞行时长与位置；返回 {物理体, 是否原在飞行}。
+  defp settle_flight(%{flight: %{age_s: age}} = body),
+    do: {%{body | flight: nil, flight_s: age, rest: position(body), contact: nil}, true}
+
+  defp settle_flight(body), do: {body, false}
+
+  # 自出发点到落点的路程（m，可观测量）：有质量者按弦长累计，无质量者为直线距离。
+  defp path_m(%{massless: true} = body), do: distance(body.origin, body.rest)
+
+  defp path_m(body) do
+    body
+    |> Map.put(:age_s, 0.0)
+    |> Semblance.flight_segments(body.flight_s)
+    |> Enum.reduce(0.0, fn {_, _, a, b}, sum -> sum + distance(a, b) end)
+  end
+
+  defp put_entry(state, id, entry),
+    do: %{state | thermal: Map.update!(state.thermal, :structures, &Map.put(&1, id, entry))}
+
+  # 本拍读数的位置：落地后取落点；飞行中取飞行驱动已推进到的位置（墙钟飞行，设计 §5.8）。沉积格（接触格）只在落地后
+  # 存在，并按执行时复核。
+  defp site(state, %{body: body}, _tick), do: elem(site_at(state, body), 0)
+
+  defp site_at(state, body) do
+    landed = body.flight == nil
+    position = position(body)
+    cell = Semblance.macro(position)
+    {own, state} = target_at(micro(position), state)
+
+    {deposit, protected, state} =
+      if landed, do: release_cell(state, body), else: {nil, false, state}
+
+    temperature =
+      cond do
+        deposit -> temperature(state, deposit)
+        own != nil and heat_node?(state, own) -> temperature(state, own)
+        true -> ambient_at(state, cell)
+      end
+
+    cell_c = if deposit, do: heat_capacity(state, deposit), else: 0.0
+
+    {%{
+       position: position,
+       deposit: deposit,
+       protected: protected,
+       temperature_k: temperature * 1.0,
+       cell_c: cell_c * 1.0,
+       embedded: own != nil
+     }, state}
+  end
+
+  defp micro({x, y, z}), do: {floor(x * 8), floor(y * 8), floor(z * 8)}
+
+  @doc """
+  释放格（设计 §5.5、§12.1 更正 3）：物理体的接触格仍是同一未细分热节点、且施法者此刻对它可写时返回该格目标；
+  否则 `nil`。返回 `{目标 | nil, 是否因他人保护区被拒, state}`。
+  """
+  def release_cell(state, %{contact: %{target: %{granularity: 0} = target}, caster: caster}) do
+    {current, state} = target_at(target.micro, state)
+
+    cond do
+      not (current != nil and same_target?(current, target) and heat_node?(state, current)) ->
+        {nil, false, state}
+
+      Access.writable?({:character, caster}, state.protection, [Damage.macro(current)]) ->
+        {current, false, state}
+
+      true ->
+        {nil, true, state}
+    end
+  end
+
+  def release_cell(state, _body), do: {nil, false, state}
+
+  defp temperature(state, target),
+    do:
+      Map.get(
+        property_state(state, target),
+        :temperature_kelvin,
+        ambient_at(state, Damage.macro(target))
+      )
+
+  defp heat_capacity(state, target),
+    do: Map.get(state.properties.materials[target.material], "heat_capacity_per_macro", 0.0)
+
+  # 执行沉积请求（设计 §5.5 释放形态）：返回 {state, %{leak_mj, heat_mj, thermal_mj, radiation_mj}}，按去向分账。
+  defp execute(state, site, requests) do
+    zero = %{leak_mj: 0, heat_mj: 0, thermal_mj: 0, radiation_mj: 0}
+
+    Enum.reduce(requests, {state, zero}, fn
+      {:deposit_heat, mj, cause}, {state, d} ->
+        if site.deposit do
+          key = if cause == :leak, do: :leak_mj, else: :heat_mj
+          {deposit(state, site.deposit, mj), Map.update!(d, key, &(&1 + mj))}
+        else
+          {state, Map.update!(d, :radiation_mj, &(&1 + mj))}
+        end
+
+      {:release_thermal, mj, port}, {state, d} ->
+        into =
+          if site.deposit && mj > 0,
+            do: min(mj, max(0, trunc(site.cell_c * (port - site.temperature_k) * 1000))),
+            else: 0
+
+        {deposit(state, site.deposit, into),
+         %{d | thermal_mj: d.thermal_mj + into, radiation_mj: d.radiation_mj + mj - into}}
+    end)
+  end
+
+  defp deposit(state, _target, 0), do: state
+
+  defp deposit(state, target, mj),
+    do: %{
+      state
+      | thermal:
+          VoxelRegion.World.Thermal.deposit_heat(
+            %{state.thermal | active: true},
+            target,
+            mj / 1000
+          )
+    }
+
+  # 按去向记账（Q4-8，整数 mJ）：净热、发光、灵炁辐射（泄漏与释放的辐射半、活动能、落不进格的热），
+  # 沉积进格的泄漏热与终止释放（运转储能热半 + 热份额 + 动能）。
+  defp account(state, ledgers, deposit) do
+    sum = fn key -> Enum.sum(for l <- ledgers, do: Map.get(l.out, key, 0)) end
+    heat_in = Enum.sum(for l <- ledgers, do: l.in.heat_mj)
+    rounding = Enum.sum(for l <- ledgers, do: l.heat_rounding_mj)
+
+    radiated =
+      sum.(:leak_radiation_mj) + sum.(:release_radiation_mj) + sum.(:activity_mj) +
+        deposit.radiation_mj
+
+    thermal =
+      Enum.reduce(
+        [
+          structure_heat_in_mj: heat_in,
+          structure_light_mj: sum.(:light_mj),
+          anima_radiated_mj: radiated,
+          structure_leak_heat_mj: deposit.leak_mj,
+          structure_released_mj: deposit.heat_mj + deposit.thermal_mj,
+          structure_rounding_mj: rounding
+        ],
+        state.thermal,
+        fn {key, value}, thermal -> Map.update(thermal, key, value, &(&1 + value)) end
+      )
+
+    %{state | thermal: thermal}
+  end
+
+  @doc """
+  拍首邻居索引（设计 §5.3 第 1 步“本拍开始时建一次 8 m 空间网格”、§5.3.2）：`ordered` 是本拍步进的 `[{id, 条目}]`。
+
+  返回 `%{sites: %{id => site}, buckets: %{网格桶 => [{id, site}]}}`，`site = %{position, leak_w, bucket}`：位置取拍首，
+  P_leak 取拍首的运行损耗（已定：实现决策，见决策稿 §11.3 #5），`bucket` 是边长 #{@grid_m} m 的网格桶。`sites` 供干预场按 id 取位置，
+  `buckets` 供 `neighbors_of/4` 只看相邻 27 个桶，使每拍邻居查找的工作量与结构数成线性而不是平方。
+  """
+  def neighbor_index(ordered, catalog) do
+    sites =
+      for {id, %{structure: s, body: body}} <- ordered, into: %{} do
+        position = position(body)
+        leak_w = Structure.running_loss_w(s, s.e_op_mj + abs(s.e_th_mj), catalog)
+        {id, %{position: position, leak_w: leak_w, bucket: bucket(position)}}
+      end
+
+    %{sites: sites, buckets: Enum.group_by(sites, fn {_, site} -> site.bucket end)}
+  end
+
+  defp bucket({x, y, z}), do: {floor(x / @grid_m), floor(y / @grid_m), floor(z / @grid_m)}
+
+  @doc """
+  结构 `id`（位于 `position`）本拍的邻居项（`Structure.step/4` 输入的 `neighbors`）：`position` 所在网格桶及相邻共 27 个桶里、
+  距离 < 目录 `env_neighbor_radius_m` 的其他结构，按贡献 P_leak·(1 − d/r_N) 降序、并列按 id 升序，取前 `env_neighbor_max`
+  个（设计 §5.3.2“只计贡献最大的 16 个邻居，并列按 id”）。排序键含唯一的 id，是全序，所以结果与桶内、桶间的遍历顺序无关。
+  """
+  def neighbors_of(%{buckets: buckets}, id, position, %Catalog{runtime: rt}) do
+    {bx, by, bz} = bucket(position)
+    r = rt.env_neighbor_radius_m
+
+    for(
+      dx <- -1..1,
+      dy <- -1..1,
+      dz <- -1..1,
+      {other, n} <- Map.get(buckets, {bx + dx, by + dy, bz + dz}, []),
+      other != id,
+      d = distance(position, n.position),
+      d < r,
+      do: {other, %{leak_w: n.leak_w, distance_m: d}}
+    )
+    |> Enum.sort_by(fn {other, n} -> {-n.leak_w * (1 - n.distance_m / r), other} end)
+    |> Enum.take(rt.env_neighbor_max)
+    |> Enum.map(&elem(&1, 1))
+  end
+
+  # ---------------------------------------------------------------------------
+  # 干预场（切片 6，设计 §5.3 第 0′ 步、§7.3；决策稿 §6.1）
+  # ---------------------------------------------------------------------------
+
+  # 本拍仍有场的发出者（带〈乱〉且拍首预付的存续 t_eff > 0）：位置与网格桶取拍首（同邻居索引），战斗范围取施放时的快照。
+  # 场的存续只依赖发出者自身的拍首状态（`Structure.disruption_field/4` 的契约），所以与结构的处理顺序无关。
+  defp emitters(ordered, neighbors, tick, catalog) do
+    for {id, %{structure: %Structure{activity: %{radius_m: radius}} = s, body: body}} <- ordered,
+        probe = Structure.disruption_field(s, 0.0, tick, catalog),
+        probe != nil do
+      %{
+        id: id,
+        structure: s,
+        caster: body.caster,
+        scope: body.combat_scope,
+        radius_m: radius,
+        t_eff_s: probe.seconds
+      }
+      |> Map.merge(Map.take(neighbors.sites[id], [:position, :bucket]))
+    end
+  end
+
+  # 每个目标本拍收到的干预场 %{目标 id => [field]}（设计 §7.3）：半径内全部运行中结构，含施法者自己的其他结构（误伤己方），
+  # 不含发出者自身（v2.7 R2）。作用于他人结构先过 `MmoContracts.Harm`（发出者施放时的战斗范围、发出者位置、目标位置；
+  # 设计 §14.0 Q7、决策稿 Q6-3）；同一施法者的结构不是“他人”，不判。每个发出者记一行 `voxel_structure_field`，`doses` 的
+  # 剂量是“单位精度、零装载”的扰乱量 D0·env·t_eff（与施法者处同一口径，目标的实际欠账取决于它自己的精度与装载）。
+  defp fields(emitters, ordered, neighbors, tick, catalog) do
+    Enum.reduce(emitters, %{}, fn e, acc ->
+      hits =
+        for {id, %{body: body}} <- ordered,
+            id != e.id,
+            n = neighbors.sites[id],
+            near_bucket?(e, n.bucket),
+            d = distance(e.position, n.position),
+            field = Structure.disruption_field(e.structure, d, tick, catalog),
+            field != nil,
+            do:
+              {id, field,
+               body.caster == e.caster or
+                 MmoContracts.Harm.permitted?(e.scope, e.position, n.position)}
+
+      Logger.info(
+        "voxel_structure_field emitter=#{inspect(e.id)} cid=#{e.caster} tick=#{tick} t_eff_s=#{e.t_eff_s} radius_m=#{e.radius_m} " <>
+          "targets=#{Enum.count(hits, &elem(&1, 2))} doses=#{inspect(for {id, f, ok} <- hits, do: {id, Structure.windup_dose(f, catalog), ok})}"
+      )
+
+      Enum.reduce(hits, acc, fn
+        {id, field, true}, acc -> Map.update(acc, id, [field], &[field | &1])
+        {_id, _field, false}, acc -> acc
+      end)
+    end)
+  end
+
+  # 施法者处的前摇扰乱量（设计 §5.5 打断行、§7.3“打断前摇”；落地稿 D7）：本拍对每个前摇中的施法者按“单位精度、零装载”
+  # 累计 `Structure.windup_dose/2`，累计首次达到目录 `runtime.windup_interrupt_dose`（0.3）时向前摇 owner（Player）发一次
+  # `{:windup_disrupted, 动作键, 累计量}`，由 Player 判断是否仍在前摇并打断（World 不持有前摇计时，D7）。
+  # 位置取待施放里的施法者快照（前摇开始时给出，第 k 步检查时随快照刷新；决策稿 Q6-2：World 不向 Scene 拉位置，
+  # 移动超过 0.25 m 已由 Player 打断，误差有界）。他人的场先过 Harm（施法者本人对自己的场不判）。
+  defp windup_doses(state, [], _tick, _catalog), do: state
+
+  defp windup_doses(
+         %{pending_casts: casts} = state,
+         emitters,
+         tick,
+         %Catalog{runtime: rt} = catalog
+       ) do
+    casts =
+      Map.new(casts, fn {cid, pending} ->
+        at = pending.actor.position
+
+        dose =
+          Enum.sum(
+            for e <- emitters,
+                e.caster == cid or MmoContracts.Harm.permitted?(e.scope, e.position, at),
+                field =
+                  Structure.disruption_field(e.structure, distance(e.position, at), tick, catalog),
+                field != nil,
+                do: Structure.windup_dose(field, catalog)
+          )
+
+        {cid, accumulate_windup_dose(pending, dose, tick, rt.windup_interrupt_dose)}
+      end)
+
+    %{state | pending_casts: casts}
+  end
+
+  defp accumulate_windup_dose(pending, dose, _tick, _threshold) when dose == 0, do: pending
+
+  defp accumulate_windup_dose(pending, dose, tick, threshold) do
+    total = pending.windup_dose + dose
+    key = pending.actor.action_key
+    notify = total >= threshold and not pending.disrupted
+
+    Logger.info(
+      "voxel_cast_dose cid=#{pending.actor.cid} key=#{inspect(key)} tick=#{tick} dose=#{dose} total=#{total} " <>
+        "threshold=#{threshold} notify=#{notify}"
+    )
+
+    if notify do
+      send(pending.actor.player, {:windup_disrupted, key, total})
+
+      Logger.info(
+        "voxel_cast_disrupted cid=#{pending.actor.cid} key=#{inspect(key)} tick=#{tick} dose=#{total}"
+      )
+    end
+
+    %{pending | windup_dose: total, disrupted: pending.disrupted or notify}
+  end
+
+  # 发出者的作用半径可达的网格桶（半径不超过网格边长时即相邻 27 桶）。
+  defp near_bucket?(%{bucket: {ex, ey, ez}, radius_m: radius}, {x, y, z}) do
+    reach = max(1, ceil(radius / @grid_m))
+    abs(x - ex) <= reach and abs(y - ey) <= reach and abs(z - ez) <= reach
+  end
+
+  # ---------------------------------------------------------------------------
+  # 终止释放剂量（设计 §5.5 P3-9；决策稿 §11.3 #6，用户 2026-11-26 裁定“下一热拍生效”）
+  # ---------------------------------------------------------------------------
+
+  # 终止释放事件：每次终止（热拍内、投射物提交点、交付、散解、恢复散解）在 World 唯一的待生效队列
+  # `thermal.structure_releases` 末尾追加一条 `%{id, position, energy_mj, caster, scope, seq}`——释放者 id、释放位置、
+  # 释放能量 E（终止事件的 `released_mj`）、施法者与施放时的战斗范围（作用于他人结构时判 Harm），以及释放时 World 最后一笔
+  # 已提交事务的序号（收件人只取创建事务序号不大于它的结构，即释放时已经存在的）。须在终止的结构移出之后调用：结构已全部
+  # 移出时没有收件人，队列一并删除，不留残余（没有魔法的世界 `thermal` 因此不出现这个键）。
+  defp release(state, id, position, released_mj, body) do
+    event = %{
+      id: id,
+      position: position,
+      energy_mj: released_mj,
+      caster: body.caster,
+      scope: body.combat_scope,
+      seq: state.seq
+    }
+
+    thermal = state.thermal
+
+    thermal =
+      if thermal.structures == %{},
+        do: Map.delete(thermal, :structure_releases),
+        else: Map.update(thermal, :structure_releases, [event], &(&1 ++ [event]))
+
+    %{state | thermal: thermal}
+  end
+
+  # 热拍拍首取走待生效队列（用完清空：键随之删除）。
+  defp take_releases(%{thermal: thermal} = state) do
+    {releases, thermal} = Map.pop(thermal, :structure_releases, [])
+    {releases, %{state | thermal: thermal}}
+  end
+
+  # 第 6 步的剂量输入（`Structure.step/4` 的 `release_doses`）：`releases` 是上一热拍以来的全部释放事件（按终止先后），
+  # `ordered` 是本拍步进的结构（不含冻结交付：冻结期不受剂量，与干预场一致）。距离按拍首位置（邻居索引的 `sites`，与邻居项、
+  # 干预场同一快照）；候选只看释放位置所在网格桶及其相邻桶（半径不超过网格边长时即 27 桶）。收件人只限释放时已经存在的
+  # 结构（id 的创建事务序号 ≤ 事件的 `seq`）；作用于他人结构先过 `MmoContracts.Harm`（释放者施放时的战斗范围、释放位置、
+  # 目标位置），同一施法者的结构不判——与干预场 `fields/5` 同一条判定。每个事件记一行 `voxel_structure_release`
+  # （`doses=[{目标 id, 距离 m, 是否准许}]`）。返回 %{目标 id => [%{energy_mj, distance_m}]}；每个目标的剂量按（距离, 能量）
+  # 排序，使 `Structure.step/4` 里的浮点求和与释放的先后无关。
+  defp release_doses([], _ordered, _neighbors, _tick, _catalog), do: %{}
+
+  defp release_doses(releases, ordered, neighbors, tick, %Catalog{runtime: rt}) do
+    radius = rt.release_dose_radius_m
+    reach = max(1, ceil(radius / @grid_m))
+    casters = Map.new(ordered, fn {id, %{body: body}} -> {id, body.caster} end)
+
+    releases
+    |> Enum.flat_map(fn r ->
+      {bx, by, bz} = bucket(r.position)
+
+      targets =
+        for(
+          dx <- -reach..reach,
+          dy <- -reach..reach,
+          dz <- -reach..reach,
+          {id, site} <- Map.get(neighbors.buckets, {bx + dx, by + dy, bz + dz}, []),
+          elem(id, 0) <= r.seq,
+          d = distance(r.position, site.position),
+          d < radius,
+          do:
+            {id, d,
+             casters[id] == r.caster or
+               MmoContracts.Harm.permitted?(r.scope, r.position, site.position)}
+        )
+        |> Enum.sort()
+
+      Logger.info(
+        "voxel_structure_release sid=#{inspect(r.id)} cid=#{r.caster} tick=#{tick} energy_mj=#{r.energy_mj} " <>
+          "targets=#{Enum.count(targets, &elem(&1, 2))} doses=#{inspect(targets)}"
+      )
+
+      for {id, d, true} <- targets, do: {id, %{energy_mj: r.energy_mj, distance_m: d}}
+    end)
+    |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+    |> Map.new(fn {id, doses} -> {id, Enum.sort_by(doses, &{&1.distance_m, &1.energy_mj})} end)
+  end
+
+  defp distance({ax, ay, az}, {bx, by, bz}),
+    do: :math.sqrt((bx - ax) ** 2 + (by - ay) ** 2 + (bz - az) ** 2)
+
+  @doc """
+  物理体弹道的 canonical 求交（`Magic.Semblance.trace/8`、`segment/5` 的 `cast` 回调；施放时的预测与飞行驱动共用）：
+  与工具同一 Amanatides–Woo 射线，命中返回 `{{目标, 进入的微格}, state}`，否则 `{nil, state}`。
+  """
+  def cast(origin, direction, length, state) do
+    at = fn micro, s ->
+      {target, s} = target_at(micro, s)
+      {target && {target, micro}, s}
+    end
+
+    case Damage.raycast(origin, direction, length, state, at) do
+      {:ok, hit, state} -> {hit, state}
+      {:error, :no_target, state} -> {nil, state}
+    end
+  end
+end
