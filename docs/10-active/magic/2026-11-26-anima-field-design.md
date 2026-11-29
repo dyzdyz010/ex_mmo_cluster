@@ -455,3 +455,15 @@ S1 实际覆盖（5 项）：
     - 定向 UE Automation（`tag=anima_u2_r2`，日志 `Saved/Logs/Automation_20261128_072120anima_u2_r2_b0.log`）：`selected=211 completed=211 failed=0 missing=0 unexpected=0 rc=0`（首轮 `anima_u2` `207/209` 抓出 `VoxelPropertyCatalog.cpp` 字符串 `"500"` 隐式转数字与 `VoxelInventoryTests` 器件页期望 2 处真实问题，修复后全绿）；
     - 离线玩法判定器单测（`Docs/Gameplay` 6 模块：`test_smoke_checks` / `test_projectile_combat` / `test_interaction_aim_acceptance` / `test_magic_slice8_plan` / `test_magic_slice8_hot` / `test_magic_range_log`）：**194/194 通过**。
   - **待收口**：真实双客户端短场景联调验收（WSL 原生 `voxim_server` release 基于 `6936ab56` + 属性目录 `79b3c5d7…` + 两个真实 UE 客户端），需独占桌面焦点约 5 分钟。
+- **2026-11-28 真实双客户端短场景联调验收完成（6/6 离线复判通过；未推送、未合入主分支）**：
+  - **部署与基线**：WSL 原生 prod release `/home/dyz/magic-anima-20261128/rel`（`magic-v2-p1 @ 6936ab56`，Hello 47，`profile_id = 85e41dae…`）、新库 `magic_anima_20261128_181246`、目录 `0387b4aa…` + 属性 `79b3c5d7…`；客户端 `Voxim/magic-v2-online`（`VoximEditor` 211/211 Automation）。
+  - **驱动与反例**：新增 `Docs/Gameplay/magic_anima.py` 与 `test_magic_anima.py`（21/21 含 6 项最小反例）；只读世界干跑规划通过（`stand1=[67,418,-518]`、`stand2=[67,417,-508]`、聚灵石 `stone=[67,423,-522]` 严格过 `aim_check` 0 拒绝）。
+  - **实跑记录（`Saved/Tests/magic-anima-20261128/live/magic_anima-20261128-181246`）**：
+    - 原始 `acceptance.json`（保留原样）：5/6 通过，`clean` 因编辑器经 `TargetButton` 途经 `energy.draw` 时产生 1 条只读报价 `spell.editor_quote rejected=":no_target"` 被 `no_client_faults` 拦截（正式施法 0 次拒绝）。修正判定器仅放行与 `spell.editor_quote` 同序号对应的 `:no_target`（并补正式施法 `:no_target` 反例单测）后，离线复判 `recheck-20261128-editor-quote.json` **6/6 全绿**：
+      1. `clean`：Hello 47，目录 `0387b4aa…`，32 条 IR v2 意图，前台锁 `pid=312780` 全程未丢，`udp_delta = -3`（92→89）；
+      2. `u4_move_gather`：`gather_50kj` 前摇内移动 `2.326 m` 未打断，取 `50 000 000 mJ` / 得 `45 000 000 mJ`，余额 `4 544.034 → 45 681.245 J`，B 同场见 `cast.display`；
+      3. `empty_gather_bolt`：`guarded_fireball`（`472 069.4 J`）+ 2 发光弹打空至 `4 544.034 J` → 第 3 发触发 `spell.energy_short` → `gather_50kj` 补回 → 再发 1 发光弹成功；
+      4. `in_place_deplete_and_relocate`：编辑器 `TargetButton`×2 写出 `聚气500k`（`020001003d31f4`），原地连施 `493.82 kJ → 27.18 kJ` 显著递减，移位 `10.049 m` 恢复满额 `500.00 kJ`，B 见全部 3 次；
+      5. `anima_stone_hud_and_draw`：作者放置聚灵石 91（`seq=1`，不回填能量），瞄准 HUD 实时闭式读出 `聚灵石：灵炁 335 kJ / 1.00 MJ (33%)｜回补中`，`draw_1mj` 按 0.9 效率取 `334 700 251 mJ` / 得 `301 230 226 mJ` / 辐射 `33 470 025 mJ`，抽后 HUD 更新为 `聚灵石：灵炁 23.9 kJ / 1.00 MJ (2%)｜回补中`；
+      6. `anima_ledger_closure`：45 拍快照、5 笔 `voxel_anima_take`，`split_gap_mj = 0`、`anima_rest_shift_j = -998 000.0`、`deviation_gap_j = 1.63e-9 J`。
+    - 显式 `not_covered`：长时回补 `τ = 600 s`、蓄能石 42 充电与 `0.95` 对比、多人保护区跨边界抽能（均已由服务端 `anima_world_test` / `magic_cost_test` 覆盖）。截图位于 `session/shots/`（画面视觉由用户按需目视确认）。
