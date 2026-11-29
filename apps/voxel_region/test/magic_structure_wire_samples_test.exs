@@ -13,6 +13,10 @@ defmodule VoxelRegion.MagicStructureWireSamplesTest do
   - 生成：本文件的 `document/1` 是样本文件的唯一生成器；实现或目录有意改变时设置 `WRITE_STRUCTURE_WIRE_SAMPLES=1`
     运行本测试重写文件，再核对 diff，然后重跑 `apps/mmo_contracts/test/fixtures/gen_wire_v2_samples.py` 生成线字节。
     默认只比较、不写。浮点照原值写入（JSON 最短往返表示），线字节因此可逐位复现。
+  - 能量爆发（Hello 49，决策稿 `docs/10-active/magic/2026-11-29-burst-event-hello49.md`）：每条终止样本（live 2–6）的
+    释放能量取该样本终止事件 `{:terminated, _, %{released_mj: _}}`（`Structure.step/4` 或 `respond/3` 的产出），爆发字段由
+    World 的同一生产者 `World.Bursts.structure_release/5` 给出（中心 = 终态 rest，温度 = 终态端口温度，t0 = 样本时间线上
+    第 k 拍的提交时刻 t0 + k × 0.5 s）；未到门槛的记为 null。
   - 不在这里证明：字段的数值正确性（`magic_structure_test.exs` 按设计附录对拍）、字节布局（mmo_contracts 的
     `magic_wire_test.exs` 用独立生成器的字节对拍）。
   """
@@ -20,7 +24,7 @@ defmodule VoxelRegion.MagicStructureWireSamplesTest do
   @moduletag :t0
   alias MmoContracts.Voxel.Codec
   alias VoxelRegion.Magic.{Catalog, Cost, Program, Semblance, Structure}
-  alias VoxelRegion.World.Structures
+  alias VoxelRegion.World.{Bursts, Structures}
 
   @digest "0387b4aa1d25436f6bd76e1c4080f8e09b8afac83303bf2aba8b0aae03c105a3"
   @catalog_path Application.app_dir(:voxel_region, "priv/magic/#{@digest}.json")
@@ -170,7 +174,7 @@ defmodule VoxelRegion.MagicStructureWireSamplesTest do
     {hit, hit_group, hit_quote} = born(c, "fireball", {103, 0})
     {hit_stepped, hit_out} = Structure.step(hit, inputs(contact: true), 1, c.catalog)
     assert [%{outcome: :met, responses: [%{id: "resp.release"} = release]}] = hit_out.triggered
-    {hit_ended, _} = Structure.respond(hit_stepped, release, c.catalog)
+    {hit_ended, hit_release} = Structure.respond(hit_stepped, release, c.catalog)
     assert hit_ended.status == {:terminated, :released}
 
     fireball_contact =
@@ -237,7 +241,7 @@ defmodule VoxelRegion.MagicStructureWireSamplesTest do
 
     assert [%{outcome: :met, responses: [%{id: "resp.release"} = release]}] = ember_out.triggered
 
-    assert {%{status: {:terminated, :released}}, _} =
+    assert {%{status: {:terminated, :released}}, ember_release} =
              Structure.respond(ember_stepped, release, c.catalog)
 
     ember_released =
@@ -249,7 +253,21 @@ defmodule VoxelRegion.MagicStructureWireSamplesTest do
         Structure.wire(ember_result)
       )
 
-    [
+    # 各终止样本的释放能量：取该样本终止事件（`Structure` 的产出），与 World 记录 `voxel_structure_end released_mj` 同一来源。
+    released =
+      for {name, out} <- [
+            {"fireball_contact", hit_release},
+            {"lamp_exhausted", elem(spent_result, 1)},
+            {"lamp_collapsed", elem(hot_result, 1)},
+            {"lamp_dispelled", elem(dispelled_result, 1)},
+            {"timed_ember_released", ember_release}
+          ],
+          into: %{} do
+        assert [mj] = for({:terminated, _, %{released_mj: mj}} <- out.events, do: mj), name
+        {name, mj}
+      end
+
+    samples = [
       {"deleted", {100, 0}, nil, "无事件删除（live 0）：id 之外全 0", 0, nil, nil},
       {"lamp_born", {101, 0}, "lamp", "灯刚出生（未步进）：无质量、静止在手边，发光取〈辉〉标称 100 W", 0, nil, lamp_born},
       {"fireball_flight", {102, 0}, "fireball", "火球刚出生、飞行中（World 补 flying 位）：有质量弹道，落点为测试地面命中点", 0,
@@ -265,6 +283,25 @@ defmodule VoxelRegion.MagicStructureWireSamplesTest do
       {"timed_ember_released", {107, 0}, "timed_ember", "定时火种（〈附〉块）：〈时〉30 s 到期 → 〈散〉，live 6",
        ember_tick, "released", ember_released}
     ]
+
+    {samples, released}
+  end
+
+  # 能量爆发样本（Hello 49）：每条终止样本一项，爆发字段由 World 的生产者 `Bursts.structure_release/5` 给出，未到门槛为 nil。
+  # t0 取样本时间线上终止那一拍的提交时刻（出生 t0 + 拍号 × 0.5 s）。
+  defp bursts({samples, released}) do
+    for {name, sid, _preset, _design, tick, event, record} <- samples, event != nil do
+      mj = Map.fetch!(released, name)
+      t0_us = @t0_us + tick * Structure.tick_ms() * 1000
+
+      burst =
+        case Bursts.structure_release(sid, record.rest, mj, record.temperature_k, t0_us) do
+          empty when empty == %{} -> nil
+          %{{:structure, ^sid} => b} -> b
+        end
+
+      {name, sid, mj, burst}
+    end
   end
 
   # 状态增量样本：同一结构相邻两拍的装载分箱 ⌊x·32⌋ 改变的第一拍（决策稿 §3.3 的发送条件之一）。
@@ -285,6 +322,8 @@ defmodule VoxelRegion.MagicStructureWireSamplesTest do
   end
 
   defp document(c) do
+    records = records(c)
+
     %{
       "source" =>
         "ex_mmo_cluster docs/10-active/magic/2026-11-26-p1-closure-slices4-8.md §3；" <>
@@ -301,7 +340,7 @@ defmodule VoxelRegion.MagicStructureWireSamplesTest do
           "coupling、status 为位名列表（按线上位序），anchor_ref 为 12 B 的十六进制，坐标与速度为 [x, y, z]；" <>
           "浮点为原值。state 是状态增量对应结构在该拍的动态字段（温度、发光未量化；量化在线字节生成器与 codec 各自实现）。",
       "records" =>
-        for {name, {seq, n}, preset, design, tick, event, fields} <- records(c) do
+        for {name, {seq, n}, preset, design, tick, event, fields} <- elem(records, 0) do
           %{
             "id" => name,
             "sid" => [seq, n],
@@ -315,6 +354,17 @@ defmodule VoxelRegion.MagicStructureWireSamplesTest do
       "states" =>
         for {preset, {seq, n}, tick, wire} <- states(c) do
           %{"sid" => [seq, n], "preset" => preset, "tick" => tick, "state" => json(wire)}
+        end,
+      "burst_threshold_mj" => Bursts.threshold_mj(),
+      "bursts" =>
+        for {name, {seq, n}, mj, burst} <- bursts(records) do
+          %{
+            "id" => name,
+            "source" => "structure",
+            "ref" => [seq, n],
+            "released_mj" => mj,
+            "fields" => burst && json(burst)
+          }
         end
     }
     |> Jason.encode!()
@@ -346,6 +396,11 @@ defmodule VoxelRegion.MagicStructureWireSamplesTest do
              [nil, 1, 1, 2, 3, 4, 5, 6]
 
     assert length(file["states"]) == 2
+
+    # 爆发样本至少一热一冷（温度 > 0 与 = 0），且至少一条终止未到门槛（客户端不播爆炸的一侧）。
+    emitted = for %{"fields" => f} <- file["bursts"], f != nil, do: f
+    assert Enum.any?(emitted, &(&1["temperature_k"] > 0)) and Enum.any?(emitted, &(&1["temperature_k"] == 0))
+    assert Enum.any?(file["bursts"], &(&1["fields"] == nil))
 
     for key <- (Map.keys(expected) ++ Map.keys(file)) |> Enum.uniq(),
         do:

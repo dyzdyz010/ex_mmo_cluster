@@ -58,7 +58,9 @@ defmodule MmoContracts.Voxel.Codec do
          protection: :bytes,
          structures: :bytes,
          casts: :bytes,
-         structure_states: :bytes
+         structure_states: :bytes,
+         # Hello 49：能量爆发记录（`encode_bursts/1`，每条 69 B），只在增量批次出现。
+         bursts: :bytes
        ]},
     # 身体闭环 H2（Hello 31）：复活瞬移。本人在 apply_tick − 1 的移动状态换成 state（会话出生点），apply_tick 起从它推进。
     # 与 CollisionWindow、TimelineFence 同一可靠流：流送时紧接在覆盖出生点的新窗口之前发出（同一 apply_tick）。
@@ -1280,6 +1282,7 @@ defmodule MmoContracts.Voxel.Codec do
          structures: structures,
          casts: casts,
          structure_states: states,
+         bursts: bursts,
          complete: complete
        }) do
     {:ok, delta} = decode_protection(bytes)
@@ -1299,6 +1302,10 @@ defmodule MmoContracts.Voxel.Codec do
     true =
       states == %{} or
         (complete == 0 and not Enum.any?(Map.keys(states), &Map.has_key?(records, &1)))
+
+    # 爆发是瞬时事件、不是存续状态：完整快照（新订阅、换窗口）从不重放已发生的爆发（Hello 49）。
+    {:ok, bursts} = decode_bursts(bursts)
+    true = complete == 0 or bursts == %{}
   end
 
   defp accept_m1(_), do: :ok
@@ -1616,6 +1623,94 @@ defmodule MmoContracts.Voxel.Codec do
       temperature_dk: min(0xFFFF, round(record.temperature_k * 10)),
       glow_w: min(0xFFFF, round(record.glow_w))
     }
+  end
+
+  # 爆发来源（Hello 49）：线上 `source` u8 的唯一编号表。1 = 魔法结构终止时的一次性能量释放；其余编号保留，解码拒绝。
+  # 新来源（地质泄放、化学爆燃等）只在这里加一个编号，记录布局不变。
+  @burst_sources [structure: 1]
+
+  @doc "爆发来源名 → 线上 `source` 编号（`encode_bursts/1` 的键）；表外名字显式失败。"
+  def burst_source(name), do: Keyword.fetch!(@burst_sources, name)
+
+  @doc """
+  能量爆发增量 `%{{来源, {ref_seq, ref_n}} => 爆发}` 的线字节（PropertyBatch `bursts` 字段，Hello 49）。
+  每条 69 B、大端、按 (source, ref_seq, ref_n) 严格升序且唯一；坐标为 canonical 米（Y-up）：
+
+      偏移  0 source:u8 (1 结构) | 1 ref_seq:u64 | 9 ref_n:u32 (来源内引用；结构 = 结构 id)
+          13 t0_us:u64 (服务器时间线 `MmoContracts.ServerTime`，爆发发生的提交时刻)
+          21 center:f64×3 | 45 radius_m:f64 (> 0) | 53 energy_mj:u64 (> 0，释放能量，整数 mJ)
+          61 temperature_k:f64 (≥ 0；0 表示非热释放，冷爆发)
+
+  爆发的键：`t0_us center radius_m energy_mj temperature_k`；来源名见 `burst_source/1`。爆发是瞬时事件：只随产生它的
+  那笔事务出现在增量批里，不落盘、不进完整快照（`decode_m1/1` 拒绝带爆发的完整批）。客户端按
+  (服务端时钟 µs − t0_us)/1e6 求已过时长，迟到的表现从该时刻接续。
+
+  不满足约束的爆发编码时显式失败（`ArgumentError`）。解码时浮点字段必须有限：Erlang 的 `float-64` 位串匹配不接受
+  NaN 与 ±Inf，这样的记录整体不匹配，返回 `{:error, :invalid_burst}`。
+  """
+  def encode_bursts(delta) do
+    delta
+    |> Enum.map(fn {{source, {seq, n}} = key, burst} ->
+      code = Keyword.get(@burst_sources, source)
+      f = Map.merge(burst, %{source: code, ref_seq: seq, ref_n: n})
+
+      burst_fields_valid?(f) ||
+        raise ArgumentError, "爆发 #{inspect(key)} 不满足 Hello 49 约束：#{inspect(burst)}"
+
+      f
+    end)
+    |> Enum.sort_by(&{&1.source, &1.ref_seq, &1.ref_n})
+    |> Enum.map(fn f ->
+      {x, y, z} = f.center
+
+      <<f.source::8, f.ref_seq::64, f.ref_n::32, f.t0_us::64, x::float-64, y::float-64,
+        z::float-64, f.radius_m::float-64, f.energy_mj::64, f.temperature_k::float-64>>
+    end)
+    |> IO.iodata_to_binary()
+  end
+
+  @doc "`encode_bursts/1` 的逆，返回 `{:ok, %{{来源, {ref_seq, ref_n}} => 爆发}}` 或 `{:error, :invalid_burst}`。"
+  def decode_bursts(bytes), do: decode_bursts(bytes, nil, %{})
+
+  defp decode_bursts(<<>>, _, acc), do: {:ok, acc}
+
+  defp decode_bursts(
+         <<source::8, seq::64, n::32, t0::64, x::float-64, y::float-64, z::float-64,
+           radius::float-64, energy::64, temperature::float-64, rest::binary>>,
+         previous,
+         acc
+       )
+       when previous == nil or {source, seq, n} > previous do
+    f = %{
+      source: source,
+      ref_seq: seq,
+      ref_n: n,
+      t0_us: t0,
+      center: {x, y, z},
+      radius_m: radius,
+      energy_mj: energy,
+      temperature_k: temperature
+    }
+
+    if burst_fields_valid?(f) do
+      {name, ^source} = List.keyfind(@burst_sources, source, 1)
+      burst = Map.take(f, [:t0_us, :center, :radius_m, :energy_mj, :temperature_k])
+      decode_bursts(rest, {source, seq, n}, Map.put(acc, {name, {seq, n}}, burst))
+    else
+      {:error, :invalid_burst}
+    end
+  end
+
+  defp decode_bursts(_, _, _), do: {:error, :invalid_burst}
+
+  # 编码与解码共用的唯一约束（Hello 49）：来源在编号表内；整数字段在各自宽度内（编码端防截断）；半径为正、能量为正、
+  # 温度非负。浮点有限性在解码端由位串匹配保证，编码端的 Erlang 浮点本身恒有限。
+  defp burst_fields_valid?(f) do
+    f.source in Keyword.values(@burst_sources) and f.ref_seq in 0..0xFFFF_FFFF_FFFF_FFFF and
+      f.ref_n in 0..0xFFFF_FFFF and f.t0_us in 0..0xFFFF_FFFF_FFFF_FFFF and
+      match?({x, y, z} when is_number(x) and is_number(y) and is_number(z), f.center) and
+      is_number(f.radius_m) and f.radius_m > 0 and f.energy_mj in 1..0xFFFF_FFFF_FFFF_FFFF and
+      is_number(f.temperature_k) and f.temperature_k >= 0
   end
 
   # 名字列表 ↔ 位掩码（位号 = 名字在表中的下标）。表外名字显式失败（`ArgumentError`）。

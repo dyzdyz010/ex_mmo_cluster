@@ -23,6 +23,10 @@ defmodule VoxelRegion.MagicStructureWorldTest do
   - 决策稿 §11.3 #16（静止结构的首次导热边，设计 §5.4〈遇〉行；用户 2026-11-26 裁定 ①②③）：不带〈投〉的〈热〉〈遇〉程序由
     发布预设改槽、经真实解码器接纳；导热边的出现经公共入口产生——〈附〉出生即贴墙、运维编辑 `World.apply_edits/2` 放上或拆掉
     石格、Scene 的身体报告 `{:body_contact, …}`。期望取设计与裁定（第 1 拍、live 2、一生一次、接触开始即唤醒），不复制算法。
+  - 能量爆发（Hello 49，决策稿 `docs/10-active/magic/2026-11-29-burst-event-hello49.md`）：终止与它的爆发在同一笔事务里，
+    E 取同一次终止的 `released_mj`（日志 `voxel_structure_end`）、中心取终态 rest、温度取终态端口温度、t0 取注入的服务器
+    时间线；爆发只广播（日志回放里没有 `bursts` 键）、新订阅的完整快照不带。期望取决策稿的规则（门槛、半径律由
+    `World.Bursts` 唯一定义，这里只核对接线），场景沿用火球撞墙、驱散灯、法杖光弹与冷重启散解。
   - 不覆盖：驱散与打断（切片 6）、准入与触发预算（切片 7）。
   """
   use ExUnit.Case, async: false
@@ -30,7 +34,7 @@ defmodule VoxelRegion.MagicStructureWorldTest do
   alias MmoContracts.Voxel.Codec
   alias VoxelRegion.{OverlayLog, World}
   alias VoxelRegion.Magic.{Catalog, Cost, Program, Semblance, Structure}
-  alias VoxelRegion.World.{Casting, Closure, Structures}
+  alias VoxelRegion.World.{Bursts, Casting, Closure, Structures}
   alias VoxelRegion.TestSupport.{Actor, Log, Source}
 
   @properties "b1aca50376c972b4d40b75f19bc6fb36a535e897e0ae73223e8b0e52235aa3ec"
@@ -1056,6 +1060,10 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     assert log =~ ~r/voxel_projectile_restored_dissipated /
     assert log =~ "rest=#{inspect({x, y, z})}"
 
+    # 冷重启散解同样经释放入口：火球储能远超门槛 → 爆发（此时尚无订阅者），但爆发只广播，日志回放里没有 `bursts` 键。
+    assert log =~ ~r/voxel_burst source=structure sid=#{sid} .*emitted=true /
+    refute Enum.any?(replay_log(c), &Map.has_key?(&1, :bursts))
+
     s = observe(c.w)
     assert s.structures == %{}
     assert s.thermal.anima_radiated_mj > before.anima_radiated_mj
@@ -1773,6 +1781,26 @@ defmodule VoxelRegion.MagicStructureWorldTest do
 
   # 火球自默认手边瞄向墙石 (2, 2, 4)：返回 {结构 id, 施放时预测的落点}。预测落点即施放时弹道求交的命中点（z = 4 面外一个
   # 半径）；真实飞行按 50 ms 弦段求交，与预测相差毫米级（W5-1）。施放后飞行不推进，直到 `fly_into_wall/2`。
+  # 收下邮箱里已到的全部增量事务（按到达顺序）。
+  defp drain_txns do
+    Stream.repeatedly(fn ->
+      receive do
+        {:canonical_delta, %{transaction: txn}} -> txn
+      after
+        0 -> nil
+      end
+    end)
+    |> Enum.take_while(& &1)
+  end
+
+  defp replay_log(c), do: OverlayLog.File.replay(Path.join(c.root, "overlay.log"))
+
+  # 唯一一笔带 `id` 终止记录（live ≠ 1）的事务。
+  defp ending_txn(txns, id) do
+    assert [txn] = for(%{structures: %{^id => %{live: live}}} = t <- txns, live != 1, do: t)
+    txn
+  end
+
   defp fireball(c, at) do
     {id, record} = build_program(c, @wall_micro, program("fireball"), at)
     {id, record.rest}
@@ -1974,5 +2002,79 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     fly_into_wall(c, second)
     commit(c)
     assert debt(persisted(c, theirs)) > 0
+  end
+
+  # ── 能量爆发（Hello 49，决策稿 2026-11-29-burst-event-hello49.md）──
+
+  test "Hello 49 火球撞墙：终止记录与热爆发同一笔事务；E = released_mj、中心 = rest、温度 = 端口温度、t0 = 服务器时间线；不落盘、完整快照不带",
+       c do
+    fund(c, 1_000_000, 1_000_000)
+    subscribe(c)
+    {id, _} = fireball(c, 2_000_000)
+
+    log =
+      info_log(fn ->
+        fly_until(c, 1.0, fn -> not Map.has_key?(observe(c.w).structures, id) end)
+      end)
+
+    txn = ending_txn(drain_txns(), id)
+    ended = txn.structures[id]
+    assert ended.live == Codec.structure_end_live(:contact)
+    assert %{{:structure, ^id} => burst} = txn.bursts
+    assert map_size(txn.bursts) == 1
+
+    mj = released_mj(log, id)
+    assert burst.energy_mj == mj and mj >= Bursts.threshold_mj()
+    assert burst.center == ended.rest
+    assert burst.temperature_k == ended.temperature_k and burst.temperature_k > 0
+    assert burst.radius_m == Bursts.radius_m(mj)
+    # 服务器时间线 = 注入的单调时钟 + 本 VM 的墙钟锚点（`MmoContracts.ServerTime`），与施放记录 t0 同一条线。
+    assert burst.t0_us == MmoContracts.ServerTime.server_us({FlightClock, c.clock})
+
+    sid = Regex.escape(inspect(id))
+    assert log =~ ~r/voxel_burst source=structure sid=#{sid} .*emitted=true .*energy_mj=#{mj} /
+
+    # 只广播：日志回放里没有 `bursts` 键；之后订阅的完整快照不重放已发生的爆发。
+    refute Enum.any?(replay_log(c), &Map.has_key?(&1, :bursts))
+    refute Map.has_key?(subscribe(c), :bursts)
+  end
+
+  test "Hello 49 驱散脉冲正中的灯：无〈热〉的终止是冷爆发（温度 0），与 live 5 同一笔事务", c do
+    fund(c, 1_000_000, 1_000_000)
+    subscribe(c)
+    lamp = hand_lamp(c, pulse_center(c), 2_000_000)
+    {_pulse, _} = build_pulse(c, 3_000_000)
+    drain_txns()
+
+    log = info_log(fn -> commit(c) end)
+    txn = ending_txn(drain_txns(), lamp)
+    assert txn.structures[lamp].live == Codec.structure_end_live(:dispelled)
+    mj = released_mj(log, lamp)
+    assert mj >= Bursts.threshold_mj()
+
+    assert %{{:structure, ^lamp} => %{temperature_k: +0.0, energy_mj: ^mj} = burst} = txn.bursts
+    assert burst.center == txn.structures[lamp].rest
+  end
+
+  test "Hello 49 法杖光弹（〈蓄〉1742 J）飞行中衰竭：释放远低于 25 kJ 门槛，终止事务不带 bursts，日志记 emitted=false", c do
+    fund(c, 1_000_000, 1_000_000)
+    subscribe(c)
+    {id, _record} = build_program(c, @leaf_micro, bolt(), 2_000_000, {1.0, 0.0, 0.0})
+
+    log =
+      info_log(fn ->
+        Enum.reduce_while(1..4, nil, fn _, _ ->
+          fly_until(c, 0.5, fn -> false end)
+          commit(c)
+          if Map.has_key?(observe(c.w).structures, id), do: {:cont, nil}, else: {:halt, :ok}
+        end)
+      end)
+
+    txn = ending_txn(drain_txns(), id)
+    assert txn.structures[id].live == Codec.structure_end_live(:exhausted)
+    refute Map.has_key?(txn, :bursts)
+    assert released_mj(log, id) < Bursts.threshold_mj()
+    sid = Regex.escape(inspect(id))
+    assert log =~ ~r/voxel_burst source=structure sid=#{sid} .*emitted=false .*threshold_mj=25000000/
   end
 end

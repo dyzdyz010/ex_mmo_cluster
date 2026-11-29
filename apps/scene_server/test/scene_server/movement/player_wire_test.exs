@@ -76,6 +76,37 @@ defmodule SceneServer.Movement.PlayerWireTest do
                -1::signed-32, 9::64>>
 
     assert stats == %{states: 0, epochs: 2, body_bytes: 40}
+    # 完整快照的 value 不带爆发：bursts 为空字节。
+    assert batch.bursts == <<>>
+  end
+
+  test "property_batch 把本事务的能量爆发编码进 bursts（Hello 49，与 Voxel.Codec.encode_bursts/1 同字节）" do
+    burst = %{
+      t0_us: 1_700_000_000_500_000,
+      center: {0.5, 1.25, 7.5},
+      radius_m: 3.82,
+      energy_mj: 446_234_049,
+      temperature_k: 2000.0
+    }
+
+    bursts = %{{:structure, {103, 0}} => burst}
+
+    value = %{
+      seq: 43,
+      property_context: %{
+        hp_enabled: true,
+        digest: :binary.copy(<<0xAB>>, 32),
+        thermal_enabled: true,
+        ambient_kelvin: 293.15
+      },
+      bursts: bursts
+    }
+
+    assert {:ok, %Voxel.PropertyBatch{complete: 0} = batch, _stats} =
+             PlayerWire.property_batch(identity(), value, false, {{0, 0, 0}, {1, 1, 1}})
+
+    assert batch.bursts == Voxel.Codec.encode_bursts(bursts)
+    assert byte_size(batch.bursts) == 69
   end
 
   test "collision_window、collision_applied、relocate 与 body_state 投影保留完整字段" do

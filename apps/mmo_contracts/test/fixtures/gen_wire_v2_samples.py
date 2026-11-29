@@ -7,6 +7,9 @@
 #
 # 用法（仓库根目录为参数）：python -I apps/mmo_contracts/test/fixtures/gen_wire_v2_samples.py <仓库根>
 # 何时重跑：目录 digest、程序样本、报价样本或结构样本变化后。重跑前先通知客户端，提交后附 commit。
+# Hello 49：PropertyBatch 末尾追加 bursts（能量爆发，每条 69 B）；爆发字段取 structure-v2-samples.json 的 bursts
+# （服务端 World.Bursts.structure_release/5 对各终止样本的产出），本脚本只按决策稿
+# docs/10-active/magic/2026-11-29-burst-event-hello49.md §3 的字段表排字节。
 import json, math, struct, sys
 
 root = sys.argv[1]
@@ -219,7 +222,7 @@ states_sample = {"id": "structure_states_v2", "frame": "PropertyBatch structure_
 
 # ---- PropertyBatch（M1 Voxel envelope 类型 5）：结构记录与状态增量同批 ----
 BATCH_IDENTITY = [1, 2, 3]
-def property_batch(complete, structure_parts, state_parts, prefix="batch"):
+def property_batch(complete, structure_parts, state_parts, burst_parts=(), prefix="batch"):
     body = Seg()
     for name, v in zip(["session_epoch", "scene_id", "scene_epoch"], BATCH_IDENTITY): body.add(f"identity.{name}", "u64", u(v, 64))
     body.add("transaction_seq", "u64", u(7, 64))
@@ -240,6 +243,9 @@ def property_batch(complete, structure_parts, state_parts, prefix="batch"):
     thex = "".join(p.hex() for p in state_parts)
     body.add("structure_states.len", "u32", u(len(thex) // 2, 32))
     if thex: body.add("structure_states", f"{len(thex)//2}B", thex)
+    bhex = "".join(p.hex() for p in burst_parts)
+    body.add("bursts.len", "u32", u(len(bhex) // 2, 32))
+    if bhex: body.add("bursts", f"{len(bhex)//2}B", bhex)
     frame = Seg()
     frame.add("envelope.marker", "u8", "ff")
     frame.add("envelope.version", "u16", u(1, 16))
@@ -258,11 +264,53 @@ assert not ({tuple(records[i]["sid"]) for i in batch_ids} & state_sids)
 batch_sample = {"id": "property_batch_structures_v2", "frame": "M1 Voxel PropertyBatch（domain 3，kind 5）", "direction": "下行",
                 "design": "增量批（complete 0）：structures 依次为 " + "、".join(f"structure_record_v2_{i}" for i in batch_ids)
                           + "（id 升序）；casts 为空；structure_states 同 structure_states_v2（id 与 structures 不重）。"
-                          "字段顺序：…protection、structures、casts、structure_states（Hello 46 末尾新增 structure_states）",
+                          "字段顺序：…protection、structures、casts、structure_states（Hello 46 末尾新增 structure_states）、"
+                          "bursts（Hello 49 末尾新增，本批为空：0 长度前缀）",
                 "structure_samples": batch_ids, "states_sample": "structure_states_v2",
                 "identity": BATCH_IDENTITY, "transaction_seq": 7, "l0_min": [0, 0, 0], "l0_max_exclusive": [1, 1, 1],
                 "complete": 0, "hp_enabled": 1, "digest_hex": "a5" * 32, "thermal_enabled": 1, "ambient_kelvin": 293.15,
                 "total_bytes": batch.off, "segments": batch.segs, "hex": batch.hex()}
+
+# ---- 能量爆发（Hello 49，决策稿 2026-11-29-burst-event-hello49.md §3，每条 69 B）----
+# 来源编号表（与决策稿逐字相同；codec 另有自己的定义，二者由本样本对拍）。
+BURST_SOURCES = {"structure": 1}
+
+def burst_record(b, prefix):
+    f = b["fields"]
+    s = Seg()
+    s.add(f"{prefix}.source", "u8", u(BURST_SOURCES[b["source"]], 8))
+    s.add(f"{prefix}.ref_seq", "u64", u(b["ref"][0], 64))
+    s.add(f"{prefix}.ref_n", "u32", u(b["ref"][1], 32))
+    s.add(f"{prefix}.t0_us", "u64", u(f["t0_us"], 64))
+    for k, v in zip("xyz", f["center"]): s.add(f"{prefix}.center.{k}", "f64", f64(v))
+    s.add(f"{prefix}.radius_m", "f64", f64(f["radius_m"]))
+    s.add(f"{prefix}.energy_mj", "u64", u(f["energy_mj"], 64))
+    s.add(f"{prefix}.temperature_k", "f64", f64(f["temperature_k"]))
+    assert s.off == 69
+    return s
+
+emitted = [b for b in ss["bursts"] if b["fields"] is not None]
+assert all(b["fields"]["energy_mj"] >= ss["burst_threshold_mj"] for b in emitted)
+assert all(b["released_mj"] < ss["burst_threshold_mj"] for b in ss["bursts"] if b["fields"] is None)
+burst_parts = {b["id"]: burst_record(b, f"{b['source']}:{sid_key(b['ref'])}") for b in emitted}
+burst_samples = [{
+    "id": f"burst_{b['id']}", "frame": "PropertyBatch bursts（能量爆发）", "direction": "下行（广播）",
+    "design": f"{records[b['id']]['design']}：释放 {b['released_mj']} mJ ≥ 门槛 {ss['burst_threshold_mj']} mJ，"
+              f"{'热' if b['fields']['temperature_k'] > 0 else '冷（无〈热〉，温度 0）'}爆发",
+    "structure_sample": b["id"], "source": b["source"], "ref": b["ref"], "total_bytes": burst_parts[b["id"]].off,
+    "fields": b["fields"], "segments": burst_parts[b["id"]].segs, "hex": burst_parts[b["id"]].hex()} for b in emitted]
+
+# 增量批：终止记录与它们的爆发同批（同一笔事务），爆发按 (source, ref) 升序。
+burst_batch_ids = ["fireball_contact", "lamp_collapsed"]
+burst_batch = property_batch(0, [record_parts[i] for i in burst_batch_ids], [], [burst_parts[i] for i in burst_batch_ids])
+burst_batch_sample = {"id": "property_batch_bursts", "frame": "M1 Voxel PropertyBatch（domain 3，kind 5）", "direction": "下行",
+                      "design": "增量批（complete 0）：structures 为 structure_record_v2_fireball_contact、structure_record_v2_lamp_collapsed"
+                                "（终止事件），bursts 为同一两次终止的爆发 burst_fireball_contact（热）、burst_lamp_collapsed（冷），"
+                                "按 (source, ref) 升序；casts、structure_states 为空",
+                      "structure_samples": burst_batch_ids, "burst_samples": [f"burst_{i}" for i in burst_batch_ids],
+                      "identity": BATCH_IDENTITY, "transaction_seq": 7, "l0_min": [0, 0, 0], "l0_max_exclusive": [1, 1, 1],
+                      "complete": 0, "hp_enabled": 1, "digest_hex": "a5" * 32, "thermal_enabled": 1, "ambient_kelvin": 293.15,
+                      "total_bytes": burst_batch.off, "segments": burst_batch.segs, "hex": burst_batch.hex()}
 
 # ---- 反例 ----
 spell_hex = spell["hex"]
@@ -324,9 +372,33 @@ batch_negatives = [
      property_batch(1, [record_parts["fireball_flight"]], state_segs)),
     ("property_batch_state_overlaps_record", "增量批含 lamp_born {101, 0}，structure_states_v2 也有 {101, 0}：同批已有结构记录的 id 不得再出现在增量里",
      property_batch(0, [record_parts["lamp_born"]], state_segs)),
+    ("property_batch_complete_with_bursts", "完整批只含 fireball_flight（live 1），却带 burst_fireball_contact：爆发是瞬时事件，完整快照从不携带（Hello 49）",
+     property_batch(1, [record_parts["fireball_flight"]], [], [burst_parts["fireball_contact"]])),
+]
+
+# 能量爆发反例（Hello 49）：偏移从本条记录第 0 字节起。浮点 NaN / ±Inf 逐个字段覆盖（解码端必须拒绝非有限值）。
+hot_hex, cold_hex = burst_parts["fireball_contact"].hex(), burst_parts["lamp_collapsed"].hex()
+NAN, POS_INF, NEG_INF = "7ff8000000000000", "7ff0000000000000", "fff0000000000000"
+F64_FIELDS = [("center_x", 21), ("center_y", 29), ("center_z", 37), ("radius_m", 45), ("temperature_k", 61)]
+burst_negatives = [
+    ("burst_source_0", "fireball_contact 爆发偏移 0 的 source 改为 0（未定义）", put_u8(hot_hex, 0, 0)),
+    ("burst_source_2", "fireball_contact 爆发偏移 0 的 source 改为 2（保留，Hello 49 只定义 1 结构）", put_u8(hot_hex, 0, 2)),
+    ("burst_radius_zero", "fireball_contact 爆发偏移 45 的 radius_m 改为 0.0（半径必须为正）", put_hex(hot_hex, 45, f64(0.0))),
+    ("burst_radius_negative", "fireball_contact 爆发偏移 45 的 radius_m 改为 −1.0", put_hex(hot_hex, 45, f64(-1.0))),
+    ("burst_energy_zero", "fireball_contact 爆发偏移 53 的 energy_mj 改为 0（能量必须为正）", put_hex(hot_hex, 53, u(0, 64))),
+    ("burst_temperature_negative", "lamp_collapsed 爆发偏移 61 的 temperature_k 改为 −1.0", put_hex(cold_hex, 61, f64(-1.0))),
+] + [
+    (f"burst_{name}_{tag}", f"fireball_contact 爆发偏移 {off} 的 {name} 改为 {label}（浮点必须有限）", put_hex(hot_hex, off, bits))
+    for name, off in F64_FIELDS for tag, label, bits in [("nan", "NaN", NAN), ("pos_inf", "+Inf", POS_INF), ("neg_inf", "−Inf", NEG_INF)]
+] + [
+    ("burst_unsorted", "lamp_collapsed {1, 105, 0} 在前、fireball_contact {1, 103, 0} 在后：(source, ref) 必须严格升序", cold_hex + hot_hex),
+    ("burst_duplicate", "fireball_contact 爆发重复两次：(source, ref) 必须唯一", hot_hex + hot_hex),
+    ("burst_truncated", "fireball_contact 爆发去掉最后 1 B（68 B）", hot_hex[:-2]),
 ]
 negatives += [{"id": i, "frame": "PropertyBatch structures（结构记录 v2）" if e == "invalid_structure" else "PropertyBatch structure_states（结构状态增量）",
                "expect": e, "mutation": m, "hex": h} for i, e, m, h in structure_negatives]
+negatives += [{"id": i, "frame": "PropertyBatch bursts（能量爆发）", "expect": "invalid_burst", "mutation": m, "hex": h}
+              for i, m, h in burst_negatives]
 negatives += [{"id": i, "frame": "M1 Voxel PropertyBatch（domain 3，kind 5）", "expect": "invalid_m1_message", "mutation": m,
                "complete": int(f.segs[[x["field"] for x in f.segs].index("complete")]["hex"], 16), "hex": f.hex()} for i, m, f in batch_negatives]
 
@@ -336,6 +408,9 @@ doc = {
             "每个样本的 segments 逐字段列出偏移（从本帧/本段第 0 字节起）、类型与字节，hex 是 segments 的拼接；"
             "全部大端，f64 为 IEEE 754 binary64 位型。fields 是解码后的字段值（0x83 是编码输入）。改样本前先通知客户端，提交后附 commit。",
     "protocol_version": 46,
+    "property_batch_protocol_version": 49,
+    "protocol_note": "魔法记录布局（0x82、0x83、施放记录、结构记录、状态增量）在 Hello 46 冻结、此后未变；PropertyBatch 帧（property_batch_*）"
+                     "按 Hello 49 布局：末尾追加 bursts（u32 长度 + 69 B 记录），不带爆发的批多出 4 B 的 0 长度前缀。",
     "catalog_digest": digest,
     "ir_samples": "apps/voxel_region/test/fixtures/magic/ir-v2-samples.json（program_hex 的唯一来源；本文件的程序字节须与之相同，catalog_digest 亦同）",
     "quote_samples": "apps/voxel_region/test/fixtures/magic/quote-v2-samples.json（0x83 报价字段与施放记录 steps 的来源）",
@@ -349,15 +424,22 @@ doc = {
                       "完整快照批（complete 1）只含 live 1 且不带 structure_states。状态增量每条 20 B，按 id 升序且唯一，"
                       "temperature_dk = round(T·10)、glow_w = round(W)（半数远离零），饱和到 65535；同批已有结构记录的 id 不得再出现在增量里。"
                       "flags 第 1 位 massless 为 1 时客户端插值不加重力项。",
+    "burst_sources": BURST_SOURCES,
+    "burst_threshold_mj": ss["burst_threshold_mj"],
+    "burst_note": "能量爆发每条 69 B、大端：0 source:u8 | 1 ref_seq:u64 | 9 ref_n:u32 | 13 t0_us:u64 | 21 center:f64×3 | 45 radius_m:f64 | "
+                  "53 energy_mj:u64 | 61 temperature_k:f64。按 (source, ref_seq, ref_n) 严格升序且唯一；source 只收 1（结构，ref = 结构 id）；"
+                  "radius_m > 0、energy_mj > 0、temperature_k ≥ 0（0 = 冷爆发），浮点必须有限。只在增量批出现，完整批（complete 1）带爆发即拒绝。"
+                  "半径 R = 5 m × (E / 1 MJ)^(1/3)，门槛 25 kJ，均由服务端给出，客户端不重算。",
     "rejects_bits": ["capacity", "domain", "first_tick", "ambient_floor", "thermal_step"],
     "rejects_note": "0x83 rejects 位掩码的第 i 位 = rejects_bits[i]（T5、T6、T13、T14、T15）；0x68 拒绝原因串 \"rejects:<检查名,…>\" 按同一位序以逗号连接，如 \"rejects:first_tick,thermal_step\"；射线在射程内没命中为 \":no_target\"",
     "generator": "apps/mmo_contracts/test/fixtures/gen_wire_v2_samples.py（仓库根为参数）；不调用被测 codec",
     "verified_by": "测试 apps/mmo_contracts/test/mmo_contracts/magic_wire_test.exs 只读本文件：断言 segments 拼接 = hex、解码/编码与 hex 逐字节一致；本文件不由测试改写",
-    "samples": [spell, caster, casts] + structure_samples + [states_sample, batch_sample],
+    "samples": [spell, caster, casts] + structure_samples + [states_sample, batch_sample] + burst_samples + [burst_batch_sample],
     "negatives": negatives,
 }
 out = f"{root}/apps/mmo_contracts/test/fixtures/wire-v2-samples.json"
 import os; os.makedirs(os.path.dirname(out), exist_ok=True)
 with open(out, "w", encoding="utf-8", newline="\n") as fh:
     json.dump(doc, fh, ensure_ascii=False, indent=2); fh.write("\n")
-print(out, spell["total_bytes"], caster["total_bytes"], casts["total_bytes"], len(structure_samples), states_sample["total_bytes"], batch_sample["total_bytes"], len(negatives))
+print(out, spell["total_bytes"], caster["total_bytes"], casts["total_bytes"], len(structure_samples), states_sample["total_bytes"], batch_sample["total_bytes"],
+      len(burst_samples), burst_batch_sample["total_bytes"], len(negatives))

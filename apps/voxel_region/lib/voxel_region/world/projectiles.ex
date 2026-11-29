@@ -368,7 +368,8 @@ defmodule VoxelRegion.World.Projectiles do
         {state, extra} =
           Enum.reduce(flights, {state, %{}}, fn {id, _}, {state, extra} ->
             {state, more} = Structures.dissipate(state, id, :restored)
-            {state, Map.merge(extra, more, fn :structures, a, b -> Map.merge(a, b) end)}
+            # 同名键（终止记录、能量爆发）都是按 id 的增量，逐键合并。
+            {state, Map.merge(extra, more, fn _key, a, b -> Map.merge(a, b) end)}
           end)
 
         next = HeatCommit.thermal_commit(state, [], extra)

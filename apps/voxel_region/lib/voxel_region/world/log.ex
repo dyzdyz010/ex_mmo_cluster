@@ -29,6 +29,12 @@ defmodule VoxelRegion.World.Log do
 
   defp delta(old, now), do: for({id, _} <- Map.merge(old, now), Map.get(old, id) != Map.get(now, id), into: %{}, do: {id, Map.get(now, id)})
 
+  # 只随本次广播、从不落盘也不进回放尾的事务字段（唯一定义）：实时落体帧、待施放记录、操作反馈与能量爆发（Hello 49）。
+  @broadcast_only [:liquid_falls, :casts, :operation, :bursts]
+
+  @doc "只随本次广播的事务字段：日志、检查点、回放尾与副本的增量历史都不保留它们。"
+  def broadcast_only, do: @broadcast_only
+
   @doc """
   按已备好的日志表示追加；实时落体帧、待施放与操作反馈只随本次广播。
 
@@ -38,8 +44,9 @@ defmodule VoxelRegion.World.Log do
   """
   def append_journal(%{log: {backend, handle}} = state, journal, principal) do
     with :ok <- VoxelRegion.Access.authorize_writes(principal, state.protection, fn -> write_set(state, journal) end),
-      do: backend.append(handle, Map.drop(journal, [:liquid_falls, :casts, :operation]))
+      do: backend.append(handle, Map.drop(journal, @broadcast_only))
   end
+
 
   defp write_set(state, journal) do
     rows = Map.get(journal, :property_states, [])
@@ -96,7 +103,7 @@ defmodule VoxelRegion.World.Log do
     # 正文在持久日志里。检查点正文是整份世界（全部世代、属性行与账本），线上检查点经任务消息复制回来、不与 World 状态共享。
     txn = if match?(%{entries: [], coarse: []}, full) or Map.has_key?(full, :interaction_history),
       do: projection(full),
-      else: Map.drop(full, [:liquid_falls, :casts, :operation, :interaction, :interaction_floor])
+      else: Map.drop(full, @broadcast_only ++ [:interaction, :interaction_floor])
     %{state | entries: Map.put(state.entries, txn.seq, txn),
       entry_regions: LogProjection.index(state.entry_regions, txn)}
   end

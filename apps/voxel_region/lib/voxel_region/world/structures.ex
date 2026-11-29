@@ -31,7 +31,16 @@ defmodule VoxelRegion.World.Structures do
     S -->|本拍终止 → 释放事件| Q[thermal.structure_releases]
     P[投射物提交点<br/>land / hit_body / deliver / dissipate] -->|终止 → 释放事件| Q
     Q -->|下一热拍拍首取走：第 6 步剂量| S
+    S -->|E ≥ 25 kJ 的释放 → bursts| B
+    P -->|E ≥ 25 kJ 的释放 → bursts| B
   ```
+
+  ## 能量爆发（Hello 49，决策稿 `docs/10-active/magic/2026-11-29-burst-event-hello49.md`）
+
+  每次终止的释放经同一个私有入口 `release/6`：除了追加上节的剂量事件，还按 `World.Bursts` 判定是否爆发（只看释放能量，
+  与终止类型无关）。爆发随终止记录放进同一笔事务的 `bursts` 字段，客户端在同一个 PropertyBatch 里同时收到终止事件与
+  爆发；爆发只广播，不落盘（`World.Log.broadcast_only/0`）、不进完整快照。可观测：每次终止一行
+  `voxel_burst source=structure sid cid emitted=true|false …`。
 
   ## 持久化（Q4-7）
 
@@ -132,7 +141,7 @@ defmodule VoxelRegion.World.Structures do
   alias VoxelRegion.{Access, Damage}
   alias VoxelRegion.Magic.{Catalog, Semblance, Structure}
   alias VoxelRegion.Magic.Program.Group
-  alias VoxelRegion.World.{MagicAdmission, Thermal}
+  alias VoxelRegion.World.{Bursts, MagicAdmission, Thermal}
   import VoxelRegion.World.Canonical
 
   # 空间网格边长（m）：每拍开始建一次，邻居查找只看相邻 27 格（设计 §5.3 第 1 步“8 m 空间网格”）。
@@ -832,8 +841,8 @@ defmodule VoxelRegion.World.Structures do
   发状态增量。`heat` 是本拍内核给各结构节点的净热（J，`World.Thermal` 按调用累计）；`edges` 是本拍连上过导热边的结构
   及对端种类（`%{id => [:cell | :body]}`，同样按调用累计），用于〈遇〉的首次导热边（`step_one/9`）。
 
-  返回 `{state, extra}`，`extra` 是随本次热事务下发的 `%{structures: 删除或终止记录, structure_states: 完整记录}`
-  （没有变化的键省略）。调用方负责把 `thermal.commit_tick` 置为 `tick`。
+  返回 `{state, extra}`，`extra` 是随本次热事务下发的
+  `%{structures: 删除或终止记录, structure_states: 完整记录, bursts: 本拍终止的能量爆发}`（没有变化的键省略）。调用方负责把 `thermal.commit_tick` 置为 `tick`。
   """
   def tick(state, tick, heat, edges) do
     structures = all(state)
@@ -873,6 +882,7 @@ defmodule VoxelRegion.World.Structures do
         ended: 0,
         records: %{},
         states: %{},
+        bursts: %{},
         step_us: [],
         rounding: 0.0,
         budget: budget,
@@ -914,7 +924,7 @@ defmodule VoxelRegion.World.Structures do
       )
 
       extra =
-        [structures: acc.records, structure_states: acc.states]
+        [structures: acc.records, structure_states: acc.states, bursts: acc.bursts]
         |> Enum.reject(fn {_, m} -> m == %{} end)
         |> Map.new()
 
@@ -1057,7 +1067,10 @@ defmodule VoxelRegion.World.Structures do
           )
 
         state = %{state | thermal: Map.update!(state.thermal, :structures, &Map.delete(&1, id))}
-        state = release(state, id, site.position, released_mj, body)
+
+        {state, bursts} =
+          release(state, id, site.position, released_mj, body, wire.temperature_k)
+
         {body, flight} = settle_flight(body)
 
         Logger.info(
@@ -1074,6 +1087,7 @@ defmodule VoxelRegion.World.Structures do
           acc
           | state: state,
             records: Map.put(acc.records, id, record(body, with_flight(wire, false), live)),
+            bursts: Map.merge(acc.bursts, bursts),
             ended: acc.ended + 1,
             rounding: acc.rounding + rounding
         }
@@ -1192,9 +1206,11 @@ defmodule VoxelRegion.World.Structures do
         Enum.sum(for o <- outputs, {:terminated, _, %{released_mj: mj}} <- o.events, do: mj)
 
       state = %{state | thermal: Map.update!(state.thermal, :structures, &Map.delete(&1, id))}
-      state = release(state, id, body.rest, released_mj, body)
+      {state, bursts} = release(state, id, body.rest, released_mj, body, wire.temperature_k)
       log_end(state, id, body, ending, s.last_tick + 1, released_mj, deposit, site, "hit=#{hit}")
-      {state, %{structures: %{id => record(body, wire, Codec.structure_end_live(ending))}}}
+
+      {state,
+       with_bursts(%{structures: %{id => record(body, wire, Codec.structure_end_live(ending))}}, bursts)}
     end
   end
 
@@ -1228,7 +1244,9 @@ defmodule VoxelRegion.World.Structures do
 
     state = %{state | thermal: Map.update!(thermal, :structures, &Map.delete(&1, id))}
     released_mj = Enum.sum(for {:terminated, _, %{released_mj: mj}} <- events, do: mj)
-    state = release(state, id, delivery.position, released_mj, body)
+    {state, bursts} =
+      release(state, id, delivery.position, released_mj, body, entry.wire.temperature_k)
+
     site = %{deposit: nil, protected: false}
 
     # 日志的终止事件由冻结规则重放求出，与收据的 live 出自同一规则（`hit_body/5`），线上记录仍按收据。
@@ -1244,7 +1262,8 @@ defmodule VoxelRegion.World.Structures do
       "hit=body accepted=#{accepted} body_mj=#{into_body} target_id=#{delivery.target.id} result=#{inspect(result)}"
     )
 
-    {state, %{structures: %{id => record(body, entry.wire, delivery.live)}}, accepted}
+    {state, with_bursts(%{structures: %{id => record(body, entry.wire, delivery.live)}}, bursts),
+     accepted}
   end
 
   @doc """
@@ -1263,7 +1282,7 @@ defmodule VoxelRegion.World.Structures do
     {:terminated, type} = ended.status
     live = Codec.structure_end_live(type)
     released_mj = Enum.sum(for {:terminated, _, %{released_mj: mj}} <- out.events, do: mj)
-    state = release(state, id, body.rest, released_mj, body)
+    {state, bursts} = release(state, id, body.rest, released_mj, body, entry.wire.temperature_k)
 
     Logger.info(
       "voxel_structure_flight sid=#{inspect(id)} cid=#{body.caster} phase=#{reason} target=none t_s=#{body.flight_s} " <>
@@ -1271,7 +1290,8 @@ defmodule VoxelRegion.World.Structures do
     )
 
     log_end(state, id, body, type, s.last_tick, released_mj, deposit, site, "reason=#{reason}")
-    {state, %{structures: %{id => record(body, with_flight(entry.wire, false), live)}}}
+    {state,
+     with_bursts(%{structures: %{id => record(body, with_flight(entry.wire, false), live)}}, bursts)}
   end
 
   # 冻结的〈散〉在交付结果时重放：settle_kinetic 后 respond（与冻结时求 q 的同一组纯函数，结果逐位相同）。
@@ -1702,12 +1722,16 @@ defmodule VoxelRegion.World.Structures do
   # 终止释放剂量（设计 §5.5 P3-9；决策稿 §11.3 #6，用户 2026-11-26 裁定“下一热拍生效”）
   # ---------------------------------------------------------------------------
 
-  # 终止释放事件：每次终止（热拍内、投射物提交点、交付、散解、恢复散解）在 World 唯一的待生效队列
-  # `thermal.structure_releases` 末尾追加一条 `%{id, position, energy_mj, caster, scope, seq}`——释放者 id、释放位置、
-  # 释放能量 E（终止事件的 `released_mj`）、施法者与施放时的战斗范围（作用于他人结构时判 Harm），以及释放时 World 最后一笔
-  # 已提交事务的序号（收件人只取创建事务序号不大于它的结构，即释放时已经存在的）。须在终止的结构移出之后调用：结构已全部
-  # 移出时没有收件人，队列一并删除，不留残余（没有魔法的世界 `thermal` 因此不出现这个键）。
-  defp release(state, id, position, released_mj, body) do
+  # 终止释放事件：每次终止（热拍内、投射物提交点、交付、散解、恢复散解）都经过这里，一次释放有两个后果：
+  #
+  # 1. 邻近释放剂量：在 World 唯一的待生效队列 `thermal.structure_releases` 末尾追加一条
+  #    `%{id, position, energy_mj, caster, scope, seq}`——释放者 id、释放位置、释放能量 E（终止事件的 `released_mj`）、
+  #    施法者与施放时的战斗范围（作用于他人结构时判 Harm），以及释放时 World 最后一笔已提交事务的序号（收件人只取创建事务
+  #    序号不大于它的结构，即释放时已经存在的）。须在终止的结构移出之后调用：结构已全部移出时没有收件人，队列一并删除，
+  #    不留残余（没有魔法的世界 `thermal` 因此不出现这个键）。
+  # 2. 能量爆发（Hello 49，规则在 `World.Bursts`）：同一释放位置、同一 E，温度取终态记录的端口温度 `temperature_k`，
+  #    t0 取服务器时间线此刻。返回 `{state, 爆发增量}`，调用方把爆发随终止记录放进同一笔事务（只广播、不落盘）。
+  defp release(state, id, position, released_mj, body, temperature_k) do
     event = %{
       id: id,
       position: position,
@@ -1724,8 +1748,32 @@ defmodule VoxelRegion.World.Structures do
         do: Map.delete(thermal, :structure_releases),
         else: Map.update(thermal, :structure_releases, [event], &(&1 ++ [event]))
 
-    %{state | thermal: thermal}
+    t0_us = MmoContracts.ServerTime.server_us(state.server_clock)
+    bursts = Bursts.structure_release(id, position, released_mj, temperature_k, t0_us)
+    log_burst(id, body, released_mj, bursts)
+    {%{state | thermal: thermal}, bursts}
   end
+
+  # 可观测面（AGENTS §3）：每次终止一行；爆发时带全部线上字段，未到门槛时带门槛，便于直接对照 `voxel_structure_end`。
+  defp log_burst(id, body, released_mj, bursts) when bursts == %{},
+    do:
+      Logger.info(
+        "voxel_burst source=structure sid=#{inspect(id)} cid=#{body.caster} emitted=false released_mj=#{released_mj} " <>
+          "threshold_mj=#{Bursts.threshold_mj()}"
+      )
+
+  defp log_burst(id, body, _released_mj, bursts) do
+    %{{:structure, ^id} => b} = bursts
+
+    Logger.info(
+      "voxel_burst source=structure sid=#{inspect(id)} cid=#{body.caster} emitted=true t0_us=#{b.t0_us} " <>
+        "center=#{inspect(b.center)} radius_m=#{b.radius_m} energy_mj=#{b.energy_mj} temperature_k=#{b.temperature_k}"
+    )
+  end
+
+  # 投射物提交点的事务附加字段：有爆发时才带 `bursts` 键（无爆发的事务与 Hello 49 之前逐位相同）。
+  defp with_bursts(extra, bursts) when bursts == %{}, do: extra
+  defp with_bursts(extra, bursts), do: Map.put(extra, :bursts, bursts)
 
   # 热拍拍首取走待生效队列（用完清空：键随之删除）。
   defp take_releases(%{thermal: thermal} = state) do

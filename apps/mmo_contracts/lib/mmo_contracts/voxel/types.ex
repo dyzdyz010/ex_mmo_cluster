@@ -98,6 +98,13 @@ defmodule MmoContracts.Voxel.PropertyBatch do
   # 增量批次为本事务的变化（含删除与终止事件 live 2–6）。
   # 施放前摇（协议 27）：待施放记录（`Voxel.Codec.encode_casts/1`），完整批次为窗口内全部待施放，增量批次为本事务的变化。
   # 结构状态增量（Hello 46，`Voxel.Codec.encode_structure_states/1`，每条 20 B）：只在增量批次出现。
+  # 能量爆发（Hello 49，`Voxel.Codec.encode_bursts/1`，每条 69 B）：瞬时事件，只在产生它的那笔事务的增量批次出现。
   defstruct @enforce_keys ++
-              [protection: <<>>, structures: <<>>, casts: <<>>, structure_states: <<>>]
+              [
+                protection: <<>>,
+                structures: <<>>,
+                casts: <<>>,
+                structure_states: <<>>,
+                bursts: <<>>
+              ]
 end

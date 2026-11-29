@@ -13,6 +13,9 @@ defmodule MmoContracts.MagicWireTest do
     `docs/10-active/magic/2026-11-26-p1-closure-slices4-8.md` §3）：字段值取自 `voxel_region` 的
     `structure-v2-samples.json`（服务端产品函数产出），字节由同一独立生成器排出；反例覆盖 §13 C4-2、C4-3。
     旧 135 B 拟态记录不保留兼容解码。
+  - 能量爆发（Hello 49，决策稿 `docs/10-active/magic/2026-11-29-burst-event-hello49.md`）：每条 69 B，字段值取自
+    `structure-v2-samples.json` 的 `bursts`（服务端 `World.Bursts.structure_release/5` 对各终止样本的产出），字节由同一
+    独立生成器排出；反例覆盖来源、半径、能量、温度、五个浮点字段的 NaN / ±Inf、排序、重复、截断与完整批带爆发。
   """
   use ExUnit.Case, async: true
   @moduletag :t0
@@ -34,19 +37,21 @@ defmodule MmoContracts.MagicWireTest do
     do:
       Enum.find(@ir["samples"], &(&1["id"] == id))["program_hex"] |> Base.decode16!(case: :lower)
 
-  test "Hello 48：当前版本是 48，Hello 47 与更早版本在线边界拒绝" do
-    assert Session.Codec.protocol_version() == 48
+  test "Hello 49：当前版本是 49，Hello 48 与更早版本在线边界拒绝" do
+    assert Session.Codec.protocol_version() == 49
 
-    # 魔法 v2 冻结样本在 Hello 46 冻结，Hello 47 扩展 0x7E 灵炁后缀，Hello 48 追加经济帧 18..26、不改样本字节。
+    # 魔法 v2 冻结样本在 Hello 46 冻结，Hello 47 扩展 0x7E 灵炁后缀，Hello 48 追加经济帧 18..26、不改样本字节；
+    # Hello 49 给 PropertyBatch 追加 bursts，只有带 PropertyBatch 的样本（property_batch_*）随之多出空爆发的 4 B 长度前缀。
     assert @wire["protocol_version"] == 46
-    hello = %Session.Hello{protocol_version: 48, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+    assert @wire["property_batch_protocol_version"] == Session.Codec.protocol_version()
+    hello = %Session.Hello{protocol_version: 49, kernel_id: <<1::256>>, profile_id: <<2::256>>}
     {:ok, packet} = Session.Codec.encode(hello)
-    <<prefix::binary-size(9), 48::16, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), 49::16, tail::binary>> = IO.iodata_to_binary(packet)
 
-    assert {:ok, %Session.Hello{protocol_version: 48}} =
-             Session.Codec.decode(prefix <> <<48::16>> <> tail)
+    assert {:ok, %Session.Hello{protocol_version: 49}} =
+             Session.Codec.decode(prefix <> <<49::16>> <> tail)
 
-    for old <- [47, 46, 45, 44, 43, 35, 29] do
+    for old <- [48, 47, 46, 45, 44, 43, 35, 29] do
       assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<old::16>> <> tail)
     end
   end
@@ -264,7 +269,7 @@ defmodule MmoContracts.MagicWireTest do
         &String.starts_with?(&1["id"], ["structure", "property_batch"])
       )
 
-    assert length(negatives) == 19
+    assert length(negatives) == 20
 
     for n <- negatives do
       result =
@@ -275,6 +280,108 @@ defmodule MmoContracts.MagicWireTest do
         end
 
       assert result == {:error, String.to_existing_atom(n["expect"])}, n["id"]
+    end
+  end
+
+  # ── 能量爆发（Hello 49，决策稿 2026-11-29-burst-event-hello49.md）──
+
+  defp burst_fields(f) do
+    %{
+      t0_us: f["t0_us"],
+      center: List.to_tuple(f["center"]),
+      radius_m: f["radius_m"],
+      energy_mj: f["energy_mj"],
+      temperature_k: f["temperature_k"]
+    }
+  end
+
+  defp burst_delta(s),
+    do: %{
+      {String.to_existing_atom(s["source"]), List.to_tuple(s["ref"])} => burst_fields(s["fields"])
+    }
+
+  test "能量爆发 golden：每条 69 B，字段取自产品产出的 structure-v2-samples；编解码与 hex 逐字节一致；有热有冷" do
+    samples = Enum.filter(@wire["samples"], &String.starts_with?(&1["id"], "burst_"))
+    produced = for b <- @structures["bursts"], b["fields"] != nil, do: b
+    assert Enum.map(samples, & &1["id"]) == Enum.map(produced, &"burst_#{&1["id"]}")
+
+    for {s, source} <- Enum.zip(samples, produced) do
+      record = bytes(s)
+      assert byte_size(record) == 69, s["id"]
+      assert s["fields"] == source["fields"] and s["ref"] == source["ref"], s["id"]
+      delta = burst_delta(s)
+      assert Codec.encode_bursts(delta) == record, s["id"]
+      assert Codec.decode_bursts(record) == {:ok, delta}, s["id"]
+    end
+
+    temperatures = Enum.map(samples, & &1["fields"]["temperature_k"])
+    assert Enum.any?(temperatures, &(&1 > 0)) and Enum.any?(temperatures, &(&1 == 0))
+    assert Codec.encode_bursts(%{}) == <<>> and Codec.decode_bursts(<<>>) == {:ok, %{}}
+    assert Codec.burst_source(:structure) == 1 and @wire["burst_sources"] == %{"structure" => 1}
+  end
+
+  test "PropertyBatch golden（Hello 49）：终止记录与其爆发同批，帧逐字节一致；同一字节换成完整批即拒绝" do
+    s = sample("property_batch_bursts")
+    frame = bytes(s)
+
+    structures =
+      s["structure_samples"]
+      |> Enum.map(&bytes(sample("structure_record_v2_" <> &1)))
+      |> Enum.join()
+
+    bursts = s["burst_samples"] |> Enum.map(&bytes(sample(&1))) |> Enum.join()
+    [e, scene, epoch] = s["identity"]
+
+    batch = %MmoContracts.Voxel.PropertyBatch{
+      identity: %Session.Identity{session_epoch: e, scene_id: scene, scene_epoch: epoch},
+      transaction_seq: s["transaction_seq"],
+      l0_min: List.to_tuple(s["l0_min"]),
+      l0_max_exclusive: List.to_tuple(s["l0_max_exclusive"]),
+      complete: s["complete"],
+      hp_enabled: s["hp_enabled"],
+      digest: Base.decode16!(s["digest_hex"], case: :lower),
+      thermal_enabled: s["thermal_enabled"],
+      ambient_kelvin: s["ambient_kelvin"],
+      epochs: <<>>,
+      states: [],
+      structures: structures,
+      bursts: bursts
+    }
+
+    assert {:ok, ^frame} = Codec.encode_m1(batch)
+    assert {:ok, ^batch} = Codec.decode_m1(frame)
+
+    # 编码端按 (source, ref) 排序：乱序输入的 map 与 golden 同字节。
+    delta = s["burst_samples"] |> Enum.map(&burst_delta(sample(&1))) |> Enum.reduce(&Map.merge/2)
+    assert Codec.encode_bursts(delta) == bursts
+  end
+
+  test "能量爆发反例（golden negatives）：来源、半径、能量、温度、NaN / ±Inf、排序、重复、截断均显式拒绝" do
+    negatives = Enum.filter(@wire["negatives"], &String.starts_with?(&1["id"], "burst_"))
+    # 6 条取值约束 + 5 个浮点字段 × {NaN, +Inf, −Inf} + 排序、重复、截断。
+    assert length(negatives) == 6 + 15 + 3
+
+    for n <- negatives do
+      assert n["expect"] == "invalid_burst", n["id"]
+      assert Codec.decode_bursts(bytes(n)) == {:error, :invalid_burst}, n["id"]
+    end
+
+    assert sample("property_batch_complete_with_bursts")["complete"] == 1
+  end
+
+  test "能量爆发编码端显式失败：未知来源、半径 ≤ 0、能量 0、负温度、整数越界" do
+    [{key, burst}] = Map.to_list(burst_delta(sample("burst_fireball_contact")))
+    {_, ref} = key
+
+    for {bad_key, bad} <- [
+          {{:vent, ref}, burst},
+          {key, %{burst | radius_m: 0.0}},
+          {key, %{burst | energy_mj: 0}},
+          {key, %{burst | temperature_k: -1.0}},
+          {key, %{burst | t0_us: -1}},
+          {{:structure, {0x1_0000_0000_0000_0000, 0}}, burst}
+        ] do
+      assert_raise ArgumentError, fn -> Codec.encode_bursts(%{bad_key => bad}) end
     end
   end
 
@@ -475,9 +582,9 @@ defmodule MmoContracts.MagicWireTest do
     {:ok, frame} = Codec.encode_m1(batch.(0, casts))
     size = byte_size(casts)
 
-    # 帧尾：区域段、结构段各 0 长度，随后施放段 u32 长度与样本，最后是 0 长度的结构状态增量段。
-    assert binary_part(frame, byte_size(frame) - size - 16, size + 16) ==
-             <<0::32, 0::32, size::32>> <> casts <> <<0::32>>
+    # 帧尾：区域段、结构段各 0 长度，随后施放段 u32 长度与样本，最后是 0 长度的结构状态增量段与爆发段（Hello 49）。
+    assert binary_part(frame, byte_size(frame) - size - 20, size + 20) ==
+             <<0::32, 0::32, size::32>> <> casts <> <<0::32, 0::32>>
 
     assert {:ok, %{casts: ^casts}} = Codec.decode_m1(frame)
 

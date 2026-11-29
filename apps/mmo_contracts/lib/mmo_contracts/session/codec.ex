@@ -1,6 +1,7 @@
 defmodule MmoContracts.Session.Codec do
-  # Hello 48：经济 E1–E3（钱包、面对面交易、区域订单簿市集，kind 18..26）；顺延自 Hello 47（灵炁场与聚灵石材料 91，0x7E flags 位 4 灵炁后缀）。
-  @protocol_version 48
+  # Hello 49：PropertyBatch 末尾追加能量爆发记录 `bursts`（每条 69 B，`Voxel.Codec.encode_bursts/1`），其余字节不变；
+  # 顺延自 Hello 48（经济 E1–E3：钱包、面对面交易、区域订单簿市集，kind 18..26）。
+  @protocol_version 49
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
   def protocol_version, do: @protocol_version

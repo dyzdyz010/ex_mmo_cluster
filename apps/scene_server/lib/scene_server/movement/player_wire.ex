@@ -176,7 +176,9 @@ defmodule SceneServer.Movement.PlayerWire do
               Map.new(Map.get(value, :structure_states, %{}), fn {id, record} ->
                 {id, Voxel.Codec.structure_state(record)}
               end)
-            )
+            ),
+          # 能量爆发（Hello 49，`VoxelRegion.World.Bursts`）：只在产生它的那笔事务里出现；完整快照从不携带。
+          bursts: Voxel.Codec.encode_bursts(Map.get(value, :bursts, %{}))
         }
 
         stats = %{

@@ -73,9 +73,9 @@ defmodule MmoContracts.VoximM1ContractTest do
     end
   end
 
-  test "历史双方 v42/v43 Hello 拒绝；Hello 48 只改变冻结样本的版本字段" do
+  test "历史双方 v42/v43 Hello 拒绝；Hello 49 只改变冻结样本的版本字段" do
     {1, value, current} = packet("hello")
-    assert value.protocol_version == 48
+    assert value.protocol_version == 49
     assert {:ok, ^value} = Codec.decode(current)
 
     for {version, fixtures} <- [{42, @v42}, {43, @fixtures}], producer <- ["elixir", "ue"] do
@@ -84,7 +84,7 @@ defmodule MmoContracts.VoximM1ContractTest do
       assert {:error, :invalid_m1_message} = Codec.decode(old)
 
       # 按已批准的字段变更构造独立期望，不改历史文件，也不冒充 UE 实际捕获。
-      assert replace(old, 9, <<48::16>>) == current
+      assert replace(old, 9, <<49::16>>) == current
     end
   end
 

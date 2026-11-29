@@ -99,9 +99,10 @@ flowchart LR
   K -->|净热累计 run.structure_heat| T[Thermal.settle_run]
   T -->|tick = commit_tick + 1| ST[Structures.tick/3<br/>按 id 升序 step → respond]
   ST -->|沉积请求 → 有限热源 / 辐射账| S
-  ST -->|structures（live 0、2–6）+ structure_states| TX[同一笔热事务 → PropertyBatch]
+  ST -->|structures（live 0、2–6）+ structure_states + bursts| TX[同一笔热事务 → PropertyBatch]
   ST -->|终止 → 释放事件| RQ[(thermal.structure_releases)]
   PJ[投射物提交点 land / deliver / dissipate] -->|终止 → 释放事件| RQ
+  PJ -->|终止记录 + bursts| TX
   RQ -->|下一热拍拍首取走，第 6 步剂量| ST
   TX -->|persisted_thermal：显式字段 map| LOG[(日志 / 分页全局行)]
   LOG -->|restore/1 一次校验| S
@@ -118,6 +119,10 @@ flowchart LR
   结果与施放先后无关；结构全部移出时队列一并删除；为空时不写进 `thermal`，恢复时 `restore/1` 校验。日志
   `voxel_structure_release sid cid tick energy_mj targets doses`。依据见 `Structures` moduledoc（Nystrom Double Buffer、
   Box2D v3 事件在步后缓冲）。
+- 能量爆发（Hello 49，[决策稿](../../../../../docs/10-active/magic/2026-11-29-burst-event-hello49.md)）：每次终止经同一私有入口
+  `Structures.release/6`，释放 E ≥ 25 kJ 时按 `World.Bursts`（R = 5 m × (E / 1 MJ)^(1/3)，温度 = 终态端口温度，t0 = 服务器时间线）
+  在同一笔事务里带 `bursts`；与终止类型无关。只广播（`Log.broadcast_only/0`：不落日志、检查点、回放尾与副本历史），不进完整
+  快照。日志每次终止一行 `voxel_burst … emitted=true|false`。
 - 线上：出生记录随施放事务；每拍终止的结构发 live 2–6 终态快照并移出；运行中的结构按固定分箱（Q4-4）比较步进前后，
   变了才发状态增量（随事务运输完整记录，编码时投影成 20 B）。`Replica` 与 `PropertyObservation` 按位置投影、按 §3.2 物化。
 - 持久化：条目随每笔带 `thermal` 的事务写出，写出前 `Structures.persisted_thermal/1` 换成显式字段 map（`Log` 的事务元数据与
