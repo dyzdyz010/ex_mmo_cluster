@@ -81,7 +81,7 @@
      - 查不了（R 超出一次勘察、survey 失败或被拒）：`"not checked just now: "` + 现有原因句（D-1 的 `SURVEY_BEYOND` / `SURVEY_FAILED` / `SURVEY_REFUSED` 填好的那句）。此时 survey 盒子 0 个，记下的照列；`none_because` 只在一个都没列出时写——walled-2 seq 1239 那种情形由此变成可选。
      - 选不选、空不空由 Jev 看着事实判（`npc-estimates-are-reference`：事实交判断者，不作门槛、不自动丢）；选到已空的 → gather 失败 → 现有结局事实，不加新路径。
   4. **同值留它**：与某个 survey 盒子逐值相同时 `_dedupe` 留先出现的 noted 一项（同 M-3g D-4 第 3 条）。
-  5. **界外不列、不截**：盒子或材料不合使用处原子的参数 schema → 不列，`skipped` 记 `NOTED_SOURCE_OUT_OF_BOUNDS = "a source I noted does not fit this slot's bounds"`（同 M-3g D-4 第 4 条）。gather 盒子的界限第 2 步先查定（分稿 A 的 A0）。
+  5. **不另设界外规则**：第 2 步查定 gather 原子的 `box` 只规定形状、`material` 只是整数，G0 方式的参数同样没有数值界限，没有可比的界；不拿 look 的 512 格上限另作门槛（AGENTS §2.2 第 7 条），不实现“界外不列”。日后参数 schema 有了界限再照 M-3g D-4 第 4 条加（统筹定 2026-11-29）。
   6. **没记过时**：命名料源为空时 `_sources` 的候选、`skipped`、`none_because` 与改前逐字相同；`listing.order_by` 字符串变（风险 2）。
   7. **仍只由 Jev 选**：选项仍是列出的键 + none_fits；`frame_binding` 只有决策循环写，`note_source` 不碰帧与槽。
 - owner 模块：`candidates`（`_sources`、常量、`ORDER_BY`、模块说明“料源”）。
@@ -131,7 +131,7 @@ flowchart TD
 
 | 编号 | 决策 | 检索范围 | 现有做法为什么不直接适用 | 风险 | 不变量 | 验证 |
 |---|---|---|---|---|---|---|
-| O-1 | D-2 / D-3：心智原子 `note_source`（用户 2026-11-29 定，推翻 11-24 的“不另设料源栏”）；只在所选区域里列、排在现查之前、附此刻同一次 survey 的事实、查不了也照列、0 也照列；同值留 noted；界外不列不截 | Generative Agents §5.1；Alexa `Dialog.ElicitSlot`；HTN / PDDL 未取到原文 | “代理积累的地点知识日后列给模型选”有出处，但没有“料源盒子”一级，也没有“一方写下、另一方在列举结果里选”的分工 | 记下的越积越多挤掉现查；Jev 选到已空的盒子；地表以下的料被写成 0 | 槽值只由决策循环在 Jev 选了列出的键时写；没记过时列举结果逐字不变；契约与 `contract_sha` 不变；此刻事实只来自同一次 survey | V-6–V-17 |
+| O-1 | D-2 / D-3：心智原子 `note_source`（用户 2026-11-29 定，推翻 11-24 的“不另设料源栏”）；只在所选区域里列、排在现查之前、附此刻同一次 survey 的事实、查不了也照列、0 也照列；同值留 noted | Generative Agents §5.1；Alexa `Dialog.ElicitSlot`；HTN / PDDL 未取到原文 | “代理积累的地点知识日后列给模型选”有出处，但没有“料源盒子”一级，也没有“一方写下、另一方在列举结果里选”的分工 | 记下的越积越多挤掉现查；Jev 选到已空的盒子；地表以下的料被写成 0 | 槽值只由决策循环在 Jev 选了列出的键时写；没记过时列举结果逐字不变；契约与 `contract_sha` 不变；此刻事实只来自同一次 survey | V-6–V-17 |
 | O-2 | D-4 第 1 条：收窄回退里，R 试过之后记了 R 里的料源 → 重列区域槽不跳过 R | 同上 | 框架内部簿记（B-7），没有对应外部做法 | 同一帧多一轮区域问答 | 受“每槽一次 slot_open”与造不出帧封顶 | V-15、V-19 |
 
 O-1 的核心（加 `note_source`）用户 2026-11-29 已定；只在区域里列、排在前、附事实三处取法与 O-2 是本稿的，随稿报用户。D-1、D-4 第 2 条不是原创决策。
@@ -156,7 +156,7 @@ O-1 的核心（加 `note_source`）用户 2026-11-29 已定；只在区域里�
 | V-12 | 系统函数（没记过） | 没写过时行为变了 | 命名料源为空：`_sources` 的候选、`skipped`、`none_because` 与改前逐字相同 | `listing` | 3 |
 | V-13 | 系统函数（收窄） | 越出所选区域 | 盒子列范围不整个在 R 里 → 不列 | `listing.listed` | 3 |
 | V-14 | 系统函数（过期） | 静默丢或当门槛 | survey 数到 0 → 仍列、事实写 0；R 超出一次勘察 → 列、事实写 “not checked just now: ” + D-1 那句、`none_because` 空；survey 失败 → 同样写原因 | `listing` | 3 |
-| V-15 | 系统函数（界外、同值、上限） | 截到界内 / 被去重 / 被挤掉 | 盒子超参数 schema → 不列、`skipped` 记新原因；与 survey 盒子同值 → 留 noted；survey 32 个时 noted 仍在前 8 | `listing` | 3 |
+| V-15 | 系统函数（同值、上限） | 被去重 / 被挤掉 | 与 survey 盒子同值 → 留 noted；survey 32 个时 noted 仍在前 8 | `listing` | 3 |
 | V-16 | 模块（谁能写槽） | 表思考绕过 Jev | 选项 = 列出的键 + none_fits；`frame_binding` 的写者只有 `decide`；`note_source` 不写帧与槽 | `jev.options`、`store.COLUMNS` | 3 |
 | V-17 | 系统函数（place） | 单列区域的中点不是那个点 | `note_region` 单列 (x, z) → place 候选中点 (x + 0.5, z + 0.5) | `listing` | 3 |
 | V-18 | 闭环（`LoopTest`，fakes） | 写下到执行断了 | `note_source` → `add_todo`（gather_and_return）→ 开帧 → 区域 → source 列出 noted → 假 Jev 选它 → `bind` → gather 执行（假桥） | 各事件 | 4 |
@@ -169,7 +169,7 @@ O-1 的核心（加 `note_source`）用户 2026-11-29 已定；只在区域里�
 2. `ORDER_BY["source"]` 字符串改了，`listing.order_by` 与 M-3g 日志不逐字相同；诊断按新键读。
 3. survey 只看地表，事实里的 0 可能是料在地表以下，Jev 可能读成空；句子只说 ground cells，不推断。
 4. Jev 选到已空的盒子 → gather 失败 → 现有结局事实与 `stop_and_think`；读失败次数。
-5. 模型把料源写得极大；接纳不查大小（同 `note_region`），只由参数 schema 在列举时界外不列。
+5. 模型把料源写得极大；接纳不查大小（同 `note_region`），gather 的参数 schema 也没有界限，交 gather 执行时由产品照常拒（结局事实）；读被拒的原因。
 6. D-4 第 1 条让同一帧可能多一轮区域问答；受“每槽一次 slot_open”与造不出帧封顶。
 7. D-1 出现次数少（M-3g 1 次），读数可能为 0；不为它造场景。harness 照抄产品判据，产品改护栏而 harness 没跟时句子会与 `surveyed` 不符——现状已是同一份照抄，本稿收成一处，不加运行时比对。
 8. 记下的料源只在选了包含它的区域时列出：模型记了料源、却没有包含它的命名区域时列不出。约束段例子写明“在包含它的区域里取料时列出”，读数看 `note_source` 之后有没有同时 `note_region`。
@@ -230,3 +230,4 @@ O-1 的核心（加 `note_source`）用户 2026-11-29 已定；只在区域里�
 - 2026-11-29T14:54Z 前：统筹把冲突与证据报用户，用户选“推翻，加 note_source”。14:56Z 统筹合成本稿：D-1（分稿 B）、D-2 / D-3（分稿 A 的 A-1）、D-4（A-3 与 A-2）；步子并成 0–5 步。
 - 2026-11-29T14:57Z：本稿提交；§五 O-1 的三处取法与 O-2 报用户（无异议即照做；第 3 步才用到）。第 0 步完成（`steps/brief-common.md`、`plan.md`），第 1 步（D-1，与 O-1 / O-2 无关）交单独代理会话。
 - 2026-11-29T15:10Z：第 1 步（D-1）完成（单独代理会话）：`candidates.survey_overshoot`，料源与点位两句只写超出的项；V-1、V-2、V-5 先红后绿，变异 3 处。统筹核对文件、diff 与全部测试，指纹 `64333bcbd94040ee`。第 2 步（D-2 + D-4 第 2 条）交单独代理会话。
+- 2026-11-29T15:27Z：第 2 步（D-2 + D-4 第 2 条）完成（单独代理会话）：`note_source` 原子（box、material 的 schema 取 gather 原子那两项）、`sources_noted` 栏与 `named_sources`、约束段与例子、推送心智“我记下的料源”一区（没记过时不出）、`note_region` 一句、source `about` 一句；V-6–V-10 先红后绿，变异 3 处；表思考工具表摘要 `5bf4dc241dd35695`、里思考不变。统筹核对文件、diff 与全部测试，指纹 `1449ee0790bce825`。统筹定：gather 参数没有数值界限，D-3 第 5 条改为不另设界外规则；`source_text` 第 3 步挪进 `candidates`（候选文字与推送心智共用）。第 3 步交单独代理会话。
