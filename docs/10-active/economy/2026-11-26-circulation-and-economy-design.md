@@ -274,3 +274,5 @@ sequenceDiagram
   - **收口边界与后续接力**：
     - `ex_mmo_cluster` (`dyzdyz010/economy-e1`) 与 `Voxim` (`dyzdyz010/economy-e1`) 工作区均已提交干净，主工作区未动；
     - 待后续安排：真机双客户端 QUIC 在线联调与视觉截图验收、合并入主分支及运行 `integrate_current.py` 同步至青岚分发、以及切片 E4（多物料合约 / 公会税 / 声望减免费率）。
+- **2026-11-30（青岚市集坐标双端同步迁移）**：
+  - 客户端核查青岚自然地形 `(0, 0)` 地面高度为 `y = 514`，原 `qinglan_market` 坐标 `{0.0, 512.0, 0.0}` 埋于地下 2 m 被体素视线检测遮挡；服务端 `WorldServer.Market` 与测试同步将 `qinglan_market` 迁至青岚广场高台地表上方 `{16.0, 517.0, 32.0}`（保留 `scene_id: 1`、`radius_m: 6.0` 与现行 Hello 49 线协议不变）。

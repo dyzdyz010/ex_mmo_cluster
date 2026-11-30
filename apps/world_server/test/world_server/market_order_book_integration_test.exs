@@ -75,7 +75,7 @@ defmodule WorldServer.MarketOrderBookIntegrationTest do
     assert {:ok, %{expired: 0}} = Maintainer.sweep_once(maintainer)
     assert {:ok, %{expired: 0}} = Maintainer.sweep_once(maintainer)
 
-    in_range = [scene_id: 1, position: {1.5, 512.0, -2.0}, world_ref: world]
+    in_range = [scene_id: 1, position: {17.5, 517.0, 30.0}, world_ref: world]
 
     {:ok, view0} =
       HubMarket.query("qinglan_market", 101, in_range ++ [asset_kind: 1, asset_id: 16])
@@ -282,11 +282,16 @@ defmodule WorldServer.MarketOrderBookIntegrationTest do
   end
 
   test "买单撤单退剩余 Escrow（不退 Broker Fee）、到期清扫与距离/Scene 越界拒绝", %{world: world} do
-    in_range = [scene_id: 1, position: {0.0, 512.0, 0.0}, world_ref: world]
-    far_away = [scene_id: 1, position: {9.5, 512.0, 0.0}, world_ref: world]
-    wrong_scene = [scene_id: 2, position: {0.0, 512.0, 0.0}, world_ref: world]
+    assert {:ok, %{position: {16.0, 517.0, 32.0}, scene_id: 1, radius_m: 6.0}} =
+             HubMarket.fetch_hub("qinglan_market")
+
+    in_range = [scene_id: 1, position: {16.0, 517.0, 32.0}, world_ref: world]
+    far_away = [scene_id: 1, position: {25.5, 517.0, 32.0}, world_ref: world]
+    old_buried_pos = [scene_id: 1, position: {0.0, 512.0, 0.0}, world_ref: world]
+    wrong_scene = [scene_id: 2, position: {16.0, 517.0, 32.0}, world_ref: world]
 
     assert {:error, :hub_out_of_range} = HubMarket.query("qinglan_market", 101, far_away)
+    assert {:error, :hub_out_of_range} = HubMarket.query("qinglan_market", 101, old_buried_pos)
     assert {:error, :wrong_hub_scene} = HubMarket.query("qinglan_market", 101, wrong_scene)
 
     assert {:ok, _} = Economy.grant("test_cancel_buy", {:character, 101}, 1_000)

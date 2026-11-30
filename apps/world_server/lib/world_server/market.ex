@@ -25,7 +25,7 @@ defmodule WorldServer.Market do
       name: "青岚市集",
       scene_id: 1,
       org_id: 1,
-      position: {0.0, 512.0, 0.0},
+      position: {16.0, 517.0, 32.0},
       radius_m: @default_radius_m,
       broker_fee_bps: @default_broker_fee_bps,
       sales_tax_bps: @default_sales_tax_bps,
