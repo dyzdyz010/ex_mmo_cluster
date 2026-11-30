@@ -8,6 +8,7 @@ defmodule NpcServer.NpcGatherTest do
   期望值按夹具目录手算：一格石料 cost 512 单位、4 击挖掉。
   """
   use ExUnit.Case, async: false
+  import ExUnit.CaptureLog
   alias NpcServer.{Abilities, Body}
   alias NpcServer.Skills.Gather
   alias NpcServer.NpcWorld
@@ -74,7 +75,7 @@ defmodule NpcServer.NpcGatherTest do
       body: me,
       call_id: 7,
       world: world,
-      observation: %{self: %{position: {0.5, 65.0, -2.5}}}
+      observation: %{self: %{entity_id: @npc, position: {0.5, 65.0, -2.5}}}
     }
 
     args = %{
@@ -133,6 +134,9 @@ defmodule NpcServer.NpcGatherTest do
              maxItems: 2,
              items: %{type: "array", minItems: 3, maxItems: 3}
            } = box
+
+    # 给模型的说明写明三种结局：盒里不够 exhausted、站到了仍够不着 out_of_reach、四周都走不到 unreachable。
+    for code <- ["exhausted", "out_of_reach", "unreachable"], do: assert(tool.description =~ code)
   end
 
   defp gather(body, id, args) do
@@ -240,6 +244,118 @@ defmodule NpcServer.NpcGatherTest do
           )
 
     assert 2048 == NpcWorld.balance(world, @npc)
+  end
+
+  # 坑底的盒（决策稿 docs/10-active/cross-cutting/2026-11-30-npc-gather-out-of-reach-decision.md V-1、V-6）：平地（y ≤ 63 实心）上
+  # 作者挖出一个 5 层深的坑（x 20..23、z 6..9、y 59..63 全是空气，玩家逐格挖也能挖出同样的坑），坑底一层 y 58 的 16 格天然石料作盒。
+  # 站位（Blueprint.stands/2）：mx = (20 + 23 + 1) / 2 = 22、mz = (6 + 9 + 1) / 2 = 8 →
+  # (22, 4.5)、(22, 11.5)、(18.5, 8)、(25.5, 8)，各离坑边 1.5 米，都在坑沿的地面上（脚 64、眼高 65.5）。
+  # 出生在 (18.5, 4.5)：按离 (18.5, 4.5) 由近到远是 (22, 4.5)、(18.5, 8)（同为 12.25，按原序）、(22, 11.5)、(25.5, 8)。
+  # 射线：从南侧站位眼点 (22, 65.5, 4.5) 到最近的格心 (22.5, 58.5, 6.5)，下降 7、水平只走 2.06 米，水平走 0.43 米时
+  # 就已低于地面 64（z ≈ 4.93），先命中坑沿顶层的 (22, 63, 4)。盒里任一格从任一站位都要先穿过坑沿：
+  # 到坑边至少水平 1.5 米，而要下降 ≥ 6 米、水平最多约 6.4 米，经过坑边时已低于 64。命中点离眼点不到 2 米，在射程 6 米内。
+  @tag timeout: 300_000
+  test "a box at the bottom of a pit deeper than one layer ends out_of_reach: every stand is reached, every cell is blocked by the rim" do
+    fixture = NpcWorld.start()
+    world = fixture.world
+    pit = for x <- 20..23, y <- 59..63, z <- 6..9, do: {x, y, z}
+    box = for x <- 20..23, z <- 6..9, do: {x, 58, z}
+    {:ok, _} = World.apply_edits(world, Enum.map(pit, &{&1, 0}))
+
+    profile = %{steps: [], tools: %{1 => "镐"}, skills: %{gather: %{}}, memory: NpcWorld.Memory}
+
+    %{body: body} =
+      NpcWorld.body(fixture, {NpcServer.Brain.Routine, profile}, spawn: {18.5, 66.0, 4.5})
+
+    assert {18.5, _, 4.5} =
+             NpcWorld.await(fn ->
+               with {_, y, _} = position <- Body.observe(body).position,
+                    true <- abs(y - 64.9) < 0.05,
+                    do: position
+             end)
+
+    # 步级日志要 info 级；控制台仍只打 warning 以上。
+    NpcWorld.LogTap.attach()
+
+    log =
+      capture_log(fn ->
+        # 要 4 格（4 × 512），盒里 16 格都在：料在，从站到的地方都够不着 → out_of_reach（改前收成 exhausted）。
+        assert %{verb: :gather, status: :rejected, reason: :out_of_reach} =
+                 gather(body, :pit, %{
+                   "box" => [[20, 58, 6], [23, 58, 9]],
+                   "material" => @stone,
+                   "units" => 2048,
+                   "tool_id" => 1
+                 })
+      end)
+
+    # 余额不变、盒里的格都在。
+    assert 0 == NpcWorld.balance(world, @npc)
+    assert Enum.all?(Map.values(NpcWorld.cells(world, box)), &(&1.material == @stone))
+
+    # 四个站位都到了，都站在坑沿的地面上（胶囊中心 64.9），每个站位 look 出 16 个候选。
+    stands =
+      Regex.scan(
+        ~r/npc_gather_stand entity=#{@npc} call=:pit stand=([\d.,]+) result=reached position=[\d.]+,([\d.]+),[\d.]+ candidates=16/,
+        log
+      )
+
+    assert ["22.0,4.5", "18.5,8.0", "22.0,11.5", "25.5,8.0"] == Enum.map(stands, &Enum.at(&1, 1))
+    assert Enum.all?(stands, fn [_, _, y] -> abs(String.to_float(y) - 64.9) < 0.05 end)
+
+    # 每个站位逐格试了 16 格，都是 blocked，命中的都是坑沿顶层（y 63、在坑外）的天然格。
+    mines =
+      Regex.scan(
+        ~r/npc_mine call=:pit cell=\S+ eye=\S+ aim=\S+ distance=\S+ result=([^\n]*)/,
+        log
+      )
+
+    assert 64 == length(mines)
+
+    for [line, result] <- mines do
+      assert [_, mx, my, mz] =
+               Regex.run(
+                 ~r/^blocked cause=hit=g0,micro=(\d+),(\d+),(\d+),owner=0,0,material=11\s*$/,
+                 result
+               ),
+             line
+
+      # micro / 8 = 被命中的那一格。
+      [x, y, z] = Enum.map([mx, my, mz], &div(String.to_integer(&1), 8))
+      assert y == 63 and not (x in 20..23 and z in 6..9), line
+    end
+
+    assert log =~
+             ~r/npc_gather_end entity=#{@npc} call=:pit result=out_of_reach reached=4 mined=0 gained=0 blocked=16 foreign=0 need=4/
+
+    # 门槛（决策稿 §七 第 2 条）：够不着的格数能补上差额才报 out_of_reach。要 16 格 = 够不着的 16 格 → out_of_reach；
+    # 要 17 格时就算都够得着也不够 → exhausted。两次都没挖到，余额仍是 0。
+    log =
+      capture_log(fn ->
+        for {id, units, reason} <- [
+              {:all, 16 * 512, :out_of_reach},
+              {:more, 17 * 512, :exhausted}
+            ],
+            do:
+              assert(
+                %{status: :rejected, reason: ^reason} =
+                  gather(body, id, %{
+                    "box" => [[20, 58, 6], [23, 58, 9]],
+                    "material" => @stone,
+                    "units" => units,
+                    "tool_id" => 1
+                  }),
+                inspect(id)
+              )
+      end)
+
+    assert log =~
+             ~r/npc_gather_end entity=#{@npc} call=:all result=out_of_reach .* blocked=16 foreign=0 need=16/
+
+    assert log =~
+             ~r/npc_gather_end entity=#{@npc} call=:more result=exhausted .* blocked=16 foreign=0 need=17/
+
+    assert 0 == NpcWorld.balance(world, @npc)
   end
 
   # 够不够得着只由权威射线裁决：Damage.trace 量的是射线首次进入实占微格的距离（入射面），不是到格心的距离。

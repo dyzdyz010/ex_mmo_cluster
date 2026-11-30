@@ -866,6 +866,15 @@ defmodule NpcServer.NpcMindTest do
                Mind.result({:failed, "travel", "no_path"})
     end
 
+    # 决策稿 2026-11-30-npc-gather-out-of-reach-decision.md D-4：gather 与 build 的 out_of_reach 同一个意思（走到过站位但够不着），同一句。
+    test "out_of_reach reads as one plain sentence for gather and build alike" do
+      assert "failed (gather: it was out of my reach from the places I got to stand)" ==
+               Mind.result({:failed, "gather", "out_of_reach"})
+
+      assert "failed (build: it was out of my reach from the places I got to stand)" ==
+               Mind.result({:failed, "build", "out_of_reach"})
+    end
+
     test "the same code reads the same after any act; a code with no sentence stays as it is" do
       # 进食被 World 拒绝也是余额不足（`VoxelRegion.World.Production.consumable/3`），同一句。
       assert "failed (eat: I did not have enough material for it)" ==

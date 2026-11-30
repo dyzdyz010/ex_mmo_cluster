@@ -1,6 +1,6 @@
 # NPC 心智：gather 把“够不着”显式报出来（决策稿，2026-11-30）
 
-> 状态：**草稿，待用户看过再实施**。不改协议。决策项 D-1–D-5。非原创（§三 依据）。
+> 状态：**产品第 1–3 步完成并提交**（第 4 步 harness 回填排进下一轮）。原状态：**草稿，待用户看过再实施**。不改协议。决策项 D-1–D-5。非原创（§三 依据）。
 > 上游：[M-3i 决策稿](2026-11-30-npc-m3i-slot-open-write-hint-decision.md) §九 末两条（用户定修法）。
 > 证据：只读调查 `.demo/observe/npc-three-loop-m3i-20261130/report/gather-exhausted.md`（不进 git，路径相对仓库根）。
 > 代码引用以本 worktree 当前检出为准；`apps/npc_server/lib/npc_server/` 简写 `npc/`。
@@ -169,3 +169,4 @@ flowchart TD
 - 2026-11-30：本稿起草（单独代理会话，只读查代码与 harness，未改代码、未提交）。统筹核对：`codec.ex:274` 是 `input_sequence_exhausted`（会话结束原因，与 gather 无关、不进线协议）、`expand.ex:538` 只放过 `exhausted` / `unreachable`、`build.ex:17` 已有同义 `out_of_reach`、长任务稿 11-19 条原文，都与稿相符。起草里列的三条要用户定的统筹定了（§七 第 1、2、6 条；D-4 句子改为 “it was out of my reach from the places I got to stand”）。交用户看，看过再实施。
 - 2026-11-30T13:58Z：用户看过本稿、同意实施（“可以，开始实施”）。第 1–3 步交单独代理会话（说明 `.demo/observe/npc-three-loop-m3i-20261130/steps/gather-reach-impl-brief.md`）：第 1 步只加日志、V-1 离线复现查实机理，与稿不符就停；真实案例本步只查有没有世界导出、不起服务端。
 - 2026-11-30T14:28Z：第 1 步完成（单独代理会话）：`gather.ex` 加 `npc_gather_stand` / `npc_mine` / `npc_gather_end` 三种日志（`mine/3` 对外返回值不变，判码不变），V-1 夹具（x 20..23、y 59..63、z 6..9 挖空，坑底 y 58 作盒）。日志查实：四个站位都到达（y≈64.9，坑沿上），64 次探测全部先命中各站位脚下那一列坑沿顶层（y=63），没有 `no_target`，结局 `exhausted`——机理与本稿相符。附带：眼点到格心 7.3–8.8 m，本来也超过镐的 6 m 射程。真实案例两处都没有世界导出，未复现。统筹核对 diff（只加日志、判码等价）与 WSL 状态（误拷约 24G 已删、盘 82G）。统筹定 V-5 夹具照 V-1 坑底写法放进 `npc_expand_test.exs`；第 2–3 步续派同一会话。
+- 2026-11-30T14:53Z：第 2–3 步完成（续派同一会话）：`gather.finish/1` 判 `out_of_reach`（够不着的格数 ≥ 还差的格数），definition 与模块说明改写（删“深度不超过 1 层”作者保证），`mind.ex` 措辞表加 `out_of_reach`（gather 与 build 共用），`expand.ex` 放行列表加新码，README 四处。V-1–V-6 先红后绿（改前 0/4；改 D-2–D-4 未改 D-5 时 3/4，V-5 红在 expand 以 `out_of_reach` 终止；改后 4/4）；变异 3 处（门槛 `>=`→`>`、门槛恒真、expand 去新码）都被抓到、sha256 恢复一致。V-5 夹具与统筹定的写法有出入：expand 只采地面层及以上、上方露天的格（`expand.ex` `quarry/3`），坑底格不会被选中，所以改成把地面格四周用土垫高两层围成 2 层深的坑（土非生产材料、玩家铺得出），认可。统筹核对 diff 与稿相符，并在 WSL 独立测试库重跑：gather 6、expand 21、mind 30（1 excluded）、autonomy 1、build 5、settler 11、route 5 全过；warnings-as-errors 通过；format 只报 `build.ex`（原有，本次未动）。**新发现（本稿范围外）**：V-5 日志显示平地地面格也会四个站位都打不到——站位离格边 1.5 m、眼高比格心高约 2 m，射线擦过相邻地面格顶棱，身体停偏一点就先命中邻格；D-5 后这类格换下一格，不再让 expand 终止。站位与瞄准几何要不要另查交用户定。第 4 步（harness 回填）排进下一轮。

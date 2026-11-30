@@ -300,7 +300,7 @@ brain: {NpcServer.Brain.Routine, %{
   `result` 为 nil 的末项是正在做的活动）、最近一次发问失败的原因
   `failure`，以及最近一次问 Jev 的内容 `asked`（`state` 给 Jev 的 state 全文、`recall_queries` 各路召回的描述、`recall_ms` 并行召回的墙钟、
   `candidates` 本轮候选）；
-  `dialogue_turn` 是在途的对话回合（nil 或 `%{phase: :deciding | :speaking, conversation_id:, turn:, speaker_id:, speaker_epoch:, started_ms:}`，见下文“统一形态”的“对话通道”）。日志：`character_intent`、`npc_intent_rejected`、`npc_genesis_edit`、`npc_registry_start`、`npc_session_lost`、`npc_claim_failed`、`npc_skill_outcome`、`npc_settler_idle`、`npc_expand`、`npc_interrupt_check`、
+  `dialogue_turn` 是在途的对话回合（nil 或 `%{phase: :deciding | :speaking, conversation_id:, turn:, speaker_id:, speaker_epoch:, started_ms:}`，见下文“统一形态”的“对话通道”）。日志：`character_intent`、`npc_intent_rejected`、`npc_genesis_edit`、`npc_registry_start`、`npc_session_lost`、`npc_claim_failed`、`npc_skill_outcome`、`npc_settler_idle`、`npc_expand`、`npc_gather_stand` / `npc_mine` / `npc_gather_end`（采石的站位、逐格与结局，见 `Skills.Gather` 的 moduledoc）、`npc_interrupt_check`、
   `npc_interrupt_check_failed`、`npc_llm_no_tool_call`、`npc_llm_request_failed`、`npc_llm_budget_exhausted`、`npc_select`、`npc_select_failed`（活动选择，见下文“统一形态”）、`npc_dialogue_turn`（对话回合）。日计划的日志是 `npc_plan cid=<cid> event=…`（`start` / `end` / `landed` / `persist_failed` / `crashed` / `skipped`，见下文“日计划”）。
 
 ### 注册表（`Registry`，放置阶段 M1）
@@ -438,7 +438,8 @@ brain: {NpcServer.Brain.Tree, %{
 每个放弃记一行 `npc_settler_idle entity= act= reason= context=<工地>`（材料单取不到时没有 context）；一轮巡完等 `revisit_ticks`。
 主循环零 LLM，进度不存档，以权威为准：Body 重启后从头巡，已建的工地表现为 occupied → 自家锚点 → 跳过。
 作者保证：定义（宏格或 micro 构件均可）占着锚点格；站位离锚点格在工具射程内（不在时 `build` 会自己再走到足迹站位；之后若缺料，`gather` 从足迹站位出发，那里不在“站位两两不超过 reach”的保证内，可能 `too_far`）；各站位与采石盒站位两两水平距离不超过 `Perception.reach()`；
-采石盒是地表以上的料堆或深度不超过 1 层，材料属于生产材料且没有 drop_table。`gather` 只挖采石盒里没有放置记录的天然格，
+采石盒的材料属于生产材料且没有 drop_table（盒子低于四周站位时坑沿会挡射线、寻路也不跳坑，到过站位仍够不着就以 `out_of_reach` 结束，
+不按盒深预先拒绝）。`gather` 只挖采石盒里没有放置记录的天然格，
 探测命中作者 prefab 宏格（owner 不是 `{0, 0}`）也不挖；真正的护栏是作者给定的采石盒。
 
 ### 统一形态（`Trees.npc/1`、`Selector`、`Mind` 与 Life，薄片一 S1-A / S1-B）
@@ -595,9 +596,10 @@ flowchart LR
   与 Selector 历史里的结局；`outcome` 是结构化结局 `:completed | {:failed, 动作, 原因} | {:interrupted, 原因}` 原样，任务层决策稿
   `2026-11-19-npc-long-task-loop-decision.md` K-2；Life 不另存，结局归 Selector 的历史）记一条
   `I did "<候选名>" (<判据>). Result: completed | failed (<动作>: <原因>) | interrupted (<原因>).`（结局文字只由 `Mind.result/1` 渲染，Jev 的
-  Recent activities 与任务推进的“已做步骤的结局”同一写法；实跑出现过的四个失败原因码写成一句直白英文——`exhausted` →
+  Recent activities 与任务推进的“已做步骤的结局”同一写法；五个失败原因码写成一句直白英文——`exhausted` →
   `there was nothing left there that I could cut, and I had less than I set out to gather`、`insufficient_material` → `I did not have enough material for it`、
-  `occupied` → `something else was already in the place where it had to go`、`no_path` → `there was no way for me to walk there`，其余码原样；
+  `occupied` → `something else was already in the place where it had to go`、`no_path` → `there was no way for me to walk there`、
+  `out_of_reach`（gather 与 build 同一个意思：走到过站位但够不着）→ `it was out of my reach from the places I got to stand`，其余码原样；
   映射与依据见 `Mind` 的 `@reason_words`，离线对照见任务层决策稿 §7 “② 失败原因直白英文”），末尾加一句**期间事实**：活动期间 Life 每收到一帧
   观察就记下自己以外每个人到我的最小距离（不加新观察通道），结束时写 `During it: nobody came near.`，或
   `During it: <名字> (actor <cid>) came within <N> m and then moved away.` / `… and was still there at the end.`
@@ -752,7 +754,8 @@ brain: {NpcServer.Brain.Tree, %{
   高度的天然格（含花草）从站位逐格挖掉（`Gather.mine/3`，材料入账），以下的空位（空气或花草）`place` 填石（与玩家同一入口、花自己的
   余额）；要动的格有放置记录 / 细化 / 液体 → 地块不成立。只动足迹内的格。
 - **取料**：`query_balances` 按材料单加填坑石料算缺额；缺的材料在站位周围（区域内、离足迹 ≥ spacing + 2 格）找露天的天然格（地面层
-  或其上的料堆，层自上而下），逐格交给 gather（同一个 `Skills.Gather.run/3`）；附近采不到够用的 → 跳过这块地（`insufficient_material`），不硬建。
+  或其上的料堆，层自上而下），逐格交给 gather（同一个 `Skills.Gather.run/3`；这一格回 `exhausted` / `out_of_reach` / `unreachable` 都换下一格）；
+  附近采不到够用的 → 跳过这块地（`insufficient_material`），不硬建。
 - **放置**：回站位 `prefab_place`（与玩家同一入口）；done `%{anchor_micro, orientation: 0, stand, site_cell, seq, skipped}`。
   判定不过、走不到、够不着、缺料、放置被拒都换下一个候选（`skipped` 按原因计数）。候选用尽时区分：有地块因走不到 / 够不着 / 附近缺料
   被跳过 → `no_reachable_site`（本可成立，换个位置或稍后再试）；否则 → `region_full`（都被占、太挤或地形不成立，可以停）。

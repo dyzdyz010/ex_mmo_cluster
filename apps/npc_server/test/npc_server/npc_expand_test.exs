@@ -12,6 +12,7 @@ defmodule NpcServer.NpcExpandTest do
     1536，镐射程 6 米、一格 4 击）。
   """
   use ExUnit.Case, async: false
+  import ExUnit.CaptureLog
   alias NpcServer.{Abilities, Body}
   alias NpcServer.Skills.{Expand, Travel}
   alias NpcServer.NpcWorld
@@ -762,5 +763,77 @@ defmodule NpcServer.NpcExpandTest do
              for(x <- 0..6, do: cells[{x, 63, 0}].material)
 
     assert %{material: 0} = cells[{0, 64, 0}]
+  end
+
+  # 采石格在坑底、从站位都够不着（决策稿 docs/10-active/cross-cutting/2026-11-30-npc-gather-out-of-reach-decision.md V-5）：
+  # gather 对这一格回 out_of_reach 时，expand 照常重取余额、换下一格，不以 out_of_reach 终止。
+  # 区域 x 0..12、z 0，间隔 2 → 地块 A (0..2)、B (5..7)、C (10..12)；出生点 (−6, 0.5) → 先试 A，站位 (−1.5, 0.5)（同上一用例）。
+  # 作者垫土（土 7 不是本世界的生产材料，不进候选；玩家铺土、挖坑也造得出同样的地形）：x 4..8、z −2..2 两层（y 64、65），
+  # 只留 (6, 0) 一列空着 → 天然石格 (6, 63, 0) 成了 2 层深的坑底；x 3、z −2..2 垫一层作台阶（一级一格，走得上去）。
+  # 余额：供给 1024，材料单 1536 → 缺 512 = 1 格。采石候选（站位周围、区域内、保护区 x −3..5 之外，露天的地面层 63）：
+  # x 6（上面是坑）、9..12；x 7、8 上面压着土，不露天。离站位由近到远第一个是 (6, 63, 0)。
+  # (6, 63, 0) 的单格站位 (4.5, 0.5)、(6.5, −1.5)、(6.5, 2.5)、(8.5, 0.5) 都在垫土顶上（脚 66、眼高 67.5）：如从 (4.5, 67.5, 0.5)
+  # 射向格心 (6.5, 63.5, 0.5)，下降 4、水平 2，水平走 0.75 米（x = 5.25）就低于土顶 66，先命中坑沿 (5, 65, 0)；四个站位对称，
+  # 都被坑沿挡住 → 到过 4 个站位、够不着的 1 格 ≥ 还差的 1 格 → out_of_reach。之后 expand 按序换 x 9..12 的地面格，直到挖到 1 格
+  # （采到 512，不缺了），放下石台（−1536）。地面层的格从地面站位看是临界几何（站位离格边 1.5 米、眼高比格心高 2 米，射线恰好擦过
+  # 相邻地面格的顶棱），打不打得到取决于身体实际停在哪；所以这里只钉住坑底那一格，后面挖到的是 x 9..12 里的哪一格不写死。
+  # 改前（gather 回 out_of_reach、expand 只放过 exhausted / unreachable）整次 expand 以 out_of_reach 结束。
+  @tag timeout: 300_000
+  test "a quarry cell at the bottom of a pit ends its gather out_of_reach; expand takes the next cell and builds" do
+    fixture = NpcWorld.start(prefab_access: true, prefabs: [@slab])
+    world = fixture.world
+
+    mound =
+      for x <- 4..8, z <- -2..2, y <- 64..65, {x, z} != {6, 0}, do: {{x, y, z}, @dirt}
+
+    step = for z <- -2..2, do: {{3, 64, z}, @dirt}
+    {:ok, _} = World.apply_edits(world, mound ++ step)
+    {:ok, _} = World.material_supply(world, @npc, "expand-pit", %{@stone => 1024})
+    profile = %{steps: [], tools: %{1 => "镐"}, skills: %{expand: %{}}, memory: NpcWorld.Memory}
+
+    %{body: body} =
+      NpcWorld.body(fixture, {NpcServer.Brain.Routine, profile}, spawn: {-6.0, 66.0, 0.5})
+
+    grounded(body)
+    # 步级日志要 info 级；控制台仍只打 warning 以上。
+    NpcWorld.LogTap.attach()
+
+    log =
+      capture_log(fn ->
+        expand_in(body, :a, [[0, 0], [12, 0]])
+
+        assert %{
+                 verb: :expand,
+                 status: :done,
+                 data: %{
+                   anchor_micro: [0, 512, 0],
+                   stand: [-1.5, 0.5],
+                   site_cell: [0, 64, 0],
+                   skipped: skipped
+                 }
+               } = outcome(body, :a, 240_000)
+
+        assert skipped == %{}
+      end)
+
+    # 第一格（坑底）的 gather：四个站位都到了、那一格够不着 → out_of_reach；中间的格同样只会是 out_of_reach；最后一次挖到 → done。
+    ends =
+      Regex.scan(
+        ~r/npc_gather_end entity=#{@npc} call=:a result=(\S+) reached=(\d+) .* blocked=(\d+) foreign=0 need=(\d+)/,
+        log,
+        capture: :all_but_first
+      )
+
+    assert [["out_of_reach", "4", "1", "1"] | _] = ends
+    assert ["done", _, "0", "0"] = List.last(ends)
+    assert Enum.all?(Enum.drop(ends, -1), &(hd(&1) == "out_of_reach"))
+
+    assert 0 == NpcWorld.balance(world, @npc)
+
+    cells = NpcWorld.cells(world, [{6, 63, 0}, {0, 64, 0} | for(x <- 9..12, do: {x, 63, 0})])
+    assert %{{6, 63, 0} => %{material: @stone, placed_by: nil}} = cells
+    assert %{{0, 64, 0} => %{material: @stone, placed_by: @npc}} = cells
+    # 挖掉的恰好一格（缺 512 = 1 格），在 x 9..12 的地面格里。
+    assert 1 == Enum.count(9..12, &(cells[{&1, 63, 0}].material == 0))
   end
 end

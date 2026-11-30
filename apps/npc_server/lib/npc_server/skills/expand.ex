@@ -518,8 +518,9 @@ defmodule NpcServer.Skills.Expand do
     end
   end
 
-  # 逐格交给 gather（单格盒、缺额 units）：done / exhausted / unreachable 都重取余额（挖到一半也已入账），不缺了就结束，
-  # 还缺就下一格；候选用尽 → 这块地附近采不到够用的料，跳过（insufficient_material）。gather 的其余拒绝原样作为终态。
+  # 逐格交给 gather（单格盒、缺额 units）：done / exhausted / out_of_reach（这一格从它的站位都够不着）/ unreachable 都重取余额
+  # （挖到一半也已入账），不缺了就结束，还缺就下一格；候选用尽 → 这块地附近采不到够用的料，跳过（insufficient_material）。
+  # gather 的其余拒绝原样作为终态。
   defp gather([], _material, _need, _units, state), do: {:skip, :insufficient_material, state}
 
   defp gather([cell | rest], material, need, units, state) do
@@ -535,7 +536,7 @@ defmodule NpcServer.Skills.Expand do
     state = %{state | gathers: n}
 
     case Gather.run(context, args, %{}) do
-      {:error, reason, _} when reason not in [:exhausted, :unreachable] ->
+      {:error, reason, _} when reason not in [:exhausted, :out_of_reach, :unreachable] ->
         {:error, reason, state}
 
       _ ->
