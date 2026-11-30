@@ -16,6 +16,7 @@ defmodule MmoContracts.EconomyMathTest do
     assert {:ok, %{fee: 0, net: 0}} = Economy.fee_and_net(0, 250)
     assert {:ok, %{fee: 0, net: 1_000}} = Economy.fee_and_net(1_000, 0)
     assert {:ok, %{fee: 250, net: 9_750}} = Economy.fee_and_net(10_000, 250)
+
     # 999 * 250 / 10_000 = 24.975 -> 整数向下取整 24，卖方实收 975，守恒 24 + 975 == 999
     assert {:ok, %{fee: 24, net: 975}} = Economy.fee_and_net(999, 250)
     assert {:ok, %{fee: 500, net: 0}} = Economy.fee_and_net(500, 10_000)
@@ -102,7 +103,9 @@ defmodule MmoContracts.EconomyMathTest do
              Economy.validate_transfers([%{from: 1001, to: 1001, asset: {:material, 11, 1}}])
 
     assert {:error, :invalid_transfer} =
-             Economy.validate_transfers([%{from: :system, to: :system, asset: {:material, 11, 1}}])
+             Economy.validate_transfers([
+               %{from: :system, to: :system, asset: {:material, 11, 1}}
+             ])
 
     assert {:error, :invalid_transfer} =
              Economy.validate_transfers([%{from: 0, to: 1002, asset: {:material, 11, 1}}])

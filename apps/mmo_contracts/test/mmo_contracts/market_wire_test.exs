@@ -130,6 +130,7 @@ defmodule MmoContracts.MarketWireTest do
       })
 
     <<prefix::binary-size(9), 49::16, tail::binary>> = IO.iodata_to_binary(packet)
+
     assert {:ok, %Session.Hello{protocol_version: 49}} =
              Session.Codec.decode(prefix <> <<49::16>> <> tail)
 
@@ -223,9 +224,16 @@ defmodule MmoContracts.MarketWireTest do
   end
 
   test "非法枚举、空 hub_id、截断与尾字节显式拒绝" do
-    empty_hub_query = <<255, 1::16, 1, 23, 39::32, 1::64, 2::64, 3::64, 42::64, 0::16, 0::8, 0::32>>
-    bad_action = <<255, 1::16, 1, 25, 78::32, 1::64, 2::64, 3::64, 43::64, byte_size(@hub)::16, @hub::binary, 7::8, 0::64, 1::8, 16::32, 40::64, 10::64>>
-    bad_status = <<255, 1::16, 1, 26, 69::32, 1::64, 2::64, 3::64, 43::64, 3::8, 2::16, "ok", 101::64, 10::64, 0::64, 0::64>>
+    empty_hub_query =
+      <<255, 1::16, 1, 23, 39::32, 1::64, 2::64, 3::64, 42::64, 0::16, 0::8, 0::32>>
+
+    bad_action =
+      <<255, 1::16, 1, 25, 78::32, 1::64, 2::64, 3::64, 43::64, byte_size(@hub)::16, @hub::binary,
+        7::8, 0::64, 1::8, 16::32, 40::64, 10::64>>
+
+    bad_status =
+      <<255, 1::16, 1, 26, 69::32, 1::64, 2::64, 3::64, 43::64, 3::8, 2::16, "ok", 101::64,
+        10::64, 0::64, 0::64>>
 
     for bad <- [
           empty_hub_query,

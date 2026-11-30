@@ -223,7 +223,16 @@ defmodule GateServer.Session.Dispatch do
         send_market_view(gate, state.identity, request.request_id, view)
 
       {:error, reason} ->
-        send_market_result(gate, state.identity, request.request_id, 1, to_string(reason), 0, 0, 0)
+        send_market_result(
+          gate,
+          state.identity,
+          request.request_id,
+          1,
+          to_string(reason),
+          0,
+          0,
+          0
+        )
     end
 
     {:ok, state}
@@ -280,7 +289,10 @@ defmodule GateServer.Session.Dispatch do
           world_mod = Map.get(state, :world_mod, VoxelRegion.World)
 
           for row <- world_mod.material_balances(state.world_ref, cid) do
-            send_encoded(state, {:voxel_material_balance, Map.put(row, :request_id, request.request_id)})
+            send_encoded(
+              state,
+              {:voxel_material_balance, Map.put(row, :request_id, request.request_id)}
+            )
           end
         end
 
@@ -683,7 +695,12 @@ defmodule GateServer.Session.Dispatch do
 
   defp notify_trade_settlement_finished(state, plan, settle_result) do
     try do
-      state.scene.finish_trade_settlement(state.scene_ref, plan.trade_id, plan.revision, settle_result)
+      state.scene.finish_trade_settlement(
+        state.scene_ref,
+        plan.trade_id,
+        plan.revision,
+        settle_result
+      )
     catch
       :exit, reason ->
         Logger.warning(
@@ -754,7 +771,17 @@ defmodule GateServer.Session.Dispatch do
     })
   end
 
-  defp send_market_result(gate, identity, request_id, status, reason, order_id, filled_qty, balance, world_seq \\ 0) do
+  defp send_market_result(
+         gate,
+         identity,
+         request_id,
+         status,
+         reason,
+         order_id,
+         filled_qty,
+         balance,
+         world_seq \\ 0
+       ) do
     Sink.reliable(gate, identity, :control, %MmoContracts.Session.MarketResult{
       identity: identity,
       request_id: request_id,

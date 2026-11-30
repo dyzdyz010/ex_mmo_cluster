@@ -52,7 +52,10 @@ defmodule WorldServer.P2pTradeIntegrationTest do
   end
 
   defp id(epoch), do: %Session.Identity{session_epoch: epoch, scene_id: 1, scene_epoch: 1}
-  defp actor(cid, pos), do: %{id: cid, epoch: cid, kind: 0, name: "玩家#{cid}", position: pos, available: true}
+
+  defp actor(cid, pos),
+    do: %{id: cid, epoch: cid, kind: 0, name: "玩家#{cid}", position: pos, available: true}
+
   defp mat(m, u), do: %Session.TradeAsset{kind: 1, id: m, amount: u}
 
   defp req(who, action, attrs) do
@@ -99,9 +102,15 @@ defmodule WorldServer.P2pTradeIntegrationTest do
         {state, {:ok, %{revision: rev}}, []}
       end
 
-    {state, {:ok, _}, _} = Trade.handle(state, a, req(a, 4, %{trade_id: tid, revision: rev}), roster, 1400)
-    {state, {:ok, _}, _} = Trade.handle(state, b, req(b, 4, %{trade_id: tid, revision: rev}), roster, 1500)
-    {state, {:ok, _}, _} = Trade.handle(state, a, req(a, 5, %{trade_id: tid, revision: rev}), roster, 1600)
+    {state, {:ok, _}, _} =
+      Trade.handle(state, a, req(a, 4, %{trade_id: tid, revision: rev}), roster, 1400)
+
+    {state, {:ok, _}, _} =
+      Trade.handle(state, b, req(b, 4, %{trade_id: tid, revision: rev}), roster, 1500)
+
+    {state, {:ok, _}, _} =
+      Trade.handle(state, a, req(a, 5, %{trade_id: tid, revision: rev}), roster, 1600)
+
     Trade.handle(state, b, req(b, 5, %{trade_id: tid, revision: rev}), roster, 1700)
   end
 
@@ -126,7 +135,9 @@ defmodule WorldServer.P2pTradeIntegrationTest do
       )
 
     {:ok, receipt} = Settlement.settle(Map.put(plan, :world_ref, world))
-    {state, final_updates} = Trade.finish_settlement(state, plan.trade_id, plan.revision, {:ok, receipt})
+
+    {state, final_updates} =
+      Trade.finish_settlement(state, plan.trade_id, plan.revision, {:ok, receipt})
 
     assert Enum.all?(final_updates, fn {_id, u} -> u.state == 4 and u.reason == "ok" end)
     assert Trade.observe(state).settled == 1
@@ -156,8 +167,19 @@ defmodule WorldServer.P2pTradeIntegrationTest do
       run_full_negotiation(state, a, b, roster, %{assets: [mat(11, 4096)]}, %{currency: 500})
 
     assert {:error, :insufficient_material} = Settlement.settle(Map.put(plan1, :world_ref, world))
-    {state, updates1} = Trade.finish_settlement(state, plan1.trade_id, plan1.revision, {:error, :insufficient_material})
-    assert Enum.all?(updates1, fn {_id, u} -> u.state == 5 and u.reason == "insufficient_material" end)
+
+    {state, updates1} =
+      Trade.finish_settlement(
+        state,
+        plan1.trade_id,
+        plan1.revision,
+        {:error, :insufficient_material}
+      )
+
+    assert Enum.all?(updates1, fn {_id, u} ->
+             u.state == 5 and u.reason == "insufficient_material"
+           end)
+
     assert Economy.balance({:character, 20}) == 1000
     assert material_balance(world, 10, 11) == 100
     assert %{ok: true, total_balance: 0, orphan_escrows: 0} = Economy.audit_zero_sum()
@@ -167,8 +189,19 @@ defmodule WorldServer.P2pTradeIntegrationTest do
       run_full_negotiation(state, a, b, roster, %{assets: [mat(11, 50)]}, %{currency: 5000})
 
     assert {:error, :insufficient_funds} = Settlement.settle(Map.put(plan2, :world_ref, world))
-    {state, updates2} = Trade.finish_settlement(state, plan2.trade_id, plan2.revision, {:error, :insufficient_funds})
-    assert Enum.all?(updates2, fn {_id, u} -> u.state == 5 and u.reason == "insufficient_funds" end)
+
+    {state, updates2} =
+      Trade.finish_settlement(
+        state,
+        plan2.trade_id,
+        plan2.revision,
+        {:error, :insufficient_funds}
+      )
+
+    assert Enum.all?(updates2, fn {_id, u} ->
+             u.state == 5 and u.reason == "insufficient_funds"
+           end)
+
     assert Economy.balance({:character, 20}) == 1000
     assert material_balance(world, 10, 11) == 100
     assert %{ok: true, total_balance: 0, orphan_escrows: 0} = Economy.audit_zero_sum()

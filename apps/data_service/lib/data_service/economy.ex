@@ -495,7 +495,8 @@ defmodule DataService.Economy do
             [idempotency_key]
           ).rows
 
-        {:ok, %{tx_id: tx_id, idempotency_key: idempotency_key, kind: existing_kind, replayed: true}}
+        {:ok,
+         %{tx_id: tx_id, idempotency_key: idempotency_key, kind: existing_kind, replayed: true}}
 
       [[tx_id]] ->
         encoded_pairs =

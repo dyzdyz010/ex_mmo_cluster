@@ -89,7 +89,12 @@ defmodule SceneServer.TradeTest do
   test "核心防骗：改价立即重置双方锁定与确认，过期 revision 被拒绝，双方确认冻结结算计划" do
     a = identity(1)
     b = identity(2)
-    roster = %{a => actor(10, {0.0, 0.0, 0.0}, name: "甲"), b => actor(20, {2.0, 0.0, 0.0}, name: "乙")}
+
+    roster = %{
+      a => actor(10, {0.0, 0.0, 0.0}, name: "甲"),
+      b => actor(20, {2.0, 0.0, 0.0}, name: "乙")
+    }
+
     state = Trade.new(scene_id: 1, tax_bps: 100)
 
     {state, {:ok, %{trade_id: tid}}, _} =
@@ -129,7 +134,11 @@ defmodule SceneServer.TradeTest do
       Trade.handle(state, b, req(b, 3, %{trade_id: tid, currency: 10}), roster, 1700)
 
     assert rev4 > rev3
-    assert Enum.all?(updates, fn {_id, u} -> u.self_locked == 0 and u.peer_locked == 0 and u.self_confirmed == 0 and u.peer_confirmed == 0 end)
+
+    assert Enum.all?(updates, fn {_id, u} ->
+             u.self_locked == 0 and u.peer_locked == 0 and u.self_confirmed == 0 and
+               u.peer_confirmed == 0
+           end)
 
     # 甲拿着旧 rev3 点确认或锁定必须失败
     assert {_state, {:error, :stale_trade_revision}, []} =
@@ -176,13 +185,26 @@ defmodule SceneServer.TradeTest do
     state = Trade.new(scene_id: 1)
 
     # 1) 单向纯材料给予：gross_currency == 0，双方锁定确认即可冻结结算计划
-    {state, {:ok, %{trade_id: tid}}, _} = Trade.handle(state, a, req(a, 1, %{target_id: 20}), roster, 0)
+    {state, {:ok, %{trade_id: tid}}, _} =
+      Trade.handle(state, a, req(a, 1, %{target_id: 20}), roster, 0)
+
     {state, {:ok, _}, _} = Trade.handle(state, b, req(b, 2, %{trade_id: tid}), roster, 100)
-    {state, {:ok, %{revision: rev}}, _} = Trade.handle(state, a, req(a, 3, %{trade_id: tid, assets: [mat(11, 2048)]}), roster, 200)
-    {state, {:ok, _}, _} = Trade.handle(state, a, req(a, 4, %{trade_id: tid, revision: rev}), roster, 300)
-    {state, {:ok, _}, _} = Trade.handle(state, b, req(b, 4, %{trade_id: tid, revision: rev}), roster, 400)
-    {state, {:ok, _}, _} = Trade.handle(state, a, req(a, 5, %{trade_id: tid, revision: rev}), roster, 500)
-    {state, {:settle, plan}, _} = Trade.handle(state, b, req(b, 5, %{trade_id: tid, revision: rev}), roster, 600)
+
+    {state, {:ok, %{revision: rev}}, _} =
+      Trade.handle(state, a, req(a, 3, %{trade_id: tid, assets: [mat(11, 2048)]}), roster, 200)
+
+    {state, {:ok, _}, _} =
+      Trade.handle(state, a, req(a, 4, %{trade_id: tid, revision: rev}), roster, 300)
+
+    {state, {:ok, _}, _} =
+      Trade.handle(state, b, req(b, 4, %{trade_id: tid, revision: rev}), roster, 400)
+
+    {state, {:ok, _}, _} =
+      Trade.handle(state, a, req(a, 5, %{trade_id: tid, revision: rev}), roster, 500)
+
+    {state, {:settle, plan}, _} =
+      Trade.handle(state, b, req(b, 5, %{trade_id: tid, revision: rev}), roster, 600)
+
     assert plan.gross_currency == 0
     assert plan.transfers == [%{from: 10, to: 20, asset: {:material, 11, 2048}}]
     {state, _} = Trade.finish_settlement(state, tid, rev, {:ok, %{world_seq: 12}})
@@ -197,16 +219,23 @@ defmodule SceneServer.TradeTest do
     assert Trade.observe(state).timed_out == 1
 
     # 3) 进行中移动超 8m（迟滞防抖：7.9m 不断，8.1m 断开）
-    {state, {:ok, %{trade_id: tid2}}, _} = Trade.handle(state, a, req(a, 1, %{target_id: 20}), roster, 50_000)
+    {state, {:ok, %{trade_id: tid2}}, _} =
+      Trade.handle(state, a, req(a, 1, %{target_id: 20}), roster, 50_000)
+
     {state, {:ok, _}, _} = Trade.handle(state, b, req(b, 2, %{trade_id: tid2}), roster, 50_100)
     {state, []} = Trade.check_proximity(state, put_in(roster[b].position, {7.9, 0.0, 0.0}))
     assert Trade.observe(state).active_trades == 1
-    {state, far_updates} = Trade.check_proximity(state, put_in(roster[b].position, {8.1, 0.0, 0.0}))
+
+    {state, far_updates} =
+      Trade.check_proximity(state, put_in(roster[b].position, {8.1, 0.0, 0.0}))
+
     assert length(far_updates) == 2
     assert Enum.all?(far_updates, fn {_id, u} -> u.state == 5 and u.reason == "out_of_range" end)
 
     # 4) 离场/死亡自动中止并通知对端
-    {state, {:ok, %{trade_id: tid3}}, _} = Trade.handle(state, a, req(a, 1, %{target_id: 20}), roster, 60_000)
+    {state, {:ok, %{trade_id: tid3}}, _} =
+      Trade.handle(state, a, req(a, 1, %{target_id: 20}), roster, 60_000)
+
     {state, {:ok, _}, _} = Trade.handle(state, b, req(b, 2, %{trade_id: tid3}), roster, 60_100)
     {state, leave_updates} = Trade.leave(state, a)
     assert [{^b, %{state: 5, reason: "peer_left"}}] = leave_updates

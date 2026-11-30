@@ -96,6 +96,7 @@ defmodule NpcServer.NpcBuildTest do
   @tag timeout: 300_000
   test "the nearest stand is unreachable: build falls back to the next stand and places there" do
     {fixture, body} = start({4.0, 66.0, 10.0})
+
     # 只在最近的站位列 (22, 10) 立一根三格高的石柱：站立层在柱顶 y = 67，离地 3 格，上不去。
     {:ok, _} =
       World.apply_edits(fixture.world, for(y <- 64..66, do: {{22, y, 10}, @stone}))
@@ -118,6 +119,7 @@ defmodule NpcServer.NpcBuildTest do
   @tag timeout: 300_000
   test "every stand reached but still out of reach: build tries them all and ends with out_of_reach" do
     {fixture, body} = start({4.0, 66.0, 10.0})
+
     # 锚点格 (24, 64, 10) 那一列砌到 y = 70，石柱定义放在柱顶 (24, 71, 10)。四个站位都在平地上走得到；站立时眼高 65.5，
     # 到最低那格心的距离 = √(2² + 6² + 0²) = √40 ≈ 6.32 米（四个站位对称），超过 6 米射程。
     {:ok, _} =
@@ -142,6 +144,7 @@ defmodule NpcServer.NpcBuildTest do
   @tag timeout: 300_000
   test "every stand unreachable: build ends with unreachable and places nothing" do
     {fixture, body} = start({4.0, 66.0, 10.0})
+
     # 四个站位列各立一根三格高的石柱（作者写入）：站立层在柱顶 y = 67，离地 3 格，上不去。
     pillars = for {x, z} <- [{22, 10}, {24, 8}, {24, 12}, {26, 10}], y <- 64..66, do: {x, y, z}
     {:ok, _} = World.apply_edits(fixture.world, Enum.map(pillars, &{&1, @stone}))

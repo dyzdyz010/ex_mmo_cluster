@@ -31,14 +31,78 @@ defmodule WorldServer.Market do
       sales_tax_bps: @default_sales_tax_bps,
       unit_packs: %{},
       seed_orders: [
-        %{seed_key: "seed_buy_16", side: :buy, asset_kind: 1, asset_id: 16, unit_pack: 4096, unit_price: 25, target_qty: 200},
-        %{seed_key: "seed_sell_16", side: :sell, asset_kind: 1, asset_id: 16, unit_pack: 4096, unit_price: 45, target_qty: 100},
-        %{seed_key: "seed_buy_24", side: :buy, asset_kind: 1, asset_id: 24, unit_pack: 4096, unit_price: 60, target_qty: 120},
-        %{seed_key: "seed_sell_24", side: :sell, asset_kind: 1, asset_id: 24, unit_pack: 4096, unit_price: 95, target_qty: 80},
-        %{seed_key: "seed_buy_15", side: :buy, asset_kind: 1, asset_id: 15, unit_pack: 4096, unit_price: 12, target_qty: 300},
-        %{seed_key: "seed_sell_15", side: :sell, asset_kind: 1, asset_id: 15, unit_pack: 4096, unit_price: 22, target_qty: 200},
-        %{seed_key: "seed_buy_11", side: :buy, asset_kind: 1, asset_id: 11, unit_pack: 4096, unit_price: 4, target_qty: 500},
-        %{seed_key: "seed_sell_11", side: :sell, asset_kind: 1, asset_id: 11, unit_pack: 4096, unit_price: 10, target_qty: 300}
+        %{
+          seed_key: "seed_buy_16",
+          side: :buy,
+          asset_kind: 1,
+          asset_id: 16,
+          unit_pack: 4096,
+          unit_price: 25,
+          target_qty: 200
+        },
+        %{
+          seed_key: "seed_sell_16",
+          side: :sell,
+          asset_kind: 1,
+          asset_id: 16,
+          unit_pack: 4096,
+          unit_price: 45,
+          target_qty: 100
+        },
+        %{
+          seed_key: "seed_buy_24",
+          side: :buy,
+          asset_kind: 1,
+          asset_id: 24,
+          unit_pack: 4096,
+          unit_price: 60,
+          target_qty: 120
+        },
+        %{
+          seed_key: "seed_sell_24",
+          side: :sell,
+          asset_kind: 1,
+          asset_id: 24,
+          unit_pack: 4096,
+          unit_price: 95,
+          target_qty: 80
+        },
+        %{
+          seed_key: "seed_buy_15",
+          side: :buy,
+          asset_kind: 1,
+          asset_id: 15,
+          unit_pack: 4096,
+          unit_price: 12,
+          target_qty: 300
+        },
+        %{
+          seed_key: "seed_sell_15",
+          side: :sell,
+          asset_kind: 1,
+          asset_id: 15,
+          unit_pack: 4096,
+          unit_price: 22,
+          target_qty: 200
+        },
+        %{
+          seed_key: "seed_buy_11",
+          side: :buy,
+          asset_kind: 1,
+          asset_id: 11,
+          unit_pack: 4096,
+          unit_price: 4,
+          target_qty: 500
+        },
+        %{
+          seed_key: "seed_sell_11",
+          side: :sell,
+          asset_kind: 1,
+          asset_id: 11,
+          unit_pack: 4096,
+          unit_price: 10,
+          target_qty: 300
+        }
       ]
     }
   }
@@ -64,8 +128,12 @@ defmodule WorldServer.Market do
   @spec fee_rates(map(), pos_integer()) :: {non_neg_integer(), non_neg_integer()}
   def fee_rates(hub, cid) do
     case Application.get_env(:world_server, :market_fee_resolver) do
-      fun when is_function(fun, 2) -> fun.(Map.get(hub, :org_id), cid)
-      _ -> {Map.get(hub, :broker_fee_bps, @default_broker_fee_bps), Map.get(hub, :sales_tax_bps, @default_sales_tax_bps)}
+      fun when is_function(fun, 2) ->
+        fun.(Map.get(hub, :org_id), cid)
+
+      _ ->
+        {Map.get(hub, :broker_fee_bps, @default_broker_fee_bps),
+         Map.get(hub, :sales_tax_bps, @default_sales_tax_bps)}
     end
   end
 
@@ -103,7 +171,10 @@ defmodule WorldServer.Market do
          :ok <- check_proximity(hub, opts) do
       {broker_fee_bps, sales_tax_bps} = fee_rates(hub, cid)
       unit_pack = unit_pack_for(hub, Map.get(req, :asset_id, 0))
-      sid = Keyword.get(opts, :settlement_id) || "market:#{hub_id}:#{cid}:#{request_id}:#{System.unique_integer([:positive, :monotonic])}"
+
+      sid =
+        Keyword.get(opts, :settlement_id) ||
+          "market:#{hub_id}:#{cid}:#{request_id}:#{System.unique_integer([:positive, :monotonic])}"
 
       result =
         case action do
@@ -138,7 +209,13 @@ defmodule WorldServer.Market do
                      sales_tax_bps: sales_tax_bps,
                      idempotency_key: sid
                    }) do
-              {:ok, %{order_id: res.delivery_id, filled_qty: res.filled_qty, balance: res.balance, world_seq: 0}}
+              {:ok,
+               %{
+                 order_id: res.delivery_id,
+                 filled_qty: res.filled_qty,
+                 balance: res.balance,
+                 world_seq: 0
+               }}
             end
 
           a when a in [:instant_sell, 4] ->
@@ -166,13 +243,21 @@ defmodule WorldServer.Market do
     unit_price = Map.get(req, :unit_price)
     quantity = Map.get(req, :quantity)
 
-    with true <- is_integer(asset_id) and asset_id > 0 and is_integer(unit_price) and unit_price > 0 and is_integer(quantity) and quantity > 0,
-         {:ok, %{fee: broker_fee}} <- MmoContracts.Economy.fee_and_net(unit_price * quantity, broker_fee_bps),
+    with true <-
+           is_integer(asset_id) and asset_id > 0 and is_integer(unit_price) and unit_price > 0 and
+             is_integer(quantity) and quantity > 0,
+         {:ok, %{fee: broker_fee}} <-
+           MmoContracts.Economy.fee_and_net(unit_price * quantity, broker_fee_bps),
          true <- Economy.balance({:character, cid}) >= broker_fee || {:error, :insufficient_funds},
          {:ok, world_ref} <- resolve_world(hub.scene_id, opts),
-         transfers = [%{from: cid, to: :system, asset: {:material, asset_id, quantity * unit_pack}}],
+         transfers = [
+           %{from: cid, to: :system, asset: {:material, asset_id, quantity * unit_pack}}
+         ],
          {:ok, world_seq} <-
-           call_world_settle(world_mod, world_ref, sid, transfers, %{kind: "market_place_sell", hub_id: hub.hub_id}),
+           call_world_settle(world_mod, world_ref, sid, transfers, %{
+             kind: "market_place_sell",
+             hub_id: hub.hub_id
+           }),
          {:ok, res} <-
            Market.activate_sell_order(%{
              hub_id: hub.hub_id,
@@ -197,13 +282,21 @@ defmodule WorldServer.Market do
     min_price = Map.get(req, :unit_price, 0)
     quantity = Map.get(req, :quantity)
 
-    with true <- is_integer(asset_id) and asset_id > 0 and is_integer(quantity) and quantity > 0 and is_integer(min_price) and min_price >= 0,
-         {:ok, avail} <- Market.preview_instant_sell(hub.hub_id, cid, asset_id, min_price: min_price),
+    with true <-
+           is_integer(asset_id) and asset_id > 0 and is_integer(quantity) and quantity > 0 and
+             is_integer(min_price) and min_price >= 0,
+         {:ok, avail} <-
+           Market.preview_instant_sell(hub.hub_id, cid, asset_id, min_price: min_price),
          sell_qty = min(quantity, avail),
          {:ok, world_ref} <- resolve_world(hub.scene_id, opts),
-         transfers = [%{from: cid, to: :system, asset: {:material, asset_id, sell_qty * unit_pack}}],
+         transfers = [
+           %{from: cid, to: :system, asset: {:material, asset_id, sell_qty * unit_pack}}
+         ],
          {:ok, world_seq} <-
-           call_world_settle(world_mod, world_ref, sid, transfers, %{kind: "market_instant_sell", hub_id: hub.hub_id}),
+           call_world_settle(world_mod, world_ref, sid, transfers, %{
+             kind: "market_instant_sell",
+             hub_id: hub.hub_id
+           }),
          {:ok, res} <-
            Market.execute_instant_sell(%{
              hub_id: hub.hub_id,
@@ -216,7 +309,8 @@ defmodule WorldServer.Market do
              sales_tax_bps: sales_tax_bps,
              idempotency_key: sid
            }) do
-      {:ok, %{order_id: 0, filled_qty: res.filled_qty, balance: res.balance, world_seq: world_seq}}
+      {:ok,
+       %{order_id: 0, filled_qty: res.filled_qty, balance: res.balance, world_seq: world_seq}}
     else
       false -> {:error, :invalid_order}
       {:error, _} = err -> err
@@ -229,7 +323,9 @@ defmodule WorldServer.Market do
     with true <- is_integer(delivery_id) and delivery_id > 0,
          {:ok, delivery} <- Market.begin_claim_delivery(hub.hub_id, cid, delivery_id),
          {:ok, world_ref} <- resolve_world(hub.scene_id, opts),
-         transfers = [%{from: :system, to: cid, asset: {:material, delivery.asset_id, delivery.amount}}],
+         transfers = [
+           %{from: :system, to: cid, asset: {:material, delivery.asset_id, delivery.amount}}
+         ],
          {:ok, world_seq} <-
            call_world_settle(
              world_mod,
@@ -240,7 +336,9 @@ defmodule WorldServer.Market do
            ) do
       :ok = Market.finish_claim_delivery(delivery.id)
       %{balance: bal} = Economy.wallet_state(cid)
-      {:ok, %{order_id: delivery.id, filled_qty: delivery.amount, balance: bal, world_seq: world_seq}}
+
+      {:ok,
+       %{order_id: delivery.id, filled_qty: delivery.amount, balance: bal, world_seq: world_seq}}
     else
       false -> {:error, :invalid_delivery}
       {:error, _} = err -> err
@@ -284,7 +382,10 @@ defmodule WorldServer.Market do
             dy = py - hy
             dz = pz - hz
             dist = :math.sqrt(dx * dx + dy * dy + dz * dz)
-            if dist <= Map.get(hub, :radius_m, @default_radius_m), do: :ok, else: {:error, :hub_out_of_range}
+
+            if dist <= Map.get(hub, :radius_m, @default_radius_m),
+              do: :ok,
+              else: {:error, :hub_out_of_range}
         end
     end
   end

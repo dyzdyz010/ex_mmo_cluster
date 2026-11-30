@@ -380,6 +380,8 @@ defmodule VoxelRegion.WindowSnapshotTest do
       damage: %{},
       epochs: %{},
       thermal: nil,
+      magic: nil,
+      anima: %{},
       pending_casts: %{},
       pages: %{unit_damage: %{}}
     }

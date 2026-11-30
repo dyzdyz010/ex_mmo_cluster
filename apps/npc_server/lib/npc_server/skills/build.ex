@@ -73,7 +73,12 @@ defmodule NpcServer.Skills.Build do
 
   # 够不着：取这份定义在这个锚点与朝向的足迹，按站位由近到远逐个走过去再放。
   defp approach(context, command, state) do
-    case World.prefab_cells(context.world, command.definition_id, command.anchor, command.orientation) do
+    case World.prefab_cells(
+           context.world,
+           command.definition_id,
+           command.anchor,
+           command.orientation
+         ) do
       # 定义只有附件：prefab_cells 不含附件格（见 moduledoc 第 2 步），没有足迹就求不出站位（Blueprint.bounds/1 要非空），
       # 权威的够不着原样作为终态。
       {:ok, []} ->

@@ -111,7 +111,9 @@ defmodule GateServer.Session.MarketDispatchTest do
     assert res.balance == 8_500
     assert res.world_seq == 77
 
-    assert_receive {:mmo_reliable, @identity, 1, %Session.WalletState{balance: 8_500, revision: 9}}
+    assert_receive {:mmo_reliable, @identity, 1,
+                    %Session.WalletState{balance: 8_500, revision: 9}}
+
     assert_receive {:mmo_voxel_bytes, @identity, <<0x81, _::binary>>}
   end
 

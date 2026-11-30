@@ -18,6 +18,7 @@ defmodule WorldServer.Application do
       {WorldServer.Market.Maintainer, name: WorldServer.Market.Maintainer}
       | children
     ]
+
     Supervisor.start_link(children, strategy: :one_for_one, name: WorldServer.Supervisor)
   end
 end

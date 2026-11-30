@@ -119,7 +119,8 @@ defmodule DataService.Market do
     ttl_s = Map.get(attrs, :ttl_seconds, @default_order_ttl_seconds)
     now = Map.get(attrs, :now, DateTime.utc_now())
 
-    with true <- valid_order_params?(hub_id, cid, asset_kind, asset_id, unit_pack, unit_price, quantity),
+    with true <-
+           valid_order_params?(hub_id, cid, asset_kind, asset_id, unit_pack, unit_price, quantity),
          gross = unit_price * quantity,
          {:ok, %{fee: broker_fee}} <- Contract.fee_and_net(gross, broker_fee_bps) do
       expires_at = DateTime.add(now, ttl_s, :second)
@@ -195,7 +196,8 @@ defmodule DataService.Market do
     ttl_s = Map.get(attrs, :ttl_seconds, @default_order_ttl_seconds)
     now = Map.get(attrs, :now, DateTime.utc_now())
 
-    with true <- valid_order_params?(hub_id, cid, asset_kind, asset_id, unit_pack, unit_price, quantity),
+    with true <-
+           valid_order_params?(hub_id, cid, asset_kind, asset_id, unit_pack, unit_price, quantity),
          gross = unit_price * quantity,
          {:ok, %{fee: broker_fee}} <- Contract.fee_and_net(gross, broker_fee_bps) do
       expires_at = DateTime.add(now, ttl_s, :second)
@@ -229,14 +231,35 @@ defmodule DataService.Market do
                      VALUES ($1, 'sell', $2, $3, $4, $5, $6, $6, 'character', $7, 'open', $8, $9, $9)
                      RETURNING id
                      """,
-                     [hub_id, asset_kind, asset_id, unit_pack, unit_price, quantity, cid, expires_at, now]
+                     [
+                       hub_id,
+                       asset_kind,
+                       asset_id,
+                       unit_pack,
+                       unit_price,
+                       quantity,
+                       cid,
+                       expires_at,
+                       now
+                     ]
                    ).rows
 
-                 {:ok, %{order_id: order_id, broker_fee: broker_fee, balance: read_balance_in_tx(cid)}}
+                 {:ok,
+                  %{order_id: order_id, broker_fee: broker_fee, balance: read_balance_in_tx(cid)}}
 
                {:error, :insufficient_funds} ->
                  # 并发导致 Broker Fee 不足时绝不吞料：直接落入待领交付箱退还。
-                 insert_delivery_in_tx(hub_id, cid, asset_kind, asset_id, quantity * unit_pack, "sell_refund", nil, now)
+                 insert_delivery_in_tx(
+                   hub_id,
+                   cid,
+                   asset_kind,
+                   asset_id,
+                   quantity * unit_pack,
+                   "sell_refund",
+                   nil,
+                   now
+                 )
+
                  {:error, :insufficient_funds}
 
                {:error, reason} ->
@@ -271,9 +294,10 @@ defmodule DataService.Market do
     idempotency_key = Map.fetch!(attrs, :idempotency_key)
     now = Map.get(attrs, :now, DateTime.utc_now())
 
-    with true <- is_binary(hub_id) and is_integer(buyer_cid) and buyer_cid > 0 and asset_kind == 1 and
-                   is_integer(asset_id) and asset_id > 0 and is_integer(unit_pack) and unit_pack > 0 and
-                   is_integer(quantity) and quantity > 0 and is_integer(max_price) and max_price >= 0 do
+    with true <-
+           is_binary(hub_id) and is_integer(buyer_cid) and buyer_cid > 0 and asset_kind == 1 and
+             is_integer(asset_id) and asset_id > 0 and is_integer(unit_pack) and unit_pack > 0 and
+             is_integer(quantity) and quantity > 0 and is_integer(max_price) and max_price >= 0 do
       Repo.transaction(fn ->
         {price_sql, price_params} =
           if max_price > 0, do: {" AND unit_price <= $6", [max_price]}, else: {"", []}
@@ -296,7 +320,8 @@ defmodule DataService.Market do
 
         {filled, total_spent, entries, affected_orders} =
           Enum.reduce_while(rows, {0, 0, [], []}, fn
-            [id, pack, price, rem_qty, owner_kind, owner_cid], {acc_qty, acc_spent, acc_entries, acc_orders} ->
+            [id, pack, price, rem_qty, owner_kind, owner_cid],
+            {acc_qty, acc_spent, acc_entries, acc_orders} ->
               need = quantity - acc_qty
 
               if need <= 0 do
@@ -316,7 +341,8 @@ defmodule DataService.Market do
                 new_entries =
                   case owner_kind do
                     "character" ->
-                      {:ok, %{fee: tax, net: net}} = Contract.fee_and_net(fill_gross, sales_tax_bps)
+                      {:ok, %{fee: tax, net: net}} =
+                        Contract.fee_and_net(fill_gross, sales_tax_bps)
 
                       [
                         {{:character, buyer_cid}, -fill_gross},
@@ -345,7 +371,12 @@ defmodule DataService.Market do
                    idempotency_key,
                    "market_instant_buy",
                    normalized,
-                   %{hub_id: hub_id, buyer_cid: buyer_cid, filled: filled, total_spent: total_spent}
+                   %{
+                     hub_id: hub_id,
+                     buyer_cid: buyer_cid,
+                     filled: filled,
+                     total_spent: total_spent
+                   }
                  ) do
             delivery_id =
               insert_delivery_in_tx(
@@ -493,7 +524,16 @@ defmodule DataService.Market do
                  %{hub_id: hub_id, seller_cid: seller_cid, filled: filled, total_net: total_net}
                ) do
           Enum.each(buyer_deliveries, fn {buyer_cid, amount, order_id} ->
-            insert_delivery_in_tx(hub_id, buyer_cid, asset_kind, asset_id, amount, "buy_fill", order_id, now)
+            insert_delivery_in_tx(
+              hub_id,
+              buyer_cid,
+              asset_kind,
+              asset_id,
+              amount,
+              "buy_fill",
+              order_id,
+              now
+            )
           end)
         else
           {:error, reason} -> Repo.rollback(reason)
@@ -532,7 +572,8 @@ defmodule DataService.Market do
   @spec cancel_order(String.t(), pos_integer(), pos_integer(), keyword()) ::
           {:ok, map()} | {:error, term()}
   def cancel_order(hub_id, cid, order_id, opts \\ [])
-      when is_binary(hub_id) and is_integer(cid) and cid > 0 and is_integer(order_id) and order_id > 0 do
+      when is_binary(hub_id) and is_integer(cid) and cid > 0 and is_integer(order_id) and
+             order_id > 0 do
     now = Keyword.get(opts, :now, DateTime.utc_now())
 
     Repo.transaction(fn ->
@@ -550,7 +591,22 @@ defmodule DataService.Market do
         [] ->
           Repo.rollback(:order_not_found)
 
-        [[id, row_hub, side, asset_kind, asset_id, unit_pack, unit_price, qty_rem, "character", owner_cid, "open", escrow_id]]
+        [
+          [
+            id,
+            row_hub,
+            side,
+            asset_kind,
+            asset_id,
+            unit_pack,
+            unit_price,
+            qty_rem,
+            "character",
+            owner_cid,
+            "open",
+            escrow_id
+          ]
+        ]
         when row_hub == hub_id and owner_cid == cid ->
           Ecto.Adapters.SQL.query!(
             Repo,
@@ -605,7 +661,20 @@ defmodule DataService.Market do
         [] ->
           Repo.rollback(:delivery_not_found)
 
-        [[id, row_hub, owner_cid, asset_kind, asset_id, amount, source_kind, source_order_id, status, existing_sid]] ->
+        [
+          [
+            id,
+            row_hub,
+            owner_cid,
+            asset_kind,
+            asset_id,
+            amount,
+            source_kind,
+            source_order_id,
+            status,
+            existing_sid
+          ]
+        ] ->
           cond do
             row_hub != hub_id ->
               Repo.rollback(:wrong_hub)
@@ -684,7 +753,22 @@ defmodule DataService.Market do
                [] ->
                  :skip
 
-               [[oid, hub_id, side, ak, aid, pack, price, rem_qty, owner_kind, owner_cid, "open", escrow_id]] ->
+               [
+                 [
+                   oid,
+                   hub_id,
+                   side,
+                   ak,
+                   aid,
+                   pack,
+                   price,
+                   rem_qty,
+                   owner_kind,
+                   owner_cid,
+                   "open",
+                   escrow_id
+                 ]
+               ] ->
                  Ecto.Adapters.SQL.query!(
                    Repo,
                    "UPDATE market_orders SET status = 'expired', updated_at = $2 WHERE id = $1",
@@ -767,7 +851,18 @@ defmodule DataService.Market do
                  owner_kind, owner_cid, seed_key, status, expires_at, inserted_at, updated_at)
               VALUES ($1, $2, $3, $4, $5, $6, $7, $7, 'npc_seed', NULL, $8, 'open', $9, $10, $10)
               """,
-              [hub_id, side, asset_kind, asset_id, unit_pack, unit_price, target_qty, seed_key, expires_at, now]
+              [
+                hub_id,
+                side,
+                asset_kind,
+                asset_id,
+                unit_pack,
+                unit_price,
+                target_qty,
+                seed_key,
+                expires_at,
+                now
+              ]
             )
         end
       end)
@@ -792,7 +887,12 @@ defmodule DataService.Market do
        ) do
     cond do
       qty_rem == 0 ->
-        %{order_id: order_id, refunded_currency: 0, delivery_id: nil, balance: read_balance_in_tx(owner_cid)}
+        %{
+          order_id: order_id,
+          refunded_currency: 0,
+          delivery_id: nil,
+          balance: read_balance_in_tx(owner_cid)
+        }
 
       side == "buy" ->
         refund = qty_rem * unit_price
@@ -840,7 +940,16 @@ defmodule DataService.Market do
     end
   end
 
-  defp insert_delivery_in_tx(hub_id, owner_cid, asset_kind, asset_id, amount, source_kind, source_order_id, now) do
+  defp insert_delivery_in_tx(
+         hub_id,
+         owner_cid,
+         asset_kind,
+         asset_id,
+         amount,
+         source_kind,
+         source_order_id,
+         now
+       ) do
     [[id]] =
       Ecto.Adapters.SQL.query!(
         Repo,

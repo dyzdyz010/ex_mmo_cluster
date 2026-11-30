@@ -32,7 +32,9 @@ defmodule DataService.EconomyLedgerTest do
     assert Economy.balance({:character, 1001}) == 0
     assert Repo.aggregate("economy_accounts", :count) == 0
 
-    assert {:ok, tx} = Economy.grant("grant-1001", {:character, 1001}, 2_500, %{reason: "fixture"})
+    assert {:ok, tx} =
+             Economy.grant("grant-1001", {:character, 1001}, 2_500, %{reason: "fixture"})
+
     assert is_integer(tx.tx_id)
     assert %{balance: 2_500, revision: 1} = Economy.wallet_state(1001)
     assert Economy.balance({:system, :faucet}) == -2_500

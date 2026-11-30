@@ -147,7 +147,8 @@ defmodule GateServer.TradeDispatchTest do
         streams: %{control: %{purpose: 1, buffer: <<>>, started: true}}
     }
 
-    {:ok, bytes} = Session.Codec.encode(action_msg(id_a(), %{action: 1, target_id: 20, trade_id: 0}))
+    {:ok, bytes} =
+      Session.Codec.encode(action_msg(id_a(), %{action: 1, target_id: 20, trade_id: 0}))
 
     assert {:noreply, next} =
              QuicConnection.handle_info(
@@ -156,7 +157,10 @@ defmodule GateServer.TradeDispatchTest do
              )
 
     Process.unlink(next.edit_worker)
-    on_exit(fn -> if Process.alive?(next.edit_worker), do: Process.exit(next.edit_worker, :kill) end)
+
+    on_exit(fn ->
+      if Process.alive?(next.edit_worker), do: Process.exit(next.edit_worker, :kill)
+    end)
 
     assert_receive {:worker_trade_action, 77}
 

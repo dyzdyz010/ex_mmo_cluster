@@ -233,7 +233,13 @@ defmodule SceneServer.Trade do
          {:ok, a_actor} <- fetch_available_player(roster, trade.a.identity),
          {:ok, b_actor} <- fetch_available_player(roster, trade.b.identity),
          :ok <- ensure_in_range(a_actor, b_actor, @limits.invite_range_m) do
-      updated = %{trade | status: :negotiating, revision: trade.revision + 1, last_activity_ms: now_ms}
+      updated = %{
+        trade
+        | status: :negotiating,
+          revision: trade.revision + 1,
+          last_activity_ms: now_ms
+      }
+
       next = put_trade(state, updated)
 
       {next, {:ok, %{trade_id: updated.id, state: :negotiating, revision: updated.revision}},
@@ -520,7 +526,10 @@ defmodule SceneServer.Trade do
   defp validate_offer(_, _), do: {:error, :invalid_offer}
 
   defp trade_deadline(%{status: :invited, created_ms: t}), do: t + @limits.invite_timeout_ms
-  defp trade_deadline(%{status: :settling, settling_started_ms: t}), do: t + @limits.settling_timeout_ms
+
+  defp trade_deadline(%{status: :settling, settling_started_ms: t}),
+    do: t + @limits.settling_timeout_ms
+
   defp trade_deadline(%{last_activity_ms: t}), do: t + @limits.idle_timeout_ms
 
   defp put_trade(state, trade), do: %{state | trades: Map.put(state.trades, trade.id, trade)}

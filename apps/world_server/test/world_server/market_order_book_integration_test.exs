@@ -77,7 +77,9 @@ defmodule WorldServer.MarketOrderBookIntegrationTest do
 
     in_range = [scene_id: 1, position: {1.5, 512.0, -2.0}, world_ref: world]
 
-    {:ok, view0} = HubMarket.query("qinglan_market", 101, in_range ++ [asset_kind: 1, asset_id: 16])
+    {:ok, view0} =
+      HubMarket.query("qinglan_market", 101, in_range ++ [asset_kind: 1, asset_id: 16])
+
     assert [%{unit_price: 25, owner_kind: "npc_seed", qty_remaining: 200}] = view0.buy_orders
     assert [%{unit_price: 45, owner_kind: "npc_seed", qty_remaining: 100}] = view0.sell_orders
 
@@ -86,7 +88,14 @@ defmodule WorldServer.MarketOrderBookIntegrationTest do
 
     assert {:ok, %{filled_qty: 4, balance: 98, world_seq: seq1}} =
              HubMarket.execute(
-               %{hub_id: "qinglan_market", cid: 101, request_id: 1, action: :instant_sell, asset_id: 16, quantity: 4},
+               %{
+                 hub_id: "qinglan_market",
+                 cid: 101,
+                 request_id: 1,
+                 action: :instant_sell,
+                 asset_id: 16,
+                 quantity: 4
+               },
                in_range
              )
 
@@ -122,7 +131,14 @@ defmodule WorldServer.MarketOrderBookIntegrationTest do
 
     assert {:ok, %{filled_qty: 6, world_seq: seq2}} =
              HubMarket.execute(
-               %{hub_id: "qinglan_market", cid: 202, request_id: 3, action: :instant_sell, asset_id: 16, quantity: 6},
+               %{
+                 hub_id: "qinglan_market",
+                 cid: 202,
+                 request_id: 3,
+                 action: :instant_sell,
+                 asset_id: 16,
+                 quantity: 6
+               },
                in_range
              )
 
@@ -134,7 +150,9 @@ defmodule WorldServer.MarketOrderBookIntegrationTest do
 
     # 5. 玩家 A 查询待领交付箱，并模拟“World 成功入包但 PG 崩溃未标记 claimed”后重试领取：幂等不刷料！
     {:ok, view_a} = HubMarket.query("qinglan_market", 101, in_range)
-    assert [%{delivery_id: deliv_id, asset_id: 16, amount: 20_480, source_kind: "buy_fill"}] = view_a.deliveries
+
+    assert [%{delivery_id: deliv_id, asset_id: 16, amount: 20_480, source_kind: "buy_fill"}] =
+             view_a.deliveries
 
     # 模拟崩溃故障注入：先执行 begin_claim_delivery + World.settle_trade，但故意不调 finish_claim_delivery
     {:ok, claiming} = Market.begin_claim_delivery("qinglan_market", 101, deliv_id)
@@ -152,7 +170,13 @@ defmodule WorldServer.MarketOrderBookIntegrationTest do
     # 客户端重试 claim_delivery：复用同一 claim_settlement_id，World 直接返回原 seq 且不再增发材料，PG 终结为 claimed
     assert {:ok, %{order_id: ^deliv_id, filled_qty: 20_480, world_seq: ^first_claim_seq}} =
              HubMarket.execute(
-               %{hub_id: "qinglan_market", cid: 101, request_id: 4, action: :claim_delivery, order_id: deliv_id},
+               %{
+                 hub_id: "qinglan_market",
+                 cid: 101,
+                 request_id: 4,
+                 action: :claim_delivery,
+                 order_id: deliv_id
+               },
                in_range
              )
 
@@ -160,7 +184,13 @@ defmodule WorldServer.MarketOrderBookIntegrationTest do
     # 再次重复领取显式拒绝
     assert {:error, :already_claimed} =
              HubMarket.execute(
-               %{hub_id: "qinglan_market", cid: 101, request_id: 5, action: :claim_delivery, order_id: deliv_id},
+               %{
+                 hub_id: "qinglan_market",
+                 cid: 101,
+                 request_id: 5,
+                 action: :claim_delivery,
+                 order_id: deliv_id
+               },
                in_range
              )
 
@@ -187,14 +217,28 @@ defmodule WorldServer.MarketOrderBookIntegrationTest do
 
     assert {:ok, %{filled_qty: 2, order_id: c_deliv_id, balance: 420}} =
              HubMarket.execute(
-               %{hub_id: "qinglan_market", cid: 303, request_id: 7, action: :instant_buy, asset_id: 16, quantity: 2},
+               %{
+                 hub_id: "qinglan_market",
+                 cid: 303,
+                 request_id: 7,
+                 action: :instant_buy,
+                 asset_id: 16,
+                 quantity: 2
+               },
                in_range
              )
 
     assert Economy.balance({:character, 101}) == a_before + 78
+
     assert {:ok, %{filled_qty: 8192}} =
              HubMarket.execute(
-               %{hub_id: "qinglan_market", cid: 303, request_id: 8, action: :claim_delivery, order_id: c_deliv_id},
+               %{
+                 hub_id: "qinglan_market",
+                 cid: 303,
+                 request_id: 8,
+                 action: :claim_delivery,
+                 order_id: c_deliv_id
+               },
                in_range
              )
 
@@ -203,16 +247,30 @@ defmodule WorldServer.MarketOrderBookIntegrationTest do
     # 8. 玩家 A 撤回剩余 4 份卖单 → 余货入待领箱 → 领回背包
     assert {:ok, %{order_id: ^sell_order_id}} =
              HubMarket.execute(
-               %{hub_id: "qinglan_market", cid: 101, request_id: 9, action: :cancel_order, order_id: sell_order_id},
+               %{
+                 hub_id: "qinglan_market",
+                 cid: 101,
+                 request_id: 9,
+                 action: :cancel_order,
+                 order_id: sell_order_id
+               },
                in_range
              )
 
     {:ok, view_a2} = HubMarket.query("qinglan_market", 101, in_range)
-    assert [%{delivery_id: return_deliv_id, amount: 16_384, source_kind: "sell_cancel"}] = view_a2.deliveries
+
+    assert [%{delivery_id: return_deliv_id, amount: 16_384, source_kind: "sell_cancel"}] =
+             view_a2.deliveries
 
     assert {:ok, %{filled_qty: 16_384}} =
              HubMarket.execute(
-               %{hub_id: "qinglan_market", cid: 101, request_id: 10, action: :claim_delivery, order_id: return_deliv_id},
+               %{
+                 hub_id: "qinglan_market",
+                 cid: 101,
+                 request_id: 10,
+                 action: :claim_delivery,
+                 order_id: return_deliv_id
+               },
                in_range
              )
 
@@ -236,14 +294,28 @@ defmodule WorldServer.MarketOrderBookIntegrationTest do
     # 挂买单 10 份 @ 50 = 500，Broker Fee 1.5% = 7；扣 507，剩 493
     assert {:ok, %{order_id: oid, balance: 493}} =
              HubMarket.execute(
-               %{hub_id: "qinglan_market", cid: 101, request_id: 1, action: :place_buy, asset_id: 11, unit_price: 50, quantity: 10},
+               %{
+                 hub_id: "qinglan_market",
+                 cid: 101,
+                 request_id: 1,
+                 action: :place_buy,
+                 asset_id: 11,
+                 unit_price: 50,
+                 quantity: 10
+               },
                in_range
              )
 
     # 撤单只退 500 Escrow，不退 7 Broker Fee → 余额 993，:sink 保留 7
     assert {:ok, %{order_id: ^oid, balance: 993}} =
              HubMarket.execute(
-               %{hub_id: "qinglan_market", cid: 101, request_id: 2, action: :cancel_order, order_id: oid},
+               %{
+                 hub_id: "qinglan_market",
+                 cid: 101,
+                 request_id: 2,
+                 action: :cancel_order,
+                 order_id: oid
+               },
                in_range
              )
 

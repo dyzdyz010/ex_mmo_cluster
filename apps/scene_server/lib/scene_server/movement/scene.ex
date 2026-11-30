@@ -341,7 +341,13 @@ defmodule SceneServer.Movement.Scene do
         {:settle, plan} ->
           peers =
             Enum.map(plan.peers, fn %{identity: peer_id, cid: cid} ->
-              gate = case Map.get(state.characters, peer_id), do: (%{gate: g} -> g; _ -> nil)
+              gate =
+                case Map.get(state.characters, peer_id),
+                  do: (
+                    %{gate: g} -> g
+                    _ -> nil
+                  )
+
               %{identity: peer_id, cid: cid, gate: gate}
             end)
 
@@ -523,7 +529,14 @@ defmodule SceneServer.Movement.Scene do
         :ok = DynamicSupervisor.terminate_child(state.players, c.player)
 
         {trade, trade_updates} = Trade.leave(state.trade, old)
-        state = %{state | characters: characters, dialogue: Dialogue.leave(state.dialogue, old), trade: trade}
+
+        state = %{
+          state
+          | characters: characters,
+            dialogue: Dialogue.leave(state.dialogue, old),
+            trade: trade
+        }
+
         push_trade_updates(state, trade_updates)
 
         {:reply, {:ok, observer}, schedule_trade(state)}
@@ -1062,7 +1075,14 @@ defmodule SceneServer.Movement.Scene do
         :ok = Player.stop(c.player)
         Replication.leave(state.replication, identity, c.id, c.epoch, state.tick)
         {trade, trade_updates} = Trade.leave(state.trade, identity)
-        next = %{state | characters: characters, dialogue: Dialogue.leave(state.dialogue, identity), trade: trade}
+
+        next = %{
+          state
+          | characters: characters,
+            dialogue: Dialogue.leave(state.dialogue, identity),
+            trade: trade
+        }
+
         push_trade_updates(next, trade_updates)
         schedule_trade(next)
     end

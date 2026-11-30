@@ -27,6 +27,7 @@ defmodule MmoContracts.WalletWireTest do
       })
 
     <<prefix::binary-size(9), 49::16, tail::binary>> = IO.iodata_to_binary(packet)
+
     assert {:ok, %Session.Hello{protocol_version: 49}} =
              Session.Codec.decode(prefix <> <<49::16>> <> tail)
 
