@@ -1,6 +1,6 @@
 # NPC gather：格心打不到时改瞄可见面中心（决策稿，2026-11-30）
 
-> 状态：**草稿，待用户看过再实施**。不改协议，权威不动。决策项 A-1–A-6。原创决策：无（§三 依据）。
+> 状态：**产品第 1–3 步完成并提交**（第 4 步 harness 回填排进 M-3j）。原状态：草稿，待用户看过再实施。不改协议，权威不动。决策项 A-1–A-6。原创决策：无（§三 依据）。
 > 上游：[gather 够不着决策稿](2026-11-30-npc-gather-out-of-reach-decision.md) §九 末条（用户定修法）。本稿是它的续篇：`out_of_reach` 的语义与判码门槛不变。
 > 证据：只读调查 `.demo/observe/npc-three-loop-m3i-20261130/report/stand-geometry.md`（不进 git，路径相对仓库根）。
 > 代码引用以本 worktree 当前检出为准；`apps/npc_server/lib/npc_server/` 简写 `npc/`。
@@ -171,3 +171,5 @@ flowchart TD
 - 2026-11-30T15:33Z：用户定格心打不到时改瞄可见面中心，只改 `npc_server` 的瞄准，权威不动；先写决策稿，用户看过再实施，并进 M-3j 一起实跑（§一）。
 - 2026-11-30：本稿起草（单独代理会话；只读查代码，网络只读核实 Baritone `RotationUtils.java`、mineflayer `docs/api.md` 与 `lib/plugins/digging.js`；未改代码、未跑测试、未提交）。交统筹核对，再交用户看。
 - 2026-11-30T15:45Z：统筹核对：`world_request.ex:67-73` 的 `aim/2`（g0 瞄 micro + 4）与 A-1 描述相符；测试目录每格余额 512（`npc_gather_test.exs:393`）与 W-1、W-2 相符；A-3 的推论（面心在面内两向离棱 0.5 m，同时越界时各轴一起前进、落点仍在目标格内）与 `damage.ex:425-434` 相符；A-1 把改动落在 `mine/3`、`aim/2` 行为不变，统筹定为用户决定的落点细化（Body 补方向的那条路径不跟着变）。没有要用户另定的项。交用户看，看过再实施。
+- 2026-11-30T16:00Z：用户看过本稿后回“额度还在，请你继续”，统筹按同意实施处理。第 1–3 步交单独代理会话（说明 `.demo/observe/npc-three-loop-m3i-20261130/steps/gather-aim-impl-brief.md`）。统筹定：第 1 步 W-1 全部断言成立就直接续做第 2–3 步（不在第 1 步后停下等统筹），W-1 任一断言不成立仍按 A-4 停下、不改权威。
+- 2026-11-30T16:43Z：第 1–3 步完成（单独代理会话）。W-1 证实前提：平地停点 (7.0, 64.91, 0.5)，格心方向命中 (8, 63, 0)，顶面心方向命中 (9, 63, 0)（g0、owner {0,0}），`use_tool` 四击 done、无 `stale_target`，格成空气、余额 +512；权威不改。改动：`WorldRequest.toward/2`（新增，`aim/2` 改调它、算式不变）；`Gather.mine/3` 加 `aim_points/2`、逐点 `attempt/6`；`npc_mine` 加 `face=` / `tried=`；gather / `dig_cell` 模块说明、`mine/3` @doc、`route.ex` `dig_order/3` 与模块说明、README、V-5 注释同步。W-2 + W-3 合为一条，改前 `blocked`（命中 (8,63,0)）→ 改后 `face=+y tried=center,+y result=mined`。变异 4 处：1、2 由 W-2 / W-3 抓到；3（六面都试）、4（`foreign` 也回退）起初没抓到，统筹定不另造夹具，在现成用例补断言——V-1 每行 `tried` 不含 `-y`、`:154` 用例 `npc_gather_end … foreign=1`——之后都变红；四次恢复 sha256 一致。**统筹另定（偏离 §二“definition 不改”）**：`dig_cell` definition 原写“沿眼睛到格心探测”，改后不准，改为“沿眼睛到格心探测，格心被挡时再试朝向自己的面心……blocked = 格心与朝向自己的面心都被别的东西挡住或在射程外”（给模型的说明须与行为一致）；M-3j 稿 D-2 的 harness 英文说明随之含 `dig_cell`。**残留**：变异 4 那次另有 `:507`（入射面在射程内）红过一次（余额 812、预期 512），日志未留；之后不变异全文件 5 次 + 单条 10 次、变异 4 单条 3 次 + 全文件 2 次都绿，未复现，原因未定（夹具每例新 World、文件后端，排除库残留）。统筹在 WSL 独立测试库重跑：gather 8、expand 21、route 5、world_request 12、abilities 10、skills 4、mind 30（1 excluded）全过；改过的 6 个文件 format 通过；warnings-as-errors 通过；容器连卷已删。主机 UDP 102 → 102。

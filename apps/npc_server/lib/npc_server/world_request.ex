@@ -64,15 +64,23 @@ defmodule NpcServer.WorldRequest do
   def aim(_eye, %{granularity: 5} = handle), do: vector(Map.get(handle, :direction))
   def aim(_eye, %{granularity: 3}), do: {1.0, 0.0, 0.0}
 
-  def aim({ex, ey, ez}, %{micro: {x, y, z}} = handle)
+  def aim({_, _, _} = eye, %{micro: {x, y, z}} = handle)
       when is_integer(x) and is_integer(y) and is_integer(z) do
     offset = if Map.get(handle, :granularity, 0) == 0, do: 4, else: 0.5
-    {dx, dy, dz} = {(x + offset) / 8 - ex, (y + offset) / 8 - ey, (z + offset) / 8 - ez}
-    length = :math.sqrt(dx * dx + dy * dy + dz * dz)
-    if length > 0, do: {dx / length, dy / length, dz / length}
+    toward(eye, {(x + offset) / 8, (y + offset) / 8, (z + offset) / 8})
   end
 
   def aim(_eye, _handle), do: nil
+
+  @doc """
+  眼点 `eye` → 点 `point`（都是米）的单位向量；眼点恰在该点上（没有方向，同 `Attention.toward/2` 的 zero_direction）
+  返回 nil。`aim/2` 的 g0 / g1 / g2 分支与 `NpcServer.Skills.Gather.mine/3` 的格心 / 面心瞄准都用它，算法只定义在这里。
+  """
+  def toward({ex, ey, ez}, {x, y, z}) do
+    {dx, dy, dz} = {x - ex, y - ey, z - ez}
+    length = :math.sqrt(dx * dx + dy * dy + dz * dz)
+    if length > 0, do: {dx / length, dy / length, dz / length}
+  end
 
   @doc """
   前摇中取消施法：`build/2` 拼出的施放请求换 action 2 与本次 request_id（`context.seq`），client_intent_seq 不变——

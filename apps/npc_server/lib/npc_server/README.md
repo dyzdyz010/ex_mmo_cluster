@@ -194,7 +194,7 @@ flowchart LR
     `World.protected_cells/3` 取保护区，按 `SceneServer.Movement.Path.find_with_edits/7` 求三类路线。代价按时间：走一步 `1 / speed` 秒，
     敲一格 ⌈满血 / 每击伤害⌉ × 工具间隔（与 World 同一 `Damage.amount/3`），放一格一个工具间隔（材料另计）；保护区、伤害为 0、
     别人放的、挨液体的格不敲。规划盒有界，搜索穷尽，`no_path` 是确定的“没有”。同一步要敲的几格按离站位眼睛由近到远发出
-    （`Route.dig_order/3`：`dig_cell` 从眼睛瞄格心，上台阶时先敲下格）。回答形状与已知限制见 `Route` moduledoc。
+    （`Route.dig_order/3`：`dig_cell` 从眼睛瞄格心、格心被挡时再试朝向眼睛的面心，上台阶时先敲下格）。回答形状与已知限制见 `Route` moduledoc。
     秒数与击数是估计（字段名 `estimated_*`），只作候选间比较与大脑的参考，不作能不能做的条件、不作执行时限（三循环稿 U-32）。
     一行日志 `npc_find_route cid= start= region= routes= omitted= undiggable= goals= elapsed_ms=`。
   - `dig_cell{x, y, z, tool_id}`（技能，要在 `profile.skills` 里配 `dig_cell`）：不移动，挖不成以 `blocked` / `foreign` 或权威原因结束。
@@ -300,7 +300,7 @@ brain: {NpcServer.Brain.Routine, %{
   `result` 为 nil 的末项是正在做的活动）、最近一次发问失败的原因
   `failure`，以及最近一次问 Jev 的内容 `asked`（`state` 给 Jev 的 state 全文、`recall_queries` 各路召回的描述、`recall_ms` 并行召回的墙钟、
   `candidates` 本轮候选）；
-  `dialogue_turn` 是在途的对话回合（nil 或 `%{phase: :deciding | :speaking, conversation_id:, turn:, speaker_id:, speaker_epoch:, started_ms:}`，见下文“统一形态”的“对话通道”）。日志：`character_intent`、`npc_intent_rejected`、`npc_genesis_edit`、`npc_registry_start`、`npc_session_lost`、`npc_claim_failed`、`npc_skill_outcome`、`npc_settler_idle`、`npc_expand`、`npc_gather_stand` / `npc_mine` / `npc_gather_end`（采石的站位、逐格与结局，见 `Skills.Gather` 的 moduledoc）、`npc_interrupt_check`、
+  `dialogue_turn` 是在途的对话回合（nil 或 `%{phase: :deciding | :speaking, conversation_id:, turn:, speaker_id:, speaker_epoch:, started_ms:}`，见下文“统一形态”的“对话通道”）。日志：`character_intent`、`npc_intent_rejected`、`npc_genesis_edit`、`npc_registry_start`、`npc_session_lost`、`npc_claim_failed`、`npc_skill_outcome`、`npc_settler_idle`、`npc_expand`、`npc_gather_stand` / `npc_mine` / `npc_gather_end`（采石的站位、逐格与结局，见 `Skills.Gather` 的 moduledoc；`npc_mine call= cell= eye= face= aim= distance= tried= result= cause=` 每格一行，gather、expand 平整、`dig_cell` 共用：`face` 是决定这一格的那一枪——`center` 或朝向眼点的某个面心 `+y` / `-x` 等，`tried` 是按顺序探测过的点，字段见 `Gather.mine/3` 的 `@doc`）、`npc_interrupt_check`、
   `npc_interrupt_check_failed`、`npc_llm_no_tool_call`、`npc_llm_request_failed`、`npc_llm_budget_exhausted`、`npc_select`、`npc_select_failed`（活动选择，见下文“统一形态”）、`npc_dialogue_turn`（对话回合）。日计划的日志是 `npc_plan cid=<cid> event=…`（`start` / `end` / `landed` / `persist_failed` / `crashed` / `skipped`，见下文“日计划”）。
 
 ### 注册表（`Registry`，放置阶段 M1）

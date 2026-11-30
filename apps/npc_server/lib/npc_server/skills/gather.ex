@@ -12,8 +12,9 @@ defmodule NpcServer.Skills.Gather do
   2. `query_balances` 取起始余额与该材料每格单位 `cost`；
   3. 站位 = `NpcServer.Blueprint.stands/2`（盒子四条边中点外），按离自己由近到远逐个 `move_to`，位置取 done data；
   4. 每到一个站位 `look` 整盒（被拒原样作为终态，不另做盒大小预检），`candidates/3` 取候选并排序；
-  5. 逐格：沿眼点 → 格心（`NpcServer.WorldRequest.aim/2` 的 g0 瞄准点）`probe_toward`，命中恰是这一格的天然宏格
-     （`granularity == 0`、`micro == 格 × 8`、`owner == {0, 0}`）才对这个句柄 `use_tool`，每击之后再探测，
+  5. 逐格（`mine/3`）：沿眼点 → 格心 `probe_toward`，格心那一枪没打到这一格时再依次瞄朝向眼点的面心（y → x → z，
+     最多 3 面）；哪一枪命中恰是这一格的天然宏格
+     （`granularity == 0`、`micro == 格 × 8`、`owner == {0, 0}`），就沿那个方向对这个句柄 `use_tool`，每击之后再探测，
      命中变了或 `no_target` 时 `look` 这一格：已是空气才算挖掉，否则留给下一个站位。命中别的东西、探测 `no_target`
      （射程外）、`out_of_reach` / `occluded` 也留给下一个站位；
      命中这一格但 owner 不是 `{0, 0}`（作者 prefab 宏格）永久跳过；`tool_cooldown` 等一个间隔再击，
@@ -324,56 +325,90 @@ defmodule NpcServer.Skills.Gather do
   end
 
   @doc """
-  从眼点 `eye` 挖掉一格天然宏格 `cell`：沿眼点 → 格心（`WorldRequest.aim/2` 的 g0 瞄准点）`probe_toward`，命中恰是这一格的
-  天然宏格（`granularity == 0`、`micro == 格 × 8`、`owner == {0, 0}`）才对这个句柄逐击 `use_tool`（两击至少隔工具间隔），每击之后
-  再探测，命中变了或 `no_target` 时 `look` 这一格判定。返回 `{:mined, state}`（这一格已是空气）、`{:blocked, state}`（这次没打到：
-  命中别的东西、射程外、`out_of_reach` / `occluded`）、`{:foreign, state}`（命中这一格但不是天然宏格，如作者 prefab 宏格）或
+  从眼点 `eye` 挖掉一格天然宏格 `cell`。瞄准点依次是格心、朝向眼点的面心（眼点在该轴偏离格心超过半格的那一侧，按 y、x、z
+  轴的顺序，最多 3 面；决策稿 docs/10-active/cross-cutting/2026-11-30-npc-gather-aim-face-centers-decision.md A-2）：沿眼点 → 该点
+  （`WorldRequest.toward/2`）`probe_toward`，第一枪命中恰是这一格的天然宏格（`granularity == 0`、`micro == 格 × 8`、`owner == {0, 0}`）
+  就沿那个方向对这个句柄逐击 `use_tool`（两击至少隔工具间隔，中途不换面），每击之后再探测，命中变了或 `no_target` 时 `look` 这一格判定；
+  命中别的东西或 `no_target` 才换下一点，命中这一格但不是天然宏格不换。
+  返回 `{:mined, state}`（这一格已是空气）、`{:blocked, state}`（这次没打到：每一点都命中别的东西或射程外，或击打时
+  `out_of_reach` / `occluded`）、`{:foreign, state}`（命中这一格但不是天然宏格，如作者 prefab 宏格）或
   `{:error, 原因, state}`（其余拒绝原样）。`state` 要有 `body`、`call`、`step`、`tool`、`interval_ms`、`last_hit`（可选 `space`，见
   `Skill.call/2`）。
 
-  每格判完打一行 `npc_mine call= cell= eye= aim= distance= result= cause=`（gather、expand 平整、dig_cell 共用这一行）：`aim` 是
-  g0 格心、`distance` 是眼点到格心的米数；`cause` 只在 blocked / foreign 时有——`hit=g…,micro=…,owner=…,material=…`（命中了别的东西）、
-  `no_target`（射程外）、`out_of_reach` / `occluded`（`use_tool` 被拒）、`not_air`（击打后这一格仍不是空气）。
+  每格判完打一行 `npc_mine call= cell= eye= face= aim= distance= tried= result= cause=`（gather、expand 平整、dig_cell 共用这一行）：
+  `face` 是决定这一格的那一枪（`center`，或 `+y` / `-y` / `+x` / `-x` / `+z` / `-z` 面心；每一点都没打到时是 `center`），`aim` 是那一点、
+  `distance` 是眼点到它的米数，`tried` 按顺序列出探测过的点（如 `center,+y`）；`cause` 只在 blocked / foreign 时有，取 `face` 那一枪——
+  `hit=g…,micro=…,owner=…,material=…`（命中了别的东西）、`no_target`（射程外）、`out_of_reach` / `occluded`（`use_tool` 被拒）、
+  `not_air`（击打后这一格仍不是空气）。
   """
   def mine(cell, eye, state) do
     micro =
       cell |> Tuple.to_list() |> Enum.map(&(&1 * Spatial.micro_resolution())) |> List.to_tuple()
 
-    direction = WorldRequest.aim(eye, %{granularity: 0, micro: micro})
-
-    case attempt(cell, micro, direction, state) do
-      {:mined, state} ->
-        log_mine(state, cell, eye, "mined")
+    case attempt(cell, micro, eye, aim_points(cell, eye), %{miss: nil, tried: []}, state) do
+      {{:mined, state}, shot, tried} ->
+        log_mine(state, cell, eye, shot, tried, "mined")
         {:mined, state}
 
-      {kind, cause, state} when kind in [:blocked, :foreign] ->
-        log_mine(state, cell, eye, "#{kind} cause=#{cause}")
+      {{kind, cause, state}, shot, tried} when kind in [:blocked, :foreign] ->
+        log_mine(state, cell, eye, shot, tried, "#{kind} cause=#{cause}")
         {kind, state}
 
-      {:error, _, _} = error ->
+      {{:error, _, _} = error, _shot, _tried} ->
         error
     end
   end
 
-  # 一格的判定；没挖成时带上原因（只用于 npc_mine 日志）。
-  defp attempt(cell, micro, direction, state) do
+  # 瞄准点（决策稿 docs/10-active/cross-cutting/2026-11-30-npc-gather-aim-face-centers-decision.md A-2、A-3）：
+  # 先格心，再按 y、x、z 轴的顺序取朝向眼点的面心——眼点在该轴上偏离格心超过半格（在该面所在平面的外侧）才算，
+  # 每轴只取靠眼点那一面，所以最多 3 面。背向眼点的面不试：射向它的射线也得先从某个朝眼面进入这一格。
+  # 面心取面的正中、不往格内收（面心离四条棱各 0.5 米）。每一点写成 `{名字, 点}`，名字进 npc_mine 日志的 face / tried。
+  defp aim_points({x, y, z}, eye) do
+    centre = {x + 0.5, y + 0.5, z + 0.5}
+
+    faces =
+      for {axis, name} <- [{1, "y"}, {0, "x"}, {2, "z"}],
+          offset <- [elem(eye, axis) - elem(centre, axis)],
+          abs(offset) > 0.5 do
+        {sign, step} = if offset > 0, do: {"+", 0.5}, else: {"-", -0.5}
+        {sign <> name, put_elem(centre, axis, elem(centre, axis) + step)}
+      end
+
+    [{"center", centre} | faces]
+  end
+
+  # 依次试瞄准点，第一枪命中这一格的天然宏格就沿那个方向击打（之后不再换面）；命中这一格但不是天然宏格 → foreign，
+  # 不再试面心（目标格本身不能挖，换个面看到的还是它）；命中别的东西或 no_target（射程外）→ 试下一点。
+  # 全部没打到时以格心那一枪的原因作 blocked（`progress.miss`），与改前的日志可比。
+  # 返回 `{判定, 决定这一格的那一枪 {名字, 点}, 试过的点名（按顺序）}`；判定里没挖成时带原因（只用于 npc_mine 日志）。
+  defp attempt(_cell, _micro, _eye, [], %{miss: {shot, cause}, tried: tried}, state),
+    do: {{:blocked, cause, state}, shot, tried}
+
+  defp attempt(cell, micro, eye, [{name, point} = shot | rest], progress, state) do
+    direction = WorldRequest.toward(eye, point)
+    progress = %{progress | tried: progress.tried ++ [name]}
+
     case probe(state, direction) do
       {:ok, %{granularity: 0, micro: ^micro, owner: {0, 0}} = hit, state} ->
-        strike(cell, hit, direction, state)
+        {strike(cell, hit, direction, state), shot, progress.tried}
 
       {:ok, %{granularity: 0, micro: ^micro} = hit, state} ->
-        {:foreign, hit_cause(hit), state}
+        {{:foreign, hit_cause(hit), state}, shot, progress.tried}
 
       {:ok, other, state} ->
-        {:blocked, hit_cause(other), state}
+        attempt(cell, micro, eye, rest, missed(progress, shot, hit_cause(other)), state)
 
       {:error, :no_target, state} ->
-        {:blocked, :no_target, state}
+        attempt(cell, micro, eye, rest, missed(progress, shot, :no_target), state)
 
       {:error, _, _} = error ->
-        error
+        {error, shot, progress.tried}
     end
   end
+
+  # 只记第一枪（格心）没打到的原因。
+  defp missed(%{miss: nil} = progress, shot, cause), do: %{progress | miss: {shot, cause}}
+  defp missed(progress, _shot, _cause), do: progress
 
   defp strike(cell, hit, direction, state) do
     state = pace(state)
@@ -415,15 +450,15 @@ defmodule NpcServer.Skills.Gather do
     end
   end
 
-  # 每格一行：从哪个眼点瞄哪个格心、多远、结果与原因。被别的技能组合时 call 就是外层技能的调用号。
-  defp log_mine(state, {x, y, z} = cell, {ex, ey, ez} = eye, result) do
-    # g0 格心（同 `WorldRequest.aim/2` 的 g0 瞄准点）。
-    {ax, ay, az} = aim = {x + 0.5, y + 0.5, z + 0.5}
+  # 每格一行：从哪个眼点、经哪一点（格心或哪个面心）判定、多远、按顺序试过哪些点、结果与原因。
+  # 被别的技能组合时 call 就是外层技能的调用号。
+  defp log_mine(state, cell, {ex, ey, ez} = eye, {face, {ax, ay, az} = aim}, tried, result) do
     distance = :math.sqrt((ax - ex) ** 2 + (ay - ey) ** 2 + (az - ez) ** 2)
 
     Logger.info(
-      "npc_mine call=#{term(state.call)} cell=#{coords(cell)} eye=#{coords(eye)} aim=#{coords(aim)} " <>
-        "distance=#{Float.round(distance, 2)} result=#{result}"
+      "npc_mine call=#{term(state.call)} cell=#{coords(cell)} eye=#{coords(eye)} face=#{face} " <>
+        "aim=#{coords(aim)} distance=#{Float.round(distance, 2)} tried=#{Enum.join(tried, ",")} " <>
+        "result=#{result}"
     )
   end
 

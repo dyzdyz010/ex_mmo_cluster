@@ -214,13 +214,22 @@ defmodule NpcServer.NpcGatherTest do
              NpcWorld.cells(world, pile)
 
     # 要四格，盒里只剩两格天然石料：西侧被邻居的格挡住，换到南侧站位挖完；prefab 宏格探测出 owner 不是 {0,0}，不挖。
-    assert %{verb: :gather, status: :rejected, reason: :exhausted} =
-             gather(body, :more, %{
-               "box" => box,
-               "material" => @stone,
-               "units" => 2048,
-               "tool_id" => 1
-             })
+    # 步级日志要 info 级；控制台仍只打 warning 以上。
+    NpcWorld.LogTap.attach()
+
+    log =
+      capture_log(fn ->
+        assert %{verb: :gather, status: :rejected, reason: :exhausted} =
+                 gather(body, :more, %{
+                   "box" => box,
+                   "material" => @stone,
+                   "units" => 2048,
+                   "tool_id" => 1
+                 })
+      end)
+
+    # prefab 宏格记作 foreign（命中这一格但不是天然宏格，不再换面心去试），不算够不着的格。
+    assert log =~ ~r/npc_gather_end entity=#{@npc} call=:more result=exhausted .* foreign=1 /
 
     assert 2048 == NpcWorld.balance(world, @npc)
     assert Enum.all?(Map.values(NpcWorld.cells(world, pile)), &(&1.material == 0))
@@ -304,15 +313,19 @@ defmodule NpcServer.NpcGatherTest do
     assert Enum.all?(stands, fn [_, _, y] -> abs(String.to_float(y) - 64.9) < 0.05 end)
 
     # 每个站位逐格试了 16 格，都是 blocked，命中的都是坑沿顶层（y 63、在坑外）的天然格。
+    # 面心也被坑沿或坑里的实心邻格挡住（瞄准面心决策稿 A-5），所以判定仍取格心那一枪（face=center）。
     mines =
       Regex.scan(
-        ~r/npc_mine call=:pit cell=\S+ eye=\S+ aim=\S+ distance=\S+ result=([^\n]*)/,
+        ~r/npc_mine call=:pit cell=\S+ eye=\S+ face=center aim=\S+ distance=\S+ tried=(\S+) result=([^\n]*)/,
         log
       )
 
     assert 64 == length(mines)
 
-    for [line, result] <- mines do
+    for [line, tried, result] <- mines do
+      # 眼点在坑沿上方，坑底格的 −y 面背向眼点，不在候选面里（只试朝向眼点的面）。
+      refute "-y" in String.split(tried, ","), line
+
       assert [_, mx, my, mz] =
                Regex.run(
                  ~r/^blocked cause=hit=g0,micro=(\d+),(\d+),(\d+),owner=0,0,material=11\s*$/,
@@ -356,6 +369,133 @@ defmodule NpcServer.NpcGatherTest do
              ~r/npc_gather_end entity=#{@npc} call=:more result=exhausted .* blocked=16 foreign=0 need=17/
 
     assert 0 == NpcWorld.balance(world, @npc)
+  end
+
+  # 权威接受“眼点 → 可见面中心”的方向（决策稿 docs/10-active/cross-cutting/2026-11-30-npc-gather-aim-face-centers-decision.md
+  # A-4、W-1；只证实前提，不经 gather）。平地（y ≤ 63 实心），出生在 (7.0, 66.0, 0.5)（出生只沿 y 找落脚点，x / z 不变），
+  # 站稳后胶囊中心 64.9、眼点 (7.0, 65.5, 0.5)。目标地面格 (9, 63, 0)，格心 (9.5, 63.5, 0.5)：水平 2.5 米 > 眼高差 2.0，
+  # 格心射线 (2.5, −2, 0) 走到 s = 0.75 时（x = 8.875）就降到地面 64，先命中相邻的 (8, 63, 0)。
+  # 顶面心 (9.5, 64, 0.5)：射线 (2.5, −1.5, 0) 在 x < 9.5 时都高于 64，到面心才进入地面，命中 (9, 63, 0)。
+  # 脚本只发原子：先站定，格心方向探测一次作对照，再沿顶面心方向探测并 use_tool 4 击（一格石料 4 击挖掉）；
+  # use_tool 显式带面心方向（不带时 Body 按 aim/2 补格心方向，第一命中是 (8, 63, 0)，会回 stale_target）。
+  @tag timeout: 120_000
+  test "the authority accepts a direction toward a visible face centre: the top face of a ground cell is hit and mined when its centre is blocked" do
+    fixture = NpcWorld.start()
+    world = fixture.world
+    eye = {7.0, 65.5, 0.5}
+
+    unit = fn {x, y, z} ->
+      {dx, dy, dz} = {x - elem(eye, 0), y - elem(eye, 1), z - elem(eye, 2)}
+      length = :math.sqrt(dx * dx + dy * dy + dz * dz)
+      {dx / length, dy / length, dz / length}
+    end
+
+    centre = unit.({9.5, 63.5, 0.5})
+    top = unit.({9.5, 64.0, 0.5})
+    strike = %{verb: :use_tool, tool_id: 1, direction: top, target: :probe}
+    before = NpcWorld.balance(world, @npc)
+
+    steps = [
+      %{verb: :move_to, position: {7.0, 0.5}, tolerance: 0.05},
+      %{verb: :probe_toward, tool_id: 1, direction: centre},
+      %{verb: :probe_toward, tool_id: 1, direction: top},
+      strike,
+      strike,
+      strike,
+      strike
+    ]
+
+    %{body: body} =
+      NpcWorld.body(fixture, {NpcServer.Brain.Routine, %{steps: steps}}, spawn: {7.0, 66.0, 0.5})
+
+    outcomes =
+      NpcWorld.await(
+        fn ->
+          outcomes = Body.observe(body).outcomes
+          if Enum.any?(outcomes, &(&1.id == length(steps))), do: outcomes
+        end,
+        60_000
+      )
+
+    [moved, control, probe | strikes] = Enum.sort_by(outcomes, & &1.id)
+
+    # 前提：站在出生点上、落地站稳（眼点 = 胶囊中心 + 0.6 = 65.5）。
+    assert %{verb: :move_to, status: :done, data: %{position: {px, py, pz}}} = moved
+    assert abs(px - 7.0) < 0.01 and abs(py - 64.9) < 0.05 and abs(pz - 0.5) < 0.01, inspect(moved)
+
+    # 对照：格心方向先命中相邻的 (8, 63, 0)（micro = 格 × 8），这个夹具确实落在“格心被挡”的几何里。
+    assert %{verb: :probe_toward, status: :done, data: %{granularity: 0, micro: {64, 504, 0}}} =
+             control,
+           inspect(control)
+
+    # ① 顶面心方向命中目标格 (9, 63, 0) 的天然宏格。
+    assert %{
+             verb: :probe_toward,
+             status: :done,
+             data: %{granularity: 0, micro: {72, 504, 0}, owner: {0, 0}}
+           } = probe,
+           inspect(probe)
+
+    # ② 4 击都被受理（没有 stale_target）。
+    assert 4 == length(strikes)
+    for strike <- strikes, do: assert(%{verb: :use_tool, status: :done} = strike, inspect(strike))
+
+    # ③ 这一格成了空气、余额增加一格（512）。
+    assert %{{9, 63, 0} => %{material: 0}} = NpcWorld.cells(world, [{9, 63, 0}])
+    assert 512 == NpcWorld.balance(world, @npc) - before
+  end
+
+  # `Gather.mine/3` 格心被挡时改瞄朝向眼点的面心（决策稿 2026-11-30-npc-gather-aim-face-centers-decision.md A-2、W-2、W-3），
+  # 经 `dig_cell` 技能壳调用。夹具与几何同上一条：眼点 (7.0, 65.5, 0.5)，目标 (9, 63, 0)。
+  # 朝向眼点的面（眼点在该轴偏离格心 > 0.5）：y 轴 65.5 − 63.5 = 2 → +y；x 轴 7.0 − 9.5 = −2.5 → −x；z 轴 0.5 − 0.5 = 0 → 无。
+  # 次序 格心 → +y → −x：格心先命中 (8, 63, 0)；+y 面心 (9.5, 64, 0.5) 命中目标，停在这里，不再试 −x
+  # （−x 面心 (9, 63.5, 0.5) 的邻格 (8, 63, 0) 是实心，试了也会被挡）。
+  @tag timeout: 120_000
+  test "mine aims at the facing face centres after a blocked centre: dig_cell mines a ground cell through its top face" do
+    fixture = NpcWorld.start()
+    world = fixture.world
+    profile = %{steps: [], tools: %{1 => "镐"}, skills: %{dig_cell: %{}}, memory: NpcWorld.Memory}
+
+    %{body: body} =
+      NpcWorld.body(fixture, {NpcServer.Brain.Routine, profile}, spawn: {7.0, 66.0, 0.5})
+
+    assert {7.0, _, 0.5} =
+             NpcWorld.await(fn ->
+               with {_, y, _} = position <- Body.observe(body).position,
+                    true <- abs(y - 64.9) < 0.05,
+                    do: position
+             end)
+
+    before = NpcWorld.balance(world, @npc)
+    NpcWorld.LogTap.attach()
+
+    log =
+      capture_log(fn ->
+        args = %{"x" => 9, "y" => 63, "z" => 0, "tool_id" => 1}
+        Body.command(body, Abilities.command("dig_cell", args, :face, profile))
+
+        assert %{verb: :dig_cell, status: :done, data: %{cell: [9, 63, 0]}} =
+                 NpcWorld.await(
+                   fn -> Enum.find(Body.observe(body).outcomes, &(&1.id == :face)) end,
+                   60_000
+                 )
+      end)
+
+    assert %{{9, 63, 0} => %{material: 0}} = NpcWorld.cells(world, [{9, 63, 0}])
+    assert 512 == NpcWorld.balance(world, @npc) - before
+
+    # W-2：这一格经 +y 面心打到，aim / distance 是那一点。
+    assert [_, aim, tried] =
+             Regex.run(
+               ~r/npc_mine call=\S+ cell=9,63,0 eye=\S+ face=\+y aim=(\S+) distance=\S+ tried=(\S+) result=mined/,
+               log
+             ),
+           log
+
+    assert aim == "9.5,64.0,0.5"
+
+    # W-3：先格心再 +y，逐字相等（没有先试 −x，也没有试背面或不朝眼点的 z 两面）。
+    assert tried == "center,+y"
   end
 
   # 够不够得着只由权威射线裁决：Damage.trace 量的是射线首次进入实占微格的距离（入射面），不是到格心的距离。

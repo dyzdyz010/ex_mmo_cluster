@@ -3,8 +3,8 @@ defmodule NpcServer.Skills.DigCell do
   全局系统功能：从此刻站的位置挖掉一格天然宏格（NPC 原子 `dig_cell`，决策稿
   docs/10-active/cross-cutting/2026-11-24-npc-route-and-teleport-decision.md §5.4）。
 
-  这是 `NpcServer.Skills.Gather.mine/3`（挖一格的完整流程：沿眼点 → 格心探测、命中恰是这一格的天然宏格才逐击 `use_tool`、
-  两击至少隔工具间隔、`look` 确认成了空气）的技能壳，不复制流程；扩张平整地块、采石与它用的是同一个函数。
+  这是 `NpcServer.Skills.Gather.mine/3`（挖一格的完整流程：沿眼点 → 格心探测，格心被挡时再试朝向眼点的面心；命中恰是这一格的
+  天然宏格才沿那个方向逐击 `use_tool`、两击至少隔工具间隔、`look` 确认成了空气）的技能壳，不复制流程；扩张平整地块、采石与它用的是同一个函数。
   不移动：眼点取技能开始时的观察位置（`Player.eye_position/1`）。路线查询（`NpcServer.Route`）列出的路线在每个
   `dig_cell` 前面都有一步 `move_to` 到规划的站位，“从这里挖得到”由路线保证，权威仍是最终裁决。
 
@@ -25,9 +25,9 @@ defmodule NpcServer.Skills.DigCell do
   def definition(profile) do
     %{
       description:
-        "从此刻站的位置挖掉一格天然宏格 (x, y, z)（1 格 = 1 米，整数格坐标），不移动：沿眼睛到格心探测，命中恰是这一格的天然宏格" <>
-          "才用 tool_id 逐击挖，直到这一格成了空气；挖下的材料进自己的 balances。没挖成时以原因结束：blocked = 中间被别的东西挡住" <>
-          "或在射程外；foreign = 这一格不是天然宏格（如预制件）；protected_region = 在别人的保护区；ineffective_tool = 这把工具敲不动它。",
+        "从此刻站的位置挖掉一格天然宏格 (x, y, z)（1 格 = 1 米，整数格坐标），不移动：沿眼睛到格心探测，格心被挡时再试朝向自己的面心，" <>
+          "哪一枪命中恰是这一格的天然宏格，就沿那个方向用 tool_id 逐击挖，直到这一格成了空气；挖下的材料进自己的 balances。" <>
+          "没挖成时以原因结束：blocked = 格心与朝向自己的面心都被别的东西挡住或在射程外；foreign = 这一格不是天然宏格（如预制件）；protected_region = 在别人的保护区；ineffective_tool = 这把工具敲不动它。",
       parameters: %{
         type: "object",
         properties: %{
