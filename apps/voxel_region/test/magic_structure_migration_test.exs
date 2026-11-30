@@ -21,10 +21,7 @@ defmodule VoxelRegion.MagicStructureMigrationTest do
   @recorded Path.join(@dir, "world.json") |> File.read!() |> Jason.decode!()
   @external_resource Path.join(@dir, "world.json")
   @external_resource Path.join(@dir, "overlay.log")
-  @catalog Path.expand("../priv/magic", __DIR__)
-           |> Path.join("*.json")
-           |> Path.wildcard()
-           |> then(fn [path] -> path end)
+  @catalog VoxelRegion.Magic.Catalog.published_path()
   @box {{-2, -2, -2}, {2, 2, 2}}
 
   defmodule ManualClock do

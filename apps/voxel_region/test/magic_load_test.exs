@@ -68,10 +68,7 @@ defmodule VoxelRegion.MagicLoadTest do
 
   @properties "b1aca50376c972b4d40b75f19bc6fb36a535e897e0ae73223e8b0e52235aa3ec"
   @fixtures Path.expand("fixtures", __DIR__)
-  @catalog Path.expand("../priv/magic", __DIR__)
-           |> Path.join("*.json")
-           |> Path.wildcard()
-           |> then(fn [path] -> path end)
+  @catalog VoxelRegion.Magic.Catalog.published_path()
   @external_resource @catalog
   @ir Path.join(@fixtures, "magic/ir-v2-samples.json") |> File.read!() |> Jason.decode!()
   @content_version 8_026_112_601

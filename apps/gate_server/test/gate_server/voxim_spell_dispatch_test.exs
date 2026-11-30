@@ -161,8 +161,7 @@ defmodule GateServer.VoximSpellDispatchTest do
     def cancel(_, _), do: false
   end
 
-  @catalog_dir Path.expand("../../../voxel_region/priv/magic", __DIR__)
-  @catalog @catalog_dir |> Path.join("*.json") |> Path.wildcard() |> then(fn [path] -> path end)
+  @catalog VoxelRegion.Magic.Catalog.published_path()
   @digest @catalog |> Path.basename(".json") |> Base.decode16!(case: :lower)
   @ir Path.join(@fixtures, "magic/ir-v2-samples.json") |> File.read!() |> Jason.decode!()
   @external_resource @catalog

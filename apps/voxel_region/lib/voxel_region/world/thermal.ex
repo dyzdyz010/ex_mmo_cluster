@@ -590,14 +590,20 @@ defmodule VoxelRegion.World.Thermal do
 
     prepared = System.monotonic_time(:microsecond)
 
+    # 魔法 v3 速率耦合（combustion_chem）：步前按 k_eff 重载受调制燃烧格（或恢复已不再受调制格）的燃烧功率
+    # （remaining_fuel_j 原封不动，总化学能严格守恒）；不在步后调用 reload，避免清除原生侧 dirty 标记导致 flush 漏写！
+    rate_mods = Structures.rate_modifiers(state)
+    prev_modulated = Map.get(work, :rate_modulated, MapSet.new())
+    {domain, modulated_keys} = apply_combustion_rate(work.domain, state, rate_mods, prev_modulated)
+
     # 世界节点在原生热域里组装、演进并结算；结构与身体的接触追加其后，结构辐射项排在世界辐射项之前。
     {domain, step} =
-      ThermalDomain.step(work.domain, duration, config["environment_w_per_m2_k"] * 1.0,
+      ThermalDomain.step(domain, duration, config["environment_w_per_m2_k"] * 1.0,
         config["tolerance_kelvin"] * 1.0,
         for({cell, source} <- sources, do: {cell, source.power_w * 1.0, source.remaining_j * 1.0}),
         powers, extra ++ body_nodes, edges ++ body_edges, ambient, radiation, requested)
 
-    work = %{work | domain: domain}
+    work = %{work | domain: domain} |> Map.put(:rate_modulated, modulated_keys)
     calculated = System.monotonic_time(:microsecond)
     done = step.elapsed
     {structure_result, body_result} = Enum.split(step.extra, length(structures))
@@ -703,7 +709,18 @@ defmodule VoxelRegion.World.Thermal do
       Map.new(values, fn {key, dynamic} ->
         node = Map.fetch!(domain.table, key)
         base = Map.get(state.damage, node.damage_key) || %{node.default | seq: state.seq}
-        {node.damage_key, ThermalRecord.row(base, dynamic)}
+        row = ThermalRecord.row(base, dynamic)
+
+        # 写回真值记录时，若该格仍燃烧且受过速率耦合调制，把 power_w 归回材料基准功率（不把瞬时倍率持久化进真值）。
+        row =
+          if Map.get(row, :burning, false) and
+               MapSet.member?(Map.get(state.thermal_work, :rate_modulated, MapSet.new()), key) do
+            %{row | power_w: Combustion.power_w(node.material, combustion_volume(state, row)) * 1.0}
+          else
+            row
+          end
+
+        {node.damage_key, row}
       end)
 
     Logger.info("voxel_thermal_flush reason=#{inspect(reason)} rows=#{map_size(rows)} us=#{System.monotonic_time(:microsecond) - started}")
@@ -1141,11 +1158,91 @@ defmodule VoxelRegion.World.Thermal do
     end
   end
 
-  # 按节点表次序重建原生内核边与辐射项（辐射关闭时没有视线，ε 取 0）。
+    # 按节点表次序重建原生内核边与辐射项（辐射关闭时没有视线，ε 取 0）。
   defp reindex(work, config) do
     emissivity = if VoxelRegion.ThermalRadiation.enabled?(config), do: config["emissivity"], else: 0.0
     {domain, ordered} = ThermalDomain.index(work.domain, emissivity)
     %{work | domain: domain, ordered: ordered}
+  end
+
+  # 速率耦合（combustion_chem）：仅调整共处燃烧格的瞬时功率，绝不改动 remaining_fuel_j（总化学能严格守恒）。
+  # 当结构终止或移离导致某格不再受调制时，在下一热步开始前恢复基准功率。
+  defp apply_combustion_rate(domain, _state, rate_mods, prev_modulated)
+       when rate_mods == %{} and prev_modulated == %MapSet{},
+       do: {domain, prev_modulated}
+
+  defp apply_combustion_rate(domain, state, rate_mods, prev_modulated) do
+    if rate_mods == %{} and MapSet.size(prev_modulated) == 0 do
+      {domain, prev_modulated}
+    else
+      active_candidates =
+        for {key, node} <- domain.table,
+            k_comb = get_in(rate_mods, [node.cell, :combustion_chem]),
+            k_comb != nil and abs(k_comb - 1.0) >= 1.0e-9,
+            into: %{},
+            do: {key, {node, k_comb}}
+
+      restore_keys =
+        for key <- prev_modulated,
+            not Map.has_key?(active_candidates, key),
+            Map.has_key?(domain.table, key),
+            do: key
+
+      all_keys = Map.keys(active_candidates) ++ restore_keys
+
+      if all_keys == [] do
+        {domain, MapSet.new()}
+      else
+        values = ThermalDomain.values(domain, all_keys)
+
+        {reloads, modulated_info, new_modulated} =
+          Enum.reduce(active_candidates, {[], [], MapSet.new()}, fn {key, {node, k_comb}},
+                                                                     {reloads, info, set} ->
+            dynamic = Map.fetch!(values, key)
+
+            if elem(dynamic, 5) == true and elem(dynamic, 4) > 0.0 do
+              base_row = Map.get(state.damage, node.damage_key) || node.default
+              base_power_w = Combustion.power_w(node.material, combustion_volume(state, base_row)) * 1.0
+              target_w = base_power_w * k_comb
+
+              reloads =
+                if abs(elem(dynamic, 4) - target_w) > 1.0e-6,
+                  do: [{key, put_elem(dynamic, 4, target_w)} | reloads],
+                  else: reloads
+
+              {reloads, [{node.cell, k_comb} | info], MapSet.put(set, key)}
+            else
+              {reloads, info, set}
+            end
+          end)
+
+        reloads =
+          Enum.reduce(restore_keys, reloads, fn key, acc ->
+            node = Map.fetch!(domain.table, key)
+            dynamic = Map.fetch!(values, key)
+
+            if elem(dynamic, 5) == true do
+              base_row = Map.get(state.damage, node.damage_key) || node.default
+              base_power_w = Combustion.power_w(node.material, combustion_volume(state, base_row)) * 1.0
+
+              if abs(elem(dynamic, 4) - base_power_w) > 1.0e-6,
+                do: [{key, put_elem(dynamic, 4, base_power_w)} | acc],
+                else: acc
+            else
+              acc
+            end
+          end)
+
+        if modulated_info != [] do
+          Logger.info(
+            "voxel_rate_coupling block=combustion_chem cells=#{length(modulated_info)} " <>
+              "factors=#{inspect(Enum.sort(modulated_info))}"
+          )
+        end
+
+        {ThermalDomain.reload(domain, reloads), new_modulated}
+      end
+    end
   end
 
   @doc "只读本地调度进度：lag从due和run剩余量派生，不是历史世界状态成立的承诺；单调毫秒不能跨重启比较。"

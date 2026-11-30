@@ -88,7 +88,67 @@ defmodule VoxelRegion.Magic.Catalog do
     ]
   end
 
-  @typedoc "目录 v5 的已校验值；字段含义见 schema 文档。"
+  defmodule SignalDef do
+    @moduledoc """
+    目录 v6 的可读信号定义（统一端口接口，供 `cond.read` 查表校验、计价与运行期求值）。
+    """
+    @enforce_keys [:code, :id, :reading_source, :class, :min, :max, :ops, :units, :precision, :pose]
+    defstruct [
+      :code,
+      :id,
+      :reading_source,
+      :class,
+      :unit,
+      :min,
+      :max,
+      :ops,
+      :units,
+      :precision,
+      :pose,
+      provider_tags: [],
+      enum: %{},
+      timer: false
+    ]
+  end
+
+  defmodule KnobDef do
+    @moduledoc """
+    目录 v6 的可调旋钮定义（统一端口接口，供 `resp.adjust` 与 `act.adjust` 查表校验、计价与运行期调度）。
+    """
+    @enforce_keys [
+      :code,
+      :id,
+      :value_type,
+      :class,
+      :min,
+      :max,
+      :cooldown_cs,
+      :units,
+      :precision,
+      :adjust_dissipation_j,
+      :callable_by,
+      :pose
+    ]
+    defstruct [
+      :code,
+      :id,
+      :value_type,
+      :class,
+      :unit,
+      :min,
+      :max,
+      :cooldown_cs,
+      :units,
+      :precision,
+      :adjust_dissipation_j,
+      :callable_by,
+      :pose,
+      provider_tags: [],
+      enum: %{}
+    ]
+  end
+
+  @typedoc "目录 v5/v6 的已校验值；字段含义见 schema 文档。"
   @type t :: %__MODULE__{}
   defstruct [
     :digest,
@@ -102,7 +162,12 @@ defmodule VoxelRegion.Magic.Catalog do
     :symbols,
     :reserved,
     :presets,
-    anima: nil
+    version: 5,
+    anima: nil,
+    retired: %{},
+    signals: %{},
+    knobs: %{},
+    rate_modulation: nil
   ]
 
   # 段名：目录字符串 → 程序布局中的段（设计 §11.4.1）。
@@ -141,12 +206,22 @@ defmodule VoxelRegion.Magic.Catalog do
     "bp" => {:lin16, "_bp", 1, "_bp"}
   }
   @class_max %{dec: 4095 * 10 ** 15, lin16: 0xFFFF, u8: 0xFF}
-  # 性质类别（设计 v2.9 §4.5）：P1 发布 thermal（〈热〉）与 emission（〈辉〉），P2 起 appearance、mechanical。
-  @property_classes ~w(thermal emission appearance mechanical)
-  # 读数来源（设计 v2.10 E2）：读数段符号必填。
+  # 性质类别（设计 v2.9 §4.5、魔法 v3）：P1 发布 thermal（〈热〉）与 emission（〈辉〉），P2 起 appearance、mechanical、rate_modulation。
+  @property_classes ~w(thermal emission appearance mechanical rate_modulation)
+  # 读数来源（设计 v2.10 E2、魔法 v3）：读数段符号必填；v6 的通用〈读〉由所引信号决定来源，写 dynamic。
   @reading_sources %{"external" => :external, "self" => :self}
+  @reading_sources_v6 Map.put(@reading_sources, "dynamic", :dynamic)
   @top_fields ~w(version caster construction limits quotas runtime semblance anima group_signature symbols
     reserved_symbols presets)
+  @top_fields_v6 @top_fields ++ ~w(retired_symbols signals knobs rate_modulation)
+  @signal_fields ~w(code id provider_tags reading_source class unit min max ops units precision pose enum timer)
+  @signal_ops ~w(trigger gt lt eq rise fall)
+  @knob_fields ~w(code id provider_tags value_type class unit min max enum cooldown_cs units precision
+    adjust_dissipation_j callable_by pose)
+  @knob_value_types %{"bool" => :bool, "enum" => :enum, "numeric" => :numeric}
+  @knob_callers ~w(rule caster_adjust)
+  @rate_modulation_fields ~w(max_cells rate_k_bp_min rate_k_bp_max disturbance_per_kw default_cooldown_cs
+    default_adjust_dissipation_j)
   @anima_fields ~w(background_j_per_m3 recovery_s snap_j gather_radius_m gather_power_w)a
   @symbol_fields ~w(index id section phase in_program property_class reading_source params ranges_by_param provides
     provides_by_param
@@ -169,11 +244,25 @@ defmodule VoxelRegion.Magic.Catalog do
     leak_heat_fraction release_heat_fraction thermal_sleep_delta_k thermal_sleep_power_w quote_life_slices
     scratch_unit_step scratch_precision_step)a
 
+  @published_digest "32b661753f3107d55a23e9c55b7d339962c1008d5ac8f26fc2c04ea2783de274"
+
+  @doc "当前正式发布目录（v6）的 sha256 十六进制摘要。"
+  def published_digest, do: @published_digest
+
+  @doc "当前正式发布目录（v6）的文件路径。"
+  def published_path do
+    app_path = Application.app_dir(:voxel_region, "priv/magic/#{@published_digest}.json")
+
+    if File.exists?(app_path),
+      do: app_path,
+      else: Path.expand("../../../priv/magic/#{@published_digest}.json", __DIR__)
+  end
+
   @doc "读取并校验已发布目录文件；返回带 digest 的不可变值。"
   def load(path), do: decode(File.read!(path))
 
   @doc """
-  目录字节 → `%Catalog{}`；字节即发布物，digest 取其 sha256。只接受版本 5，其余版本与任何不合规都抛出
+  目录字节 → `%Catalog{}`；字节即发布物，digest 取其 sha256。接受版本 5 与版本 6，其余版本与任何不合规都抛出
   `ArgumentError`（消息带字段路径）。
   """
   def decode(bytes) do
@@ -181,16 +270,42 @@ defmodule VoxelRegion.Magic.Catalog do
 
     case data["version"] do
       5 -> decode_v5(bytes, data)
-      other -> fail!("version", "只接受 5，收到 #{inspect(other)}")
+      6 -> decode_v6(bytes, data)
+      other -> fail!("version", "只接受 5 或 6，收到 #{inspect(other)}")
     end
   end
 
   # ---------------------------------------------------------------------------
-  # 版本 5
+  # 版本 5 与版本 6
   # ---------------------------------------------------------------------------
 
   defp decode_v5(bytes, data) do
     known!(data, @top_fields, "目录")
+    symbols = symbols!(list!(data, "symbols"), 5)
+    reserved = reserved!(list!(data, "reserved_symbols"), symbols, %{})
+
+    catalog =
+      build_catalog(bytes, data, 5, symbols, reserved, %{}, %{}, %{}, nil)
+
+    %{catalog | presets: presets!(list!(data, "presets"), catalog)}
+  end
+
+  defp decode_v6(bytes, data) do
+    known!(data, @top_fields_v6, "目录")
+    symbols = symbols!(list!(data, "symbols"), 6)
+    retired = retired!(list!(data, "retired_symbols"), symbols)
+    reserved = reserved!(list!(data, "reserved_symbols"), symbols, retired)
+    signals = signals!(list!(data, "signals"))
+    knobs = knobs!(list!(data, "knobs"))
+    rate_modulation = rate_modulation!(object!(data, "rate_modulation"))
+
+    catalog =
+      build_catalog(bytes, data, 6, symbols, reserved, retired, signals, knobs, rate_modulation)
+
+    %{catalog | presets: presets!(list!(data, "presets"), catalog)}
+  end
+
+  defp build_catalog(bytes, data, version, symbols, reserved, retired, signals, knobs, rate_modulation) do
     caster = object!(data, "caster")
     construction = object!(data, "construction")
     limits = object!(data, "limits")
@@ -211,10 +326,9 @@ defmodule VoxelRegion.Magic.Catalog do
 
     known!(semblance, ~w(specific_heat_j_per_kg_k thermal_conductivity_w_per_m_k), "semblance")
     known!(object!(data, "group_signature"), ["requires_all"], "group_signature")
-    symbols = symbols!(list!(data, "symbols"))
-    reserved = reserved!(list!(data, "reserved_symbols"), symbols)
 
-    catalog = %__MODULE__{
+    %__MODULE__{
+      version: version,
       digest: :crypto.hash(:sha256, bytes),
       caster: %{
         resolution_omega: positive!(caster, "resolution_omega", "caster"),
@@ -244,10 +358,12 @@ defmodule VoxelRegion.Magic.Catalog do
         tags!(object!(data, "group_signature")["requires_all"], "group_signature.requires_all"),
       symbols: symbols,
       reserved: reserved,
+      retired: retired,
+      signals: signals,
+      knobs: knobs,
+      rate_modulation: rate_modulation,
       presets: []
     }
-
-    %{catalog | presets: presets!(list!(data, "presets"), catalog)}
   end
 
   defp limits!(limits) do
@@ -328,35 +444,40 @@ defmodule VoxelRegion.Magic.Catalog do
     end
   end
 
-  defp symbols!(entries) do
-    symbols = Enum.map(entries, &symbol!/1)
+  defp symbols!(entries, version) do
+    symbols = Enum.map(entries, &symbol!(&1, version))
     check!(length(Enum.uniq_by(symbols, & &1.index)) == length(symbols), "symbols", "index 重复")
     check!(length(Enum.uniq_by(symbols, & &1.id)) == length(symbols), "symbols", "id 重复")
     Map.new(symbols, &{&1.index, &1})
   end
 
-  # 预留下标（设计 v2.4 K3）：全部 61 个下标按 §2.3 表序一次冻结，未开放阶段的符号只占位、不发布。
-  # 预留项不进入 `symbols`，所以解码层照旧按“未知下标”拒绝；发布时从预留表移入符号表，下标不变、永不复用。
-  # 已发布与预留合起来必须恰好是 0..n−1，表序中不留空洞，下标与 id 都不得与已发布符号重复。
-  defp reserved!(entries, symbols) do
-    reserved =
-      Map.new(entries, fn entry ->
-        check!(is_map(entry), "reserved_symbols[]", "须为对象")
-        known!(entry, ~w(index id), "reserved_symbols[]")
-        id = entry["id"]
-        check!(is_binary(id), "reserved_symbols[].id", "须为字符串")
-        index = integer!(entry["index"], "reserved_symbols[#{id}].index")
-        {index, id}
-      end)
-
+  # 永久封存下标（目录 v6）：不进入 `symbols`，解码层见之必按未知下标拒绝，永不复用。
+  defp retired!(entries, symbols) do
+    retired = index_id_table!(entries, "retired_symbols")
     published_ids = MapSet.new(Map.values(symbols), & &1.id)
-    check!(map_size(reserved) == length(entries), "reserved_symbols", "index 重复")
 
     check!(
-      length(Enum.uniq(Map.values(reserved))) == map_size(reserved),
-      "reserved_symbols",
-      "id 重复"
+      Enum.all?(Map.keys(retired), &(not Map.has_key?(symbols, &1))),
+      "retired_symbols",
+      "index 与已发布符号重复"
     )
+
+    check!(
+      Enum.all?(Map.values(retired), &(not MapSet.member?(published_ids, &1))),
+      "retired_symbols",
+      "id 与已发布符号重复"
+    )
+
+    retired
+  end
+
+  # 预留下标（设计 v2.4 K3）：未开放阶段的符号只占位、不发布。
+  # 预留项不进入 `symbols`，所以解码层照旧按“未知下标”拒绝；发布时从预留表移入符号表，下标不变、永不复用。
+  # 已发布、预留与（v6）封存三表下标与 id 均互斥，且下标并集恰好覆盖 0..n−1，不留空洞。
+  defp reserved!(entries, symbols, retired) do
+    reserved = index_id_table!(entries, "reserved_symbols")
+    published_ids = MapSet.new(Map.values(symbols), & &1.id)
+    retired_ids = MapSet.new(Map.values(retired))
 
     check!(
       Enum.all?(Map.keys(reserved), &(not Map.has_key?(symbols, &1))),
@@ -370,18 +491,210 @@ defmodule VoxelRegion.Magic.Catalog do
       "id 与已发布符号重复"
     )
 
-    all = Map.keys(symbols) ++ Map.keys(reserved)
+    check!(
+      Enum.all?(Map.keys(reserved), &(not Map.has_key?(retired, &1))),
+      "reserved_symbols",
+      "index 与已封存符号重复"
+    )
+
+    check!(
+      Enum.all?(Map.values(reserved), &(not MapSet.member?(retired_ids, &1))),
+      "reserved_symbols",
+      "id 与已封存符号重复"
+    )
+
+    all = Map.keys(symbols) ++ Map.keys(reserved) ++ Map.keys(retired)
 
     check!(
       Enum.sort(all) == Enum.to_list(0..(length(all) - 1)//1),
       "reserved_symbols",
-      "已发布与预留下标须恰好覆盖 0..n−1"
+      "已发布、预留与封存下标须恰好覆盖 0..n−1"
     )
 
     reserved
   end
 
-  defp symbol!(entry) do
+  defp index_id_table!(entries, field) do
+    table =
+      Map.new(entries, fn entry ->
+        check!(is_map(entry), "#{field}[]", "须为对象")
+        known!(entry, ~w(index id), "#{field}[]")
+        id = entry["id"]
+        check!(is_binary(id), "#{field}[].id", "须为字符串")
+        index = integer!(entry["index"], "#{field}[#{id}].index")
+        {index, id}
+      end)
+
+    check!(map_size(table) == length(entries), field, "index 重复")
+
+    check!(
+      length(Enum.uniq(Map.values(table))) == map_size(table),
+      field,
+      "id 重复"
+    )
+
+    table
+  end
+
+  # 可读信号注册表（目录 v6）：同时以 code（整数）与 id（字符串）作为键存入，零冲突。
+  defp signals!(entries) do
+    defs = Enum.map(entries, &signal!/1)
+    check!(length(Enum.uniq_by(defs, & &1.code)) == length(defs), "signals", "code 重复")
+    check!(length(Enum.uniq_by(defs, & &1.id)) == length(defs), "signals", "id 重复")
+
+    Enum.reduce(defs, %{}, fn s, acc ->
+      acc |> Map.put(s.code, s) |> Map.put(s.id, s)
+    end)
+  end
+
+  defp signal!(entry) do
+    check!(is_map(entry), "signals[]", "须为对象")
+    id = entry["id"]
+    check!(is_binary(id), "signals[].id", "须为字符串")
+    at = "signals[#{id}]"
+    known!(entry, @signal_fields, at)
+    code = integer!(entry["code"], "#{at}.code")
+    check!(code in 0..0xFF, "#{at}.code", "须为 u8")
+
+    reading_source =
+      Map.get(@reading_sources, entry["reading_source"]) ||
+        fail!("#{at}.reading_source", "须为 external 或 self")
+
+    class =
+      case Map.get(@classes, entry["class"]) do
+        c when c in [:dec, :lin16, :u8, :enum8] -> c
+        _ -> fail!("#{at}.class", "信号只支持 dec、lin16、u8、enum8")
+      end
+
+    unit = entry["unit"]
+    check!(unit == nil or is_binary(unit), "#{at}.unit", "须为字符串或 null")
+    class_max = if class == :enum8, do: 0xFF, else: Map.fetch!(@class_max, class)
+    min = integer!(entry["min"], "#{at}.min")
+    max = integer!(entry["max"], "#{at}.max")
+    check!(0 <= min and min <= max and max <= class_max, "#{at}.min", "须满足 0 ≤ min ≤ max ≤ 量化类上限")
+
+    ops = list!(entry, "ops")
+
+    check!(
+      ops != [] and Enum.all?(ops, &(&1 in @signal_ops)) and length(Enum.uniq(ops)) == length(ops),
+      "#{at}.ops",
+      "须为非空无重复算子子集"
+    )
+
+    timer = Map.get(entry, "timer", false)
+    check!(is_boolean(timer), "#{at}.timer", "须为布尔值")
+    enum = published!(entry, class == :enum8, "enum", "code", 0..0xFF, at)
+
+    %SignalDef{
+      code: code,
+      id: id,
+      provider_tags: tags!(Map.get(entry, "provider_tags", []), "#{at}.provider_tags"),
+      reading_source: reading_source,
+      class: class,
+      unit: unit,
+      min: min,
+      max: max,
+      ops: ops,
+      units: non_negative!(entry, "units", at),
+      precision: non_negative!(entry, "precision", at),
+      pose: pose!(entry["pose"], "#{at}.pose"),
+      enum: enum,
+      timer: timer
+    }
+  end
+
+  # 可调旋钮注册表（目录 v6）：同时以 code（整数）与 id（字符串）作为键存入，零冲突。
+  defp knobs!(entries) do
+    defs = Enum.map(entries, &knob!/1)
+    check!(length(Enum.uniq_by(defs, & &1.code)) == length(defs), "knobs", "code 重复")
+    check!(length(Enum.uniq_by(defs, & &1.id)) == length(defs), "knobs", "id 重复")
+
+    Enum.reduce(defs, %{}, fn k, acc ->
+      acc |> Map.put(k.code, k) |> Map.put(k.id, k)
+    end)
+  end
+
+  defp knob!(entry) do
+    check!(is_map(entry), "knobs[]", "须为对象")
+    id = entry["id"]
+    check!(is_binary(id), "knobs[].id", "须为字符串")
+    at = "knobs[#{id}]"
+    known!(entry, @knob_fields, at)
+    code = integer!(entry["code"], "#{at}.code")
+    check!(code in 0..0xFF, "#{at}.code", "须为 u8")
+
+    value_type =
+      Map.get(@knob_value_types, entry["value_type"]) ||
+        fail!("#{at}.value_type", "须为 bool、enum 或 numeric")
+
+    class =
+      case Map.get(@classes, entry["class"]) do
+        c when c in [:dec, :lin16, :u8, :enum8] -> c
+        _ -> fail!("#{at}.class", "旋钮只支持 dec、lin16、u8、enum8")
+      end
+
+    unit = entry["unit"]
+    check!(unit == nil or is_binary(unit), "#{at}.unit", "须为字符串或 null")
+    class_max = if class == :enum8, do: 0xFF, else: Map.fetch!(@class_max, class)
+    min = integer!(entry["min"], "#{at}.min")
+    max = integer!(entry["max"], "#{at}.max")
+    check!(0 <= min and min <= max and max <= class_max, "#{at}.min", "须满足 0 ≤ min ≤ max ≤ 量化类上限")
+    check!(value_type != :bool or (min == 0 and max == 1), "#{at}.min", "bool 旋钮区间须为 [0, 1]")
+
+    cooldown_cs = integer!(entry["cooldown_cs"], "#{at}.cooldown_cs")
+    check!(cooldown_cs >= 200, "#{at}.cooldown_cs", "防振荡冷却须 ≥ 200 cs（2.0 s）")
+
+    callable_by = list!(entry, "callable_by")
+
+    check!(
+      callable_by != [] and Enum.all?(callable_by, &(&1 in @knob_callers)) and
+        length(Enum.uniq(callable_by)) == length(callable_by),
+      "#{at}.callable_by",
+      "须为非空无重复调用者子集"
+    )
+
+    enum = published!(entry, value_type == :enum, "enum", "code", 0..0xFF, at)
+
+    %KnobDef{
+      code: code,
+      id: id,
+      provider_tags: tags!(Map.get(entry, "provider_tags", []), "#{at}.provider_tags"),
+      value_type: value_type,
+      class: class,
+      unit: unit,
+      min: min,
+      max: max,
+      enum: enum,
+      cooldown_cs: cooldown_cs,
+      units: non_negative!(entry, "units", at),
+      precision: non_negative!(entry, "precision", at),
+      adjust_dissipation_j: non_negative!(entry, "adjust_dissipation_j", at),
+      callable_by: callable_by,
+      pose: pose!(entry["pose"], "#{at}.pose")
+    }
+  end
+
+  # 速率耦合全局参数表（目录 v6）。
+  defp rate_modulation!(data) do
+    known!(data, @rate_modulation_fields, "rate_modulation")
+    max_cells = positive_integer!(data["max_cells"], "rate_modulation.max_cells")
+    min_bp = positive_integer!(data["rate_k_bp_min"], "rate_modulation.rate_k_bp_min")
+    max_bp = positive_integer!(data["rate_k_bp_max"], "rate_modulation.rate_k_bp_max")
+    check!(min_bp <= max_bp and max_bp <= 0xFFFF, "rate_modulation.rate_k_bp_max", "须满足 0 < min ≤ max ≤ 65535")
+    cooldown_cs = integer!(data["default_cooldown_cs"], "rate_modulation.default_cooldown_cs")
+    check!(cooldown_cs >= 200, "rate_modulation.default_cooldown_cs", "须 ≥ 200 cs")
+
+    %{
+      max_cells: max_cells,
+      rate_k_bp_min: min_bp,
+      rate_k_bp_max: max_bp,
+      disturbance_per_kw: non_negative!(data, "disturbance_per_kw", "rate_modulation"),
+      default_cooldown_cs: cooldown_cs,
+      default_adjust_dissipation_j: non_negative!(data, "default_adjust_dissipation_j", "rate_modulation")
+    }
+  end
+
+  defp symbol!(entry, version) do
     id = entry["id"]
     check!(is_binary(id), "symbols[].id", "须为字符串")
     at = "symbols[#{id}]"
@@ -393,12 +706,13 @@ defmodule VoxelRegion.Magic.Catalog do
       Map.get(@sections, entry["section"]) ||
         fail!("#{at}.section", "未知段 #{inspect(entry["section"])}")
 
-    params = Enum.map(list!(entry, "params"), &slot!(&1, at))
+    params = Enum.map(list!(entry, "params"), &slot!(&1, at, version))
     check!(length(Enum.uniq_by(params, & &1.name)) == length(params), "#{at}.params", "槽名重复")
     names = MapSet.new(params, & &1.name)
     ranges = ranges_by_param!(entry["ranges_by_param"] || %{}, params, at)
 
-    for slot <- params, slot.class in [:dec, :lin16, :u8], slot.min == nil do
+    # 多态端口槽（unit == "raw"）的数值区间由 Program 按所引信号/旋钮定义校验，这里不要求静态区间。
+    for slot <- params, slot.class in [:dec, :lin16, :u8], slot.min == nil, slot.unit != "raw" do
       covered =
         Map.values(ranges)
         |> Enum.flat_map(&Map.values/1)
@@ -468,14 +782,16 @@ defmodule VoxelRegion.Magic.Catalog do
       "只允许质段符号取 #{Enum.join(@property_classes, "、")}"
     )
 
-    # 读数段必填、其余段不得写（v2.10 E2）：外部与否只看这个字段，不从签名推断。
+    # 读数段必填、其余段不得写（v2.10 E2）：外部与否只看这个字段，不从签名推断；v6 的通用〈读〉允许写 dynamic。
+    allowed_sources = if version >= 6, do: @reading_sources_v6, else: @reading_sources
+
     reading_source =
       cond do
         section != :reading ->
           check!(not Map.has_key?(entry, "reading_source"), "#{at}.reading_source", "只允许读数段符号写")
           nil
 
-        source = @reading_sources[entry["reading_source"]] ->
+        source = allowed_sources[entry["reading_source"]] ->
           source
 
         true ->
@@ -521,7 +837,7 @@ defmodule VoxelRegion.Magic.Catalog do
     }
   end
 
-  defp slot!(entry, symbol_at) do
+  defp slot!(entry, symbol_at, version) do
     name = entry["name"]
     check!(is_binary(name), "#{symbol_at}.params[].name", "须为字符串")
     at = "#{symbol_at}.params.#{name}"
@@ -536,14 +852,20 @@ defmodule VoxelRegion.Magic.Catalog do
     slot =
       case class do
         numeric when numeric in [:dec, :lin16] ->
-          {unit_class, suffix, scale, key_suffix} =
-            Map.get(@units, entry["unit"]) ||
-              fail!("#{at}.unit", "未知单位 #{inspect(entry["unit"])}")
+          if version >= 6 and entry["unit"] == "raw" do
+            # 多态端口槽（cond.read.threshold_raw / resp.adjust.value_raw）：后缀 _raw，倍数 1。
+            check!(String.ends_with?(name, "_raw"), at, "槽名须以单位后缀 _raw 结尾（N7）")
+            %{slot | unit: "raw", scale: 1, key: name}
+          else
+            {unit_class, suffix, scale, key_suffix} =
+              Map.get(@units, entry["unit"]) ||
+                fail!("#{at}.unit", "未知单位 #{inspect(entry["unit"])}")
 
-          check!(unit_class == class, "#{at}.unit", "单位 #{entry["unit"]} 不属于 #{entry["class"]}")
-          check!(String.ends_with?(name, suffix), at, "槽名须以单位后缀 #{suffix} 结尾（N7）")
-          key = String.replace_suffix(name, suffix, key_suffix)
-          %{slot | unit: entry["unit"], scale: scale, key: key}
+            check!(unit_class == class, "#{at}.unit", "单位 #{entry["unit"]} 不属于 #{entry["class"]}")
+            check!(String.ends_with?(name, suffix), at, "槽名须以单位后缀 #{suffix} 结尾（N7）")
+            key = String.replace_suffix(name, suffix, key_suffix)
+            %{slot | unit: entry["unit"], scale: scale, key: key}
+          end
 
         _ ->
           check!(not Map.has_key?(entry, "unit"), "#{at}.unit", "#{entry["class"]} 槽不带单位")

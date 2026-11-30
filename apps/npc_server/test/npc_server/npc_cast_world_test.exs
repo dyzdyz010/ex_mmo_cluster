@@ -27,10 +27,7 @@ defmodule NpcServer.NpcCastWorldTest do
 
   @fixtures Path.expand("../../../voxel_region/test/fixtures", __DIR__)
   @properties "b1aca50376c972b4d40b75f19bc6fb36a535e897e0ae73223e8b0e52235aa3ec"
-  @magic Path.expand("../../../voxel_region/priv/magic", __DIR__)
-         |> Path.join("*.json")
-         |> Path.wildcard()
-         |> then(fn [path] -> path end)
+  @magic VoxelRegion.Magic.Catalog.published_path()
   @ir Path.join(@fixtures, "magic/ir-v2-samples.json") |> File.read!() |> Jason.decode!()
   @quotes Path.join(@fixtures, "magic/quote-v2-samples.json") |> File.read!() |> Jason.decode!()
   @external_resource @magic

@@ -780,9 +780,11 @@ defmodule VoxelRegion.World.Structures do
     |> Enum.sort()
   end
 
-  # 能作为热内核外部节点的结构：带〈热〉（C_th 非空）、已落地、不在冻结交付中。
+  # 能作为热内核外部节点的结构：带〈热〉（C_th 非空）、热端口开启、已落地、不在冻结交付中。
   defp thermal_node?(%{structure: s, body: body} = e),
-    do: s.c_th_j_per_k != nil and body.flight == nil and not Map.has_key?(e, :delivery)
+    do:
+      s.c_th_j_per_k != nil and s.thermal_enabled and body.flight == nil and
+        not Map.has_key?(e, :delivery)
 
   defp woken?(state, id, %{structure: s, body: body} = e) do
     temperatures = contact_temperatures(state, body)
@@ -791,11 +793,67 @@ defmodule VoxelRegion.World.Structures do
       (awaiting_contact?(e) and (temperatures != [] or touched_by_body?(state, id)))
   end
 
-  # 还在等首次导热边的结构：有读〈遇〉的规则，且一生中还没出现过导热边（条目 `conducted`，随持久化）。
+  # 还在等首次导热边的结构：有读〈遇〉或 thermal.contact 的规则，且一生中还没出现过导热边（条目 `conducted`，随持久化）。
   defp awaiting_contact?(%{structure: s} = e),
     do:
       not Map.get(e, :conducted, false) and
-        Enum.any?(s.rules, fn rule -> Enum.any?(rule.readings, &(&1.kind == :contact)) end)
+        Enum.any?(s.rules, fn rule ->
+          Enum.any?(rule.readings, fn
+            %{kind: :contact} -> true
+            %{kind: :signal, signal: "thermal.contact"} -> true
+            _ -> false
+          end)
+        end)
+
+  @doc """
+  通用速率耦合倍率表（目录 v6）：汇总所有运行中、带 `rate_mods` 的结构在共处体素格上的等效倍率
+  `%{cell => %{combustion_chem: k_eff, thermal_transport: k_eff}}`。
+  每个结构取 `Semblance.span(body)` 经 `Access.writable?` / `Protection` 权限过滤并按目录 `rate_modulation.max_cells` 截断，
+  等效倍率随相干度平滑回落：`k_eff = 1.0 + (k_cmd - 1.0) * clamp(coherence, 0.0, 1.0)` 并钳制到 `[k_min, k_max]`。
+  """
+  def rate_modifiers(%{magic: %Catalog{rate_modulation: %{} = rm} = catalog} = state) do
+    k_min = rm.rate_k_bp_min / 10_000.0
+    k_max = rm.rate_k_bp_max / 10_000.0
+
+    all(state)
+    |> Enum.sort()
+    |> Enum.reduce(%{}, fn {_id, entry}, acc ->
+      %{structure: s, body: body} = entry
+
+      if s.status == :running and s.rate_mods != %{} and not Map.has_key?(entry, :delivery) do
+        coh = Structure.coherence_value(s, catalog) |> max(0.0) |> min(1.0)
+        cells = rate_cells(state, body, rm.max_cells)
+
+        Enum.reduce(s.rate_mods, acc, fn {block, k_bp}, acc ->
+          k_cmd = k_bp / 10_000.0
+          k_eff = (1.0 + (k_cmd - 1.0) * coh) |> max(k_min) |> min(k_max)
+
+          if abs(k_eff - 1.0) < 1.0e-9 do
+            acc
+          else
+            Enum.reduce(cells, acc, fn cell, acc ->
+              Map.update(acc, cell, %{block => k_eff}, fn blocks ->
+                Map.update(blocks, block, k_eff, fn prev ->
+                  (prev * k_eff) |> max(k_min) |> min(k_max)
+                end)
+              end)
+            end)
+          end
+        end)
+      else
+        acc
+      end
+    end)
+  end
+
+  def rate_modifiers(_state), do: %{}
+
+  defp rate_cells(state, body, max_cells) do
+    Semblance.span(body)
+    |> Enum.sort()
+    |> Enum.filter(&Access.writable?({:character, body.caster}, state.protection, [&1]))
+    |> Enum.take(max_cells)
+  end
 
   # 最近一次身体报告记下了与该结构的触碰（`Thermal.body_contacts/2` 的 `{:structure, id, G}`，留到下一次热提交使用）。
   defp touched_by_body?(state, id),
@@ -970,6 +1028,8 @@ defmodule VoxelRegion.World.Structures do
             "woke=#{MagicAdmission.asleep?(entry)}"
         )
 
+    rate_env = rate_disturbance_env(state, s, body, catalog)
+
     inputs = %{
       net_heat_j: heat_j,
       feed_w: 0,
@@ -979,24 +1039,24 @@ defmodule VoxelRegion.World.Structures do
       neighbors: neighbors_of(neighbors, id, site.position, catalog),
       fields: imposed.fields,
       release_doses: imposed.release_doses,
-      contact: first_edge
+      contact: first_edge,
+      rate_env: rate_env
     }
 
     {stepped, out} = Structure.step(s, inputs, tick, catalog)
 
-    # 第 12 步之后（设计 §5.4）：先执行本结构已预占预算的推迟项（按首次推迟拍号），再按优先级为本拍新触发取预算；
-    # 取不到的推迟（同一规则至多一项）。P1 的响应只有〈散〉，执行第一个即终止。读〈遇〉的规则触发记 live 2（投射物命中时
-    # 读数丢失、接触保持待决，在之后的热拍触发），其余记 live 6（设计方答复 Q4-W3）。
+    # 第 12 步之后（设计 §5.4、魔法 v3）：先执行本结构已预占预算的推迟项（按首次推迟拍号），再按优先级为本拍新触发取预算；
+    # 取不到的推迟（同一规则至多一项）。非终止响应（resp.adjust）执行后继续推进其余触发；遇到终止响应（resp.release）即终止。
     claimed = Map.get(acc.claimed, id, [])
     queue = Map.get(entry, :deferred, []) -- claimed
 
-    {final, responded, contact?, budget, queue, fired} =
+    {final, responses_out, contact?, budget, queue, fired} =
       if stepped.status == :running do
         candidates = Enum.map(claimed, &{:paid, &1}) ++ Enum.map(out.triggered, &{:new, &1})
-        run_triggers(stepped, candidates, acc.budget, queue, body.caster, tick, catalog, 0)
+        run_triggers(stepped, candidates, acc.budget, queue, body.caster, tick, catalog, 0, [])
       else
         # 本拍先行终止（衰竭等）：预占的预算退回给其后的结构，推迟队列随结构消失。
-        {stepped, nil, false,
+        {stepped, [], false,
          Enum.reduce(claimed, acc.budget, fn _, b ->
            MagicAdmission.return_trigger(b, body.caster)
          end), [], 0}
@@ -1004,12 +1064,13 @@ defmodule VoxelRegion.World.Structures do
 
     acc = %{acc | budget: budget, fired: acc.fired + fired}
 
-    requests = out.requests ++ if(responded, do: responded.requests, else: [])
+    requests = out.requests ++ Enum.flat_map(responses_out, & &1.requests)
     {state, deposit} = execute(state, site, requests)
-    ledgers = [out.ledger | if(responded, do: [responded.ledger], else: [])]
+    ledgers = [out.ledger | Enum.map(responses_out, & &1.ledger)]
     state = account(state, ledgers, deposit)
     rounding = out.ledger.heat_rounding_mj
-    wire = with_flight(Structure.wire({stepped, out}), body.flight != nil)
+    wire_source = if final.status == :running, do: final, else: stepped
+    wire = with_flight(Structure.wire({wire_source, out}), body.flight != nil)
 
     case final.status do
       :running ->
@@ -1062,7 +1123,7 @@ defmodule VoxelRegion.World.Structures do
         released_mj =
           Enum.sum(
             for {:terminated, _, %{released_mj: mj}} <-
-                  out.events ++ if(responded, do: responded.events, else: []),
+                  out.events ++ Enum.flat_map(responses_out, & &1.events),
                 do: mj
           )
 
@@ -1072,11 +1133,13 @@ defmodule VoxelRegion.World.Structures do
           release(state, id, site.position, released_mj, body, wire.temperature_k)
 
         {body, flight} = settle_flight(body)
+        cell_count = deposit |> Map.get(:cells, MapSet.new()) |> MapSet.size()
 
         Logger.info(
           "voxel_structure_end seq=#{state.seq + 1} sid=#{inspect(id)} cid=#{body.caster} live=#{live} type=#{ending} tick=#{tick} " <>
             "released_mj=#{released_mj} heat_mj=#{deposit.heat_mj} radiation_mj=#{deposit.radiation_mj} " <>
             "thermal_mj=#{deposit.thermal_mj} cell=#{inspect(site.deposit && Damage.macro(site.deposit))} protected=#{site.protected}" <>
+            if(cell_count > 1, do: " cells=#{cell_count}", else: "") <>
             if(flight,
               do: " in_flight=true flight_s=#{body.flight_s} path_m=#{path_m(body)}",
               else: ""
@@ -1329,11 +1392,14 @@ defmodule VoxelRegion.World.Structures do
 
   # 终止日志：`live` 与 `type` 出自同一个终止事件 `ending`（Codec `structure_end_live/1` 的名字，决策稿 §3.2、§4.2）。
   defp log_end(state, id, body, ending, tick, released_mj, deposit, site, extra) do
+    cell_count = deposit |> Map.get(:cells, MapSet.new()) |> MapSet.size()
+
     Logger.info(
       "voxel_structure_end seq=#{state.seq + 1} sid=#{inspect(id)} cid=#{body.caster} live=#{Codec.structure_end_live(ending)} type=#{ending} tick=#{tick} " <>
         "released_mj=#{released_mj} heat_mj=#{deposit.heat_mj} radiation_mj=#{deposit.radiation_mj} " <>
-        "thermal_mj=#{deposit.thermal_mj} cell=#{inspect(site.deposit && Damage.macro(site.deposit))} protected=#{site.protected} " <>
-        "rest=#{inspect(body.rest)} flight_s=#{body.flight_s} " <> extra
+        "thermal_mj=#{deposit.thermal_mj} cell=#{inspect(site.deposit && Damage.macro(site.deposit))} protected=#{site.protected}" <>
+        if(cell_count > 1, do: " cells=#{cell_count}", else: "") <>
+        " rest=#{inspect(body.rest)} flight_s=#{body.flight_s} " <> extra
     )
   end
 
@@ -1341,34 +1407,40 @@ defmodule VoxelRegion.World.Structures do
   defp release_end(true), do: :contact
   defp release_end(false), do: :released
 
-  # 第一个带〈散〉的触发：{响应符号, 该规则是否读〈遇〉}，没有时为 nil。
-  # 触发执行（设计 §5.4）：`candidates` 为 `[{:paid | :new, 触发或推迟项}]`，已预占的在前。新触发向预算取一份，取不到就推迟
-  # （`%{since, rule, outcome, contact}`，同一规则在队列里至多一项）。执行第一个带〈散〉的响应即终止，其余已预占的退回预算。
-  # 返回 {结构, respond 输出 | nil, 是否接触触发, 预算, 推迟队列, 本结构执行的触发数}。
-  defp run_triggers(s, [], budget, queue, _caster, _tick, _catalog, fired),
-    do: {s, nil, false, budget, queue, fired}
+  # 触发执行（设计 §5.4、魔法 v3）：`candidates` 为 `[{:paid | :new, 触发或推迟项}]`，已预占的在前。
+  # 新触发向预算取一份，取不到就推迟（`%{since, rule, outcome, contact}`，同一规则在队列里至多一项）。
+  # 非终止响应（resp.adjust）执行后继续推进其余触发；一旦某响应终止结构（resp.release），退回剩余已预占预算并结束。
+  # 返回 {结构, [respond 输出], 是否接触触发, 预算, 推迟队列, 本结构执行的触发数}。
+  defp run_triggers(s, [], budget, queue, _caster, _tick, _catalog, fired, outs),
+    do: {s, Enum.reverse(outs), false, budget, queue, fired}
 
-  defp run_triggers(s, [{kind, item} | rest], budget, queue, caster, tick, catalog, fired) do
+  defp run_triggers(s, [{kind, item} | rest], budget, queue, caster, tick, catalog, fired, outs) do
     paid = if kind == :paid, do: {:ok, budget}, else: MagicAdmission.take_trigger(budget, caster)
 
     case paid do
       {:ok, budget} ->
-        case Enum.find(
-               Structure.trigger_responses(s, item.rule, item.outcome),
-               &(&1.id == "resp.release")
-             ) do
-          nil ->
-            run_triggers(s, rest, budget, queue, caster, tick, catalog, fired + 1)
+        responses = Structure.trigger_responses(s, item.rule, item.outcome)
 
-          release ->
-            {ended, response_out} = Structure.respond(s, release, catalog)
+        {next_s, next_outs} =
+          Enum.reduce_while(responses, {s, outs}, fn resp, {curr_s, acc_outs} ->
+            {updated_s, resp_out} = Structure.respond(curr_s, resp, catalog)
 
-            budget =
-              Enum.reduce(rest, budget, fn {k, _}, b ->
-                if k == :paid, do: MagicAdmission.return_trigger(b, caster), else: b
-              end)
+            if updated_s.status == :running do
+              {:cont, {updated_s, [resp_out | acc_outs]}}
+            else
+              {:halt, {updated_s, [resp_out | acc_outs]}}
+            end
+          end)
 
-            {ended, response_out, item.contact, budget, [], fired + 1}
+        if next_s.status != :running do
+          budget =
+            Enum.reduce(rest, budget, fn {k, _}, b ->
+              if k == :paid, do: MagicAdmission.return_trigger(b, caster), else: b
+            end)
+
+          {next_s, Enum.reverse(next_outs), item.contact, budget, [], fired + 1}
+        else
+          run_triggers(next_s, rest, budget, queue, caster, tick, catalog, fired + 1, next_outs)
         end
 
       :exhausted ->
@@ -1379,9 +1451,28 @@ defmodule VoxelRegion.World.Structures do
               queue ++
                 [%{since: tick, rule: item.rule, outcome: item.outcome, contact: item.contact}]
 
-        run_triggers(s, rest, budget, queue, caster, tick, catalog, fired)
+        run_triggers(s, rest, budget, queue, caster, tick, catalog, fired, outs)
     end
   end
+
+  # 速率耦合扰乱反噬（目录 v6 R5）：共处可写体素内活跃燃烧功率按 disturbance_per_kw 计入结构 env。
+  defp rate_disturbance_env(state, %Structure{rate_mods: mods}, body, %Catalog{
+         rate_modulation: %{} = rm
+       })
+       when map_size(mods) > 0 do
+    cells = MapSet.new(rate_cells(state, body, rm.max_cells))
+
+    active_power_w =
+      Enum.reduce(state.damage, 0.0, fn {_key, row}, sum ->
+        if Map.get(row, :burning, false) and MapSet.member?(cells, Damage.macro(row)),
+          do: sum + Map.get(row, :power_w, 0.0),
+          else: sum
+      end)
+
+    active_power_w / 1000.0 * rm.disturbance_per_kw
+  end
+
+  defp rate_disturbance_env(_state, _s, _body, _catalog), do: 0.0
 
   # 投射物提交点（〈遇〉命中）：按优先级取第一个带〈散〉的触发。事件驱动、不计入每拍触发预算。
   defp release_trigger(triggered) do
@@ -1456,7 +1547,9 @@ defmodule VoxelRegion.World.Structures do
        protected: protected,
        temperature_k: temperature * 1.0,
        cell_c: cell_c * 1.0,
-       embedded: own != nil
+       embedded: own != nil,
+       max_half: body.half |> Tuple.to_list() |> Enum.max(),
+       caster: body.caster
      }, state}
   end
 
@@ -1494,28 +1587,144 @@ defmodule VoxelRegion.World.Structures do
   defp heat_capacity(state, target),
     do: Map.get(state.properties.materials[target.material], "heat_capacity_per_macro", 0.0)
 
-  # 执行沉积请求（设计 §5.5 释放形态）：返回 {state, %{leak_mj, heat_mj, thermal_mj, radiation_mj}}，按去向分账。
+  # 执行沉积请求（设计 §5.5 释放形态 + 魔法 v3 物理多格热释放）：
+  # 小尺度低能释放（max_half ≤ 0.5 m 且 mj ≤ 500 kJ）保持与 P1 逐位一致的单格沉积；
+  # 更大尺度或更高能量释放在物理半径内按 1/(1+d²) 精确整数分配到可写热节点宏格（余数归主接触格），
+  # 严格满足 Σ deposited_mj + radiation_mj == mj。
   defp execute(state, site, requests) do
-    zero = %{leak_mj: 0, heat_mj: 0, thermal_mj: 0, radiation_mj: 0}
+    zero = %{leak_mj: 0, heat_mj: 0, thermal_mj: 0, radiation_mj: 0, cells: MapSet.new()}
 
     Enum.reduce(requests, {state, zero}, fn
       {:deposit_heat, mj, cause}, {state, d} ->
-        if site.deposit do
-          key = if cause == :leak, do: :leak_mj, else: :heat_mj
-          {deposit(state, site.deposit, mj), Map.update!(d, key, &(&1 + mj))}
-        else
-          {state, Map.update!(d, :radiation_mj, &(&1 + mj))}
+        cond do
+          site.deposit == nil ->
+            {state, Map.update!(d, :radiation_mj, &(&1 + mj))}
+
+          cause == :release and multi_cell_release?(site, mj) ->
+            {weighted, state} = multi_cell_targets(state, site, mj)
+            shares = distribute_mj(mj, weighted)
+
+            {state, cells} =
+              Enum.reduce(shares, {state, d.cells}, fn {target, share}, {s, cells} ->
+                if share > 0 do
+                  {deposit(s, target, share), MapSet.put(cells, Damage.macro(target))}
+                else
+                  {s, cells}
+                end
+              end)
+
+            {state, %{d | heat_mj: d.heat_mj + mj, cells: cells}}
+
+          true ->
+            key = if cause == :leak, do: :leak_mj, else: :heat_mj
+            cells = if mj > 0, do: MapSet.put(d.cells, Damage.macro(site.deposit)), else: d.cells
+            {deposit(state, site.deposit, mj), d |> Map.update!(key, &(&1 + mj)) |> Map.put(:cells, cells)}
         end
 
       {:release_thermal, mj, port}, {state, d} ->
-        into =
-          if site.deposit && mj > 0,
-            do: min(mj, max(0, trunc(site.cell_c * (port - site.temperature_k) * 1000))),
-            else: 0
+        cond do
+          site.deposit == nil or mj <= 0 ->
+            {state, %{d | radiation_mj: d.radiation_mj + mj}}
 
-        {deposit(state, site.deposit, into),
-         %{d | thermal_mj: d.thermal_mj + into, radiation_mj: d.radiation_mj + mj - into}}
+          multi_cell_release?(site, mj) ->
+            {weighted, state} = multi_cell_targets(state, site, mj)
+            shares = distribute_mj(mj, weighted)
+
+            {state, deposited_sum, rad_sum, cells} =
+              Enum.reduce(shares, {state, 0, 0, d.cells}, fn {target, share}, {s, dep, rad, cells} ->
+                cell_c = heat_capacity(s, target)
+                cell_t = temperature(s, target)
+                cap = max(0, trunc(cell_c * (port - cell_t) * 1000))
+                into = min(share, cap)
+                surplus = share - into
+
+                if into > 0 do
+                  {deposit(s, target, into), dep + into, rad + surplus,
+                   MapSet.put(cells, Damage.macro(target))}
+                else
+                  {s, dep, rad + surplus, cells}
+                end
+              end)
+
+            {state,
+             %{
+               d
+               | thermal_mj: d.thermal_mj + deposited_sum,
+                 radiation_mj: d.radiation_mj + rad_sum,
+                 cells: cells
+             }}
+
+          true ->
+            into = min(mj, max(0, trunc(site.cell_c * (port - site.temperature_k) * 1000)))
+            cells = if into > 0, do: MapSet.put(d.cells, Damage.macro(site.deposit)), else: d.cells
+
+            {deposit(state, site.deposit, into),
+             %{
+               d
+               | thermal_mj: d.thermal_mj + into,
+                 radiation_mj: d.radiation_mj + mj - into,
+                 cells: cells
+             }}
+        end
     end)
+  end
+
+  defp multi_cell_release?(site, mj),
+    do: Map.get(site, :max_half, 0.0) > 0.5 or mj > 500_000_000
+
+  # 在物理半径 r = min(4.0, max(max_half * 2.0, 0.5 * (mj / 50 MJ)^(1/3))) 内收集可写未细分热节点宏格，
+  # 主接触格 site.deposit 恒列首位，按 1/(1 + d²) 给权重。
+  defp multi_cell_targets(
+         state,
+         %{position: {px, py, pz} = pos, deposit: primary, caster: caster} = site,
+         mj
+       ) do
+    max_half = Map.get(site, :max_half, 0.0)
+    r = min(4.0, max(max_half * 2.0, 0.5 * :math.pow(mj / 50_000_000.0, 1.0 / 3.0)))
+    primary_cell = Damage.macro(primary)
+
+    candidates =
+      for x <- floor(px - r)..floor(px + r)//1,
+          y <- floor(py - r)..floor(py + r)//1,
+          z <- floor(pz - r)..floor(pz + r)//1,
+          {x, y, z} != primary_cell,
+          d = distance(pos, {x + 0.5, y + 0.5, z + 0.5}),
+          d <= r,
+          do: {{x, y, z}, d}
+
+    {others, state} =
+      Enum.reduce(candidates, {[], state}, fn {{cx, cy, cz} = cell, d}, {acc, s} ->
+        if Access.writable?({:character, caster}, s.protection, [cell]) do
+          {target, s} = target_at({cx * 8 + 4, cy * 8 + 4, cz * 8 + 4}, s)
+
+          if match?(%{granularity: 0}, target) and heat_node?(s, target) do
+            {[{target, 1.0 / (1.0 + d * d)} | acc], s}
+          else
+            {acc, s}
+          end
+        else
+          {acc, s}
+        end
+      end)
+
+    {pcx, pcy, pcz} = primary_cell
+    pd = distance(pos, {pcx + 0.5, pcy + 0.5, pcz + 0.5})
+    {[{primary, 1.0 / (1.0 + pd * pd)} | Enum.reverse(others)], state}
+  end
+
+  # 精确整数分配：其余格按 trunc(mj * w / total_w) 取整，余数全归主接触格，保证 Σ share == mj。
+  defp distribute_mj(mj, [{primary, _pw}]), do: [{primary, mj}]
+
+  defp distribute_mj(mj, [{primary, _pw} | rest] = weighted) do
+    total_w = Enum.reduce(weighted, 0.0, fn {_, w}, acc -> acc + w end)
+
+    {tail_shares, used} =
+      Enum.map_reduce(rest, 0, fn {target, w}, acc ->
+        share = trunc(mj * w / total_w)
+        {{target, share}, acc + share}
+      end)
+
+    [{primary, mj - used} | tail_shares]
   end
 
   defp deposit(state, _target, 0), do: state

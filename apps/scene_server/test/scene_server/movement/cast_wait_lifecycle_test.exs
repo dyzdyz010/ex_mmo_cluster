@@ -18,10 +18,7 @@ defmodule SceneServer.Movement.CastWaitLifecycleTest do
 
   @fixtures Path.expand("../../../../voxel_region/test/fixtures", __DIR__)
   @material "b1aca50376c972b4d40b75f19bc6fb36a535e897e0ae73223e8b0e52235aa3ec"
-  @catalog Path.expand("../../../../voxel_region/priv/magic", __DIR__)
-           |> Path.join("*.json")
-           |> Path.wildcard()
-           |> then(fn [path] -> path end)
+  @catalog VoxelRegion.Magic.Catalog.published_path()
   @ir Path.expand("../../../../voxel_region/test/fixtures/magic/ir-v2-samples.json", __DIR__)
       |> File.read!()
       |> Jason.decode!()

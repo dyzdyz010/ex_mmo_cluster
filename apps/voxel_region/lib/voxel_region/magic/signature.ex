@@ -59,7 +59,7 @@ defmodule VoxelRegion.Magic.Signature do
         missing -> [violation(position, nil, nil, :group_requires_all, missing)]
       end
 
-    per_glyph = Enum.flat_map(placed, &glyph_violations(&1, tags, position))
+    per_glyph = Enum.flat_map(placed, &glyph_violations(&1, tags, position, catalog))
 
     per_symbol =
       placed
@@ -109,23 +109,42 @@ defmodule VoxelRegion.Magic.Signature do
   defp glyph_violations(
          %{glyph: glyph, symbol: symbol, priority: priority, part_index: part_index},
          tags,
-         position
+         position,
+         catalog
        ) do
     any_met =
       symbol.requires_any == [] or Enum.any?(symbol.requires_any, &(missing(&1, tags) == []))
 
+    {port_tags, callable_missing} = port_requirements(glyph, symbol, catalog)
+    required_all = symbol.requires_all ++ port_tags
+
     [
-      {:requires_all, missing(symbol.requires_all, tags)},
+      {:requires_all, missing(required_all, tags)},
       {:requires_any, if(any_met, do: [], else: symbol.requires_any)},
       {:requires_by_param, missing(by_param(symbol.requires_by_param, glyph, symbol), tags)},
       {:excludes, Enum.filter(symbol.excludes, &MapSet.member?(tags, &1))},
-      {:refs, Enum.reject(symbol.refs, &earlier?(&1, glyph, symbol, position, priority))}
+      {:refs, Enum.reject(symbol.refs, &earlier?(&1, glyph, symbol, position, priority))},
+      {:callable_by, callable_missing}
     ]
     |> Enum.reject(fn {_, detail} -> detail == [] end)
     |> Enum.map(fn {check, detail} ->
       violation(position, part_index, symbol.id, check, detail)
     end)
   end
+
+  # 目录 v6 统一端口的动态前提标签与调用者检查：cond.read 查 signals[]，resp.adjust 查 knobs[]。
+  defp port_requirements(%Glyph{params: %{"signal_id" => id}}, %{id: "cond.read"}, catalog) do
+    signal = Map.fetch!(catalog.signals, id)
+    {signal.provider_tags, []}
+  end
+
+  defp port_requirements(%Glyph{params: %{"knob_id" => id}}, %{id: "resp.adjust"}, catalog) do
+    knob = Map.fetch!(catalog.knobs, id)
+    callable_missing = if "rule" in knob.callable_by, do: [], else: ["rule"]
+    {knob.provider_tags, callable_missing}
+  end
+
+  defp port_requirements(_glyph, _symbol, _catalog), do: {[], []}
 
   # 引用规则（设计 §11.4.3 第 6 条；v2.5 S1、v2.6 S4）：“在前”指严格在前；组引用 < 本组序号，规则引用 < 本规则
   # 优先级。不另判越界：越界的值必然不在前，同样以 `refs` 报出。0xFF（无）解码为 nil，总是满足；

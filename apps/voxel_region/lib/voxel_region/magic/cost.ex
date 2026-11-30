@@ -337,23 +337,60 @@ defmodule VoxelRegion.Magic.Cost do
   defp nearest_first(segment, pose, catalog, acc) do
     {glyph, part_index} =
       next =
-      Enum.min_by(segment, fn {glyph, _} -> distance(catalog.symbols[glyph.index].pose, pose) end)
+      Enum.min_by(segment, fn {glyph, _} ->
+        distance(glyph_pose(glyph, catalog.symbols[glyph.index], catalog), pose)
+      end)
 
     symbol = catalog.symbols[glyph.index]
+    part_pose = glyph_pose(glyph, symbol, catalog)
 
     part = %{
       symbol: symbol.id,
       glyph: glyph,
       part_index: part_index,
-      pose: symbol.pose,
-      distance: distance(symbol.pose, pose),
-      units: by_param(symbol.units_by_param, glyph, symbol, symbol.units),
-      precision: by_param(symbol.precision_by_param, glyph, symbol, symbol.precision),
+      pose: part_pose,
+      distance: distance(part_pose, pose),
+      units: glyph_units(glyph, symbol, catalog),
+      precision: glyph_precision(glyph, symbol, catalog),
       property_class: symbol.property_class
     }
 
-    nearest_first(List.delete(segment, next), symbol.pose, catalog, [part | acc])
+    nearest_first(List.delete(segment, next), part_pose, catalog, [part | acc])
   end
+
+  # 统一端口与速率耦合的姿态、单元与精度查表（目录 v6）；其余符号沿用原目录静态字段与 `*_by_param`。
+  defp glyph_pose(%Glyph{id: "cond.read", params: %{"signal_id" => id}}, _symbol, catalog),
+    do: Map.fetch!(catalog.signals, id).pose
+
+  defp glyph_pose(%Glyph{id: "resp.adjust", params: %{"knob_id" => id}}, _symbol, catalog),
+    do: Map.fetch!(catalog.knobs, id).pose
+
+  defp glyph_pose(_glyph, symbol, _catalog), do: symbol.pose
+
+  defp glyph_units(%Glyph{id: "cond.read", params: %{"signal_id" => id}}, _symbol, catalog),
+    do: Map.fetch!(catalog.signals, id).units
+
+  defp glyph_units(%Glyph{id: "resp.adjust", params: %{"knob_id" => id}}, _symbol, catalog),
+    do: Map.fetch!(catalog.knobs, id).units
+
+  defp glyph_units(%Glyph{id: "cpl.rate", params: %{"rate_k_bp" => bp}}, symbol, _catalog) do
+    k = bp / 10_000
+    symbol.units + floor(abs(:math.log(k)) / :math.log(2) + 1.0e-12)
+  end
+
+  defp glyph_units(glyph, symbol, _catalog),
+    do: by_param(symbol.units_by_param, glyph, symbol, symbol.units)
+
+  defp glyph_precision(%Glyph{id: "cond.read", params: %{"signal_id" => id}}, _symbol, catalog),
+    do: Map.fetch!(catalog.signals, id).precision
+
+  defp glyph_precision(%Glyph{id: "resp.adjust", params: %{"knob_id" => id}}, _symbol, catalog),
+    do: Map.fetch!(catalog.knobs, id).precision
+
+  defp glyph_precision(%Glyph{id: "cpl.rate"}, symbol, _catalog), do: symbol.precision
+
+  defp glyph_precision(glyph, symbol, _catalog),
+    do: by_param(symbol.precision_by_param, glyph, symbol, symbol.precision)
 
   # 计价的 `*_by_param` 命中时取代基值（schema 文档 §5）；一个符号至多一个槽命中，多处命中即目录数据不合规，显式失败。
   defp by_param(table, glyph, symbol, base) do
@@ -529,12 +566,20 @@ defmodule VoxelRegion.Magic.Cost do
     spoof =
       rules
       |> Enum.flat_map(& &1.readings)
-      |> Enum.map(&catalog.symbols[&1.index])
-      |> Enum.filter(&(&1.reading_source == :external))
-      |> Enum.uniq_by(& &1.index)
+      |> Enum.map(&external_reading_key(&1, catalog))
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq()
       |> length()
 
     %{entries_charge: 0, entries_spoof: spoof}
+  end
+
+  defp external_reading_key(%Glyph{id: "cond.read", params: %{"signal_id" => id}}, catalog) do
+    if Map.fetch!(catalog.signals, id).reading_source == :external, do: {:signal, id}
+  end
+
+  defp external_reading_key(%Glyph{index: index}, catalog) do
+    if catalog.symbols[index].reading_source == :external, do: {:symbol, index}
   end
 
   # 运行 + 修复损耗（W）：P_run(E) + e_r·min(D, R_max)，D 按装载 x = E / E_cap（§4.3；P1 无供能）。

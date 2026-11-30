@@ -204,7 +204,7 @@ defmodule VoxelRegion.Magic.Program do
          :ok <- expect(symbol.in_program, {:not_in_program, at, symbol.id}),
          :ok <- expect(symbol.section == section, {:section, at, symbol.id, section}),
          {:ok, raw, cursor} <- take(cursor, slots_width(symbol)),
-         {:ok, params} <- params(symbol, raw, at + 2) do
+         {:ok, params} <- params(symbol, raw, at + 2, catalog) do
       {:ok, {%Glyph{index: index, id: symbol.id, params: params}, {index, raw}, at}, cursor}
     end
   end
@@ -216,13 +216,70 @@ defmodule VoxelRegion.Magic.Program do
     end
   end
 
-  # B1 第 1–3 步逐槽进行；第 4 步要用同一符号的枚举槽，放在全部槽读出之后；第 5 步最后换算。
-  defp params(%Symbol{} = symbol, raw, at) do
+  # B1 第 1–3 步逐槽进行；第 4 步要用同一符号的枚举槽，放在全部槽读出之后；第 4.5 步校验端口信号/旋钮；第 5 步最后换算。
+  defp params(%Symbol{} = symbol, raw, at, catalog) do
     with {:ok, values} <- read_slots(symbol.params, raw, at, []),
-         :ok <- dependent_ranges(symbol, values) do
-      {:ok, Map.new(values, fn {slot, value, _at} -> {slot.key, internal(slot, value)} end)}
+         :ok <- dependent_ranges(symbol, values),
+         {:ok, extra} <- port_params(symbol, values, catalog) do
+      base = Map.new(values, fn {slot, value, _at} -> {slot.key, internal(slot, value)} end)
+      {:ok, Map.merge(base, extra)}
     end
   end
+
+  # 统一端口槽校验（目录 v6）：在唯一信任边界一次性校验信号/旋钮编号、算子、阈值/取值区间与计时引用。
+  defp port_params(%Symbol{id: "cond.read"}, values, catalog) do
+    by_name = Map.new(values, fn {slot, value, at} -> {slot.name, {value, at}} end)
+    {code, sig_at} = by_name["signal"]
+    {op, op_at} = by_name["op"]
+    {threshold, thr_at} = by_name["threshold_raw"]
+    {from_rule, ref_at} = by_name["from_rule"]
+
+    with {:ok, signal} <- fetch_port(catalog.signals, code, {:unknown_signal, sig_at, code}),
+         :ok <- expect(op in signal.ops, {:invalid_signal_op, op_at, signal.id, op}),
+         :ok <-
+           expect(
+             signal_value_valid?(signal, threshold),
+             {:out_of_range, thr_at, "threshold_raw", threshold}
+           ),
+         :ok <-
+           expect(
+             from_rule == nil or signal.timer,
+             {:ref_disabled, ref_at, "from_rule", from_rule}
+           ) do
+      {:ok, %{"signal_id" => signal.id}}
+    end
+  end
+
+  defp port_params(%Symbol{id: "resp.adjust"}, values, catalog) do
+    by_name = Map.new(values, fn {slot, value, at} -> {slot.name, {value, at}} end)
+    {code, knob_at} = by_name["knob"]
+    {value, val_at} = by_name["value_raw"]
+
+    with {:ok, knob} <- fetch_port(catalog.knobs, code, {:unknown_knob, knob_at, code}),
+         :ok <-
+           expect(
+             knob_value_valid?(knob, value),
+             {:out_of_range, val_at, "value_raw", value}
+           ) do
+      {:ok, %{"knob_id" => knob.id}}
+    end
+  end
+
+  defp port_params(_symbol, _values, _catalog), do: {:ok, %{}}
+
+  defp fetch_port(table, code, error) when is_map(table) do
+    case Map.fetch(table, code) do
+      {:ok, defn} -> {:ok, defn}
+      :error -> {:error, error}
+    end
+  end
+
+  defp signal_value_valid?(%{class: :enum8, enum: enum}, value), do: Map.has_key?(enum, value)
+  defp signal_value_valid?(%{min: min, max: max}, value), do: value >= min and value <= max
+
+  defp knob_value_valid?(%{value_type: :bool}, value), do: value in 0..1
+  defp knob_value_valid?(%{value_type: :enum, enum: enum}, value), do: Map.has_key?(enum, value)
+  defp knob_value_valid?(%{value_type: :numeric, min: min, max: max}, value), do: value >= min and value <= max
 
   defp read_slots([], <<>>, _at, acc), do: {:ok, Enum.reverse(acc)}
 
