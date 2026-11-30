@@ -167,3 +167,4 @@ flowchart TD
 
 - 2026-11-30T13:45Z：用户定产品显式报“够不着”、先写决策稿、实施前先补步级日志（§一）。
 - 2026-11-30：本稿起草（单独代理会话，只读查代码与 harness，未改代码、未提交）。统筹核对：`codec.ex:274` 是 `input_sequence_exhausted`（会话结束原因，与 gather 无关、不进线协议）、`expand.ex:538` 只放过 `exhausted` / `unreachable`、`build.ex:17` 已有同义 `out_of_reach`、长任务稿 11-19 条原文，都与稿相符。起草里列的三条要用户定的统筹定了（§七 第 1、2、6 条；D-4 句子改为 “it was out of my reach from the places I got to stand”）。交用户看，看过再实施。
+- 2026-11-30T13:58Z：用户看过本稿、同意实施（“可以，开始实施”）。第 1–3 步交单独代理会话（说明 `.demo/observe/npc-three-loop-m3i-20261130/steps/gather-reach-impl-brief.md`）：第 1 步只加日志、V-1 离线复现查实机理，与稿不符就停；真实案例本步只查有没有世界导出、不起服务端。
