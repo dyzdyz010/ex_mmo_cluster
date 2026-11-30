@@ -10,7 +10,7 @@ runs:
     - uses: actions/checkout@v4
       with:
         repository: dyzdyz010/Voxim
-        ref: 7b82f0319c17a8ef81ada9433554a532a69a4fd2
+        ref: 2fb419ad48a08f20d6096529c68fcc50cc015ba9
         path: .ci-voxim
         ssh-key: ${{ inputs.ssh-key }}
         persist-credentials: false
