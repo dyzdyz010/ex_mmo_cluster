@@ -179,3 +179,4 @@
 - 2026-12-01：骨架写成（单独代理会话，按 `.demo/observe/npc-three-loop-m3j-20261130/steps/daytime-gap-brief.md`）。
 - 2026-12-01：§一–§七 填完。只读核过：M-3j 冻结 harness（`decide.py`、`queue_view.py`、`models.py`、`clock.py`、`inner.py`、`think.py`、`formats.py`、`g0_m3f.json`）；六次运行 `log.jsonl` 各取第一段空档的结局事实、Jev 请求末行与答案、之后的 `queue` 行；`results.json` R-39、R-46–R-48；以往决策稿 M-3f、M-3g、M-3h、M-3i、M-3j 与三循环稿。外部依据核了 Generative Agents §4.3 与 *Game AI Pro* 第 9 章原文。没改代码、没跑服务端、没调模型。待统筹核对、交用户定 §六。
 - 2026-12-01T09:14Z：统筹核对：`queue_view.py:744-746` 的 `plan_empty` 在有会自己开始的条目（`will_start`）时不成立，与 §三 相符；pit-1 Jev 判停问法末行原文 “…690 minutes from now.” 在 `log.jsonl`。交用户看、在 §六 选项里定。
+- 2026-12-01T09:28Z：**用户定**（统筹列三问与建议，用户都选建议项）：选 **③ + ⑤**（③ 日程约束段写一句后果；⑤ 借用已有 4 小时钟写“此刻几点”的事实交 Jev 判停，① 那句并进 ⑤ 的问法；**用户认可 ⑤ 不算“另加时钟”**）；两项实施前先用 M-3j 产品实际产出的请求离线重放证伪，**证伪不过（没有变化）的那项不实施、回到只记读数**并报用户。不做 ②、④。
