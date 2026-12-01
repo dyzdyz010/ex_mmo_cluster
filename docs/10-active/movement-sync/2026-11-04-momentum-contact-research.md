@@ -37,7 +37,7 @@
 当前运动 State／Profile 与固定步返回值没有惯性质量、冲量及接触结果契约；已有速度字段不等于已有动量系统。
 
 [Body](../../../apps/scene_server/lib/scene_server/body.ex) 的 `trauma/3` 接受给定部位与伤口参数，尚无「冲量／吸收能量 → 伤口」曲线。
-[Harm](../../../apps/scene_server/lib/scene_server/movement/harm.ex) 是当前角色来源作用的战斗范围许可判断，不负责物理计算。
+[Harm](../../../apps/mmo_contracts/lib/mmo_contracts/harm.ex) 是当前角色来源作用的战斗范围许可判断，不负责物理计算。
 
 ## 3. 运动语义建议：一份速度，有限控制
 
