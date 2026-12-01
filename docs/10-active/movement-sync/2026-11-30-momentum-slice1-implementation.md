@@ -1,0 +1,114 @@
+# 动量切片 1 实施稿：本地跌落、静态接触与唯一外伤曲线
+
+> 状态：**实施规划（2026-11-30），未开工写代码；S1 待用户拍板，其余实施决策由设计方按本稿执行。**
+> 上游设计（唯一口径）：[动量、接触与角色操作设计](2026-11-04-momentum-contact-design.md) §4、§5、§6、§7、§9.2、§13、§15（E1–E6 已拍板）。本稿只写“怎么落地、按什么顺序、怎么验”，不复述公式。
+> 代码基线：`ex_mmo_cluster` 分支 `momentum-slice1-20261130` @ `61cc7ba2`（master `83297d0d` + 决策提交，Hello 49）；`Voxim` 分支 `momentum-slice1-20261130` @ `18a455b4`（origin/main）。
+> 工作区：`D:\hemifuture\ex_mmo_cluster-momentum-s1`、`D:\hemifuture\Voxim-momentum-s1`。WSL 测试时把同级 `Voxim` 链接指向后者（NIF 以相对路径 `../../../../../Voxim/Plugins/VoximMovement/Native` 引用运动核）。
+> 测试规则：[Voxim Testing](../../../../Voxim/Docs/Testing.md)；服务端只在 Linux／WSL 运行。
+
+## 1. 范围
+
+切片 1 只做 Player 本地运动与静态体素接触，不引入外部冲量（`impulses` 恒为空）、不碰 World／拟态、不改 Relocate。交付即设计 §13.1 切片 1 一行，按 §2 拆成三个内部步，**作为一个整体合并**（中间步只存在于分支上，不出现两套机械伤逻辑并存的发布态）。
+
+## 2. 拆分与顺序
+
+```mermaid
+flowchart LR
+  A["1a 运动核与协议<br/>Voxim Rust + FFI + NIF + 编解码"] --> B["1b 接触 → Body<br/>mechanical_impact、腿伤、缓冲"]
+  B --> C["1c 工具伤口迁移<br/>目录 → 同一曲线（S1）"]
+  A --> D["客户端预测与输入<br/>UE MmoPrediction、brace 键"]
+  C & D --> E["整体验收<br/>三层测试 + 双端实跑"]
+```
+
+### 1a 运动核与协议（两仓）
+
+| 位置 | 改动 |
+|---|---|
+| `Voxim/Plugins/VoximMovement/Native/src/movement.rs` | `Profile` 追加 4 个 `f64`（字段顺序追加在 `slope_radians` 之后）；`Input.jump: u32` → `action_flags: u32`（bit 0 跳、bit 1 缓冲）；新增 `ContactKind`、`ContactFact`、`StepOutput`（设计 §4.3）；`step` 按设计 §5.1 七步重写：有界驱动、分段空刹、超速纯摩擦滑行、`move_shape(snap=None, autostep=None)` 回调收集接触、法线去重与 3 轮法向投影、接触分类与耗散封顶、之后再显式跨阶与贴地吸附（只改位置与 `grounded`）。签名为 `step(p, s, input, movement_factor, input_limit, dt) -> StepOutput` |
+| `.../src/online.rs` | `World::step` 透传新参数；`query_bounds(p, s, impulse_dv_bound)`（切片 1 调用方传 0），按设计 §6 用 `max_speed_mps` 封顶 |
+| `.../src/ffi.rs`、`build.rs` 生成的 `voxim_movement.h` | `vm_world_step` 返回 `StepOutput`，新增两个标量入参；`vm_query_bounds` 加参数 |
+| `Voxim/Docs/M0/fixtures/{suite,profile-asset}.json`、`Docs/M1/fixtures/demo-config.json` | 补 4 个新字段（不用 `serde(default)`：合法 Profile 必须显式给全字段，信任边界一次校验） |
+| `ex_mmo_cluster/apps/scene_server/native/voxim_movement_nif/src/lib.rs` | `profile/1` 收 19 个；`step_characters` 每项带 `(movement_factor, input_limit)`，返回 `(id, state, contacts, energy)`；`query_bounds/3` |
+| `apps/mmo_contracts/.../session/{types,wire}.ex` | Profile 19 个 `f64` + `fixed_hz`，122 B → 154 B；`profile_id` 前缀 `"voxim-profile-v2\n"` |
+| `apps/mmo_contracts/.../movement/{codec,types}.ex` | `jump_pressed: :bool` → `action_flags: :u8`（保留位非 0 即拒绝）；`constrain/2` 在 `limit < 1.0` 时只清 bit 0，保留 bit 1 |
+| `apps/mmo_contracts/.../session/codec.ex` | Hello 49 → **50** |
+| `apps/scene_server/.../movement/scene.ex` | `config!` 的 `binary-size(120)` 改由 `Session.Codec` 给出的长度推导，不再写死 |
+| `apps/scene_server/.../movement/player.ex` | 删除 L2164–2169 把 `movement_factor` 乘进 `profile.speed` 的做法，改为显式传参；消费 `StepOutput.contacts`（1b 前只记日志） |
+| `apps/scene_server/.../movement/input_slots.ex`、`apps/npc_server/lib/npc_server/body.ex` | 中性帧与 NPC 帧改用 `action_flags` |
+| Voxim `Source/Voxim/Net/MmoSessionCodec.*`、`MmoMovementCodec.*`、`VoxelRender/VoximM0Profile.*` | 客户端 Profile 19 字段与 154 B；InputFrame `ActionFlags`；`UVoximM0Profile` 新 UPROPERTY 以 C++ 默认值给出候选值（既有 uasset 不需要重存） |
+| Voxim `Docs/M1/tools/capture_movement_wire.exs`、`Docs/M1/fixtures/movement-wire-v50/` | 重新捕获 Hello 50 黄金字节；G0 `current-wire/` 31 样本不动 |
+| `.github/actions/voxim-fixtures/action.yml` | Voxim 提交合入后改钉新提交 |
+
+### 1b 接触 → Body
+
+| 位置 | 改动 |
+|---|---|
+| `apps/scene_server/lib/scene_server/body.ex` | 新增 `mechanical_impact/2`（设计 §7.2：部位安全速度、有效损伤能量、`brace` 系数、Hill 饱和曲线 → `trauma/3`）；`movement_factor/1` 取 `min(f_frost, f_legs)` 并以 0.25 为下限（§7.3）。参数进 `@params`，单一定义 |
+| `player.ex` | 对 `NewImpact` 按 §7.1 映射部位、同部位同步合并后调用一次 `mechanical_impact/2`；Body 变化后**立即** `publish_movement_scale`（现状只在 1 Hz body tick 与施法起止发布，受伤后最长 1 s 才跛行）；缓冲落地成功后经同一 `movement_scales` 发布 `input_limit` 收势（候选 0.35 s），不新增 State 字段 |
+| 运动核 | `brace` 位在贴地时把输入轴上限压到慢走（与施法前摇同一 `input_limit` 语义），空中不限 |
+
+### 1c 工具伤口迁移（S1）
+
+| 位置 | 改动 |
+|---|---|
+| Voxim `Source/Voxim/Voxel/Properties/VoxelPropertyCatalog.*` 与 `Content/Voxel/Properties/Playable/Published/*.json` | `body_impact` 由 `{depth, protein_g, heal_s}` 改为 `{energy_j, impulse_ns, contact_kind}`，重发布目录（新哈希） |
+| `apps/voxel_region/lib/voxel_region/damage.ex` | 目录校验改为新键集；`parameter_evolution.ex` 的可调字段同步 |
+| `tool_action.ex` | 交付 `{energy_j, impulse_ns, contact_kind, part}`，由 `Player.apply_effect` 调 `Body.mechanical_impact/2`；切片 1 不施加 `impulse_ns`（留给切片 2） |
+| 测试夹具 | `voxel_region/test/fixtures/{combustion,items}/*.json`、`area_tool_world_test`、`catalog_body_axes_test`、`npc_body_world_test`、`tool_action_test` |
+
+### 客户端预测与输入（与 1b 并行）
+
+- `MmoPrediction.cpp:148-151`：删除 `StepProfile.speed *= FactorAt(Tick)`，改为把 `FactorAt` / `InputLimitAt` 作为显式参数传给 `vm_world_step`；回放从不调用 Body（现状已满足）。
+- `VoximM1Character.cpp`：新增缓冲输入动作，按住期间 `CaptureInput` 置 bit 1；沿既有跳跃位的采样、槽清理与路由注入路径。输入动作资产的创建方式（C++ 运行时构造还是编辑器资产）在实施时按现有 `JumpAction` 的绑定方式确定。
+- Observe／CLI：输出最近一次 `NewImpact`（tick、部位、`u_n`、`dissipated_j`）与 `brace` 状态。
+
+## 3. 实施决策（设计方按此执行）
+
+| # | 决策 | 理由 |
+|---|---|---|
+| I1 | **E4 用现成映射**：tick N 的服务器时间 = `Clock.origin_us(state) + N·10⁶/60`（`scene_server/movement/clock.ex`）。切片 1 不需要；切片 2 起 World 冻结 `impact_time_us`，Player 用同一函数反算 `requested_apply_tick`，届时只补一个 `Clock.tick_at_us/2` | 不新造时间契约；现有 `SessionStart`／`TimeReply` 已按同一采样配对 tick 与 `server_time_us` |
+| I2 | Hello 49 → 50 一次覆盖 Profile 154 B 与 `action_flags` | 两项同属切片 1，分两次升版没有收益 |
+| I3 | Profile 新字段不设 serde 默认值，夹具全部显式补齐 | 默认值会让缺字段的旧资产被静默接纳，违背 AGENTS §2-8 |
+| I4 | `brace` 收势与落地限速走既有 `movement_scales`（可靠 `:voxel` 流 + `apply_tick`），不加 State 字段 | 设计 §4.2 要求切片 1 State 零新增；该流已有回放与退休语义 |
+| I5 | 受伤后立即发布 SpeedScale | 现状最长延迟 1 s，跌落后跛行会晚到；这是自维护不变量（movement_factor 必须随 Body 即时一致） |
+| I6 | 切片 1 整体合并，1a/1b/1c 只是分支内提交顺序 | D4 要求不出现两套机械伤逻辑并存的发布态 |
+
+## 4. 待拍板
+
+**S1：工具伤口迁到统一曲线后，蛋白消耗与愈合时长会变。**
+
+设计 D4 要求“工具经 `Body.mechanical_impact/2` 产出与既有等价的伤口”。核对后发现：三种已发布工具（`tool.pick`、`damage.impact.melee`、`damage.impact.area`）都是 `{depth 0.2, protein_g 2, heal_s 100}`；而设计 §7.2 的曲线把蛋白和愈合时长都绑在同一饱和度 $s$ 上（$\text{protein} = 1 + 24s$，$\text{heal} = 30 + 1170s$）。depth = 0.2 时 $s \approx 0.204$，曲线必然给出约 **5.9 g、269 s**，三个数无法同时与现表相等。
+
+| 方案 | 做法 | 影响 |
+|---|---|---|
+| **A（推荐）** | 只按 depth = 0.2 标定工具能量，蛋白与愈合接受曲线结果 | 一条规律管所有机械伤；工具伤口愈合从 100 s 变为约 4.5 min，蛋白消耗约 3 倍。与跌落伤同一手感尺度，可在首次实跑后整体调曲线 |
+| B | 调曲线系数，让 $s = 0.204$ 恰好落在 2 g / 100 s | 整条曲线被三个手填数拉低：保持截距不变时，最重伤蛋白只剩约 5.9 g、愈合上限约 373 s（≈ 6 min），跌落标定表（设计 §7.2）需要全部重算 |
+| C | 工具暂不迁移，保留手写表 | 违背已定 D4，两套机械伤逻辑并存 |
+
+## 5. 测试矩阵（最小充分，改前红、改后绿）
+
+| 层 | 测试 | 证伪的旧行为／守住的契约 |
+|---|---|---|
+| 算法（Rust `cargo test`，默认与 `--no-default-features` 两个变体） | 设计 §5.2 四组手算：同冲量不同质量（切片 1 以直接设初速度代替冲量）、超速按前进不被硬裁（$15 \to 14.902$）、侧向转向速率不增（$14.602 < 14.902$）、腿伤 $f_m = 0.5$ 不抹除已有速度 | 旧核在有输入时把水平速度硬裁到 `speed`（L149–150），前两组改前必红 |
+| 算法 | 几何小例：平地静置 600 步、连续跨 1 m 台阶、斜坡吸附、嵌入去穿透、8 m/s 跑撞墙、7 m/s 起跳落地，全部 0 次 `NewImpact` | 旧核无接触输出，测试改前无法通过编译即为红；守住“零假伤” |
+| 算法 | 跌落 4 m／10 m／20 m 的触地 `u_n` 与 `dissipated_j` 对设计 §7.2 表（含空阻），误差 ≤ 1 tick 积分误差 | 旧核落地清零 `vy`、无耗散账 |
+| 算法 | `query_bounds` 在 60 m/s 时覆盖单步全部候选（复用既有 `forbidden_queries` 守卫） | 新速度上界不能击穿查询域 |
+| 协议（`mmo_contracts`） | Profile 154 B 往返、`voxim-profile-v2` 前缀、非法值（`mass_kg ≤ 0`、`max_speed_mps ≤ speed`、NaN、−0）拒收；`action_flags` 保留位拒收；Hello 50 黄金字节与 UE 对拍；G0 31 样本不变 | 旧 122 B 解码器读新 Profile 必须显式失败 |
+| 协议（UE Automation `VoxelM1CodecTests`） | 同一组 v50 黄金字节逐字节对拍 | 双端字节一致 |
+| Body（ExUnit `body/*`） | `mechanical_impact/2` 对设计 §7.2 表的 depth／蛋白／愈合；`brace` 减伤；`movement_factor` 取冻伤与腿伤较小值、下限 0.25；蛋白与能量经 `Body.Repair` 闭账 | 旧 `movement_factor` 不读腿伤 |
+| 集成（ExUnit `movement/*`，真实 Player + 生产 NIF） | 高台走落 → 恰一次 `NewImpact` → Body 扣一次伤 → 同一拍发布 SpeedScale；客户端回放路径不写 Body | 旧实现落地无伤、受伤后 SpeedScale 最长延迟 1 s |
+| 集成 | 工具命中经 `mechanical_impact/2` 产出 S1 方案对应的伤口 | 旧路径直接写死 depth |
+| 真实客户端（Testing §2.3，双端约 10 分钟） | 真实按键走、跑、跳、从作者搭建的高台走落；空中按住缓冲对比；CLI／日志核对同一 `simulation_tick` 的 `NewImpact`、伤口、跛行与恢复；旁观端轨迹一致 | 只有这一层能证明手感与双端复制 |
+
+需要随改动更新而非新增的既有测试：`frost_movement_test`（不再断言 `profile.speed` 被改写）、`voxim_scene_test`（15 → 19 字段与 v2 前缀）、`voxim_m1_contract_test`（v50）、约 17 个构造 `jump_pressed` 的测试与约 20 个读 `demo-config.json` 的测试。它们是契约随版本演进的机械更新，不算新增覆盖。
+
+## 6. 风险
+
+1. **转向手感会变**：旧核按 `friction·dt` 直接旋转整段水平速度，几拍内即可转向；新核用有界追逐，8 m/s 下 90° 转向约需 $\sqrt{2}\cdot 8 / 20.48 \approx 0.55\text{ s}$。这是设计口径（无源增速防护的代价），但可能显得发飘。首次实跑若不可接受，优先调 `acceleration`（驱动上限），不改算法。
+2. **贴地急停手感**：旧核松键减速为 `braking + friction·braking_friction_factor·speed`，新核为 $\mu_k g + a_{\text{brake}}$。数值在实跑中对齐现手感。
+3. **kernel_id 变化**：任何运动核源码改动都会改变 `kernel_id`，需重新生成 manifest、重建匹配的服务端 NIF，Voxim 提交合入后再改 CI 钉。
+4. **输入动作资产**：若 brace 必须新建 `UInputAction` 资产，需要编辑器操作，且 Voxim 主工作区正被其他会话占用，需在独立 worktree 的编辑器里完成。
+
+## 7. 进度日志
+
+- 2026-11-30：建分支与两个 worktree；完成两仓改动面只读核对与本稿。确认 E4 映射现成（I1）、发现 D4 等价性冲突（S1）。未写代码、未运行测试、未建立 UDP 连接。
