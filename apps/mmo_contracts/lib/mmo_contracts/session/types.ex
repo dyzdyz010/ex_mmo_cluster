@@ -17,7 +17,7 @@ defmodule MmoContracts.Session.State do
 end
 
 defmodule MmoContracts.Session.Profile do
-  @moduledoc "M1 Profile 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2。"
+  @moduledoc "M1 Profile 不可变契约值；Hello 50 起追加 4 个动量标量（共 19 个 f64 + fixed_hz）。"
   @enforce_keys [
     :radius,
     :half_height,
@@ -34,6 +34,10 @@ defmodule MmoContracts.Session.Profile do
     :snap_distance,
     :skin,
     :slope_radians,
+    :mass_kg,
+    :ground_slide_friction,
+    :air_drag_coeff,
+    :max_speed_mps,
     :fixed_hz
   ]
   defstruct @enforce_keys

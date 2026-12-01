@@ -220,7 +220,7 @@ defmodule WorldServer.Movement.P0BodyWorldTest do
             axis_x: 4000,
             axis_z: 0,
             yaw: 0,
-            jump_pressed: 0
+            action_flags: 0
           }
 
     Player.input(b, bi, %Movement.InputBatch{identity: bi, frames: frames})
@@ -367,7 +367,7 @@ defmodule WorldServer.Movement.P0BodyWorldTest do
             axis_x: if(seq <= 60, do: 32767, else: 0),
             axis_z: 0,
             yaw: 0,
-            jump_pressed: 0
+            action_flags: 0
           }
 
     Player.input(source, old, %Movement.InputBatch{identity: old, frames: frames})

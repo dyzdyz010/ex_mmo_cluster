@@ -2153,20 +2153,13 @@ defmodule SceneServer.Movement.Player do
               {{0.0, 0.0, 0}, state.state.yaw}
             else
               {x, z} = Movement.Codec.axes(frame)
-              {{x, z, frame.jump_pressed}, frame.yaw}
+              {{x, z, frame.action_flags}, frame.yaw}
             end
 
           {world, revision} = CollisionUpdates.at_tick(state.updates, tick)
           {movement_apply_tick, movement_factor, input_limit} = movement_scale(state, tick)
-          input = Movement.Codec.constrain(input, input_limit)
-          {x, z, jump} = input
-
-          profile =
-            put_elem(
-              state.config.profile_tuple,
-              2,
-              elem(state.config.profile_tuple, 2) * movement_factor
-            )
+          {x, z, action_flags} = input
+          profile = state.config.profile_tuple
 
           character_event(state, state, :input_selected, %{
             input_seq: if(frame == :joining_zero, do: nil, else: frame.input_seq),
@@ -2176,21 +2169,21 @@ defmodule SceneServer.Movement.Player do
             axis_x: if(frame == :joining_zero, do: 0, else: frame.axis_x),
             axis_z: if(frame == :joining_zero, do: 0, else: frame.axis_z),
             yaw: yaw,
-            jump_pressed: jump,
+            action_flags: action_flags,
             native_axis_x: x,
             native_axis_z: z,
             movement_factor: movement_factor,
             input_limit: input_limit,
             movement_apply_tick: movement_apply_tick,
-            movement_speed: elem(profile, 2),
+            movement_speed: elem(profile, 2) * movement_factor,
             selection: selection,
             lag_ticks: state.tick - tick
           })
 
-          {us, [{_, result}]} =
+          {us, [{_, result, _contacts, _energy}]} =
             :timer.tc(fn ->
               state.updates.native.step_characters(world, profile, [
-                {state.id, pod(state.state), input}
+                {state.id, pod(state.state), input, movement_factor, input_limit}
               ])
             end)
 
@@ -2501,7 +2494,7 @@ defmodule SceneServer.Movement.Player do
         axis_x: frame.axis_x,
         axis_z: frame.axis_z,
         yaw: frame.yaw,
-        jump_pressed: frame.jump_pressed,
+        action_flags: frame.action_flags,
         disposition: disposition
       })
     end
@@ -2550,7 +2543,7 @@ defmodule SceneServer.Movement.Player do
   end
 
   defp query_allowed?(state, value, domain \\ nil) do
-    {lo, hi} = state.updates.native.query_bounds(state.config.profile_tuple, pod(value))
+    {lo, hi} = state.updates.native.query_bounds(state.config.profile_tuple, pod(value), 0.0)
     domain = domain || domain_at(state, state.simulation_tick + 1)
     {min, max} = domain.bounds
 

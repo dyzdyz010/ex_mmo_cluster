@@ -18,7 +18,7 @@ defmodule SceneServer.Movement.VoximInputRecoveryTest do
             end,
           axis_z: 0,
           yaw: 0,
-          jump_pressed: if(seq == 12, do: 1, else: 0)
+          action_flags: if(seq == 12, do: 1, else: 0)
         }
       end
 

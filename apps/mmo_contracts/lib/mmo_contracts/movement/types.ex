@@ -5,8 +5,8 @@ defmodule MmoContracts.Movement.SpeedScale do
 end
 
 defmodule MmoContracts.Movement.InputFrame do
-  @moduledoc "M1 InputFrame 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2。"
-  @enforce_keys [:input_seq, :axis_x, :axis_z, :yaw, :jump_pressed]
+  @moduledoc "M1 InputFrame 不可变契约值；action_flags 位域：bit 0 = jump，bit 1 = brace（其余保留位须为 0）。"
+  @enforce_keys [:input_seq, :axis_x, :axis_z, :yaw, :action_flags]
   defstruct @enforce_keys
 end
 

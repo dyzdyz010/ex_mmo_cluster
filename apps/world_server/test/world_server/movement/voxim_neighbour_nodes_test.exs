@@ -131,7 +131,7 @@ defmodule WorldServer.Movement.VoximNeighbourNodesTest do
                     true -> 0
                   end,
                 yaw: 0,
-                jump_pressed: if(seq == 30, do: 1, else: 0)
+                action_flags: if(seq == 30, do: 1, else: 0)
               }
             end
 

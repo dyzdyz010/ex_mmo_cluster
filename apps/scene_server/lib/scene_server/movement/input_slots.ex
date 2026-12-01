@@ -92,7 +92,7 @@ defmodule SceneServer.Movement.InputSlots do
               axis_x: if(hold, do: slots.axis_x, else: 0),
               axis_z: if(hold, do: slots.axis_z, else: 0),
               yaw: slots.yaw,
-              jump_pressed: 0
+              action_flags: 0
             }
 
             selection = if hold, do: :held, else: :neutral

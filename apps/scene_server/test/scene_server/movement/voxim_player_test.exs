@@ -202,7 +202,7 @@ defmodule SceneServer.Movement.VoximPlayerTest do
         %Movement.InputBatch{
           identity: identity(epoch),
           frames: [
-            %Movement.InputFrame{input_seq: 1, axis_x: 0, axis_z: 0, yaw: 0, jump_pressed: 0}
+            %Movement.InputFrame{input_seq: 1, axis_x: 0, axis_z: 0, yaw: 0, action_flags: 0}
           ]
         },
         Clock.now(ctx.clock)
@@ -293,7 +293,7 @@ defmodule SceneServer.Movement.VoximPlayerTest do
 
   test "断流角色仍推进，迟到跳跃不补跑，另一角色保持正常输入", ctx do
     {p, q, _} = activate(ctx)
-    f = %Movement.InputFrame{input_seq: 1, axis_x: 32767, axis_z: 0, yaw: 123, jump_pressed: 0}
+    f = %Movement.InputFrame{input_seq: 1, axis_x: 32767, axis_z: 0, yaw: 123, action_flags: 0}
 
     Player.input(
       p,
@@ -329,7 +329,7 @@ defmodule SceneServer.Movement.VoximPlayerTest do
       identity(1),
       %Movement.InputBatch{
         identity: identity(1),
-        frames: [%{f | input_seq: 12, jump_pressed: 1}]
+        frames: [%{f | input_seq: 12, action_flags: 1}]
       },
       Clock.now(ctx.clock)
     )
@@ -352,7 +352,7 @@ defmodule SceneServer.Movement.VoximPlayerTest do
       axis_x: 32767,
       axis_z: 0,
       yaw: 123,
-      jump_pressed: 0
+      action_flags: 0
     }
 
     :ok = :sys.suspend(p)
@@ -387,7 +387,7 @@ defmodule SceneServer.Movement.VoximPlayerTest do
           axis_x: if(seq < 13, do: 32767, else: 0),
           axis_z: 0,
           yaw: 100,
-          jump_pressed: if(seq == 7, do: 1, else: 0)
+          action_flags: if(seq == 7, do: 1, else: 0)
         }
       end
 
@@ -437,7 +437,8 @@ defmodule SceneServer.Movement.VoximPlayerTest do
       native.set_chunks(native.new_world(), CollisionUpdates.operations(snapshot().chunks))
 
     edited = native.set_chunks(old_world, CollisionUpdates.operations(removed))
-    <<bytes::binary-size(120), 60::16>> = Session.Codec.encode_profile(start.profile)
+    profile_bytes = Session.Codec.profile_float_bytes()
+    <<bytes::binary-size(^profile_bytes), 60::16>> = Session.Codec.encode_profile(start.profile)
     profile = for(<<v::float-64 <- bytes>>, do: v) |> List.to_tuple()
 
     expected =
@@ -448,8 +449,8 @@ defmodule SceneServer.Movement.VoximPlayerTest do
           world = if f.input_seq < 13, do: old_world, else: edited
           {x, z} = Movement.Codec.axes(f)
 
-          [{20, next}] =
-            native.step_characters(world, profile, [{20, state, {x, z, f.jump_pressed}}])
+          [{20, next, _, _}] =
+            native.step_characters(world, profile, [{20, state, {x, z, f.action_flags}, 1.0, 1.0}])
 
           next
         end
@@ -500,7 +501,7 @@ defmodule SceneServer.Movement.VoximPlayerTest do
             axis_x: 0,
             axis_z: 0,
             yaw: 0,
-            jump_pressed: if(seq == 1, do: 1, else: 0)
+            action_flags: if(seq == 1, do: 1, else: 0)
           }
 
     Player.input(p, identity(1), %Movement.InputBatch{identity: identity(1), frames: frames})
@@ -587,7 +588,7 @@ defmodule SceneServer.Movement.VoximPlayerTest do
             axis_x: if(seq < 31, do: 32767, else: 0),
             axis_z: 0,
             yaw: 0,
-            jump_pressed: 0
+            action_flags: 0
           }
 
     Player.input(player, identity(1), %Movement.InputBatch{identity: identity(1), frames: frames})

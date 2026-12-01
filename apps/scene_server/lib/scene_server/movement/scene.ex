@@ -79,7 +79,9 @@ defmodule SceneServer.Movement.Scene do
         end)
       )
 
-    <<bytes::binary-size(120), 60::16>> = Session.Codec.encode_profile(profile)
+    Session.Codec.valid_profile!(profile)
+    profile_bytes = Session.Codec.profile_float_bytes()
+    <<bytes::binary-size(^profile_bytes), 60::16>> = Session.Codec.encode_profile(profile)
     profile_tuple = for(<<value::float-64 <- bytes>>, do: value) |> List.to_tuple()
 
     l0 =

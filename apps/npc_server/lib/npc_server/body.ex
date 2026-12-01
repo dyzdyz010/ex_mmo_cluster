@@ -151,13 +151,13 @@ defmodule NpcServer.Body do
   def frames(sent, due, yaw, {axis_x, axis_z, target_yaw}) do
     for seq <- (sent + 1)..(due + @lead)//1 do
       if seq <= due,
-        do: %Movement.InputFrame{input_seq: seq, axis_x: 0, axis_z: 0, yaw: yaw, jump_pressed: 0},
+        do: %Movement.InputFrame{input_seq: seq, axis_x: 0, axis_z: 0, yaw: yaw, action_flags: 0},
         else: %Movement.InputFrame{
           input_seq: seq,
           axis_x: axis_x,
           axis_z: axis_z,
           yaw: target_yaw,
-          jump_pressed: 0
+          action_flags: 0
         }
     end
   end

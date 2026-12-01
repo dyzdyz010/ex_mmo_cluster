@@ -26,7 +26,7 @@ defmodule SceneServer.Movement.FrostMovementTest do
   defmodule Native do
     defdelegate new_world(), to: Physics
     defdelegate set_chunks(world, operations), to: Physics
-    defdelegate query_bounds(profile, state), to: Physics
+    defdelegate query_bounds(profile, state, impulse_dv_bound), to: Physics
     defdelegate constrain_travel(previous, next, travel), to: Physics
 
     def step_characters(world, profile, inputs) do
@@ -75,7 +75,7 @@ defmodule SceneServer.Movement.FrostMovementTest do
       profile: %{half_height: 0.9, radius: 0.35},
       profile_tuple:
         {0.35, 0.9, 8.0, 20.48, 20.0, 15.0, 8.0, 2.0, 0.35, 9.8, 7.0, 1.0, 0.2, 0.01,
-         0.7812980937412168}
+         0.7812980937412168, 74.4, 0.6, 0.0058, 60.0}
     }
 
     [
@@ -138,7 +138,7 @@ defmodule SceneServer.Movement.FrostMovementTest do
             axis_x: 32767,
             axis_z: 0,
             yaw: 0,
-            jump_pressed: 0
+            action_flags: 0
           }
 
     # 受控入口：该批真实输入在首槽截止前一个 tick 到达；后续先入队再发布对应时间线。
@@ -154,13 +154,13 @@ defmodule SceneServer.Movement.FrostMovementTest do
     next
   end
 
-  test "新身体倍率在已发布 tick + 1 生效，积压步仍使用历史速度且只修改 speed", ctx do
+  test "新身体倍率在已发布 tick + 1 生效，积压步仍使用历史倍率；显式传参不篡改 Profile 且超速顺摩擦衰减", ctx do
     state = body_tick(player(ctx.body_store))
     assert_receive {:reliable, _, :voxel, %Movement.SpeedScale{apply_tick: 11, factor: 0.65}}
     state = input(state, [9, 10])
 
     for _ <- 1..2 do
-      assert_receive {:stepped, profile, [{20, _, {1.0, +0.0, 0}}]}
+      assert_receive {:stepped, profile, [{20, _, {1.0, +0.0, 0}, 1.0, 1.0}]}
       assert profile == state.config.profile_tuple
     end
 
@@ -168,15 +168,18 @@ defmodule SceneServer.Movement.FrostMovementTest do
     {:noreply, state} = Player.handle_info({:timeline, 12, 0, 1, [], []}, state)
 
     for _ <- 1..2 do
-      assert_receive {:stepped, profile, [{20, _, {1.0, +0.0, 0}}]}
-      assert profile == put_elem(state.config.profile_tuple, 2, 5.2)
+      assert_receive {:stepped, profile, [{20, _, {1.0, +0.0, 0}, 0.65, 1.0}]}
+      assert profile == state.config.profile_tuple
     end
 
+    # 新核（有界驱动）不瞬间抹除已有 8.0 m/s 惯性，经过 2 拍动摩擦（每拍 0.098 m/s）仍明显高于 5.2 m/s。
+    assert elem(state.state.velocity, 0) > 7.5
     assert state.simulation_tick == 12
     assert state.movement_scales == [{11, 0.65, 1.0}]
 
-    state = input(state, 13..30)
-    {:noreply, state} = Player.handle_info({:timeline, 30, 0, 1, [], []}, state)
+    # 继续跑 30 拍（总共 32 拍 > (8.0-5.2)/0.098 ≈ 29 拍），平滑收敛到新的期望步速 5.2 m/s。
+    state = input(state, 13..42)
+    {:noreply, state} = Player.handle_info({:timeline, 42, 0, 1, [], []}, state)
     assert_in_delta elem(state.state.velocity, 0), 5.2, 1.0e-9
     {:reply, observed, _} = Player.handle_call(:observe, nil, state)
     assert observed.movement_factor == 0.65
@@ -184,11 +187,11 @@ defmodule SceneServer.Movement.FrostMovementTest do
     assert_in_delta observed.movement_speed, 5.2, 1.0e-12
 
     state = body_tick(%{state | body: %{state.body | frost_heal: 0.5}})
-    assert_receive {:reliable, _, :voxel, %Movement.SpeedScale{apply_tick: 31, factor: 1.0}}
-    state = input(state, 31..50)
-    {:noreply, state} = Player.handle_info({:timeline, 50, 0, 1, [], []}, state)
+    assert_receive {:reliable, _, :voxel, %Movement.SpeedScale{apply_tick: 43, factor: 1.0}}
+    state = input(state, 43..62)
+    {:noreply, state} = Player.handle_info({:timeline, 62, 0, 1, [], []}, state)
     assert_in_delta elem(state.state.velocity, 0), 8.0, 1.0e-9
-    assert state.movement_scales == [{31, 1.0, 1.0}]
+    assert state.movement_scales == [{43, 1.0, 1.0}]
   end
 
   test "倍率不变不重复发，同 tick 后到变化覆盖，修复恢复全速", ctx do
@@ -271,13 +274,13 @@ defmodule SceneServer.Movement.FrostMovementTest do
       Player.handle_call({:spell, state.identity, request, %{}}, {self(), make_ref()}, state)
 
     frames =
-      for n <- 11..40,
+      for n <- 11..70,
           do: %Movement.InputFrame{
             input_seq: n,
             axis_x: 32767,
             axis_z: 0,
             yaw: 0,
-            jump_pressed: 1
+            action_flags: 1
           }
 
     {:noreply, state} =
@@ -287,12 +290,11 @@ defmodule SceneServer.Movement.FrostMovementTest do
         state
       )
 
-    {:noreply, state} = Player.handle_info({:timeline, 40, 0, 1, [], []}, state)
+    {:noreply, state} = Player.handle_info({:timeline, 70, 0, 1, [], []}, state)
 
-    for _ <- 11..40 do
-      assert_receive {:stepped, profile, [{20, _, {x, z, jump}}]}
-      assert {x, z, jump} == {0.35, 0.0, 0}
-      assert elem(profile, 2) == 5.2
+    for _ <- 11..70 do
+      assert_receive {:stepped, profile, [{20, _, {1.0, +0.0, 1}, 0.65, 0.35}]}
+      assert profile == state.config.profile_tuple
     end
 
     assert_in_delta elem(state.state.velocity, 0), 1.82, 1.0e-9

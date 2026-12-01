@@ -120,3 +120,8 @@ flowchart LR
   - 补测试：贴地按住缓冲限速到 0.35（与显式 `input_limit` 取小）、空中按住不限速；并同步 `Docs/M0/tools/make_fixture.py` 使用 `action_flags`（重生成 `suite.json` 逐字节一致）。
   - 未实现：贴地抓地抗推阈值 $J_{\text{brace}}$（设计 §5.1 第 1 步）留到切片 2，代码中有 TODO；切片 1 冲量恒为空，不影响本片行为。
   - 验证证据与提交：`Voxim-momentum-s1`（`momentum-slice1-20261130` @ `96b2c770`）完成完整测试矩阵——default 变体 40/40 通过（含 `momentum` 15、`online` 8、`scenarios` 1）、`--no-default-features` 变体 39/39 通过、`cargo build --release` 重新生成 `voxim_movement.h` 通过。
+- 2026-11-30：1a 服务端 NIF、协议与 Player 适配完成并验证：
+  - `mmo_contracts`：Hello 49 → 50；`Session.Profile` 扩至 19 个 `f64` + `fixed_hz`（154 B、`voxim-profile-v2` 前缀与边界校验）；`Movement.InputFrame` 末字节改 `action_flags: :u8`（保留位拒收，`constrain/2` 清 bit 0 保留 bit 1）。
+  - `voxim_movement_nif` + `SceneServer.Native.VoximMovement` + `Player`：`profile/1` 收 19 字段，`step_characters/3` 显式传入 `(movement_factor, input_limit)` 并返回 `(id, state, contacts, energy)`，`query_bounds/3` 增加 `impulse_dv_bound`；`Player.advance/1` 不再篡改 `profile.speed`。
+  - 集成测试 `frost_movement_test` 抓出并修复运动核常规速度区间减速缺陷：`Drive::chase` 在 $|v_h| \le v_{\text{walk}}$ 时直接有界追逐 `wish_speed`，保证奔跑中切施法前摇或贴地 `brace` 能平滑减速到 `0.35 * walk_speed`，同时在超速区间 $|v_h| > v_{\text{walk}}$ 保持正交投影无源增速防护（补 Rust 回归测试 `running_slows_smoothly_to_input_limit_and_grounded_brace`，`momentum` 16/16、`movement` 3/3、`scenarios` 1/1 通过）。
+  - WSL 验证：全 umbrella `mix compile` 通过；`mmo_contracts` 240/240 通过；`scene_server` 核心运动测试（`voxim_native`、`voxim_immutable_native`、`frost_movement`、`cast_action`、`input_deadline`、`voxim_player`、`voxim_scene`）全部通过；捕获 Hello 50 的 36 份 Elixir 黄金样本到 `Voxim-momentum-s1/Docs/M1/fixtures/movement-wire-v50/`。

@@ -54,18 +54,19 @@ defmodule MmoContracts.VoximM1ContractTest do
   end
 
   test "profile identity helper exists before consumers implement identity" do
-    assert byte_size(Codec.encode_profile(VoximM1Vectors.profile())) == 122
+    assert byte_size(Codec.encode_profile(VoximM1Vectors.profile())) == 154
 
+    # 独立 Python struct.pack('>19dH') + sha256("voxim-profile-v2\n" || profile || blocking_hash) 算出。
     assert Base.encode16(
              Codec.profile_id(VoximM1Vectors.profile(), VoximM1Vectors.blocking_hash()),
              case: :lower
            ) ==
-             "83dc05376b0d77aa8d985969e33872cd1acc13c16b568460b76d0f29c05adc71"
+             "3f500289511b3b112e428b5e5b3724d4f4dd581dc2cdbd332e6a74283b41c0ea"
   end
 
-  test "非 Hello 消息仍消费实际双方冻结样本并逐字节相等" do
+  test "非 Hello/Profile 消息仍消费实际双方冻结样本并逐字节相等" do
     for {name, domain, value} <- VoximM1Vectors.vectors(),
-        name != "hello",
+        name not in ["hello", "session_start", "profile_order"],
         producer <- ["elixir", "ue"] do
       golden = File.read!(Path.join(@fixtures, "#{producer}_#{name}.bin"))
       assert {:ok, ^value} = VoximM1Vectors.decode(domain, golden)
@@ -73,18 +74,21 @@ defmodule MmoContracts.VoximM1ContractTest do
     end
   end
 
-  test "历史双方 v42/v43 Hello 拒绝；Hello 49 只改变冻结样本的版本字段" do
+  test "历史双方 v42/v43 Hello 与旧 122 B Profile 拒绝；Hello 50 匹配 v2 profile_id" do
     {1, value, current} = packet("hello")
-    assert value.protocol_version == 49
+    assert value.protocol_version == 50
     assert {:ok, ^value} = Codec.decode(current)
 
     for {version, fixtures} <- [{42, @v42}, {43, @fixtures}], producer <- ["elixir", "ue"] do
       old = File.read!(Path.join(fixtures, "#{producer}_hello.bin"))
       assert binary_part(old, 9, 2) == <<version::16>>
       assert {:error, :invalid_m1_message} = Codec.decode(old)
+    end
 
-      # 按已批准的字段变更构造独立期望，不改历史文件，也不冒充 UE 实际捕获。
-      assert replace(old, 9, <<49::16>>) == current
+    # 旧 122 B SessionStart 在新 154 B 解码器上必须显式拒绝。
+    for producer <- ["elixir", "ue"] do
+      old_start = File.read!(Path.join(@fixtures, "#{producer}_session_start.bin"))
+      assert {:error, :invalid_m1_message} = Codec.decode(old_start)
     end
   end
 
@@ -111,7 +115,7 @@ defmodule MmoContracts.VoximM1ContractTest do
     assert binary_part(bytes, 121, 8) == <<0x8000000000000000::64>>
     assert binary_part(bytes, 129, 8) == <<0::64>>
 
-    for offset <- Enum.map(0..5, &(89 + 8 * &1)) ++ Enum.map(0..14, &(140 + 8 * &1)),
+    for offset <- Enum.map(0..5, &(89 + 8 * &1)) ++ Enum.map(0..18, &(140 + 8 * &1)),
         bad <- [0x7FF0000000000000, 0xFFF0000000000000, 0x7FF8000000000001] do
       assert {:error, :invalid_m1_message} = Codec.decode(replace(bytes, offset, <<bad::64>>))
     end
@@ -134,20 +138,35 @@ defmodule MmoContracts.VoximM1ContractTest do
     assert Codec.profile_id(profile, VoximM1Vectors.blocking_hash()) ==
              Codec.profile_id(%{profile | radius: 0.0}, VoximM1Vectors.blocking_hash())
 
-    for offset <- Enum.map(0..14, &(140 + 8 * &1)) do
+    for offset <- Enum.map(0..18, &(140 + 8 * &1)) do
       assert {:error, :invalid_m1_message} =
                Codec.decode(replace(bytes, offset, <<0x8000000000000000::64>>))
     end
 
-    assert {:error, :invalid_m1_message} = Codec.decode(replace(bytes, 260, <<59::16>>))
+    # 非法物理域：mass_kg <= 0、ground_slide_friction < 0、air_drag_coeff < 0、max_speed_mps <= speed。
+    {1, start_val, _} = packet("session_start")
+
+    for bad_profile <- [
+          %{start_val.profile | mass_kg: 0.0},
+          %{start_val.profile | mass_kg: -1.0},
+          %{start_val.profile | ground_slide_friction: -0.1},
+          %{start_val.profile | air_drag_coeff: -0.001},
+          %{start_val.profile | max_speed_mps: start_val.profile.speed},
+          %{start_val.profile | max_speed_mps: start_val.profile.speed - 1.0}
+        ] do
+      {:ok, bad_bytes} = Codec.encode(%{start_val | profile: bad_profile})
+      assert {:error, :invalid_m1_message} = Codec.decode(bad_bytes)
+    end
+
+    assert {:error, :invalid_m1_message} = Codec.decode(replace(bytes, 292, <<59::16>>))
     {1, value, order} = packet("profile_order")
     assert {:ok, ^value} = Codec.decode(order)
 
-    assert binary_part(order, 140, 122) ==
-             IO.iodata_to_binary([for(i <- 1..15, do: <<i + 0.125::float-64>>), <<60::16>>])
+    assert binary_part(order, 140, 154) ==
+             IO.iodata_to_binary([for(i <- 1..19, do: <<i + 0.125::float-64>>), <<60::16>>])
   end
 
-  test "input frame authority is only seq axes yaw jump and finite normalized axes" do
+  test "input frame authority is only seq axes yaw action_flags and finite normalized axes" do
     {2, value, bytes} = packet("input_seq1")
     assert byte_size(bytes) == 9 + 24 + 1 + 11
     assert {:ok, ^value} = Movement.Codec.decode(bytes)
@@ -155,10 +174,17 @@ defmodule MmoContracts.VoximM1ContractTest do
     assert_in_delta x, -:math.sqrt(0.5), 1.0e-15
     assert_in_delta z, :math.sqrt(0.5), 1.0e-15
 
+    # bit 1 (brace) 与 bit 0|1 (jump|brace) 均合法，保留位 bit 2..7 必须拒绝。
+    for flags <- [0, 1, 2, 3] do
+      assert {:ok, %Movement.InputBatch{frames: [%{action_flags: ^flags}]}} =
+               Movement.Codec.decode(replace(bytes, 44, <<flags>>))
+    end
+
     for {offset, bad} <- [
           {38, <<-32768::signed-16>>},
           {40, <<-32768::signed-16>>},
-          {44, <<2>>},
+          {44, <<4>>},
+          {44, <<255>>},
           {34, <<0::32>>},
           {33, <<0>>},
           {33, <<7>>}

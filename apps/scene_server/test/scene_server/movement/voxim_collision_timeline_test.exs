@@ -48,7 +48,7 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
     alias SceneServer.Native.VoximMovement, as: P1
     defdelegate new_world(), to: P1
     defdelegate world_stats(world), to: P1
-    defdelegate query_bounds(profile, state), to: P1
+    defdelegate query_bounds(profile, state, impulse_dv_bound), to: P1
     defdelegate constrain_travel(previous, next, bounds), to: P1
     defdelegate find_spawn(world, profile, probe, min_y), to: P1
 
@@ -604,7 +604,7 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
     # ACK1 必须来自真实输入，不能依赖旧版缺帧替代行为。
     Player.input(player(ctx.scene, start.identity), start.identity, %Movement.InputBatch{
       identity: start.identity,
-      frames: [%Movement.InputFrame{input_seq: 1, axis_x: 0, axis_z: 0, yaw: 0, jump_pressed: 0}]
+      frames: [%Movement.InputFrame{input_seq: 1, axis_x: 0, axis_z: 0, yaw: 0, action_flags: 0}]
     })
 
     advance(ctx, 33)
@@ -835,7 +835,7 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
       axis_x: 0,
       axis_z: 32767,
       yaw: 0,
-      jump_pressed: 0
+      action_flags: 0
     }
 
     Player.input(player(ctx.scene, identity(1)), identity(1), %Movement.InputBatch{

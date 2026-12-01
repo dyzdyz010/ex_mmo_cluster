@@ -160,7 +160,7 @@ defmodule SceneServer.Movement.BeaconTravelTest do
       axis_x: axis_x,
       axis_z: 0,
       yaw: 0,
-      jump_pressed: 0
+      action_flags: 0
     }
 
     Player.input(p, identity(), %Movement.InputBatch{identity: identity(), frames: [frame]})

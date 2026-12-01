@@ -174,7 +174,7 @@ defmodule T1TransportTest do
       axis_x: 0,
       axis_z: 0,
       yaw: 0,
-      jump_pressed: 0
+      action_flags: 0
     }
 
     batch = %MmoContracts.Movement.InputBatch{identity: identity, frames: [frame]}
@@ -1147,7 +1147,7 @@ defmodule M4aGateTransferTest do
           axis_x: 1,
           axis_z: 0,
           yaw: 0,
-          jump_pressed: 0
+          action_flags: 0
         }
       ]
     }
@@ -1396,7 +1396,7 @@ defmodule M4aGateTransferTest do
           axis_x: 1,
           axis_z: 0,
           yaw: 0,
-          jump_pressed: 0
+          action_flags: 0
         }
       ]
     }

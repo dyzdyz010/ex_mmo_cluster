@@ -27,7 +27,7 @@ defmodule SceneServer.Movement.VoximSceneTest do
               {next, frame} = InputSlots.take(slots, event["server_tick"])
 
               if Map.has_key?(event, "expected_jump_pressed"),
-                do: assert(frame.jump_pressed == event["expected_jump_pressed"])
+                do: assert(frame.action_flags == event["expected_jump_pressed"])
 
               assert next.substituted_through_seq == event["expected_substituted_through_seq"]
               next
@@ -41,7 +41,7 @@ defmodule SceneServer.Movement.VoximSceneTest do
 
   test "flood, duplicate jump, future and late slots cannot execute extra steps" do
     identity = packet("input_gap").identity
-    one = %InputFrame{input_seq: 1, axis_x: 32767, axis_z: 0, yaw: 100, jump_pressed: 1}
+    one = %InputFrame{input_seq: 1, axis_x: 32767, axis_z: 0, yaw: 100, action_flags: 1}
     batch = %InputBatch{identity: identity, frames: [one]}
 
     slots =
@@ -54,14 +54,14 @@ defmodule SceneServer.Movement.VoximSceneTest do
     assert map_size(slots.pending) == 1
     assert {^slots, :waiting} = InputSlots.take(slots, 99)
     {slots, first} = InputSlots.take(slots, 100)
-    assert first.jump_pressed == 1
+    assert first.action_flags == 1
     assert {^slots, :waiting} = InputSlots.take(slots, 100)
     {slots, :late} = InputSlots.receive_batch(slots, batch)
 
     slots =
       Enum.reduce(101..124, slots, fn tick, s ->
         {next, frame} = InputSlots.take(s, tick)
-        assert frame.jump_pressed == 0
+        assert frame.action_flags == 0
         assert frame.axis_x == if(tick <= 103, do: 32767, else: 0)
         next
       end)
@@ -139,11 +139,12 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
 
       case Application.get_env(:scene_server, :s1_native_candidate) do
         nil -> states
-        candidate -> Enum.map(states, fn {id, _} -> {id, candidate} end)
+        candidate -> Enum.map(states, fn {id, _, contacts, energy} -> {id, candidate, contacts, energy} end)
       end
     end
 
-    def query_bounds(profile, state), do: Native.query_bounds(profile, state)
+    def query_bounds(profile, state, impulse_dv_bound),
+      do: Native.query_bounds(profile, state, impulse_dv_bound)
     defdelegate constrain_travel(previous, next, bounds), to: Native
 
     def find_spawn({world, observer}, profile, probe, min_y) do
@@ -430,7 +431,7 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
             end,
           axis_z: 0,
           yaw: 100,
-          jump_pressed: if(seq == 12, do: 1, else: 0)
+          action_flags: if(seq == 12, do: 1, else: 0)
         }
       end
 
@@ -482,7 +483,8 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
       )
 
     edited = native.set_chunks(world, SceneServer.Movement.CollisionUpdates.operations(removed))
-    <<bytes::binary-size(120), 60::16>> = Session.Codec.encode_profile(start.profile)
+    profile_bytes = Session.Codec.profile_float_bytes()
+    <<bytes::binary-size(^profile_bytes), 60::16>> = Session.Codec.encode_profile(start.profile)
     profile = for(<<v::float-64 <- bytes>>, do: v) |> List.to_tuple()
 
     expected =
@@ -490,8 +492,8 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
         world = if seq >= 13, do: edited, else: world
         {x, z} = {0.0, 0.0}
 
-        [{20, next}] =
-          native.step_characters(world, profile, [{20, state, {x, z, 0}}])
+        [{20, next, _, _}] =
+          native.step_characters(world, profile, [{20, state, {x, z, 0}, 1.0, 1.0}])
 
         next
       end)
@@ -700,7 +702,7 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
 
     Player.input(player(ctx.scene, identity()), identity(), %{
       batch
-      | frames: [%{hd(batch.frames) | input_seq: 2, jump_pressed: 1}]
+      | frames: [%{hd(batch.frames) | input_seq: 2, action_flags: 1}]
     })
 
     advance(ctx, 34)
@@ -784,7 +786,9 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
   test "spawn query is authorized against B before entering the kernel", ctx do
     Application.put_env(:scene_server, :s1_native_observer, self())
     on_exit(fn -> Application.delete_env(:scene_server, :s1_native_observer) end)
-    bad = put_in(config(), ["profile", "speed"], 10_000.0)
+    # 新核 query_bounds 静置时按 acceleration*dt + gravity*dt + jump_speed 扩幅（不按 profile.speed 瞬跳），
+    # 调大 jump_speed 使合法 Profile 的出生查询框越出 bounds。
+    bad = put_in(config(), ["profile", "jump_speed"], 10_000.0)
 
     scene =
       start_supervised!(
@@ -905,6 +909,11 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
         side <- [:min, :max] do
       :atomics.put(ctx.clock, 1, 0)
 
+      scene_config =
+        if mode == :query,
+          do: put_in(config(), ["profile", "max_speed_mps"], 2_000.0),
+          else: config()
+
       scene =
         start_supervised!(
           Supervisor.child_spec(
@@ -914,7 +923,7 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
                scene_id: 1,
                scene_epoch: 7,
                world_ref: ctx.source,
-               config: config(),
+               config: scene_config,
                clock: {Clock, ctx.clock},
                sink: Sink,
                world_api: Source,
@@ -1114,16 +1123,15 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
     assert %Session.Profile{fixed_hz: 60} = parsed.profile
 
     # 92 项现行材料（id 0..91，含聚灵石 91 与 supports_attachments）的 blocking SHA256 为 e71305c2…b3fa；
-    # profile_id = SHA256("voxim-profile-v1" LF || 15 个 f64 BE || 60Hz u16 BE || blocking_hash)。
-    # 按 Docs/M1/plan.md 的字段次序，用独立 Python struct/hashlib 重算，不调用本实现。
-    # 此处证明新增聚灵石后的身份；不声称旧客户端 session.json 已重新发布。
+    # profile_id = SHA256("voxim-profile-v2" LF || 19 个 f64 BE || 60Hz u16 BE || blocking_hash)。
+    # 按动量切片 1a 字段次序，用独立 Python struct/hashlib 重算，不调用本实现。
     assert Session.Codec.profile_id(
              parsed.profile,
              MmoContracts.VoxelMaterialCatalog.blocking_hash()
            ) ==
-             Base.decode16!("85E41DAE3393C5E7D918817281625E3355409DCA88E7EF11E53F64DF026A9F9E")
+             Base.decode16!("8A753F2251256C1582F0A1249CCFC5E51054C158EB706F45E1A4F14CF412AB4B")
 
-    assert parsed.l0 == {{-1, 7, -1}, {1, 9, 1}} and tuple_size(parsed.profile_tuple) == 15
+    assert parsed.l0 == {{-1, 7, -1}, {1, 9, 1}} and tuple_size(parsed.profile_tuple) == 19
     File.write!(path, Jason.encode!(Map.delete(config(), "profile")))
     assert_raise Protocol.UndefinedError, fn -> Scene.load_config!(path) end
   end
@@ -1279,7 +1287,8 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
 
     # 出生点的独立依据：真实 P1 在“快照 + seq 1”世界里的落点，且恰比只有快照时高 1 m（证明用到了 seq 1）。
     native = SceneServer.Native.VoximMovement
-    <<bytes::binary-size(120), 60::16>> = Session.Codec.encode_profile(start.profile)
+    profile_bytes = Session.Codec.profile_float_bytes()
+    <<bytes::binary-size(^profile_bytes), 60::16>> = Session.Codec.encode_profile(start.profile)
     profile = for(<<v::float-64 <- bytes>>, do: v) |> List.to_tuple()
     operations = &SceneServer.Movement.CollisionUpdates.operations/1
     base = native.set_chunks(native.new_world(), operations.(snapshot().chunks))
@@ -1420,7 +1429,7 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
               axis_x: 0,
               axis_z: 0,
               yaw: 0,
-              jump_pressed: 0
+              action_flags: 0
             }
 
       for batch <- Enum.chunk_every(frames, 6),

@@ -6,7 +6,7 @@ defmodule SceneServer.Movement.VoximNativeTest do
     path = Path.expand("../../../../../../Voxim/Docs/M0/fixtures/suite.json", __DIR__)
     p = path |> File.read!() |> Jason.decode!() |> Map.fetch!("profile")
 
-    ~w(radius half_height speed acceleration braking air_braking friction braking_friction_factor air_control gravity jump_speed step_height snap_distance skin slope_radians)
+    ~w(radius half_height speed acceleration braking air_braking friction braking_friction_factor air_control gravity jump_speed step_height snap_distance skin slope_radians mass_kg ground_slide_friction air_drag_coeff max_speed_mps)
     |> Enum.map(&(Map.fetch!(p, &1) / 1))
     |> List.to_tuple()
   end
@@ -14,7 +14,7 @@ defmodule SceneServer.Movement.VoximNativeTest do
   defp floor_op(x), do: {:set, {x, 0, 0}, 2, 1.0, {x * 2.0, 0.0, 0.0}, <<1, 1, 0, 0, 1, 1, 0, 0>>}
 
   defp step(world, p, state),
-    do: Native.step_characters(world, p, [{1, state, {0.0, 0.0, 0}}]) |> hd() |> elem(1)
+    do: Native.step_characters(world, p, [{1, state, {0.0, 0.0, 0}, 1.0, 1.0}]) |> hd() |> elem(1)
 
   test "actual NIF shares world, restores states, and removes all-air/BVH support" do
     p = profile()
@@ -24,9 +24,9 @@ defmodule SceneServer.Movement.VoximNativeTest do
     assert {2, 2, 2} = Native.world_stats(world)
     assert {:ok, a} = Native.find_spawn(world, p, {0.5, 8.0, 0.5}, -2.0)
     assert {:ok, b} = Native.find_spawn(world, p, {2.5, 8.0, 0.5}, -2.0)
-    chars = [{1, a, {0.0, 0.0, 1}}, {2, b, {0.0, 0.0, 0}}]
+    chars = [{1, a, {0.0, 0.0, 1}, 1.0, 1.0}, {2, b, {0.0, 0.0, 0}, 1.0, 1.0}]
 
-    assert [{1, {_, {_, vy, _}, _}}, {2, {_, _, 1}}] =
+    assert [{1, {_, {_, vy, _}, _}, _, _}, {2, {_, _, 1}, _, _}] =
              result = Native.step_characters(world, p, chars)
 
     assert vy > 0
@@ -68,18 +68,22 @@ defmodule SceneServer.Movement.VoximNativeTest do
     end
 
     s = {{-0.0, -2.0, 0.0}, {0.0, -0.0, -1.0}, 0}
-    assert {{a, b, c}, {d, e, f}} = Native.query_bounds(p, s)
+    assert {{a, b, c}, {d, e, f}} = Native.query_bounds(p, s, 0.0)
     assert a < d and b < e and c < f
 
+    # action_flags = 2 (brace) 与 3 (jump|brace) 合法；保留位 4 非法。
+    assert [{1, _, _, _}] = Native.step_characters(world, p, [{1, s, {0.0, 0.0, 2}, 1.0, 1.0}])
+
     assert_raise ArgumentError, fn ->
-      Native.step_characters(world, p, [{1, s, {0.0, 0.0, 2}}])
+      Native.step_characters(world, p, [{1, s, {0.0, 0.0, 4}, 1.0, 1.0}])
     end
 
     assert_raise ArgumentError, fn ->
-      Native.step_characters(world, p, [{2, s, {0.0, 0.0, 0}}, {1, s, {0.0, 0.0, 0}}])
+      Native.step_characters(world, p, [{2, s, {0.0, 0.0, 0}, 1.0, 1.0}, {1, s, {0.0, 0.0, 0}, 1.0, 1.0}])
     end
 
-    assert_raise ArgumentError, fn -> Native.query_bounds(p, put_elem(s, 2, 2)) end
+    assert_raise ArgumentError, fn -> Native.query_bounds(p, put_elem(s, 2, 2), 0.0) end
+    assert_raise ArgumentError, fn -> Native.query_bounds(p, s, -1.0) end
   end
 
   test "two-character dirty CPU call cost is measured online" do
@@ -104,8 +108,9 @@ defmodule SceneServer.Movement.VoximNativeTest do
           Native.step_characters(
             world,
             p,
-            Enum.map(states, fn {id, s} -> {id, s, {0.0, 0.0, 0}} end)
+            Enum.map(states, fn {id, s} -> {id, s, {0.0, 0.0, 0}, 1.0, 1.0} end)
           )
+          |> Enum.map(fn {id, s, _, _} -> {id, s} end)
         end)
       end)
 
@@ -136,15 +141,16 @@ defmodule SceneServer.Movement.VoximNativeTest do
         characters =
           Enum.map(states, fn {id, state} ->
             axis = if tick < 35, do: if(id == 1, do: -0.25, else: 0.25), else: 0.0
-            {id, state, {axis, 0.0, if(tick == 20, do: 1, else: 0)}}
+            {id, state, {axis, 0.0, if(tick == 20, do: 1, else: 0)}, 1.0, 1.0}
           end)
 
         next = Native.step_characters(world, p, characters)
         assert next == Native.step_characters(world, p, characters)
+        next_states = Enum.map(next, fn {id, s, _, _} -> {id, s} end)
 
-        {world, next,
+        {world, next_states,
          [
-           Enum.map(next, fn {id, {{x, y, z}, {vx, vy, vz}, grounded}} ->
+           Enum.map(next_states, fn {id, {{x, y, z}, {vx, vy, vz}, grounded}} ->
              <<tick::32, id::64, x::float-64, y::float-64, z::float-64, vx::float-64,
                vy::float-64, vz::float-64, grounded::32>>
            end)

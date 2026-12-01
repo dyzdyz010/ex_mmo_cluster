@@ -1,6 +1,9 @@
 //! 已发布碰撞版本的只读 BEAM 边界；事务在私有副本中构建完成后发布。
 use rustler::{Atom, Binary, Encoder, Env, Error, NifResult, ResourceArc, Term};
-use voxim_movement::{movement::{Input, Profile, State}, online::{self, ChunkCoord, Vec3, World}};
+use voxim_movement::{
+    movement::{ContactFact, Input, Profile, State, StepOutput},
+    online::{self, ChunkCoord, Vec3, World},
+};
 
 #[cfg(feature = "concurrency-test")]
 #[path = "../test-support/concurrency.rs"]
@@ -13,21 +16,70 @@ impl rustler::Resource for WorldResource {}
 type Triple = (f64,f64,f64);
 type StateTuple = (Triple,Triple,u32);
 
+/// 接触事实精确 9-tuple（对应 ContactFact 字段顺序）。
+#[derive(rustler::NifTuple)]
+struct ContactTuple {
+    point: Triple,
+    normal: Triple,
+    local_y: f64,
+    approach_mps: f64,
+    tangent_mps: f64,
+    impulse_n_ns: f64,
+    dissipated_j: f64,
+    kind: u8,
+    walkable: u8,
+}
+
+type EnergyTuple = (Triple,f64,f64,f64,u32);
+
 fn finite(x:f64)->NifResult<f64> { if x.is_finite() {Ok(x)} else {Err(Error::BadArg)} }
+fn non_negative(x:f64)->NifResult<f64> { let v=finite(x)?; if v>=0.0 {Ok(v)} else {Err(Error::BadArg)} }
+fn unit_factor(x:f64)->NifResult<f64> { let v=finite(x)?; if v>0.0 && v<=1.0 {Ok(v)} else {Err(Error::BadArg)} }
 fn vector(t:Triple)->NifResult<Vec3> { Ok(Vec3{x:finite(t.0)?,y:finite(t.1)?,z:finite(t.2)?}) }
 fn bit(x:u32)->NifResult<u32> { if x<=1 {Ok(x)} else {Err(Error::BadArg)} }
+fn action_flags(x:u32)->NifResult<u32> { if x<=3 {Ok(x)} else {Err(Error::BadArg)} }
 fn state(t:StateTuple)->NifResult<State> {
     let p=vector(t.0)?; let v=vector(t.1)?;
     Ok(State{position:[p.x,p.y,p.z],velocity:[v.x,v.y,v.z],grounded:bit(t.2)?})
 }
 fn tuple(s:State)->StateTuple { ((s.position[0],s.position[1],s.position[2]),(s.velocity[0],s.velocity[1],s.velocity[2]),s.grounded) }
+fn contact_tuple(c:ContactFact)->ContactTuple {
+    ContactTuple {
+        point: (c.point[0],c.point[1],c.point[2]),
+        normal: (c.normal[0],c.normal[1],c.normal[2]),
+        local_y: c.local_y,
+        approach_mps: c.approach_mps,
+        tangent_mps: c.tangent_mps,
+        impulse_n_ns: c.impulse_n_ns,
+        dissipated_j: c.dissipated_j,
+        kind: c.kind,
+        walkable: c.walkable,
+    }
+}
+fn output_tuple(out:StepOutput)->(StateTuple,Vec<ContactTuple>,EnergyTuple) {
+    let count=(out.contact_count as usize).min(out.contacts.len());
+    let contacts=out.contacts[..count].iter().copied().map(contact_tuple).collect();
+    let energy=(
+        (out.pre_contact_velocity[0],out.pre_contact_velocity[1],out.pre_contact_velocity[2]),
+        out.impulse_delta_k_j,
+        out.friction_dissipated_j,
+        out.safety_cap_removed_j,
+        out.contacts_dropped,
+    );
+    (tuple(out.state),contacts,energy)
+}
 fn profile(term:Term)->NifResult<Profile> {
     let fields=rustler::types::tuple::get_tuple(term)?;
-    if fields.len()!=15 {return Err(Error::BadArg);}
+    if fields.len()!=19 {return Err(Error::BadArg);}
     let values=fields.into_iter().map(|t|finite(t.decode()?)).collect::<NifResult<Vec<f64>>>()?;
-    Ok(Profile{radius:values[0],half_height:values[1],speed:values[2],acceleration:values[3],braking:values[4],
+    let p=Profile{radius:values[0],half_height:values[1],speed:values[2],acceleration:values[3],braking:values[4],
         air_braking:values[5],friction:values[6],braking_friction_factor:values[7],air_control:values[8],
-        gravity:values[9],jump_speed:values[10],step_height:values[11],snap_distance:values[12],skin:values[13],slope_radians:values[14]})
+        gravity:values[9],jump_speed:values[10],step_height:values[11],snap_distance:values[12],skin:values[13],slope_radians:values[14],
+        mass_kg:values[15],ground_slide_friction:values[16],air_drag_coeff:values[17],max_speed_mps:values[18]};
+    if !(p.mass_kg>0.0 && p.ground_slide_friction>=0.0 && p.air_drag_coeff>=0.0 && p.max_speed_mps>p.speed) {
+        return Err(Error::BadArg);
+    }
+    Ok(p)
 }
 fn coord(term:Term)->NifResult<ChunkCoord> { let (x,y,z)=term.decode::<(i32,i32,i32)>()?; Ok(ChunkCoord{x,y,z}) }
 enum Operation<'a> {
@@ -79,24 +131,38 @@ fn set_chunks<'a>(env:Env<'a>, resource:ResourceArc<WorldResource>, operations:V
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
-fn step_characters(env:Env<'_>, resource:ResourceArc<WorldResource>, p:Term, characters:Vec<(u64,StateTuple,(f64,f64,u32))>)->NifResult<Vec<(u64,StateTuple)>> {
+fn step_characters(
+    env:Env<'_>,
+    resource:ResourceArc<WorldResource>,
+    p:Term,
+    characters:Vec<(u64,StateTuple,(f64,f64,u32),f64,f64)>
+)->NifResult<Vec<(u64,StateTuple,Vec<ContactTuple>,EnergyTuple)>> {
     let _ = env;
     let p=profile(p)?;
     let mut previous=None;
-    let characters=characters.into_iter().map(|(id,s,(x,z,jump))| {
+    let characters=characters.into_iter().map(|(id,s,(x,z,flags),movement_factor,input_limit)| {
         if previous.is_some_and(|p|p>=id) {return Err(Error::BadArg);}
         previous=Some(id);
-        Ok((id,state(s)?,Input{x:finite(x)?,z:finite(z)?,jump:bit(jump)?}))
+        Ok((
+            id,
+            state(s)?,
+            Input{x:finite(x)?,z:finite(z)?,action_flags:action_flags(flags)?},
+            unit_factor(movement_factor)?,
+            unit_factor(input_limit)?,
+        ))
     }).collect::<NifResult<Vec<_>>>()?;
     let world=&resource.0;
     #[cfg(feature = "concurrency-test")]
     concurrency::meet(env);
-    Ok(characters.into_iter().map(|(id,s,i)|(id,tuple(world.step(&p,s,i)))).collect())
+    Ok(characters.into_iter().map(|(id,s,i,mf,il)| {
+        let (next,contacts,energy)=output_tuple(world.step(&p,s,i,mf,il,&[]));
+        (id,next,contacts,energy)
+    }).collect())
 }
 
 #[rustler::nif]
-fn query_bounds(p:Term,s:StateTuple)->NifResult<(Triple,Triple)> {
-    let b=online::query_bounds(&profile(p)?,state(s)?);
+fn query_bounds(p:Term,s:StateTuple,impulse_dv_bound:f64)->NifResult<(Triple,Triple)> {
+    let b=online::query_bounds(&profile(p)?,state(s)?,non_negative(impulse_dv_bound)?);
     Ok(((b.min.x,b.min.y,b.min.z),(b.max.x,b.max.y,b.max.z)))
 }
 

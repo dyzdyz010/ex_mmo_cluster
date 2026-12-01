@@ -105,7 +105,7 @@ G0 普通测试直接调用新 owner，期望仍为同级 Voxim 的原 31 个二
 - `Movement.Codec.encode/1`、`decode/1` 承接 InputBatch、OwnerAck、Snapshot；`axes/1` 从合法量化 InputFrame 还原单位圆轴。
 - `Voxel.Codec.encode_m1/1`、`decode_m1/1` 承接 CollisionApplied、CanonicalBootstrap、TimelineFence；旧 R6 编码与入口保留。
 - 每个领域拥有自己的 kind/字段顺序及网络检查，`Session.Wire` 只复用 envelope 和基本字段读写；decoder 返回 `{:ok, struct}` 或 `{:error, :invalid_m1_message}`，不交付半解析值。编码器消费内部合法值，返回 `{:ok, binary}`；无传输 stream framing。
-- `Session.Codec.encode_profile/1` 返回 122 字节，导出 −0 规范为 +0；`profile_id/2` 第二参为 raw32 blocking_hash。网络 profile 拒绝非规范 −0，state 的有限负数及 ±0 全部合法。
+- `Session.Codec.encode_profile/1` 返回 154 字节（19 个 `f64` + 2 字节 `60Hz`），导出 −0 规范为 +0；`profile_id/2`（前缀 `voxim-profile-v2\n`）第二参为 raw32 blocking_hash。网络 profile 拒绝非规范 −0 与非法物理域，state 的有限负数及 ±0 全部合法。
 - `Session.Codec.yaw_forward/1`、`yaw_delta/2` 实现 canonical Y-up yaw 与正向半圈规则；`pre_auth_close/1` 接受 reason 1..13，13 仅用于未分配 identity 的认证拒绝。鉴权、身份匹配和关闭连接仍属 T1。
 - 完整内嵌 R6 仍由原 `Voxel.Codec.decode_payload_body/1` 与 `Payload.decode_body/1` 解析。新触达的网络边界拒绝错误长度、范围外 CSR 引用、非法 extent 和未消费 body 尾部；`Payload.max_body_bytes/0` 是格式的格数/六面/u16 贴图库容量，不是运行时预算。所有旧合法 bytes 不变。
 

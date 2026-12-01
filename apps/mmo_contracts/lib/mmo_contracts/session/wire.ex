@@ -3,10 +3,34 @@ defmodule MmoContracts.Session.Wire do
   import Bitwise
   alias MmoContracts.Session
 
-  @profile_fields ~w(radius half_height speed acceleration braking air_braking friction braking_friction_factor air_control gravity jump_speed step_height snap_distance skin slope_radians)a
+  @profile_fields ~w(radius half_height speed acceleration braking air_braking friction braking_friction_factor air_control gravity jump_speed step_height snap_distance skin slope_radians mass_kg ground_slide_friction air_drag_coeff max_speed_mps)a
   @profile Enum.map(@profile_fields, &{&1, :profile_f64}) ++ [fixed_hz: {:constant, :u16, 60}]
   @identity [session_epoch: :u64, scene_id: :u64, scene_epoch: :u64]
   @state [position: :vec3, velocity: :vec3, grounded: :bool, yaw: :u16]
+
+  @doc "Profile 浮点区字节数（不含末尾 2 字节 fixed_hz），供配置加载与测试推导，不写死数字。"
+  def profile_float_bytes, do: length(@profile_fields) * 8
+
+  @doc "Profile 声明顺序的浮点字段名列表。"
+  def profile_fields, do: @profile_fields
+
+  @doc "信任边界一次校验 Profile 物理域合法性；非法则抛出 MatchError。"
+  def valid_profile!(%Session.Profile{
+        speed: speed,
+        mass_kg: mass_kg,
+        ground_slide_friction: friction,
+        air_drag_coeff: drag,
+        max_speed_mps: max_speed,
+        fixed_hz: 60
+      }) do
+    true =
+      is_float(mass_kg) and mass_kg > 0.0 and
+        is_float(friction) and friction >= 0.0 and
+        is_float(drag) and drag >= 0.0 and
+        is_float(max_speed) and max_speed > speed
+
+    :ok
+  end
 
   @doc "合法不可变消息编码为完整 M1 envelope；不含 stream purpose/长度。"
   def encode(domain, messages, %{__struct__: module} = value) do
@@ -30,14 +54,14 @@ defmodule MmoContracts.Session.Wire do
     end
   end
 
-  @doc "15 个 profile f64 按声明顺序导出；两种零都规范为 +0，末尾固定 60Hz。"
+  @doc "19 个 profile f64 按声明顺序导出（154 字节）；两种零都规范为 +0，末尾固定 60Hz。"
   def encode_profile(%Session.Profile{} = profile) do
     IO.iodata_to_binary(write(:profile, profile))
   end
 
-  @doc "profile 与阻挡元数据的 SHA256 身份；第二参为原始 32 字节。"
+  @doc "profile 与阻挡元数据的 SHA256 身份；第二参为原始 32 字节（Hello 50 升为 v2 前缀）。"
   def profile_id(profile, <<blocking_hash::binary-size(32)>>) do
-    :crypto.hash(:sha256, ["voxim-profile-v1\n", encode_profile(profile), blocking_hash])
+    :crypto.hash(:sha256, ["voxim-profile-v2\n", encode_profile(profile), blocking_hash])
   end
 
   defp write_fields(fields, value),

@@ -21,7 +21,7 @@ defmodule SceneServer.Movement.VoximInstrumentationTest do
     defdelegate new_world(), to: P1
     defdelegate world_stats(world), to: P1
     defdelegate set_chunks(world, operations), to: P1
-    defdelegate query_bounds(profile, state), to: P1
+    defdelegate query_bounds(profile, state, impulse_dv_bound), to: P1
     defdelegate constrain_travel(previous, next, bounds), to: P1
     defdelegate find_spawn(world, profile, probe, min_y), to: P1
 
@@ -122,7 +122,7 @@ defmodule SceneServer.Movement.VoximInstrumentationTest do
   end
 
   defp frame(seq, x, z, jump),
-    do: %Movement.InputFrame{input_seq: seq, axis_x: x, axis_z: z, yaw: 100, jump_pressed: jump}
+    do: %Movement.InputFrame{input_seq: seq, axis_x: x, axis_z: z, yaw: 100, action_flags: jump}
 
   # 接收时刻按 `Player.input/4` 契约经参数传入受控时钟（Gate 在真实运行中冻结同一时刻）。
   defp input(ctx, frames),
@@ -312,7 +312,7 @@ defmodule SceneServer.Movement.VoximInstrumentationTest do
     assert Enum.map(active, & &1["selection"]) ==
              List.duplicate("received", 10)
 
-    assert Enum.map(active, & &1["jump_pressed"]) == [1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert Enum.map(active, & &1["action_flags"]) == [1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
     assert Enum.map(active, & &1["axis_x"]) == [
              20000,
@@ -329,13 +329,13 @@ defmodule SceneServer.Movement.VoximInstrumentationTest do
 
     assert Enum.all?(active, &(&1["due_tick"] == &1["server_tick"]))
 
-    for step <- ticks, {id, _, {x, z, jump}} <- step.arguments do
+    for step <- ticks, {id, _, {x, z, flags}, _, _} <- step.arguments do
       row = Enum.find(selected, &(&1["server_tick"] == step.after.tick and &1["entity_id"] == id))
-      assert {row["native_axis_x"], row["native_axis_z"], row["jump_pressed"]} == {x, z, jump}
+      assert {row["native_axis_x"], row["native_axis_z"], row["action_flags"]} == {x, z, flags}
       assert row["entity_epoch"] == start.entity_epoch
       assert row["session_epoch"] == 1
       assert row["collision_revision"] == step.after.collision_revision
-      [{^id, {p, v, grounded}}] = step.results
+      [{^id, {p, v, grounded}, _, _}] = step.results
       [character] = step.after.characters
 
       assert {character.state.position, character.state.velocity, character.state.grounded} ==

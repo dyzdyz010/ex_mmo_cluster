@@ -192,10 +192,12 @@ defmodule SceneServer.Movement.CastActionTest do
     refute_receive {:authorize_cast, _, _, _}, 0
   end
 
-  test "前摇输入限幅保留较小输入，阻止跳跃，与冻伤速度正交" do
+  test "前摇输入限幅保留较小输入，阻止跳跃但保留 brace 位，与冻伤速度正交" do
     assert Movement.Codec.constrain({1.0, 0.0, 1}, 0.35) == {0.35, 0.0, 0}
+    assert Movement.Codec.constrain({1.0, 0.0, 3}, 0.35) == {0.35, 0.0, 2}
     assert Movement.Codec.constrain({0.2, 0.0, 1}, 0.35) == {0.2, 0.0, 0}
     assert Movement.Codec.constrain({1.0, 0.0, 1}, 1.0) == {1.0, 0.0, 1}
+    assert Movement.Codec.constrain({1.0, 0.0, 3}, 1.0) == {1.0, 0.0, 3}
   end
 
   # D-1（docs/10-active/cross-cutting/2026-10-07-character-capability-library.md §13）：死亡统一回 dead。

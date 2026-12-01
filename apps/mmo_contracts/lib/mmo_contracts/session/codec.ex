@@ -1,7 +1,8 @@
 defmodule MmoContracts.Session.Codec do
-  # Hello 49：PropertyBatch 末尾追加能量爆发记录 `bursts`（每条 69 B，`Voxel.Codec.encode_bursts/1`），其余字节不变；
-  # 顺延自 Hello 48（经济 E1–E3：钱包、面对面交易、区域订单簿市集，kind 18..26）。
-  @protocol_version 49
+  # Hello 50：动量切片 1a——Session.Profile 追加 mass_kg / ground_slide_friction / air_drag_coeff / max_speed_mps
+  #（122 B → 154 B，profile_id 前缀升 voxim-profile-v2）；Movement.InputFrame 末字节改为 action_flags（bit 0=jump, bit 1=brace）。
+  # 顺延自 Hello 49（PropertyBatch 末尾追加能量爆发记录 `bursts`，每条 69 B）。
+  @protocol_version 50
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
   def protocol_version, do: @protocol_version
@@ -374,10 +375,16 @@ defmodule MmoContracts.Session.Codec do
 
   def encode(_), do: {:error, :unknown_message}
 
-  @doc "profile 身份所用的规范 122 字节，导出时把 −0 变为 +0。"
+  @doc "profile 身份所用的规范 154 字节，导出时把 −0 变为 +0。"
   defdelegate encode_profile(profile), to: MmoContracts.Session.Wire
 
-  @doc "SHA256(profile 前缀、规范 profile、raw32 blocking_hash)。"
+  @doc "Profile 浮点区字节数（152 B，不含末尾 2 字节 fixed_hz）。"
+  defdelegate profile_float_bytes(), to: MmoContracts.Session.Wire
+
+  @doc "信任边界校验 Profile 物理域。"
+  defdelegate valid_profile!(profile), to: MmoContracts.Session.Wire
+
+  @doc "SHA256(profile v2 前缀、规范 profile、raw32 blocking_hash)。"
   defdelegate profile_id(profile, blocking_hash), to: MmoContracts.Session.Wire
 
   # SessionEnd 与 pre-auth close 的原因码（Voxim `Docs/M1/plan.md` §2.7）。0 与其他值保留，decoder 拒绝；
@@ -427,6 +434,9 @@ defmodule MmoContracts.Session.Codec do
     delta = Integer.mod(to - from, 65536)
     if delta > 32768, do: delta - 65536, else: delta
   end
+
+  defp accept_m1(%Session.SessionStart{profile: profile}),
+    do: MmoContracts.Session.Wire.valid_profile!(profile)
 
   defp accept_m1(%Session.InputStart{anchor_tick: a, origin_tick: origin}),
     do: true = origin == a + 30

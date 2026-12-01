@@ -1,6 +1,12 @@
 defmodule MmoContracts.Movement.Codec do
+  import Bitwise
   alias MmoContracts.Movement
-  @frame [input_seq: :seq, axis_x: :axis, axis_z: :axis, yaw: :u16, jump_pressed: :bool]
+
+  @action_jump 1
+  @action_brace 2
+  @valid_action_mask 3
+
+  @frame [input_seq: :seq, axis_x: :axis, axis_z: :axis, yaw: :u16, action_flags: :u8]
   @record [
     entity_id: :u64,
     entity_epoch: :u64,
@@ -54,14 +60,21 @@ defmodule MmoContracts.Movement.Codec do
     {x / length, z / length}
   end
 
-  @doc "限制输入幅度，不二次乘速度；前摇不能起跳。"
-  def constrain({x, z, jump}, limit) do
+  @doc "action_flags 位常量：跳跃（bit 0）。"
+  def action_jump, do: @action_jump
+
+  @doc "action_flags 位常量：蓄势缓冲（bit 1）。"
+  def action_brace, do: @action_brace
+
+  @doc "限制输入幅度，不二次乘速度；前摇不能起跳，保留 brace 位。"
+  def constrain({x, z, flags}, limit) do
     scale = max(1.0, :math.sqrt(x * x + z * z) / limit)
-    {x / scale, z / scale, if(limit < 1.0, do: 0, else: jump)}
+    {x / scale, z / scale, if(limit < 1.0, do: band(flags, bnot(@action_jump)), else: flags)}
   end
 
   defp accept_m1(%Movement.InputBatch{frames: frames}) do
     true = length(frames) in 1..6
+    true = Enum.all?(frames, &(band(&1.action_flags, bnot(@valid_action_mask)) == 0))
     MmoContracts.Session.Wire.ordered!(Enum.map(frames, & &1.input_seq))
   end
 
