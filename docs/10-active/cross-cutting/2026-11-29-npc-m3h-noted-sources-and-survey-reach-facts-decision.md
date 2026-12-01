@@ -95,6 +95,8 @@
 
 ### D-4 收窄回退：试过的区域里新记了料源，重列区域槽时不再跳过它；`note_region` 约束段一句
 
+> （2026-12-01 拆除，被 [整洁化与直接填槽稿](2026-12-01-npc-direct-slot-binding-and-cleanup-decision.md) D-1/D-2/D-3 取代；M-3h D-1/D-2/D-3 保留有效。）
+
 - 问题与证据：
   - source none_fits 走收窄回退（plan §13 B-7，统筹 2026-11-24 定；`decide.py` 模块说明“收窄槽回退”一段）：撤区域绑定、把 R 记进帧的 `tried_regions`，重列区域槽时**不列 R**，区域槽 none_fits 才 `slot_open`。walled-2（seq 944 → 950 → outer12）、pit-3（seq 982 → 988 → outer11）、pit-1（seq 583 → 589 → outer7）都走这一路。表思考在 `slot_open` 里给 R 记下料源后，重问区域槽仍跳过 R，D-3 的“补写 → 重问列出它”就断了；seq 963 “the ridge region … wasn't listed” 正是这一跳过。B-7 跳过 R 的前提是“区域里列出的东西重列相同”，记下料源后这一前提对 R 不再成立。
   - place 4 次 none_fits：walled-1 outer11 r1 seq 1198（place none_fits seq 1190 之后的 `slot_open`）“could I add the stand as a place? Not a tool for that except note_region (regions for columns, not a place).”——随后写一次性指令；pit-2 seq 605 经验里写死 travel 坐标被拒。现有写法够用：pit-3 outer12 r6 seq 1075 被拒后自己 `note_region` 了单列区域；M-3f D-2 已把广场按单列登记；`_places` 已列“我知道的区域”的中点。pit-1 seq 1074 那次要的 (25.5, 36.5) 本已列出（seq 1073 v3），不是缺值。

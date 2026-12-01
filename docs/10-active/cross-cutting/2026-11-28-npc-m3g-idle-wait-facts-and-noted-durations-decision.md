@@ -81,6 +81,8 @@
 
 ### D-3 待办带上“打算花多久”（`add_todo` 多一个必填字段 `how_long`）
 
+> （2026-12-01 拆除，被 [整洁化与直接填槽稿](2026-12-01-npc-direct-slot-binding-and-cleanup-decision.md) D-1/D-2/D-3 取代；M-3g D-1/D-2 保留有效。）
+
 - 问题与证据：
   - walled-1 outer8：t22 是不带时段的待办（“Go to the plaza and pass the time with whoever is about”，方式 `stay_a_while`），seconds 槽只列三档（seq 477，source 全是 `tier`）；Jev 答 none_fits（seq 478，0.24）→ `slot_open`。表思考收到 `outer.slot_facts` 原文（“For seconds, 3 of 3 values were listed: … I chose none of them.”）；r1 推理（seq 486）“I should record the choice — how? … There's no tool to set the value…”，回答 “For seconds I choose 600 (10 minutes), at (20.5, 42.5).”；`session_end.accepted` 空（seq 487）；重问时候选一字不差（seq 493），Jev 再答 none_fits（seq 494，0.28），帧作废（seq 495）。
   - walled-2 outer9：t36（“Walk to the plaza (20.5, 42.5) early and stay there until about 20:00”）同样只列三档（seq 636、652）；r1 推理（seq 645）“"stay until about 20:00" needs ~7400 seconds. But values listed only up to 600. Maybe I can't pick arbitrary — the tool says values must be from listed ones?”，回答 “I'll take the 10-minute stay…”，什么都没写；Jev 再答 none_fits（seq 653，0.77），帧作废（seq 655）。outer11 r2（seq 711）只能把值写进日程的说明：“Values to use: x = 20.5, z = 42.5, seconds = 7100 (so it runs to about 20:00).”——没有程序读这一句。
@@ -98,6 +100,8 @@
 - 依据、原创决策：见 D-4 末（三项合写）与 §五 O-1。
 
 ### D-4 列举时多一个候选：source `"planned"`
+
+> （2026-12-01 拆除，被 [整洁化与直接填槽稿](2026-12-01-npc-direct-slot-binding-and-cleanup-decision.md) D-1/D-2/D-3 取代。）
 
 - 问题与证据：同 D-3；`candidates._durations` 现在只有两种来源：`tier`（三档）与 `window`（M-3f D-6）（`candidates.py:899-916`）。
 - 定了什么：
@@ -121,6 +125,8 @@
 - 统筹定（2026-11-28）：候选文字、source 名与同值留 planned 照本节；只做 duration（用户定），别的类型见风险 13。
 
 ### D-5 约束段与推送心智
+
+> （2026-12-01 拆除，被 [整洁化与直接填槽稿](2026-12-01-npc-direct-slot-binding-and-cleanup-decision.md) D-1/D-2/D-3 取代。）
 
 - 问题与证据：walled-2 seq 645 “Maybe I can't pick arbitrary — the tool says values must be from listed ones?”——模型不知道有什么写法能让一个值以后被列出。
 - 定了什么：

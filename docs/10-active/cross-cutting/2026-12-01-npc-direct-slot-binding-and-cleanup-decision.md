@@ -1,7 +1,7 @@
 # NPC 架构整洁化与松动填槽：节点级可选预绑定、补槽直填、历史补丁拆除与工具表瘦身（2026-12-01）
 
 > **分类**：NPC 心智侧架构整洁化与机制收口决策稿（定 L1/L2 参数边界、补槽回传通道、历史补丁拆除、工具表结构性瘦身、拟推翻历史决定清单、外部依据与验证方案；**不改 `apps/` 与 `.demo/` 代码，不调付费模型**）。
-> **状态**：**决策稿草稿，待统筹复核与用户拍板**（重点待定见 §八，尤其是 D-4 中 `add_todo` 与 `add_schedule_entry` 是否同步合并为 `add_plan_item`）。
+> **状态**：**已批准（方案 A + `close_plan_item` 对称更名 + F-O-7 回 `ready` + D-5 拟推翻 6 项决定与 O-1–O-3），M-3k 实施中**（2026-12-01 用户拍板选选项 1 / 方案 A，要求严格保持架构整洁并适时按 `AGENTS.md` 会话容量迁移）。
 > **上位与前序文档**：
 > - 总框架稿 [`2026-11-25-npc-four-layer-framework-decision.md`](2026-11-25-npc-four-layer-framework-decision.md)（四层框架 F-1–F-13、F-H-1–F-H-15、F-O-1–F-O-8）
 > - 三循环稿 [`2026-11-23-npc-three-loop-framework-decision.md`](2026-11-23-npc-three-loop-framework-decision.md)（U-14–U-32）
@@ -491,3 +491,10 @@ DeepSeek 严格模式要求所有 `object` 必须声明 `properties`、全字段
 3. **总框架稿**（`2026-11-25`）F-3、F-7/F-O-7、F-10、F-H-10：加注 `SLOT_ANSWERS` 单写者栏、`bindings` 与 F-O-7 口径、`fill_slot` 心智原子、以及（若选方案 A）F-H-10 合并兑现。
 4. **M-3e 稿**（`2026-11-25`）Q7：加注“2026-12-01 局部修订：从 `write_experience` 工具 schema 剔除 8 个 `ATOM_NOT_IN_WAYS` 禁用原子，允许原子的字面分支与 `CONTRACT_SHA` 不变”。
 5. **M-3g 稿**（`2026-11-28`）D-3–D-5、**M-3h 稿**（`2026-11-29`）D-4、**M-3i 稿**（`2026-11-30`）D-1：各在对应决策项页首加注“2026-12-01 拆除，被本稿 D-1/D-2/D-3 取代”（M-3g D-1/D-2、M-3h D-1/D-2/D-3 保留有效）。
+
+---
+
+## 十、进度
+
+- 2026-12-01：单独代理会话起草本稿（基于 M-3j 冻结代码与 M-3g–M-3j 共 24 次实跑证据，离线验证严格模式 schema 与瘦身字符测算）。
+- 2026-12-01：用户拍板选选项 1 / **方案 A**（确认节点预绑定 `bindings`、补槽 `fill_slot` + `SLOT_ANSWERS`、拆除 4 块历史补丁、从 `write_experience` 剔除 8 个禁用原子、合并 `add_todo` + `add_schedule_entry` → `add_plan_item` 并对称更名 `close_plan_item`、F-O-7 打断回 `ready`、D-5 拟推翻 6 项历史决定与 O-1–O-3）；已完成对 7 份历史决策稿的回填加注并启动 M-3k 串行实施。

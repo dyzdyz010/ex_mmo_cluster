@@ -33,6 +33,8 @@
 
 ### D-1 补槽消息末尾写一句：写进心智的，重问这一槽时会被读到
 
+> （2026-12-01 拆除，被 [整洁化与直接填槽稿](2026-12-01-npc-direct-slot-binding-and-cleanup-decision.md) D-1/D-2/D-3 取代。）
+
 - **核实“会被读到”对 Jev 成立**（起草前查，handoff 要求）：
   1. 重问同一槽走 `decide._slot`（`decide.py:408-437`），Jev 的 `state` 是 `self.render.mind(snap, now)` 加槽事实，即**完整推送心智**，取重问那一刻的快照。
   2. `render.mind`（`render.py:203-227`）含“我知道的区域”（命名区域不截）、“我记下的料源”（有就出、不截）、“My journal (written by me)”（显示最近 `max_journal = 24` 条，补槽会话刚写的那条是最新的，一定在）、日程与待办。所以补槽会话写的日记、`note_source`、`note_region` 在重问时都在 Jev 的心智里；补槽会话的**回答文字**不进心智（这正是 pit-2 的断点）。

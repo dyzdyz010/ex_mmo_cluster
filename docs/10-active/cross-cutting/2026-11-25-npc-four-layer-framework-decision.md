@@ -252,7 +252,7 @@ flowchart TB
 
 - 模板与节点由表思考经接纳边界写入。
 - 初始内容在登记时由登记边界写一次，之后归角色：起始知识与区域的写者是 `BOOT`（`store.py:157`），G0 是存储构造时的初始快照（`store.py:739-745`）。这是模板、节点与区域在接纳边界之外唯一的写入口。
-- 结局与世界事件由各自的写者写成事实；一种事实一个写者，harness 已在存储里强制（`store.py:196-201`）。
+- 结局与世界事件由各自的写者写成事实；一种事实一个写者，harness 已在存储里强制（`store.py:196-201`）。（2026-12-01 加注：新增薄单写者栏 `SLOT_ANSWERS`（写者 `ACCEPT`），由 `Decide._slot` 入口消费并写入 `FRAME_BINDING.bound`，见 [整洁化与直接填槽稿](2026-12-01-npc-direct-slot-binding-and-cleanup-decision.md) D-2。）
 - 进行中的状态由 owner 写进心智，上层只读（行为树父节点也收得到 Running，§5.2）。
 
 消息只是运输（AGENTS 2.2.9）。例外两条，都已定：表思考直调只读查询（拉，O-3）与 `say`（G-10）。
@@ -320,7 +320,7 @@ flowchart TB
 | `ready` | 以上都不成立 | — | 否 |
 
 - **怎样取**：表思考的关闭优先：它自己或祖先被关，按表中 `done` / `closed` 两行算，不论之前是否已进终态（M-3e Q4，F-H-15）。没被关的，终态取最早成立的那一个（按真值上的时刻：`last_run` 的时刻、时段结束、前驱进终态的时刻），之后不再因时间或别的结局而变（如先 `failed`、后时段结束，仍是 `failed`）。前驱被以 done 关闭后，因它进 `upstream_failed` 的后继按此刻的真值重新现算（harness `after_status` 现在就这样判，`queue_view.py:220-227`）。决策循环自己不会让终态节点再开帧。非终态按表序取第一条成立的。被打断的节点看"是不是终态"，不看有没有 `last_run`。
-- **被打断**：看节点的执行内容里有没有写死的值。没有的回 `ready`：引用方式的节点下一次开帧重新取实参（U-13）；`sleep_until` 节点的醒来时刻是它自己的字段（harness 现状同此，`queue_view.py:237-247`）。有的进 `failed`：一次性指令的 `calls` 是写死的值（①；写死的值被原样重放见通用心智稿 mini-r2）。打断后时段已过的进 `expired`。
+- **被打断**：看节点的执行内容里有没有写死的值。没有的回 `ready`：引用方式的节点下一次开帧重新取实参（U-13）；`sleep_until` 节点的醒来时刻是它自己的字段（harness 现状同此，`queue_view.py:237-247`）。有的进 `failed`：一次性指令的 `calls` 是写死的值（①；写死的值被原样重放见通用心智稿 mini-r2）。打断后时段已过的进 `expired`。（2026-12-01 定案：引用方式的节点带白名单可选 `bindings` 时被打断仍回 `ready`，只让 `command` 进 `failed`，见 [整洁化与直接填槽稿](2026-12-01-npc-direct-slot-binding-and-cleanup-decision.md) D-1。）
 - **造不出帧**：参数槽列出 0 个候选（含区域名不在表里，M-3e D-7）、引用的经验已被丢弃、`slot_open` 补过一次仍是 `none_fits`（开放类型的槽：补过一次仍列不出候选）→ 帧作废，节点进 `failed`，写一条 `cannot_start`（F-9）。与 harness 现状"0 候选后节点永久不可做"（`decide.py:46-49`）一致，只是把它写成终态。
 - **`slot_open`**：带收窄的槽（料源、点位、路线）答 `none_fits` 先走收窄回退 B-7 换区域，换无可换 → 造不出帧；其余槽答 `none_fits`、或槽是开放类型 → 帧在选值中等补槽，只挡那一个根，请求表思考补一次；答复后从同一槽再问（三循环稿 §3.4、harness `decide.py:43-44` 现状）。"这一槽请过"记在帧自己身上，帧结束后没人再读（同 B-7 `tried_regions` 的做法）。
 - **以 done 关闭算 `done`**：前驱"做成"沿用 M-3e Q4，它自己或关掉它的祖先以 done 关闭都算（M-3e D-3），不论它之前是否失败。被关的节点自己不再开帧，后继是第一次开始，所以不会带回"反复失败"（见"怎样取"）。
@@ -363,7 +363,7 @@ flowchart TB
 | L1 | 参数来源契约行 | `arg_sources` | `semantic_types.json`（M-3e D-6） |
 | L2 | 节点字段与就绪条件 | `after`、`window`、`not_before` | 存储 + `queue_view` |
 | L3 | 里思考的投递来源 | 入睡、按时 | 投递器（U-18） |
-| L3 | 心智原子 | `add_todo`、`add_schedule_entry`、`add_command`、`write_experience`、`evaluate_experience`…… | 格式 + 接纳边界 |
+| L3 | 心智原子 | `add_todo`、`add_schedule_entry`、`add_command`、`write_experience`、`evaluate_experience`…… （2026-12-01 修订：合并为 `add_plan_item`、`close_plan_item`，新增 `fill_slot`，`add_command` 保持独立，见 [整洁化与直接填槽稿](2026-12-01-npc-direct-slot-binding-and-cleanup-decision.md) D-2、D-4） | 格式 + 接纳边界 |
 | L3 | 推送分区 | 我是谁、此刻、日程、待办、经验…… | 渲染器 |
 | 旁 | 系统功能 | 重要性评估（harness `importance.py`）、情绪评价（产品 `Life.Appraisal`）；后台改写心智的过程：情绪衰减、人格漂移、Hindsight 的巩固与认识刷新（认识的唯一写者待三循环稿 H-9） | 各自；输出写固定栏，要驱动行为就成为一种事实 |
 
@@ -656,7 +656,7 @@ flowchart TB
 | F-O-4 | 造不出帧即节点 `failed`；补槽每槽一次 | PRS 每个 KA 实例只试一次（bdi #15）。缺内容向上一层要有先例：Soar 无候选时建子状态取知识、可向外部代理求助（cogarch #1a、#1c），Gat 的顺序器向思考器发查询（layers #7）；恢复次数有上限见 Gat 1999（layers #6）。"每槽恰一次、补过仍填不上即节点终态"是本项目的 | 偶发的 0 候选也让节点终结，要表思考重写 | 节点不重开帧；每槽至多一次 `slot_open` | F-V-4 |
 | F-O-5 | 等待范围 = 请求范围 | OTP 的重启策略定一个子进程终止后哪些子进程被终止并重启：one_for_one "only that process is restarted"，one_for_all "all remaining child processes are terminated"（otp-extra #3），文档没写按什么选；它管重启范围，不管等待范围。意图图稿 E-O-6 的两条理由（Letta 后台会话随时读；BDI 的挂起是等动作反馈）照旧 | 表思考答复时改了已开帧的别的意图——由"帧跑到终态、根已关不再成为头部"接住 | 等 `stuck` 时别的意图照常开帧；等 `stop_and_think` 时不开新帧 | F-V-7 |
 | F-O-6 | 判断点是封闭表，加点 = 改框架 | U-10 只规定代码不判断；Soar 只在架构定的时机建子目标；判断点清单是本项目的 | 漏列的判断藏进代码 | 每个模型请求的标签都在表里 | F-V-8 |
-| F-O-7 | 被打断后回 `ready` 只限执行内容里没有写死的值的节点（引用方式的节点、`sleep_until` 节点） | 外部有两处相近：OTP 按子进程的重启类型决定终止后重不重启（otp-extra #6）；APA RAE 重试时按当前状态重列方法（bdi #21）。"按执行内容里有没有写死的值来分"是本项目的划线，依据 U-13 与 mini-r2；Armstrong 记同参数重启常常有效（layers #22），所以这条取舍以本项目的证据为准 | 一次性指令被打断就要表思考重写 | 一次性指令至多执行一次（①） | F-V-5 |
+| F-O-7 | 被打断后回 `ready` 只限执行内容里没有写死的值的节点（引用方式的节点、`sleep_until` 节点）（2026-12-01 定案：带白名单 `bindings` 的方式节点被打断仍回 `ready`，只让 `command` 进 `failed`，见 [整洁化与直接填槽稿](2026-12-01-npc-direct-slot-binding-and-cleanup-decision.md) D-1） | 外部有两处相近：OTP 按子进程的重启类型决定终止后重不重启（otp-extra #6）；APA RAE 重试时按当前状态重列方法（bdi #21）。"按执行内容里有没有写死的值来分"是本项目的划线，依据 U-13 与 mini-r2；Armstrong 记同参数重启常常有效（layers #22），所以这条取舍以本项目的证据为准 | 一次性指令被打断就要表思考重写 | 一次性指令至多执行一次（①） | F-V-5 |
 | F-O-8 | 扩展纪律：新实例由该种类 owner 加；新种类先写决策稿 | 结构上有先例：Soar 的 impasse 种类由架构固定（cogarch #1b）、行为树返回状态全局预定（layers #16）、PRS 决策过程固定在解释器而元层 KA 可加（bdi #17）。外部没有的是"加种类先写决策稿"这条流程，这一条是本项目的（U-31、AGENTS 3.8）；Soar 的种类集合随版本改过（cogarch #1b），说明种类也会改，要有改的流程 | 种类划得太粗，实质的新机制混作实例 | 种类表只列今天已有实例的种类 | 之后每份决策稿自查 |
 
 ## 7. 待定项（已全部定：2026-11-25 用户全照建议，U-35）
@@ -674,7 +674,7 @@ flowchart TB
 | F-H-7（原 H-9） | `after` 指向终态节点 | **拒**非 done 的终态，原因写那个节点的终态与时刻；指向 `done`（含以 done 关闭）照收——改 M-3e D-3 的 `after_closed`（现拒一切已关的，第 5 步已实现） | 否则新节点一接纳就 `upstream_failed` |
 | F-H-8 | 造不出帧的事实名 | `cannot_start`，`reason_kind` ∈ `no_candidates` / `way_gone` / `slot_unfilled` | 编号清点：代码里 `no_way` 兼指"没写方式"与"方式被丢" |
 | F-H-9 | 挂起后被作废的帧由谁写结局 | 执行槽写 `outcome`（`interrupted`，原因写节点已关 / 时段已过）；决策循环发消息请它写 | 约定第 3、4 条；`outcome` 归执行槽 |
-| F-H-10 | 三种计划工具（日程 / 待办 / 一次性指令）合一 | **推迟**；读"同一件事在日程与待办各写一条"的次数，多了再定 | 数据上已是同一种 L2 节点 |
+| F-H-10 | 三种计划工具（日程 / 待办 / 一次性指令）合一 | **推迟**；读"同一件事在日程与待办各写一条"的次数，多了再定 （2026-12-01 兑现部分合一：`add_todo` + `add_schedule_entry` 合并为 `add_plan_item`、`close_todo` 更名为 `close_plan_item`，`add_command` 保持独立，见 [整洁化与直接填槽稿](2026-12-01-npc-direct-slot-binding-and-cleanup-decision.md) D-4 方案 A） | 数据上已是同一种 L2 节点 |
 | F-H-11 | 每意图上交强度（U-34 (5) 的备选）何时提 | 同一意图连续卡住 ≥ 3 次，或同一 `how` 连续失败 ≥ 3 次的意图出现时提案定 k、T | OTP Maximum Restart Intensity；Armstrong |
 | F-H-12 | 产品里判断点失败（Jev 无答、答了不在选项里的键）怎样 | 产品化时定；原则：显式失败、写成事实，不重试、不替它默认选项（评档沿用三循环稿 H-7 的最低档另议） | AGENTS 铁律 8；实跑 52 次里决策循环的 Jev 没失败过、评档失败 2 次已按最低档写（§5.1），没有可依的失败样本；harness 是停整轮（探针口径） |
 | F-H-13 | "没有意图"的口径与名字（F-8） | **B**：此刻就绪集空、执行槽 idle、没有在等答复的请求或评档（U-12 原义，T-2 同一谓词），名字沿用 `plan_empty`；去重按 F-8（待办树有变化才再请求；世界事件只经 Jev 判停、不触发），不会循环，也不绕过 Jev 判的 `carry_on`；等待期间全挡（U-27 (1)）（2026-11-27 [M-3f 稿](2026-11-27-npc-m3f-idle-thinking-and-value-sources-decision.md) D-4、D-5 加注：口径另加“没有会自己开始的条目”，去重改为交回后仍空即再请、连续次数进事实文本） | U-12、T-2、U-27 (1) 是用户定的；A（意图图稿 E-3 第 7 条，记 `no_intention`）在只剩将来的事时让身体 idle 到时段，改了 U-12 却没列出（编号清点） |
