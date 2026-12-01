@@ -6,9 +6,10 @@ defmodule MmoContracts.VoximM1ContractTest do
   @root Path.expand("../../../../../Voxim/Docs/M1", __DIR__)
   Code.require_file(Path.join(@root, "tools/capture_movement_wire.exs"))
 
-  # 历史双方样本保持冻结；Hello 45 仅变更版本字段，旧 Hello 必须在线拒绝。
+  # 历史双方样本保持冻结；Hello 50 双方黄金字节落在 movement-wire-v50。
   @fixtures Path.join(@root, "fixtures/movement-wire-v43")
   @v42 Path.join(@root, "fixtures/movement-wire-v42")
+  @v50 Path.join(@root, "fixtures/movement-wire-v50")
 
   defp replace(bytes, offset, value) do
     <<prefix::binary-size(^offset), _::binary-size(byte_size(^value)), rest::binary>> = bytes
@@ -89,6 +90,21 @@ defmodule MmoContracts.VoximM1ContractTest do
     for producer <- ["elixir", "ue"] do
       old_start = File.read!(Path.join(@fixtures, "#{producer}_session_start.bin"))
       assert {:error, :invalid_m1_message} = Codec.decode(old_start)
+    end
+
+    # Hello 50 双方黄金字节全量逐字节对拍（含 hello / session_start / profile_order / profile / profile_id）。
+    for {name, domain, value} <- VoximM1Vectors.vectors(), producer <- ["elixir", "ue"] do
+      golden = File.read!(Path.join(@v50, "#{producer}_#{name}.bin"))
+      assert {:ok, ^value} = VoximM1Vectors.decode(domain, golden)
+      assert {:ok, ^golden} = VoximM1Vectors.encode(domain, value)
+    end
+
+    for producer <- ["elixir", "ue"] do
+      assert Codec.encode_profile(VoximM1Vectors.profile()) ==
+               File.read!(Path.join(@v50, "#{producer}_profile.bin"))
+
+      assert Codec.profile_id(VoximM1Vectors.profile(), VoximM1Vectors.blocking_hash()) ==
+               File.read!(Path.join(@v50, "#{producer}_profile_id.bin"))
     end
   end
 
