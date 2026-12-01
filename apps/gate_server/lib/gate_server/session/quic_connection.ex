@@ -1005,6 +1005,7 @@ defmodule GateServer.Session.QuicConnection do
         {1, _} -> Session.Codec.encode(message)
         {2, %Session.Transfer{}} -> Session.Codec.encode(message)
         {2, %MmoContracts.Movement.SpeedScale{}} -> MmoContracts.Movement.Codec.encode(message)
+        {2, %MmoContracts.Movement.Impulse{}} -> MmoContracts.Movement.Codec.encode(message)
         {2, %{__struct__: _}} -> MmoContracts.Voxel.Codec.encode_m1(message)
         {2, _} -> MmoContracts.Voxel.Codec.encode(message)
       end

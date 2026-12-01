@@ -62,9 +62,8 @@ defmodule MmoContracts.Voxel.Codec do
          # Hello 49：能量爆发记录（`encode_bursts/1`，每条 69 B），只在增量批次出现。
          bursts: :bytes
        ]},
-    # 身体闭环 H2（Hello 31）：复活瞬移。本人在 apply_tick − 1 的移动状态换成 state（会话出生点），apply_tick 起从它推进。
-    # 与 CollisionWindow、TimelineFence 同一可靠流：流送时紧接在覆盖出生点的新窗口之前发出（同一 apply_tick）。
-    6 => {Voxel.Relocate, [identity: :identity, apply_tick: :u64, state: :state]}
+    # 身体闭环 H2（Hello 31）/ 动量切片 2（Hello 51）：重定位，末尾 flags:u8（bit 0 清待应用冲量默认 1，bit 1 保留现有速度默认 0）。
+    6 => {Voxel.Relocate, [identity: :identity, apply_tick: :u64, state: :state, flags: :u8]}
   }
 
   @doc "新增 M1 Voxel envelope；既有 R6 入口和内嵌字节不变。"
@@ -1306,6 +1305,11 @@ defmodule MmoContracts.Voxel.Codec do
     # 爆发是瞬时事件、不是存续状态：完整快照（新订阅、换窗口）从不重放已发生的爆发（Hello 49）。
     {:ok, bursts} = decode_bursts(bursts)
     true = complete == 0 or bursts == %{}
+  end
+
+  defp accept_m1(%Voxel.Relocate{flags: flags}) do
+    true = flags in 0..3
+    :ok
   end
 
   defp accept_m1(_), do: :ok

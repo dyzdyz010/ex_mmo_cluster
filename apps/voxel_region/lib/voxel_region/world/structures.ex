@@ -139,7 +139,7 @@ defmodule VoxelRegion.World.Structures do
   require Logger
   alias MmoContracts.Voxel.Codec
   alias VoxelRegion.{Access, Damage}
-  alias VoxelRegion.Magic.{Catalog, Semblance, Structure}
+  alias VoxelRegion.Magic.{Catalog, Momentum, Semblance, Structure}
   alias VoxelRegion.Magic.Program.Group
   alias VoxelRegion.World.{Bursts, MagicAdmission, Thermal}
   import VoxelRegion.World.Canonical
@@ -707,7 +707,7 @@ defmodule VoxelRegion.World.Structures do
            live: live
          } = d
        )
-       when map_size(d) == 8,
+       when map_size(d) in [8, 11],
        do:
          is_integer(q) and q >= 0 and is_integer(tick) and live in [2, 6] and vector?(d.position) and
            is_integer(d.sampled_us)
@@ -1206,7 +1206,20 @@ defmodule VoxelRegion.World.Structures do
     case release_trigger(triggered) do
       {release, contact?} ->
         {requests, _ledgers, _events} = body_release(s, release, state.magic)
-        {q_mj, _radiation_mj} = tissue_split(requests, hit.target)
+        {raw_q_mj, _radiation_mj} = tissue_split(requests, hit.target)
+        # 动量切片 3（设计 §8.2）：有质量弹体命中时算唯一非弹性接触分账；转给目标动能的部分不再重复计为热。
+        v_p = Semblance.velocity(body.velocity, age_s, body.massless)
+
+        target_mass =
+          case Map.get(hit.target, :profile) do
+            %{mass_kg: m} when is_number(m) and m > 0 -> m * 1.0
+            _ -> 74.4
+          end
+        {px, py, pz} = point
+        {tx, ty, tz} = hit.target.position
+        contact = Momentum.projectile_contact(body.mass_g, v_p, target_mass, hit.target.velocity, {tx - px, ty - py, tz - pz})
+        target_dk_mj = max(0, min(s.kinetic_mj, round(contact.target_dk_j * 1000)))
+        q_mj = max(0, raw_q_mj - target_dk_mj)
         {seq, n} = id
 
         delivery = %{
@@ -1217,7 +1230,10 @@ defmodule VoxelRegion.World.Structures do
           tick: tick,
           live: Codec.structure_end_live(release_end(contact?)),
           position: point,
-          sampled_us: hit.sampled_us
+          sampled_us: hit.sampled_us,
+          impulse_ns: contact.impulse_ns,
+          mech_loss_j: contact.mech_loss_j,
+          target_dk_mj: target_dk_mj
         }
 
         Logger.info(
@@ -1289,20 +1305,23 @@ defmodule VoxelRegion.World.Structures do
     {release, contact?} = fired_release(s, delivery.tick)
     {requests, ledgers, events} = body_release(s, release, state.magic)
     total = Enum.sum(for request <- requests, do: elem(request, 1))
-    into_body = if accepted, do: delivery.q_mj, else: 0
-    deposit = %{leak_mj: 0, heat_mj: 0, thermal_mj: 0, radiation_mj: total - into_body}
+    target_dk_mj = if accepted, do: Map.get(delivery, :target_dk_mj, 0), else: 0
+    into_body = if accepted, do: delivery.q_mj + target_dk_mj, else: 0
+    deposit = %{leak_mj: 0, heat_mj: 0, thermal_mj: 0, radiation_mj: max(0, total - into_body)}
     state = account(state, ledgers, deposit)
 
     thermal =
       state.thermal
       |> Map.update(:structure_body_mj, into_body, &(&1 + into_body))
       |> then(fn thermal ->
-        if accepted,
-          do:
-            thermal
-            |> Thermal.ledger(:projectile_body_j, delivery.q_mj / 1000)
-            |> Thermal.ledger(:body_exchange_j, delivery.q_mj / 1000),
-          else: Thermal.ledger(thermal, :projectile_rejected_j, delivery.q_mj / 1000)
+        if accepted do
+          thermal
+          |> Thermal.ledger(:projectile_body_j, delivery.q_mj / 1000)
+          |> Thermal.ledger(:body_exchange_j, delivery.q_mj / 1000)
+          |> Thermal.ledger(:projectile_kinetic_target_j, target_dk_mj / 1000)
+        else
+          Thermal.ledger(thermal, :projectile_rejected_j, (delivery.q_mj + Map.get(delivery, :target_dk_mj, 0)) / 1000)
+        end
       end)
 
     state = %{state | thermal: Map.update!(thermal, :structures, &Map.delete(&1, id))}
@@ -1960,8 +1979,28 @@ defmodule VoxelRegion.World.Structures do
     t0_us = MmoContracts.ServerTime.server_us(state.server_clock)
     bursts = Bursts.structure_release(id, position, released_mj, temperature_k, t0_us)
     log_burst(id, body, released_mj, bursts)
+    dispatch_burst_shockwave(state, id, body, bursts)
     {%{state | thermal: thermal}, bursts}
   end
+
+  # 动量切片 3（E3 能量预算法）：结构爆发达到门槛时，异步经 backend 采集存活角色上下文，回到 World 做权威体素遮挡与立体角分账。
+  defp dispatch_burst_shockwave(state, id, body, bursts) when bursts != %{} do
+    backend = Map.get(state, :projectile_backend)
+
+    if backend != nil and function_exported?(backend, :burst_candidates, 0) do
+      %{{:structure, ^id} => burst} = bursts
+      world_pid = self()
+
+      Task.start(fn ->
+        candidates = backend.burst_candidates()
+        send(world_pid, {:burst_shockwave_candidates, id, burst, body.caster, body.combat_scope, candidates})
+      end)
+    end
+
+    :ok
+  end
+
+  defp dispatch_burst_shockwave(_state, _id, _body, _bursts), do: :ok
 
   # 可观测面（AGENTS §3）：每次终止一行；爆发时带全部线上字段，未到门槛时带门槛，便于直接对照 `voxel_structure_end`。
   defp log_burst(id, body, released_mj, bursts) when bursts == %{},

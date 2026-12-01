@@ -2180,6 +2180,64 @@ defmodule VoxelRegion.World do
     GenServer.reply(from, result)
     {:noreply, next}
   end
+  defp info({:burst_shockwave_candidates, id, burst, caster_cid, _scope, candidates}, state) do
+    backend = state.projectile_backend
+
+    eligible =
+      Enum.filter(candidates, fn target ->
+        target.id == caster_cid or
+          MmoContracts.Harm.permitted?(target.scope, burst.center, target.position)
+      end)
+
+    {plan, state} =
+      VoxelRegion.Magic.Momentum.burst_targets(
+        burst.center,
+        burst.radius_m,
+        burst.energy_mj,
+        eligible,
+        fn origin, dir, dist, st -> Tools.body_occluded?(st, origin, dir, dist) end,
+        state
+      )
+
+    Logger.info(
+      "voxel_burst_shockwave sid=#{inspect(id)} cid=#{caster_cid} center=#{inspect(burst.center)} " <>
+        "radius_m=#{Float.round(burst.radius_m, 3)} energy_mj=#{burst.energy_mj} " <>
+        "mech_budget_mj=#{plan.mech_budget_mj} delivered_mj=#{plan.delivered_mj} " <>
+        "fallback_mj=#{plan.fallback_mj} targets=#{length(plan.deliveries)}"
+    )
+
+    state =
+      if state.thermal do
+        thermal =
+          state.thermal
+          |> Thermal.ledger(:burst_mech_delivered_j, plan.delivered_mj / 1000)
+          |> Thermal.ledger(:burst_mech_fallback_j, plan.fallback_mj / 1000)
+
+        %{state | thermal: thermal}
+      else
+        state
+      end
+
+    if backend != nil and function_exported?(backend, :deliver, 1) do
+      for d <- plan.deliveries do
+        hit = %{
+          key: {:burst_shockwave, state.cv, id, d.target.id},
+          actor: %{cid: caster_cid, position: burst.center, identity: nil},
+          target: d.target,
+          impulse_ns: d.impulse_ns,
+          source_kind: 0,
+          energy_j: d.energy_j,
+          impact_time_us: burst.t0_us,
+          position: burst.center
+        }
+
+        Task.start(fn -> backend.deliver(hit) end)
+      end
+    end
+
+    {:noreply, state}
+  end
+
   defp info({:prepare_cast, key, actor, request, from}, state) do
     case Casting.prepare_spell(state, from, Map.put(actor, :action_key, key), request) do
       {:noreply, next} -> {:noreply, next}

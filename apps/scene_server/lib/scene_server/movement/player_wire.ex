@@ -119,14 +119,15 @@ defmodule SceneServer.Movement.PlayerWire do
     }
   end
 
-  @doc "构建复活或信标传送的 `Relocate` 消息。"
-  @spec relocate(Session.Identity.t(), non_neg_integer(), Session.State.t()) ::
+  @doc "构建复活或信标传送的 `Relocate` 消息（Hello 51：flags bit 0 清待应用冲量默认 1，bit 1 保留现有速度默认 0）。"
+  @spec relocate(Session.Identity.t(), non_neg_integer(), Session.State.t(), non_neg_integer()) ::
           Voxel.Relocate.t()
-  def relocate(identity, apply_tick, spawned_state) do
+  def relocate(identity, apply_tick, spawned_state, flags \\ 1) do
     %Voxel.Relocate{
       identity: identity,
       apply_tick: apply_tick,
-      state: spawned_state
+      state: spawned_state,
+      flags: flags
     }
   end
 

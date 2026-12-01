@@ -43,6 +43,11 @@ defmodule VoxelRegion.Magic.Semblance do
   def position({x, y, z}, {vx, vy, vz}, t, true), do: {x + vx * t, y + vy * t, z + vz * t}
   def position({x, y, z}, {vx, vy, vz}, t, false), do: {x + vx * t, y + vy * t - @gravity * t * t / 2, z + vz * t}
 
+  @doc "弹道瞬时速度 v(t) = v₀ − g·t·ŷ；`massless` 为 true 时保持 v₀（动量切片 3，设计 §8.2）。"
+  def velocity(v0, t, massless \\ false)
+  def velocity({vx, vy, vz}, _t, true), do: {vx * 1.0, vy * 1.0, vz * 1.0}
+  def velocity({vx, vy, vz}, t, false), do: {vx * 1.0, vy - @gravity * t, vz * 1.0}
+
   @doc "物理体占据观察窗口的宏格（出发点与落点）。"
   def cells(%{origin: origin, rest: rest}), do: Enum.uniq([macro(origin), macro(rest)])
 

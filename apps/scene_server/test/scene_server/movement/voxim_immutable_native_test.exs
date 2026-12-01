@@ -45,7 +45,7 @@ defmodule SceneServer.Movement.VoximImmutableNativeTest do
     replay = fn handle, jump ->
       Enum.reduce(1..120, start, fn tick, s ->
         [{1, next, _, _}] =
-          Native.step_characters(handle, p, [{1, s, {0.0, 0.0, if(tick == 1, do: jump, else: 0)}, 1.0, 1.0}])
+          Native.step_characters(handle, p, [{1, s, {0.0, 0.0, if(tick == 1, do: jump, else: 0)}, 1.0, 1.0, []}])
 
         next
       end)

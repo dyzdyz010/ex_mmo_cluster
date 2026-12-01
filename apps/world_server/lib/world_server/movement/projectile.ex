@@ -69,6 +69,19 @@ defmodule WorldServer.Movement.Projectile do
     {:sample, age, actor, hit, now}
   end
 
+  @doc "动量切片 3（E3）：异步收集全集群当前存活角色的实时上下文（位置、速度、质量、胶囊），供 World 裁决爆发冲击波。"
+  def burst_candidates do
+    routes = Application.get_env(:world_server, :movement_routes, %{})
+
+    for {_scene_id, route} <- Enum.sort(routes),
+        {:ok, players} <- [Scene.burst_candidates(route.scene_ref)],
+        player <- players,
+        {:ok, context} <- [Player.hit_context(player)],
+        context.status != :dead do
+      context
+    end
+  end
+
   @doc "持久目标只按原角色重新找当前 owner；Player 复核会话/生命，已经接纳的重投返回原收据。"
   def deliver(hit) do
     case WorldServer.Movement.character_owner(hit.target.id) do

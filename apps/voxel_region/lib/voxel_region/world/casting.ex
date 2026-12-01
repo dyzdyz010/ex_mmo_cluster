@@ -67,7 +67,7 @@ defmodule VoxelRegion.World.Casting do
   """
   require Logger
   alias VoxelRegion.{Access, AnimaField, Damage}
-  alias VoxelRegion.Magic.{Cost, Program, Structure}
+  alias VoxelRegion.Magic.{Cost, Momentum, Program, Structure}
   alias VoxelRegion.World.{Clock, Log, MagicAdmission, Observation, Structures, Thermal, Tools}
   import VoxelRegion.World.Canonical
 
@@ -740,22 +740,50 @@ defmodule VoxelRegion.World.Casting do
                 "predicted_flight_s=#{body.flight_s} predicted_rest=#{inspect(body.rest)}"
             )
 
-        commit_settlement(state, pending, checked, quote, %{
-          thermal: thermal,
-          rows: [],
-          balance_mj: funding.balance_mj,
-          left_mj: funding.balance_mj - quote.total_mj,
-          spent_mj: quote.total_mj,
-          outcome: nil,
-          record: %{live: 0, outcome: 0, fail_step: 0},
-          extra: %{structures: %{s.id => Structures.record(body, entry.wire, 1)}},
-          log: "outcome=built sid=#{inspect(s.id)} created_mj=#{created_mj} waste_mj=#{waste_mj}"
-        })
+        {reply, settled} =
+          commit_settlement(state, pending, checked, quote, %{
+            thermal: thermal,
+            rows: [],
+            balance_mj: funding.balance_mj,
+            left_mj: funding.balance_mj - quote.total_mj,
+            spent_mj: quote.total_mj,
+            outcome: nil,
+            record: %{live: 0, outcome: 0, fail_step: 0},
+            extra: %{structures: %{s.id => Structures.record(body, entry.wire, 1)}},
+            log: "outcome=built sid=#{inspect(s.id)} created_mj=#{created_mj} waste_mj=#{waste_mj}"
+          })
+
+        # 动量切片 3（设计 §8.3）：发射有质量结构时异步向施法者交付反冲 J_recoil = -m_p·v_0（不阻塞 World 提交）。
+        dispatch_throw_recoil(settled, seq, actor, body)
+        {reply, settled}
 
       {:error, reason, state} ->
         settle_rejected(state, pending, :release, reason, checked.effect)
     end
   end
+
+  defp dispatch_throw_recoil(state, seq, %{cid: cid, identity: identity, life_generation: life} = actor, body) do
+    backend = Map.get(state, :projectile_backend)
+
+    with j when j != nil <- Momentum.throw_recoil(body.mass_g, body.velocity),
+         true <- backend != nil and function_exported?(backend, :deliver, 1) do
+      hit = %{
+        key: {:throw_recoil, state.cv, seq},
+        actor: %{cid: cid, position: Map.get(actor, :position, body.origin), identity: identity},
+        target: %{id: cid, identity: identity, life_generation: life},
+        impulse_ns: j,
+        source_kind: 3,
+        impact_time_us: body.t0_us,
+        position: body.origin
+      }
+
+      Task.start(fn -> backend.deliver(hit) end)
+    end
+
+    :ok
+  end
+
+  defp dispatch_throw_recoil(_state, _seq, _actor, _body), do: :ok
 
   # 建构在第 k 步中断（设计 §5.5、v2.11 W7）：扣第 1..k 步累计支出，付到耗尽为止；〈取〉的取能不发生，扣费以余额为限
   # （`cast_funding/3`）。全部支出在形成位置按释放形态分成有限热源与辐射账；落不进该格时全部计入辐射账。

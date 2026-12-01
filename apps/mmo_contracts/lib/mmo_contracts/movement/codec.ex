@@ -34,6 +34,15 @@ defmodule MmoContracts.Movement.Codec do
     4 =>
       {Movement.SpeedScale,
        [identity: :identity, apply_tick: :u64, factor: :f64, input_limit: :f64]},
+    5 =>
+      {Movement.Impulse,
+       [
+         identity: :identity,
+         apply_tick: :u64,
+         impulse_seq: :u64,
+         impulse_ns: :vec3,
+         source_kind: :u8
+       ]},
     3 =>
       {Movement.Snapshot,
        [
@@ -86,6 +95,17 @@ defmodule MmoContracts.Movement.Codec do
 
   defp accept_m1(%Movement.SpeedScale{apply_tick: tick, factor: factor, input_limit: limit}) do
     true = tick > 0 and factor > 0.0 and factor <= 1.0 and limit > 0.0 and limit <= 1.0
+    :ok
+  end
+
+  defp accept_m1(%Movement.Impulse{
+         apply_tick: tick,
+         impulse_seq: seq,
+         impulse_ns: {jx, jy, jz},
+         source_kind: kind
+       }) do
+    mag2 = jx * jx + jy * jy + jz * jz
+    true = tick > 0 and seq > 0 and kind in 0..3 and mag2 > 0.0
     :ok
   end
 

@@ -68,6 +68,9 @@ defmodule SceneServer.Movement.ToolActionTest do
       effect_receipts: %{},
       movement_scales: [{0, 1.0, 1.0}],
       brace_recover_until_tick: nil,
+      pending_impulses: [],
+      impulse_seq: 0,
+      push_attribution: nil,
       tool_action: nil,
       action: nil,
       tick: 40,
@@ -278,7 +281,8 @@ defmodule SceneServer.Movement.ToolActionTest do
       area_radius_m: 1.0,
       area_offset_m: 2.0,
       aim_max_deg: 45.0,
-      body_impact: %{energy_j: 1614.43, impulse_ns: 150.0, contact_kind: "blunt"}
+      # 非推进 mock Owner 只验 g=6 选靶与 Harm 门禁，设为 0 冲量同步结算；工具击退见 ImpulseTest。
+      body_impact: %{energy_j: 1614.43, impulse_ns: 0.0, contact_kind: "blunt"}
     }
 
     single =

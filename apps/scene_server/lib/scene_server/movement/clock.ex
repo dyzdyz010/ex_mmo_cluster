@@ -24,4 +24,11 @@ defmodule SceneServer.Movement.Clock do
 
   @doc "已初始化 Scene 的 tick 零点，沿现有单调映射表达为服务器时间。"
   def origin_us(state), do: state.time_origin + state.mono_origin - state.time_mono_origin
+
+  @doc "将服务器时间（微秒）反算为对应的公共时钟 tick（设计 §15.6 E4 / I1）。"
+  def tick_at_us(%{mono_origin: nil}, _server_us), do: 0
+
+  def tick_at_us(state, server_us) when is_integer(server_us) do
+    max(0, Integer.floor_div((server_us - origin_us(state)) * 60, 1_000_000))
+  end
 end

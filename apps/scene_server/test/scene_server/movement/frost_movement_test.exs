@@ -160,7 +160,7 @@ defmodule SceneServer.Movement.FrostMovementTest do
     state = input(state, [9, 10])
 
     for _ <- 1..2 do
-      assert_receive {:stepped, profile, [{20, _, {1.0, +0.0, 0}, 1.0, 1.0}]}
+      assert_receive {:stepped, profile, [{20, _, {1.0, +0.0, 0}, 1.0, 1.0, []}]}
       assert profile == state.config.profile_tuple
     end
 
@@ -168,7 +168,7 @@ defmodule SceneServer.Movement.FrostMovementTest do
     {:noreply, state} = Player.handle_info({:timeline, 12, 0, 1, [], []}, state)
 
     for _ <- 1..2 do
-      assert_receive {:stepped, profile, [{20, _, {1.0, +0.0, 0}, 0.65, 1.0}]}
+      assert_receive {:stepped, profile, [{20, _, {1.0, +0.0, 0}, 0.65, 1.0, []}]}
       assert profile == state.config.profile_tuple
     end
 
@@ -293,7 +293,7 @@ defmodule SceneServer.Movement.FrostMovementTest do
     {:noreply, state} = Player.handle_info({:timeline, 70, 0, 1, [], []}, state)
 
     for _ <- 11..70 do
-      assert_receive {:stepped, profile, [{20, _, {1.0, +0.0, 1}, 0.65, 0.35}]}
+      assert_receive {:stepped, profile, [{20, _, {1.0, +0.0, 1}, 0.65, 0.35, []}]}
       assert profile == state.config.profile_tuple
     end
 

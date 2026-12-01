@@ -1,7 +1,7 @@
 //! 已发布碰撞版本的只读 BEAM 边界；事务在私有副本中构建完成后发布。
 use rustler::{Atom, Binary, Encoder, Env, Error, NifResult, ResourceArc, Term};
 use voxim_movement::{
-    movement::{ContactFact, Input, Profile, State, StepOutput},
+    movement::{ContactFact, ImpulseInput, Input, Profile, State, StepOutput},
     online::{self, ChunkCoord, Vec3, World},
 };
 
@@ -130,32 +130,40 @@ fn set_chunks<'a>(env:Env<'a>, resource:ResourceArc<WorldResource>, operations:V
     Ok(ResourceArc::new(WorldResource(world)).encode(env))
 }
 
+fn impulse_input((j, source_kind): (Triple, u8)) -> NifResult<ImpulseInput> {
+    let v = vector(j)?;
+    if source_kind > 3 { return Err(Error::BadArg); }
+    Ok(ImpulseInput { impulse_ns: [v.x, v.y, v.z], source_kind, _pad: [0; 7] })
+}
+
 #[rustler::nif(schedule = "DirtyCpu")]
 fn step_characters(
     env:Env<'_>,
     resource:ResourceArc<WorldResource>,
     p:Term,
-    characters:Vec<(u64,StateTuple,(f64,f64,u32),f64,f64)>
+    characters:Vec<(u64,StateTuple,(f64,f64,u32),f64,f64,Vec<(Triple,u8)>)>
 )->NifResult<Vec<(u64,StateTuple,Vec<ContactTuple>,EnergyTuple)>> {
     let _ = env;
     let p=profile(p)?;
     let mut previous=None;
-    let characters=characters.into_iter().map(|(id,s,(x,z,flags),movement_factor,input_limit)| {
+    let characters=characters.into_iter().map(|(id,s,(x,z,flags),movement_factor,input_limit,impulses)| {
         if previous.is_some_and(|p|p>=id) {return Err(Error::BadArg);}
         previous=Some(id);
+        let impulses=impulses.into_iter().map(impulse_input).collect::<NifResult<Vec<_>>>()?;
         Ok((
             id,
             state(s)?,
             Input{x:finite(x)?,z:finite(z)?,action_flags:action_flags(flags)?},
             unit_factor(movement_factor)?,
             unit_factor(input_limit)?,
+            impulses,
         ))
     }).collect::<NifResult<Vec<_>>>()?;
     let world=&resource.0;
     #[cfg(feature = "concurrency-test")]
     concurrency::meet(env);
-    Ok(characters.into_iter().map(|(id,s,i,mf,il)| {
-        let (next,contacts,energy)=output_tuple(world.step(&p,s,i,mf,il,&[]));
+    Ok(characters.into_iter().map(|(id,s,i,mf,il,impulses)| {
+        let (next,contacts,energy)=output_tuple(world.step(&p,s,i,mf,il,&impulses));
         (id,next,contacts,energy)
     }).collect())
 }

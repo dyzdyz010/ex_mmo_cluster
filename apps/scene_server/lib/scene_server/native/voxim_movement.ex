@@ -14,9 +14,9 @@ defmodule SceneServer.Native.VoximMovement do
   def world_stats(_world), do: :erlang.nif_error(:nif_not_loaded)
   @doc "按唯一 coord 升序构建新只读版本，返回新句柄；原句柄不变，BVH 仅刷新一次。"
   def set_chunks(_world, _operations), do: :erlang.nif_error(:nif_not_loaded)
-  @doc "按 entity_id 升序以 1/60 秒各推进一次（输入项为 {id, state, {x, z, action_flags}, movement_factor, input_limit}），返回同序 {id, state, contacts, energy}。"
+  @doc "按 entity_id 升序以 1/60 秒各推进一次（输入项为 {id, state, {x, z, action_flags}, movement_factor, input_limit, impulses}，每笔冲量为 {{jx, jy, jz}, source_kind}），返回同序 {id, state, contacts, energy}。"
   def step_characters(_world, _profile, _characters), do: :erlang.nif_error(:nif_not_loaded)
-  @doc "返回共享内核本步查询的保守米制 AABB（impulse_dv_bound 为本步外力冲量 Δv 上界，切片 1 传 0.0）。"
+  @doc "返回共享内核本步查询的保守米制 AABB（impulse_dv_bound 为本步外力冲量 Δv 上界）。"
   def query_bounds(_profile, _state, _impulse_dv_bound), do: :erlang.nif_error(:nif_not_loaded)
   @doc "越界固定步停在上一合法状态，复用两端共享的活动范围接纳规则。"
   def constrain_travel(_previous, _next, _bounds), do: :erlang.nif_error(:nif_not_loaded)

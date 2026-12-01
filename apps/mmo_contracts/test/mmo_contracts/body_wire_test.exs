@@ -52,29 +52,28 @@ defmodule MmoContracts.BodyWireTest do
   }
 
   test "Hello 49 rejects older wire versions" do
-    assert Session.Codec.protocol_version() == 50
+    assert Session.Codec.protocol_version() == 51
 
     {:ok, packet} =
       Session.Codec.encode(%Session.Hello{
-        protocol_version: 50,
+        protocol_version: 51,
         kernel_id: <<1::256>>,
         profile_id: <<2::256>>
       })
 
-    <<prefix::binary-size(9), 50::16, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), 51::16, tail::binary>> = IO.iodata_to_binary(packet)
 
     for old <- [31, 32, 34, 35, 36, 37, 38, 42, 43, 44, 45, 48] do
       assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<old::16>> <> tail)
     end
   end
 
-  # 身体闭环 H2（Hello 31）：复活瞬移 Voxel.Relocate（M1 Voxel 领域 3、kind 6，大端）。体 83 字节 = 0x53：
-  # identity (1, 2, 3) 24 + apply_tick 45 (0x2D) 8 + 状态 51（位置 (40.0, 500.5, 40.0)：0x4044…、0x407F48…；速度 0；
-  # 着地 1；yaw 16384 = 0x4000）。客户端 Automation 用同一串手写字节。
-  test "Relocate 冻结样本：编码逐字节相等、解码还原" do
+  # 身体闭环 H2（Hello 31）/ 动量切片 2（Hello 51）：复活瞬移 Voxel.Relocate（M1 Voxel 领域 3、kind 6，大端）。体 84 字节 = 0x54：
+  # identity (1, 2, 3) 24 + apply_tick 45 (0x2D) 8 + 状态 51 + flags 1（0x01 清待应用冲量）。
+  test "Relocate 冻结样本：编码逐字节相等、解码还原并拒绝非法 flags" do
     sample =
       Base.decode16!(
-        "FF0001030600000053" <>
+        "FF0001030600000054" <>
           "0000000000000001" <>
           "0000000000000002" <>
           "0000000000000003" <>
@@ -82,7 +81,7 @@ defmodule MmoContracts.BodyWireTest do
           "4044000000000000" <>
           "407F480000000000" <>
           "4044000000000000" <>
-          "0000000000000000" <> "0000000000000000" <> "0000000000000000" <> "01" <> "4000"
+          "0000000000000000" <> "0000000000000000" <> "0000000000000000" <> "01" <> "4000" <> "01"
       )
 
     value = %MmoContracts.Voxel.Relocate{
@@ -93,12 +92,16 @@ defmodule MmoContracts.BodyWireTest do
         velocity: {0.0, 0.0, 0.0},
         grounded: 1,
         yaw: 16384
-      }
+      },
+      flags: 1
     }
 
     {:ok, bytes} = MmoContracts.Voxel.Codec.encode_m1(value)
     assert IO.iodata_to_binary(bytes) == sample
     assert {:ok, ^value} = MmoContracts.Voxel.Codec.decode_m1(sample)
+
+    bad_flags = binary_part(sample, 0, byte_size(sample) - 1) <> <<4>>
+    assert {:error, _} = MmoContracts.Voxel.Codec.decode_m1(bad_flags)
   end
 
   # 身体闭环 H1（Hello 29）：进食沿用 0x7F 生产信封（38 字节），action 5、material = 可食材料（这里蒲公英 36），坐标不用、填 0。

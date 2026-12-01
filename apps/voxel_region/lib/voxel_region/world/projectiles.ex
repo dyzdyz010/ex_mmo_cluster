@@ -124,9 +124,26 @@ defmodule VoxelRegion.World.Projectiles do
   defp delivery_shot(%{body: body, delivery: d}),
     do: %{age_s: body.flight_s, impact_delivery: receipt(d)}
 
-  @doc "冻结交付的收据（Player `receive_effect` 与 kind14 回执的输入，沿 v1 形状；`q_j` 为进入组织的焦耳）。"
-  def receipt(d),
-    do: %{key: d.key, actor: d.actor, target: d.target, q_j: d.q_mj / 1000, position: d.position}
+  @doc "冻结交付的收据（Player `receive_effect` 与 kind14 回执的输入，沿 v1 形状；动量切片 3 携带物理冲量与机械耗散）。"
+  def receipt(d) do
+    base = %{key: d.key, actor: d.actor, target: d.target, q_j: d.q_mj / 1000, position: d.position}
+
+    case Map.get(d, :impulse_ns) do
+      {jx, jy, jz} = j when jx * jx + jy * jy + jz * jz > 0.0 ->
+        mech_j = Map.get(d, :mech_loss_j, 0.0)
+
+        base
+        |> Map.merge(%{impulse_ns: j, source_kind: 2, impact_time_us: d.sampled_us})
+        |> then(fn m ->
+          if mech_j > 0.0,
+            do: Map.put(m, :mechanical, %{energy_j: mech_j, contact_kind: :blunt, part: :torso}),
+            else: m
+        end)
+
+      _ ->
+        base
+    end
+  end
 
   # 不采样人物的飞行体：只求墙钟时长（服务器时间线，`MmoContracts.ServerTime`），不早于已推进的时长。
   defp local_results(shots, clock) do

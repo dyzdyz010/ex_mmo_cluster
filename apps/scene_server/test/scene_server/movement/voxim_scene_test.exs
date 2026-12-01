@@ -493,7 +493,7 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
         {x, z} = {0.0, 0.0}
 
         [{20, next, _, _}] =
-          native.step_characters(world, profile, [{20, state, {x, z, 0}, 1.0, 1.0}])
+          native.step_characters(world, profile, [{20, state, {x, z, 0}, 1.0, 1.0, []}])
 
         next
       end)

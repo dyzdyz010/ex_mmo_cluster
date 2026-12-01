@@ -43,6 +43,9 @@ defmodule SceneServer.Movement.Scene do
   @doc "当前战斗场成员路由；只在工具请求时使用，身体事实仍由 Player 提供。"
   def tool_candidates(scene), do: GenServer.call(scene, :tool_candidates)
 
+  @doc "动量切片 3（E3）：爆发冲击波成员路由（包含施法者自作用，不因 combat_scope 关闭而跳过；跨玩家仍由 Harm 门禁）。"
+  def burst_candidates(scene), do: GenServer.call(scene, :burst_candidates)
+
   @doc "查询此 Scene 当前持有的角色 owner；角色可正在移交，接纳权限由 Player 判断。"
   def character_owner(scene, cid), do: GenServer.call(scene, {:character_owner, cid})
 
@@ -235,6 +238,12 @@ defmodule SceneServer.Movement.Scene do
          {:ok,
           state.characters |> Map.values() |> Enum.sort_by(& &1.id) |> Enum.map(& &1.player)},
          state}
+  end
+
+  def handle_call(:burst_candidates, _, state) do
+    {:reply,
+     {:ok, state.characters |> Map.values() |> Enum.sort_by(& &1.id) |> Enum.map(& &1.player)},
+     state}
   end
 
   def handle_call({:character_owner, cid}, _, state) do

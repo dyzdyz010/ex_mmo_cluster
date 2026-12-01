@@ -6,10 +6,11 @@ defmodule MmoContracts.VoximM1ContractTest do
   @root Path.expand("../../../../../Voxim/Docs/M1", __DIR__)
   Code.require_file(Path.join(@root, "tools/capture_movement_wire.exs"))
 
-  # 历史双方样本保持冻结；Hello 50 双方黄金字节落在 movement-wire-v50。
+  # 历史双方样本保持冻结；Hello 51 双方黄金字节落在 movement-wire-v51。
   @fixtures Path.join(@root, "fixtures/movement-wire-v43")
   @v42 Path.join(@root, "fixtures/movement-wire-v42")
   @v50 Path.join(@root, "fixtures/movement-wire-v50")
+  @v51 Path.join(@root, "fixtures/movement-wire-v51")
 
   defp replace(bytes, offset, value) do
     <<prefix::binary-size(^offset), _::binary-size(byte_size(^value)), rest::binary>> = bytes
@@ -77,10 +78,10 @@ defmodule MmoContracts.VoximM1ContractTest do
 
   test "历史双方 v42/v43 Hello 与旧 122 B Profile 拒绝；Hello 50 匹配 v2 profile_id" do
     {1, value, current} = packet("hello")
-    assert value.protocol_version == 50
+    assert value.protocol_version == 51
     assert {:ok, ^value} = Codec.decode(current)
 
-    for {version, fixtures} <- [{42, @v42}, {43, @fixtures}], producer <- ["elixir", "ue"] do
+    for {version, fixtures} <- [{42, @v42}, {43, @fixtures}, {50, @v50}], producer <- ["elixir", "ue"] do
       old = File.read!(Path.join(fixtures, "#{producer}_hello.bin"))
       assert binary_part(old, 9, 2) == <<version::16>>
       assert {:error, :invalid_m1_message} = Codec.decode(old)
@@ -92,19 +93,59 @@ defmodule MmoContracts.VoximM1ContractTest do
       assert {:error, :invalid_m1_message} = Codec.decode(old_start)
     end
 
-    # Hello 50 双方黄金字节全量逐字节对拍（含 hello / session_start / profile_order / profile / profile_id）。
+    # Hello 51 双方黄金字节全量逐字节对拍（含 hello / session_start / profile_order / profile / profile_id）。
     for {name, domain, value} <- VoximM1Vectors.vectors(), producer <- ["elixir", "ue"] do
-      golden = File.read!(Path.join(@v50, "#{producer}_#{name}.bin"))
+      golden = File.read!(Path.join(@v51, "#{producer}_#{name}.bin"))
       assert {:ok, ^value} = VoximM1Vectors.decode(domain, golden)
       assert {:ok, ^golden} = VoximM1Vectors.encode(domain, value)
     end
 
     for producer <- ["elixir", "ue"] do
       assert Codec.encode_profile(VoximM1Vectors.profile()) ==
-               File.read!(Path.join(@v50, "#{producer}_profile.bin"))
+               File.read!(Path.join(@v51, "#{producer}_profile.bin"))
 
       assert Codec.profile_id(VoximM1Vectors.profile(), VoximM1Vectors.blocking_hash()) ==
-               File.read!(Path.join(@v50, "#{producer}_profile_id.bin"))
+               File.read!(Path.join(@v51, "#{producer}_profile_id.bin"))
+    end
+  end
+
+  test "Hello 51 Movement.Impulse 65 B 载荷往返且拒绝零冲量、非法 source_kind 与 NaN" do
+    id = VoximM1Vectors.identity()
+
+    for source_kind <- 0..3 do
+      msg = %Movement.Impulse{
+        identity: id,
+        apply_tick: 120,
+        impulse_seq: source_kind + 1,
+        impulse_ns: {300.0, 120.5, -45.25},
+        source_kind: source_kind
+      }
+
+      {:ok, bytes} = Movement.Codec.encode(msg)
+      bin = IO.iodata_to_binary(bytes)
+      assert byte_size(bin) == 9 + 65
+      assert {:ok, ^msg} = Movement.Codec.decode(bin)
+    end
+
+    # 零冲量、apply_tick=0、impulse_seq=0、source_kind=4 全部拒绝
+    {:ok, valid} =
+      Movement.Codec.encode(%Movement.Impulse{
+        identity: id,
+        apply_tick: 120,
+        impulse_seq: 1,
+        impulse_ns: {1.0, 0.0, 0.0},
+        source_kind: 0
+      })
+
+    valid = IO.iodata_to_binary(valid)
+    zero_j = replace(valid, 9 + 40, <<0.0::float-64, 0.0::float-64, 0.0::float-64>>)
+    nan_j = replace(valid, 9 + 40, <<0x7FF8000000000000::64>>)
+    bad_kind = replace(valid, 9 + 64, <<4>>)
+    zero_tick = replace(valid, 9 + 24, <<0::64>>)
+    zero_seq = replace(valid, 9 + 32, <<0::64>>)
+
+    for bad <- [zero_j, nan_j, bad_kind, zero_tick, zero_seq] do
+      assert {:error, :invalid_m1_message} = Movement.Codec.decode(bad)
     end
   end
 

@@ -5,7 +5,7 @@ defmodule MmoContracts.ProjectileWireTest do
   alias Session.Codec
 
   test "Hello48 和人物命中 108B 手写字段顺序" do
-    assert Codec.protocol_version() == 50
+    assert Codec.protocol_version() == 51
 
     bytes =
       <<255, 1::16, 1, 14, 108::32, 1::64, 2::64, 3::64, 40::64, 30::64, 0::32, 10::64, 11::64,

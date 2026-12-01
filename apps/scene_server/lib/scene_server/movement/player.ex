@@ -47,11 +47,17 @@ defmodule SceneServer.Movement.Player do
     :revive,
     :movement_scales,
     :brace_recover_until_tick,
+    :pending_impulses,
+    :impulse_seq,
+    :push_attribution,
     :life_generation,
     :effect_receipts,
     :tool_action,
     :teleported_at_us
   ]
+
+  @push_attribution_ttl_ticks 600
+  @push_attribution_steady_ticks 90
 
   @doc "由 Scene 的 DynamicSupervisor 创建；断线不从派生状态重启。"
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -274,6 +280,11 @@ defmodule SceneServer.Movement.Player do
         # 空中蓄势缓冲（Hold-to-Brace）成功卸力后的收势限速截止 tick（设计 §7.2 F1，候选 0.35 s = 21 ticks）；
         # nil 表示当前无收势限速。经既有 movement_scales 发布 input_limit，不新增 Session.State 字段。
         brace_recover_until_tick: nil,
+        # 动量切片 2（设计 §9.1 / D5）：已定拍待在 apply_tick 执行的外力冲量队列与单调序列号。
+        pending_impulses: [],
+        impulse_seq: 0,
+        # 动量切片 2（设计 §11.2 F2）：单槽推落归因标签（外力推飞后 10 s 内二次撞伤归责，站稳 1.5 s 或主动起跳清除）。
+        push_attribution: nil,
         action: nil,
         action_seq: 0,
         # 只持有本Player转交的施法/报价等待；World接纳和支付真值仍由原owner维护。
@@ -503,12 +514,19 @@ defmodule SceneServer.Movement.Player do
 
   def handle_call({:hit_context, _}, _, state), do: {:reply, {:error, :invalid_state}, state}
 
-  def handle_call({:receive_effect, effect}, _, state) do
+  def handle_call({:receive_effect, effect}, from, state) do
     receipts = state.effect_receipts
+    self_effect? = Map.get(effect, :actor) != nil and Map.get(effect.actor, :cid) == state.id
+    bypass_harm? = self_effect? or Map.get(effect, :bypass_harm, false) == true
 
     cond do
       Map.has_key?(receipts, effect.key) ->
-        {:reply, {:ok, Map.fetch!(receipts, effect.key)}, state}
+        receipt = Map.fetch!(receipts, effect.key)
+        log_impulse_replay(state, effect, receipt)
+        {:reply, {:ok, receipt}, state}
+
+      Enum.any?(state.pending_impulses, &(&1.effect.key == effect.key)) ->
+        attach_pending_impulse_reply(state, effect.key, from)
 
       state.life_generation != effect.target.life_generation or state.body.status == :dead ->
         {:reply, {:error, :stale_life}, state}
@@ -519,32 +537,77 @@ defmodule SceneServer.Movement.Player do
       not state.ready or state.transfer != nil or state.failure != nil ->
         {:reply, {:error, :invalid_state}, state}
 
-      not Harm.permitted?(
-        Map.get(state.config, :combat_scope),
-        effect.actor.position,
-        state.state.position
-      ) ->
+      not bypass_harm? and
+          not Harm.permitted?(
+            Map.get(state.config, :combat_scope),
+            effect.actor.position,
+            state.state.position
+          ) ->
         {:reply, {:error, :combat_not_permitted}, state}
 
       true ->
-        # 即时作用使用本次 live owner 采样的命中几何；采样后继续移动不撤回该作用。
-        # 提交仍复核生命、存活和当前战斗范围，不能把等待 World 的时间当成“必须站定”。
-        {receipt, next} = apply_effect(state, effect)
+        case impulse_for_effect(state, effect) do
+          {:impulse, impulse_ns, source_kind} ->
+            requested_tick =
+              case Map.get(effect, :impact_time_us) do
+                us when is_integer(us) -> Clock.tick_at_us(state, us)
+                _ -> state.tick + 1
+              end
 
-        next =
-          %{next | effect_receipts: Map.put(receipts, effect.key, receipt)}
-          |> persist_body()
+            apply_tick = max(state.tick + 1, max(state.simulation_tick + 1, requested_tick))
+            impulse_seq = state.impulse_seq + 1
 
-        # 伤口事件（设计 §5.5 打断行；Q6-5 手感项，8b 实跑请用户确认，见 `2026-11-26-p1-closure-slices4-8.md` §11.3 #30）：
-        # 只有 Body 新增创伤（traumas 改变）才打断前摇，投射物热等不改 traumas 的作用不算。
-        next =
-          if next.body.traumas != state.body.traumas do
-            next |> interrupt_spell(:interrupted_wounded) |> publish_movement_scale(next.body)
-          else
-            next
-          end
+            reliable(state, :voxel, %Movement.Impulse{
+              identity: state.identity,
+              apply_tick: apply_tick,
+              impulse_seq: impulse_seq,
+              impulse_ns: impulse_ns,
+              source_kind: source_kind
+            })
 
-        {:reply, {:ok, receipt}, publish_effect(next, effect, receipt)}
+            item = %{
+              apply_tick: apply_tick,
+              impulse_seq: impulse_seq,
+              impulse_ns: impulse_ns,
+              source_kind: source_kind,
+              effect: effect,
+              reply_to: from
+            }
+
+            next = %{
+              state
+              | impulse_seq: impulse_seq,
+                pending_impulses: state.pending_impulses ++ [item]
+            }
+
+            character_event(next, next, :movement_impulse, %{
+              effect_key: inspect(effect.key),
+              source_kind: source_kind,
+              apply_tick: apply_tick,
+              impulse_seq: impulse_seq,
+              impulse_ns: Tuple.to_list(impulse_ns),
+              disposition: :queued
+            })
+
+            # D5：挂起调用方 from 不阻塞 Player 与 World，到达 apply_tick 结算后单次 GenServer.reply。
+            {:noreply, next}
+
+          :none ->
+            {receipt, next} = apply_effect(state, effect)
+
+            next =
+              %{next | effect_receipts: Map.put(receipts, effect.key, receipt)}
+              |> persist_body()
+
+            next =
+              if next.body.traumas != state.body.traumas do
+                next |> interrupt_spell(:interrupted_wounded) |> publish_movement_scale(next.body)
+              else
+                next
+              end
+
+            {:reply, {:ok, receipt}, publish_effect(next, effect, receipt)}
+        end
     end
   end
 
@@ -1379,7 +1442,15 @@ defmodule SceneServer.Movement.Player do
   defp seal_body(state) do
     # 同一发送者到流的屏障：cut 中的在途窗口请求必须已经被流接纳；不等待 World 或快照完成。
     if state.stream, do: :ok = CollisionStream.synchronize(state.stream)
-    state = persist_body(state)
+    # D5 / S2-3：移交封口时对挂起回复立即回 {:retry, :target_unavailable}，
+    # 但保留已下发客户端的 pending_impulses 随 @carried_fields 到新 owner，避免双端分叉。
+    carried_impulses =
+      Enum.map(state.pending_impulses, fn item ->
+        if item.reply_to, do: GenServer.reply(item.reply_to, {:retry, :target_unavailable})
+        %{item | reply_to: nil}
+      end)
+
+    state = %{state | pending_impulses: carried_impulses} |> persist_body()
     fence(state)
 
     checkpoint =
@@ -1443,18 +1514,41 @@ defmodule SceneServer.Movement.Player do
   end
 
   defp apply_effect(state, %{q_j: q} = hit) do
-    next = absorb_heat(state, q, q)
+    next = if q > 0.0, do: absorb_heat(state, q, q), else: state
 
-    character_event(next, next, :projectile_heat, %{
-      projectile: inspect(hit.key),
-      source_id: hit.actor.cid,
-      target_id: state.id,
-      target_life: state.life_generation,
-      q_j: q,
-      tissue_j: q
-    })
+    next =
+      case Map.get(hit, :mechanical) do
+        %{energy_j: e_j, part: part} = mech when is_number(e_j) and e_j > 0 ->
+          body =
+            Body.mechanical_impact(next.body, %{
+              part: part,
+              energy_j: e_j / 1,
+              contact_kind: Map.get(mech, :contact_kind, :blunt)
+            })
+
+          %{next | body: body}
+
+        _ ->
+          next
+      end
+
+    if q > 0.0 do
+      character_event(next, next, :projectile_heat, %{
+        projectile: inspect(hit.key),
+        source_id: hit.actor.cid,
+        target_id: state.id,
+        target_life: state.life_generation,
+        q_j: q,
+        tissue_j: q
+      })
+    end
 
     {Map.take(hit, [:key, :q_j, :position, :target, :actor]), next}
+  end
+
+  defp apply_effect(state, %{impulse_ns: _} = hit) do
+    {Map.take(hit, [:key, :impulse_ns, :source_kind, :energy_j, :position, :target, :actor]),
+     state}
   end
 
   # 工具回执即时下发双方并发布身体；投射物收据由 World 事务提交后经 `{:projectile_receipt}` 下发。
@@ -1468,7 +1562,200 @@ defmodule SceneServer.Movement.Player do
     publish_body(state, receipt.body)
   end
 
-  defp publish_effect(state, %{q_j: _}, _), do: state
+  defp publish_effect(state, _, _), do: state
+
+  # 动量切片 2：判断作用是否携带非零瞬时外力冲量，工具目录 impulse_ns 沿攻击者→目标方向施加并附微小抬升。
+  defp impulse_for_effect(_state, %{impulse_ns: {jx, jy, jz}} = effect)
+       when is_number(jx) and is_number(jy) and is_number(jz) do
+    mag2 = jx * jx + jy * jy + jz * jz
+
+    if mag2 > 0.0 do
+      source_kind = Map.get(effect, :source_kind, 0)
+      {:impulse, {jx / 1, jy / 1, jz / 1}, source_kind}
+    else
+      :none
+    end
+  end
+
+  defp impulse_for_effect(state, %{impact: %{impulse_ns: mag}, actor: %{position: {ax, _ay, az}}})
+       when is_number(mag) and mag > 0 do
+    {tx, _ty, tz} = state.state.position
+    dx = tx - ax
+    dz = tz - az
+    horiz = :math.sqrt(dx * dx + dz * dz)
+    {hx, hz} = if horiz > 1.0e-6, do: {dx / horiz, dz / horiz}, else: {1.0, 0.0}
+    # 轻微抬升分量（0.25）使强重击能脱开地面抓地；归一化保持总冲量幅值等于 mag。
+    lift = 0.25
+    norm = :math.sqrt(1.0 + lift * lift)
+    {:impulse, {hx * mag / norm, lift * mag / norm, hz * mag / norm}, 1}
+  end
+
+  defp impulse_for_effect(_, _), do: :none
+
+  defp attach_pending_impulse_reply(state, key, from) do
+    case Enum.split_while(state.pending_impulses, &(&1.effect.key != key)) do
+      {before, [%{reply_to: nil} = item | tail]} ->
+        next = %{state | pending_impulses: before ++ [%{item | reply_to: from} | tail]}
+        {:noreply, next}
+
+      _ ->
+        {:reply, {:retry, :target_unavailable}, state}
+    end
+  end
+
+  defp log_impulse_replay(state, effect, receipt) do
+    if Map.has_key?(effect, :impulse_ns) or
+         match?(%{impact: %{impulse_ns: m}} when is_number(m) and m > 0, effect) do
+      character_event(state, state, :movement_impulse, %{
+        effect_key: inspect(effect.key),
+        source_kind: Map.get(effect, :source_kind, 0),
+        disposition:
+          case receipt do
+            {:cancelled, :target_revived} -> :cancelled_revived
+            _ -> :replayed_receipt
+          end
+      })
+    end
+  end
+
+  # 动量切片 2（设计 §9.4 / §10）：死亡／复活／清除冲量重定位时，未执行的待应用冲量转为稳定未应用终态，
+  # 写进 effect_receipts 防止旧 key 重投二次施加，并对挂起的 D5 调用方立即返回明确错误。
+  defp cancel_pending_impulses(%{pending_impulses: []} = state, _reason, _reply_error),
+    do: %{state | push_attribution: nil}
+
+  defp cancel_pending_impulses(state, reason, reply_error) do
+    receipts =
+      Enum.reduce(state.pending_impulses, state.effect_receipts, fn item, acc ->
+        if item.reply_to, do: GenServer.reply(item.reply_to, {:error, reply_error})
+
+        character_event(state, state, :movement_impulse, %{
+          effect_key: inspect(item.effect.key),
+          source_kind: item.source_kind,
+          apply_tick: item.apply_tick,
+          impulse_seq: item.impulse_seq,
+          impulse_ns: Tuple.to_list(item.impulse_ns),
+          disposition: if(reason == :target_revived, do: :cancelled_revived, else: :rejected)
+        })
+
+        Map.put(acc, item.effect.key, {:cancelled, reason})
+      end)
+
+    %{state | pending_impulses: [], push_attribution: nil, effect_receipts: receipts}
+    |> persist_body()
+  end
+
+  defp impulse_dv_bound(impulses, tick, mass_kg) do
+    Enum.reduce(impulses, 0.0, fn item, acc ->
+      if item.apply_tick == tick do
+        {jx, jy, jz} = item.impulse_ns
+        acc + :math.sqrt(jx * jx + jy * jy + jz * jz) / mass_kg
+      else
+        acc
+      end
+    end)
+  end
+
+  defp settle_due_impulses(state, [], _tick, _v_before, _v_after, _impulse_dk), do: state
+
+  defp settle_due_impulses(state, due_impulses, tick, v_before, v_after, impulse_dk) do
+    Enum.reduce(due_impulses, state, fn item, acc ->
+      effect = item.effect
+      {receipt, next} = apply_effect(acc, effect)
+
+      receipt =
+        if is_map(receipt) do
+          Map.merge(receipt, %{
+            apply_tick: tick,
+            impulse_seq: item.impulse_seq,
+            impulse_ns: item.impulse_ns,
+            delta_k_j: impulse_dk
+          })
+        else
+          receipt
+        end
+
+      next =
+        %{next | effect_receipts: Map.put(next.effect_receipts, effect.key, receipt)}
+        |> persist_body()
+
+      next =
+        if next.body.traumas != acc.body.traumas do
+          report = Body.report(next.body, 1.0)
+
+          next =
+            next
+            |> interrupt_spell(:interrupted_wounded)
+            |> publish_movement_scale(next.body)
+
+          if report.key != next.body_sent, do: publish_body(next, report), else: next
+        else
+          next
+        end
+
+      next = publish_effect(next, effect, receipt)
+
+      # F2：外源强推记录单槽推落归因标签（非本人、source_kind 0/1/2）。
+      next =
+        case effect do
+          %{actor: %{cid: cid, identity: actor_identity}}
+          when cid != next.id and item.source_kind in [0, 1, 2] ->
+            %{
+              next
+              | push_attribution: %{
+                  actor_cid: cid,
+                  actor_identity: actor_identity,
+                  expires_tick: tick + @push_attribution_ttl_ticks,
+                  grounded_since_tick: nil
+                }
+            }
+
+          _ ->
+            next
+        end
+
+      character_event(next, next, :movement_impulse, %{
+        effect_key: inspect(effect.key),
+        source_kind: item.source_kind,
+        apply_tick: tick,
+        impulse_seq: item.impulse_seq,
+        impulse_ns: Tuple.to_list(item.impulse_ns),
+        v_before: Tuple.to_list(v_before),
+        v_after: Tuple.to_list(v_after),
+        delta_k_j: impulse_dk,
+        disposition: :applied
+      })
+
+      if item.reply_to, do: GenServer.reply(item.reply_to, {:ok, receipt})
+      next
+    end)
+  end
+
+  defp update_push_attribution(%{push_attribution: nil} = state, _tick, _prev, _flags, _walk),
+    do: state
+
+  defp update_push_attribution(state, tick, prev_grounded, action_flags, walk_speed) do
+    attr = state.push_attribution
+    {vx, _vy, vz} = state.state.velocity
+    h_speed = :math.sqrt(vx * vx + vz * vz)
+    voluntary_jump? = prev_grounded == 1 and band(action_flags, Movement.Codec.action_jump()) != 0 and state.state.grounded == 0
+
+    cond do
+      voluntary_jump? or tick >= attr.expires_tick ->
+        %{state | push_attribution: nil}
+
+      state.state.grounded == 1 and h_speed <= walk_speed + 0.05 ->
+        since = attr.grounded_since_tick || tick
+
+        if tick - since >= @push_attribution_steady_ticks do
+          %{state | push_attribution: nil}
+        else
+          %{state | push_attribution: %{attr | grounded_since_tick: since}}
+        end
+
+      true ->
+        %{state | push_attribution: %{attr | grounded_since_tick: nil}}
+    end
+  end
 
   # 进入身体的热（J）只在这里累计：投射物命中与 World 接触热共用，下一次 1 Hz 推进时吃进 Body。
   defp absorb_heat(state, q_j, tissue_j) do
@@ -1965,7 +2252,11 @@ defmodule SceneServer.Movement.Player do
   # 死亡（Magic.md §6.10）：通知 World 在死亡点附近按 5% 掷骰掉落（`{:body_death, cid, 脚位}`，World 裁决并记账），
   # 并开始回会话出生点（`relocate/2`）。
   defp died(state) do
-    state = %{state | brace_recover_until_tick: nil} |> cancel_cast(:cast_cancelled)
+    state =
+      %{state | brace_recover_until_tick: nil}
+      |> cancel_pending_impulses(:target_revived, :target_dead)
+      |> cancel_cast(:cast_cancelled)
+
     {x, y, z} = state.state.position
     feet = {x, y - state.config.profile.half_height, z}
 
@@ -1981,6 +2272,7 @@ defmodule SceneServer.Movement.Player do
   end
 
   defp revive(state) do
+    state = cancel_pending_impulses(state, :target_revived, :target_dead)
     character_event(state, state, :body_revived, %{position: Tuple.to_list(state.state.position)})
 
     %{
@@ -2019,8 +2311,9 @@ defmodule SceneServer.Movement.Player do
       {:ok, native} ->
         tick = state.simulation_tick + 1
         spawned = from_pod(native, state.state.yaw)
+        state = cancel_pending_impulses(state, :target_relocated, :target_relocated)
 
-        reliable(state, :voxel, PlayerWire.relocate(state.identity, tick, spawned))
+        reliable(state, :voxel, PlayerWire.relocate(state.identity, tick, spawned, 1))
 
         character_event(state, state, :revive_relocate, %{
           apply_tick: tick,
@@ -2168,7 +2461,16 @@ defmodule SceneServer.Movement.Player do
       state.state == nil or state.simulation_tick >= state.tick ->
         state
 
-      not query_allowed?(state, state.state) ->
+      not query_allowed?(
+        state,
+        state.state,
+        nil,
+        impulse_dv_bound(
+          state.pending_impulses,
+          state.simulation_tick + 1,
+          elem(state.config.profile_tuple, 15)
+        )
+      ) ->
         fail(state, 4)
 
       true ->
@@ -2195,6 +2497,14 @@ defmodule SceneServer.Movement.Player do
           {x, z, action_flags} = input
           profile = state.config.profile_tuple
 
+          {due_impulses, remaining_impulses} =
+            Enum.split_with(state.pending_impulses, &(&1.apply_tick == tick))
+
+          due_impulses = Enum.sort_by(due_impulses, & &1.impulse_seq)
+          nif_impulses = Enum.map(due_impulses, &{&1.impulse_ns, &1.source_kind})
+          v_before = state.state.velocity
+          prev_grounded = state.state.grounded
+
           character_event(state, state, :input_selected, %{
             input_seq: if(frame == :joining_zero, do: nil, else: frame.input_seq),
             due_tick: tick,
@@ -2217,7 +2527,7 @@ defmodule SceneServer.Movement.Player do
           {us, [{_, result, contacts, energy}]} =
             :timer.tc(fn ->
               state.updates.native.step_characters(world, profile, [
-                {state.id, pod(state.state), input, movement_factor, input_limit}
+                {state.id, pod(state.state), input, movement_factor, input_limit, nif_impulses}
               ])
             end)
 
@@ -2239,6 +2549,7 @@ defmodule SceneServer.Movement.Player do
             )
 
           next = from_pod(constrained, yaw)
+          {_v_pre, impulse_dk, _fric_j, _cap_j, _dropped} = energy
 
           state = %{
             state
@@ -2251,8 +2562,12 @@ defmodule SceneServer.Movement.Player do
               substitutions:
                 state.substitutions + if(selection in [:held, :neutral], do: 1, else: 0),
               movement_scales: retire_movement_scales(state.movement_scales, tick),
+              pending_impulses: remaining_impulses,
               updates: CollisionUpdates.retire_before(state.updates, tick)
           }
+
+          state =
+            settle_due_impulses(state, due_impulses, tick, v_before, next.velocity, impulse_dk)
 
           # 运行域保护（constrain_travel 拦截越界）不具备物理耗散含义，绝不产生撞伤或接触日志（设计 §6）。
           state =
@@ -2261,6 +2576,15 @@ defmodule SceneServer.Movement.Player do
             else
               state
             end
+
+          state =
+            update_push_attribution(
+              state,
+              tick,
+              prev_grounded,
+              action_flags,
+              elem(profile, 2) * movement_factor
+            )
 
           state
           |> stream_window()
@@ -2355,7 +2679,12 @@ defmodule SceneServer.Movement.Player do
                 braced: part == :legs and braced,
                 body_depth: wound_depth,
                 life_before: life_before,
-                life_after: Body.life(next_body)
+                life_after: Body.life(next_body),
+                attributed_actor_cid:
+                  if(wound_depth > 0.0 and state.push_attribution != nil,
+                    do: state.push_attribution.actor_cid,
+                    else: nil
+                  )
               })
 
               brace_now? =
@@ -2600,6 +2929,8 @@ defmodule SceneServer.Movement.Player do
       origin_tick: state.origin,
       simulation_tick: state.simulation_tick,
       mass_kg: elem(state.config.profile_tuple, 15),
+      pending_impulses: length(state.pending_impulses),
+      last_impulse_seq: state.impulse_seq,
       movement_factor: movement_factor,
       input_limit: input_limit,
       movement_apply_tick: movement_apply_tick,
@@ -2716,8 +3047,13 @@ defmodule SceneServer.Movement.Player do
     end)
   end
 
-  defp query_allowed?(state, value, domain \\ nil) do
-    {lo, hi} = state.updates.native.query_bounds(state.config.profile_tuple, pod(value), 0.0)
+  defp query_allowed?(state, value, domain \\ nil, impulse_dv_bound \\ 0.0) do
+    {lo, hi} =
+      state.updates.native.query_bounds(
+        state.config.profile_tuple,
+        pod(value),
+        impulse_dv_bound
+      )
     domain = domain || domain_at(state, state.simulation_tick + 1)
     {min, max} = domain.bounds
 

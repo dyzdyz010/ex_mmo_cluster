@@ -75,7 +75,7 @@ defmodule MmoContracts.Voxel.Relocate do
   流送会话里它紧接在同一 `apply_tick` 的 CollisionWindow 之前（新窗口覆盖出生点），非流送会话单独发出。
   """
   @enforce_keys [:identity, :apply_tick, :state]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [flags: 1]
 end
 
 defmodule MmoContracts.Voxel.PropertyBatch do

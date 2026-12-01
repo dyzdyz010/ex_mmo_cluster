@@ -258,7 +258,7 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
 
     [{20, next, _, _}] =
       native.step_characters(world, profile, [
-        {20, {spawned.position, spawned.velocity, spawned.grounded}, {x, z, 0}, 1.0, 1.0}
+        {20, {spawned.position, spawned.velocity, spawned.grounded}, {x, z, 0}, 1.0, 1.0, []}
       ])
 
     next

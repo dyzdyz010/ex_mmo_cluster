@@ -1,8 +1,9 @@
 defmodule MmoContracts.Session.Codec do
   # Hello 50：动量切片 1a——Session.Profile 追加 mass_kg / ground_slide_friction / air_drag_coeff / max_speed_mps
   #（122 B → 154 B，profile_id 前缀升 voxim-profile-v2）；Movement.InputFrame 末字节改为 action_flags（bit 0=jump, bit 1=brace）。
-  # 顺延自 Hello 49（PropertyBatch 末尾追加能量爆发记录 `bursts`，每条 69 B）。
-  @protocol_version 50
+  # Hello 51：动量切片 2——Movement.Codec 新增 kind 5 `Movement.Impulse`（65 B 载荷，走可靠 `:voxel` 流）；
+  #           Voxel.Relocate（kind 6）末尾追加 `flags: :u8`（bit 0 清除待应用冲量，默认 1；bit 1 保留现有速度，默认 0）。
+  @protocol_version 51
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
   def protocol_version, do: @protocol_version
