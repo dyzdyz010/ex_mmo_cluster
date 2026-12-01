@@ -16,8 +16,9 @@ defmodule NpcServer.NpcRouteTest do
     Player 侧的读条、打断、死亡与流送落点由 scene_server `teleport_to_spawn_test` 覆盖。
   """
   use ExUnit.Case, async: false
+  import ExUnit.CaptureLog
   alias NpcServer.{Abilities, Body, NpcWorld, Route}
-  alias VoxelRegion.World
+  alias VoxelRegion.{Prefab, World}
 
   @stone 11
   @granite 12
@@ -376,5 +377,187 @@ defmodule NpcServer.NpcRouteTest do
 
     assert wait in 59..60
     assert minute in 0..1439
+  end
+
+  # 空气格 dig_cell 决策稿 docs/10-active/cross-cutting/2026-12-01-npc-dig-cell-air-decision.md §五 T-1–T-4。
+  describe "dig_cell 空气格与边界（2.2）" do
+    # T-1：复现 pit-1 f32 几何——站在 (4.5, 64.9, 10.5)，目标 (5, 64, 10) 是空气、背后 (6, 64, 10) 是实心石料，
+    # 若直接走 Gather.mine/3，射线必穿过 (5, 64, 10) 命中 (6, 64, 10) 而误报 blocked。
+    # 改后先 look 判空，直接 done（带 already_air: true）、记 npc_dig_cell、不发工具不打 npc_mine；
+    # 实心格正常挖掉不带 already_air 键；挖空后再调同一格也直接 already_air: true 且余额不再增。
+    @tag timeout: 120_000
+    test "T-1 空气格直接 done 带 already_air: true 且不动手，实心格挖空后重挖同样短路" do
+      fixture = NpcWorld.start()
+      world = fixture.world
+      {:ok, _} = World.apply_edits(world, [{{6, 64, 10}, @stone}])
+
+      %{body: body} =
+        NpcWorld.body(fixture, {NpcServer.Brain.Routine, @profile}, spawn: {4.5, 66.0, 10.5})
+
+      assert {4.5, _, 10.5} = settled_at(body, 64.9)
+
+      assert %{
+               {5, 64, 10} => %{material: 0, refined: false},
+               {6, 64, 10} => %{material: @stone, refined: false}
+             } = NpcWorld.cells(world, [{5, 64, 10}, {6, 64, 10}])
+
+      assert 0 == NpcWorld.balance(world, @npc)
+      NpcWorld.LogTap.attach()
+
+      # 对空气格 (5, 64, 10) 调用 dig_cell：短路完成，背后实心格与余额均不变。
+      air_log =
+        capture_log(fn ->
+          assert %{
+                   verb: :dig_cell,
+                   status: :done,
+                   data: %{cell: [5, 64, 10], already_air: true}
+                 } =
+                   perform(body, :air_cell, %{
+                     atom: "dig_cell",
+                     args: %{x: 5, y: 64, z: 10, tool_id: 1}
+                   })
+        end)
+
+      assert %{
+               {5, 64, 10} => %{material: 0, refined: false},
+               {6, 64, 10} => %{material: @stone, refined: false}
+             } = NpcWorld.cells(world, [{5, 64, 10}, {6, 64, 10}])
+
+      assert 0 == NpcWorld.balance(world, @npc)
+      assert air_log =~ ~r/npc_dig_cell call=:air_cell cell=5,64,10 result=already_air/
+      refute air_log =~ "npc_mine"
+      refute air_log =~ "character_intent"
+
+      # 同一夹具对背后实心格 (6, 64, 10) 正常挖掉：done 且不含 :already_air 键，余额 +512。
+      solid_log =
+        capture_log(fn ->
+          assert %{verb: :dig_cell, status: :done, data: %{cell: [6, 64, 10]} = data} =
+                   perform(body, :solid_cell, %{
+                     atom: "dig_cell",
+                     args: %{x: 6, y: 64, z: 10, tool_id: 1}
+                   })
+
+          refute Map.has_key?(data, :already_air)
+        end)
+
+      assert %{{6, 64, 10} => %{material: 0, refined: false}} =
+               NpcWorld.cells(world, [{6, 64, 10}])
+
+      assert 512 == NpcWorld.balance(world, @npc)
+      assert solid_log =~ ~r/npc_mine call=:solid_cell cell=6,64,10 .* result=mined/
+      refute solid_log =~ "npc_dig_cell"
+
+      # 对刚挖空的 (6, 64, 10) 重调 dig_cell：再次短路 already_air: true，余额不再增，无 npc_mine。
+      redig_log =
+        capture_log(fn ->
+          assert %{
+                   verb: :dig_cell,
+                   status: :done,
+                   data: %{cell: [6, 64, 10], already_air: true}
+                 } =
+                   perform(body, :redig_air, %{
+                     atom: "dig_cell",
+                     args: %{x: 6, y: 64, z: 10, tool_id: 1}
+                   })
+        end)
+
+      assert 512 == NpcWorld.balance(world, @npc)
+      assert redig_log =~ ~r/npc_dig_cell call=:redig_air cell=6,64,10 result=already_air/
+      refute redig_log =~ "npc_mine"
+      refute redig_log =~ "character_intent"
+    end
+
+    # T-2：含微格构件的细化格（material: 0, refined: true）不能误判为空气，照常进入 Gather.mine/3 裁决。
+    @tag timeout: 120_000
+    test "T-2 细化格（material: 0, refined: true）不误判为空气，走 mine/3 返回 blocked" do
+      micro_prefab =
+        Prefab.encode(%{
+          cells: [{{4, 4, 4}, @stone}],
+          macro_cells: [],
+          children: [],
+          attachments: []
+        })
+
+      fixture = NpcWorld.start(prefab_access: true, prefabs: [micro_prefab])
+      world = fixture.world
+      # (6, 64, 10) 的 micro 锚点 = (6 * 8, 64 * 8, 10 * 8) = (48, 512, 80)。
+      {:ok, _} = World.place_prefab(world, :crypto.hash(:sha256, micro_prefab), {48, 512, 80}, 0)
+
+      assert %{{6, 64, 10} => %{material: 0, refined: true}} =
+               NpcWorld.cells(world, [{6, 64, 10}])
+
+      %{body: body} =
+        NpcWorld.body(fixture, {NpcServer.Brain.Routine, @profile}, spawn: {4.5, 66.0, 10.5})
+
+      assert {4.5, _, 10.5} = settled_at(body, 64.9)
+      NpcWorld.LogTap.attach()
+
+      log =
+        capture_log(fn ->
+          assert %{verb: :dig_cell, status: :rejected, reason: :blocked} =
+                   perform(body, :refined_cell, %{
+                     atom: "dig_cell",
+                     args: %{x: 6, y: 64, z: 10, tool_id: 1}
+                   })
+        end)
+
+      assert log =~ ~r/npc_mine call=:refined_cell cell=6,64,10 .* result=blocked/
+      refute log =~ "npc_dig_cell"
+      refute log =~ "already_air"
+
+      assert %{{6, 64, 10} => %{material: 0, refined: true}} =
+               NpcWorld.cells(world, [{6, 64, 10}])
+
+      assert 0 == NpcWorld.balance(world, @npc)
+    end
+
+    # T-3：超过 Perception.reach()（32 m）的目标格，Body 拒绝 look 回 :invalid_command，dig_cell 原样透传、不进 mine/3。
+    @tag timeout: 120_000
+    test "T-3 前置 look 失败（超感知范围）原样透传 invalid_command，不进 mine/3" do
+      fixture = NpcWorld.start()
+
+      %{body: body} =
+        NpcWorld.body(fixture, {NpcServer.Brain.Routine, @profile}, spawn: {4.5, 66.0, 10.5})
+
+      assert {4.5, _, 10.5} = settled_at(body, 64.9)
+      NpcWorld.LogTap.attach()
+
+      log =
+        capture_log(fn ->
+          assert %{verb: :dig_cell, status: :rejected, reason: :invalid_command} =
+                   perform(body, :far_air, %{
+                     atom: "dig_cell",
+                     args: %{x: 60, y: 64, z: 10, tool_id: 1}
+                   })
+        end)
+
+      refute log =~ "npc_mine"
+      refute log =~ "npc_dig_cell"
+      refute log =~ "character_intent"
+    end
+
+    # T-4：参数校验在 look 之前，不存在的 tool_id 对空气格仍返回 invalid_skill_arguments，不发 look、不打日志。
+    @tag timeout: 120_000
+    test "T-4 未知 tool_id 在空气格上仍先返回 invalid_skill_arguments" do
+      fixture = NpcWorld.start()
+
+      %{body: body} =
+        NpcWorld.body(fixture, {NpcServer.Brain.Routine, @profile}, spawn: {4.5, 66.0, 10.5})
+
+      assert {4.5, _, 10.5} = settled_at(body, 64.9)
+      NpcWorld.LogTap.attach()
+
+      log =
+        capture_log(fn ->
+          assert %{verb: :dig_cell, status: :rejected, reason: :invalid_skill_arguments} =
+                   perform(body, :bad_tool, %{
+                     atom: "dig_cell",
+                     args: %{x: 5, y: 64, z: 10, tool_id: 999}
+                   })
+        end)
+
+      refute log =~ "npc_dig_cell"
+      refute log =~ "npc_mine"
+    end
   end
 end

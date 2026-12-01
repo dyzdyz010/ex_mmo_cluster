@@ -59,7 +59,7 @@
   内置 `build`（放已发布定义，`Skills.Build`：先原样 `prefab_place`，权威回 `out_of_reach` 时按 `World.prefab_cells/4` 的足迹（与放置同一几何的定义格，不含附件格；只有附件的定义直接以
   `out_of_reach` 结束）求
   `Blueprint.stands/2` 站位，由近到远经 `Travel.walk/2` 走过去再放；已在射程内不走路，站位都走不到以 `unreachable` 结束）、`design_house`（住宅设计会话，`Skills.HouseDesign`）、
-  `gather`（从作者给定的采石盒取天然格，`Skills.Gather`）、`dig_cell`（从此刻站的位置挖掉一格天然宏格，是 `Gather.mine/3` 的技能壳，`Skills.DigCell`）、`travel`（长途行走：直线分成每段 ≤ reach − 2 米，每段先 survey 段终点列、取离脚下最近的可站层，再带 `y` 一个 Body move_to，`Skills.Travel`；Settler 回工地站位、expand 走向地块与 build 够不着时走向足迹站位都用它。目标也可以是一个角色（`entity_id` +
+  `gather`（从作者给定的采石盒取天然格，`Skills.Gather`）、`dig_cell`（从此刻站的位置挖掉一格天然宏格，先 `look` 判空、已是空气直接完成，非空气走 `Gather.mine/3` 技能壳，`Skills.DigCell`）、`travel`（长途行走：直线分成每段 ≤ reach − 2 米，每段先 survey 段终点列、取离脚下最近的可站层，再带 `y` 一个 Body move_to，`Skills.Travel`；Settler 回工地站位、expand 走向地块与 build 够不着时走向足迹站位都用它。目标也可以是一个角色（`entity_id` +
   `entity_epoch`）：每段开头 `get_target_status` 重读他的位置，水平 2.0 米内算到，否则朝他这一侧 1.5 米的落脚点走一段；段数预算 =
   起步时段数 + 2，用完 `target_moved`，他离开观察 `stale_target`）、`expand`（在作者划定的区域里找地块、地表略有起伏先平整、缺料自己采、放下已发布定义，
   `Skills.Expand`，见下文“持续扩张”）、`wilderness`（荒野逐格施工，驱动纯状态机 `Builder`）。技能内部的一步原子动作统一用
@@ -197,7 +197,7 @@ flowchart LR
     （`Route.dig_order/3`：`dig_cell` 从眼睛瞄格心、格心被挡时再试朝向眼睛的面心，上台阶时先敲下格）。回答形状与已知限制见 `Route` moduledoc。
     秒数与击数是估计（字段名 `estimated_*`），只作候选间比较与大脑的参考，不作能不能做的条件、不作执行时限（三循环稿 U-32）。
     一行日志 `npc_find_route cid= start= region= routes= omitted= undiggable= goals= elapsed_ms=`。
-  - `dig_cell{x, y, z, tool_id}`（技能，要在 `profile.skills` 里配 `dig_cell`）：不移动，挖不成以 `blocked` / `foreign` 或权威原因结束。
+  - `dig_cell{x, y, z, tool_id}`（技能，要在 `profile.skills` 里配 `dig_cell`）：不移动；先 `look` 这一格，已是空气时不用工具直接完成（`data` 带 `already_air: true`）；`look` 失败原样返回；非空气走 `Gather.mine/3`，挖不成以 `blocked` / `foreign` 或权威原因结束。
   - `teleport_to_spawn`（`:move` 组）：Body 先按 `stop` 停稳（顶替在途移动），再交给 Player 读条；Player 在瞬移生效那个 tick 回执，
     Body 等 OwnerAck 到达 apply_tick（位置缓存已是落点）才报完成。冷却拒绝 `teleport_cooldown` 的 data 带游戏钟时刻 `ready_at`
     与 `wait_game_minutes`。**已知限制**：冷却只在 Player 里，NPC 会话重建（重新 claim）后清零。日志 `npc_teleport_requested`，
@@ -300,7 +300,7 @@ brain: {NpcServer.Brain.Routine, %{
   `result` 为 nil 的末项是正在做的活动）、最近一次发问失败的原因
   `failure`，以及最近一次问 Jev 的内容 `asked`（`state` 给 Jev 的 state 全文、`recall_queries` 各路召回的描述、`recall_ms` 并行召回的墙钟、
   `candidates` 本轮候选）；
-  `dialogue_turn` 是在途的对话回合（nil 或 `%{phase: :deciding | :speaking, conversation_id:, turn:, speaker_id:, speaker_epoch:, started_ms:}`，见下文“统一形态”的“对话通道”）。日志：`character_intent`、`npc_intent_rejected`、`npc_genesis_edit`、`npc_registry_start`、`npc_session_lost`、`npc_claim_failed`、`npc_skill_outcome`、`npc_settler_idle`、`npc_expand`、`npc_gather_stand` / `npc_mine` / `npc_gather_end`（采石的站位、逐格与结局，见 `Skills.Gather` 的 moduledoc；`npc_mine call= cell= eye= face= aim= distance= tried= result= cause=` 每格一行，gather、expand 平整、`dig_cell` 共用：`face` 是决定这一格的那一枪——`center` 或朝向眼点的某个面心 `+y` / `-x` 等，`tried` 是按顺序探测过的点，字段见 `Gather.mine/3` 的 `@doc`）、`npc_interrupt_check`、
+  `dialogue_turn` 是在途的对话回合（nil 或 `%{phase: :deciding | :speaking, conversation_id:, turn:, speaker_id:, speaker_epoch:, started_ms:}`，见下文“统一形态”的“对话通道”）。日志：`character_intent`、`npc_intent_rejected`、`npc_genesis_edit`、`npc_registry_start`、`npc_session_lost`、`npc_claim_failed`、`npc_skill_outcome`、`npc_settler_idle`、`npc_expand`、`npc_dig_cell`（`npc_dig_cell call= cell= result=already_air`，仅 `dig_cell` 空气短路时打，与 `npc_mine` 区分）、`npc_gather_stand` / `npc_mine` / `npc_gather_end`（采石的站位、逐格与结局，见 `Skills.Gather` 的 moduledoc；`npc_mine call= cell= eye= face= aim= distance= tried= result= cause=` 每格一行，gather、expand 平整、`dig_cell` 共用：`face` 是决定这一格的那一枪——`center` 或朝向眼点的某个面心 `+y` / `-x` 等，`tried` 是按顺序探测过的点，字段见 `Gather.mine/3` 的 `@doc`）、`npc_interrupt_check`、
   `npc_interrupt_check_failed`、`npc_llm_no_tool_call`、`npc_llm_request_failed`、`npc_llm_budget_exhausted`、`npc_select`、`npc_select_failed`（活动选择，见下文“统一形态”）、`npc_dialogue_turn`（对话回合）。日计划的日志是 `npc_plan cid=<cid> event=…`（`start` / `end` / `landed` / `persist_failed` / `crashed` / `skipped`，见下文“日计划”）。
 
 ### 注册表（`Registry`，放置阶段 M1）
