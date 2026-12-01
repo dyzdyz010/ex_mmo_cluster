@@ -1,6 +1,7 @@
 defmodule SceneServer.Movement.Player do
   @moduledoc "每个已鉴权 identity 的唯一输入与物理 owner；只消费 Scene 已发布的连续时间线。"
   use GenServer, restart: :temporary
+  import Bitwise
   require Logger
   alias MmoContracts.{Session, Movement, Voxel}
   alias SceneServer.Movement.{InputSlots, CollisionUpdates, Replication, Clock, PlayerWire}
@@ -45,6 +46,7 @@ defmodule SceneServer.Movement.Player do
     :authority_ref,
     :revive,
     :movement_scales,
+    :brace_recover_until_tick,
     :life_generation,
     :effect_receipts,
     :tool_action,
@@ -267,8 +269,11 @@ defmodule SceneServer.Movement.Player do
         body_heat: %{q_j: 0.0, tissue_j: 0.0, max_contact_k: nil, sole_k: nil, immersed: 0.0},
         body_exchange_j: 0.0,
         body_sent: nil,
-        # 冻伤系数的已发布变化点（新到旧）；固定步按自己的 tick 消费，积压不追溯应用新身体状态。
+        # 冻伤／腿伤与输入限幅的已发布变化点（新到旧）；固定步按自己的 tick 消费，积压不追溯应用新身体状态。
         movement_scales: [{0, 1.0, 1.0}],
+        # 空中蓄势缓冲（Hold-to-Brace）成功卸力后的收势限速截止 tick（设计 §7.2 F1，候选 0.35 s = 21 ticks）；
+        # nil 表示当前无收势限速。经既有 movement_scales 发布 input_limit，不新增 Session.State 字段。
+        brace_recover_until_tick: nil,
         action: nil,
         action_seq: 0,
         # 只持有本Player转交的施法/报价等待；World接纳和支付真值仍由原owner维护。
@@ -533,9 +538,11 @@ defmodule SceneServer.Movement.Player do
         # 伤口事件（设计 §5.5 打断行；Q6-5 手感项，8b 实跑请用户确认，见 `2026-11-26-p1-closure-slices4-8.md` §11.3 #30）：
         # 只有 Body 新增创伤（traumas 改变）才打断前摇，投射物热等不改 traumas 的作用不算。
         next =
-          if next.body.traumas != state.body.traumas,
-            do: interrupt_spell(next, :interrupted_wounded),
-            else: next
+          if next.body.traumas != state.body.traumas do
+            next |> interrupt_spell(:interrupted_wounded) |> publish_movement_scale(next.body)
+          else
+            next
+          end
 
         {:reply, {:ok, receipt}, publish_effect(next, effect, receipt)}
     end
@@ -1200,7 +1207,7 @@ defmodule SceneServer.Movement.Player do
           %{state | tick: tick, updates: updates} |> deliver_transactions(tick, events)
       end
 
-    state = advance(state) |> input_start()
+    state = advance(state) |> expire_brace_recovery() |> input_start()
 
     state =
       if tick == state.tick and rem(tick, 3) == 0 and state.failure == nil and
@@ -1894,16 +1901,30 @@ defmodule SceneServer.Movement.Player do
     publish_movement_scale(%{state | action: nil}, state.body)
   end
 
+  @brace_recovery_ticks 21
+
+  defp brace_recovering?(%{brace_recover_until_tick: nil}, _apply_tick), do: false
+  defp brace_recovering?(%{brace_recover_until_tick: until}, apply_tick), do: apply_tick < until
+
+  defp expire_brace_recovery(%{brace_recover_until_tick: nil} = state), do: state
+
+  defp expire_brace_recovery(%{brace_recover_until_tick: until} = state) do
+    if state.tick + 1 >= until do
+      publish_movement_scale(%{state | brace_recover_until_tick: nil}, state.body)
+    else
+      state
+    end
+  end
+
   defp publish_movement_scale(state, body) do
     factor = Body.movement_factor(body)
     {_, previous, previous_limit} = hd(state.movement_scales)
-    limit = if state.action, do: 0.35, else: 1.0
+    tick = state.tick + 1
+    limit = if state.action != nil or brace_recovering?(state, tick), do: 0.35, else: 1.0
 
     if factor == previous and limit == previous_limit do
       state
     else
-      tick = state.tick + 1
-
       reliable(state, :voxel, %Movement.SpeedScale{
         identity: state.identity,
         apply_tick: tick,
@@ -1937,7 +1958,7 @@ defmodule SceneServer.Movement.Player do
   # 死亡（Magic.md §6.10）：通知 World 在死亡点附近按 5% 掷骰掉落（`{:body_death, cid, 脚位}`，World 裁决并记账），
   # 并开始回会话出生点（`relocate/2`）。
   defp died(state) do
-    state = cancel_cast(state, :cast_cancelled)
+    state = %{state | brace_recover_until_tick: nil} |> cancel_cast(:cast_cancelled)
     {x, y, z} = state.state.position
     feet = {x, y - state.config.profile.half_height, z}
 
@@ -1954,7 +1975,13 @@ defmodule SceneServer.Movement.Player do
 
   defp revive(state) do
     character_event(state, state, :body_revived, %{position: Tuple.to_list(state.state.position)})
-    %{state | body: Body.revive(), life_generation: state.life_generation + 1}
+
+    %{
+      state
+      | body: Body.revive(),
+        brace_recover_until_tick: nil,
+        life_generation: state.life_generation + 1
+    }
   end
 
   # 瞬移到探针柱：复活与传送回出生点回会话出生柱（`state.probe`），传送信标到落点；reason（:death | :beacon | :teleport）进瞬移事件。
@@ -2180,7 +2207,7 @@ defmodule SceneServer.Movement.Player do
             lag_ticks: state.tick - tick
           })
 
-          {us, [{_, result, _contacts, _energy}]} =
+          {us, [{_, result, contacts, energy}]} =
             :timer.tc(fn ->
               state.updates.native.step_characters(world, profile, [
                 {state.id, pod(state.state), input, movement_factor, input_limit}
@@ -2197,37 +2224,176 @@ defmodule SceneServer.Movement.Player do
 
           state = %{state | resume_pending: false}
 
-          next =
-            from_pod(
-              state.updates.native.constrain_travel(
-                pod(state.state),
-                result,
-                domain_at(state, tick).travel
-              ),
-              yaw
+          constrained =
+            state.updates.native.constrain_travel(
+              pod(state.state),
+              result,
+              domain_at(state, tick).travel
             )
 
-          state = %{
-            state
-            | step_us: state.step_us + us,
-              physics_steps: state.physics_steps + 1,
-              substitutions:
-                state.substitutions + if(selection in [:held, :neutral], do: 1, else: 0)
-          }
+          next = from_pod(constrained, yaw)
 
-          %{
+          state = %{
             state
             | state: next,
               slots: slots,
               simulation_tick: tick,
               simulation_revision: revision,
+              step_us: state.step_us + us,
+              physics_steps: state.physics_steps + 1,
+              substitutions:
+                state.substitutions + if(selection in [:held, :neutral], do: 1, else: 0),
               movement_scales: retire_movement_scales(state.movement_scales, tick),
               updates: CollisionUpdates.retire_before(state.updates, tick)
           }
+
+          # 运行域保护（constrain_travel 拦截越界）不具备物理耗散含义，绝不产生撞伤或接触日志（设计 §6）。
+          state =
+            if constrained == result do
+              apply_movement_contacts(state, tick, revision, action_flags, result, contacts, energy)
+            else
+              state
+            end
+
+          state
           |> stream_window()
           |> boundary()
           |> advance()
         end
+    end
+  end
+
+  # 动量切片 1b（设计 §7、§13.2）：消费运动核的分类接触事实，只对 NewImpact 映射部位、同部位合并后经唯一
+  # Body.mechanical_wound/1 产伤；受伤或蓄势缓冲收势当拍立即发布 SpeedScale（I5、I4），不等 1 Hz body_tick。
+  defp apply_movement_contacts(state, tick, revision, action_flags, result, contacts, energy) do
+    {v_pre, _impulse_dk, _fric_j, safety_cap_removed_j, _dropped} = energy
+    {_pos, v_post, _grounded} = result
+    pt = state.config.profile_tuple
+    mass_kg = elem(pt, 15)
+
+    if safety_cap_removed_j > 0.0 do
+      character_event(state, state, :movement_contact, %{
+        simulation_tick: tick,
+        collision_revision: revision,
+        life_generation: state.life_generation,
+        mass_kg: mass_kg,
+        v_pre: Tuple.to_list(v_pre),
+        v_post: Tuple.to_list(v_post),
+        contact_kind: :clamped_by_safety_cap,
+        source: :kcc_effective_estimate,
+        dissipated_j: safety_cap_removed_j,
+        body_depth: 0.0,
+        life_before: Body.life(state.body),
+        life_after: Body.life(state.body)
+      })
+    end
+
+    new_impacts = Enum.filter(contacts, fn c -> elem(c, 7) == 1 end)
+
+    if new_impacts == [] do
+      state
+    else
+      braced = band(action_flags, Movement.Codec.action_brace()) != 0
+      u_safe_legs = Body.params().mechanical_safe_speed_mps.legs
+      legs_safe_j = 0.5 * mass_kg * u_safe_legs * u_safe_legs
+      grouped = Enum.group_by(new_impacts, fn c -> impact_part(elem(c, 1), elem(c, 2), pt) end)
+
+      {body, brace_triggered?} =
+        Enum.reduce([:head, :torso, :legs], {state.body, false}, fn part, {acc_body, triggered?} ->
+          case Map.fetch(grouped, part) do
+            :error ->
+              {acc_body, triggered?}
+
+            {:ok, group} ->
+              dissipated_j = Enum.sum(for c <- group, do: elem(c, 6))
+              rep = Enum.max_by(group, &elem(&1, 3))
+              {point, normal, _local_y, u_n, _u_t, impulse_n_ns, _dj, _kind, _walkable} = rep
+              life_before = Body.life(acc_body)
+
+              {next_body, wound_depth} =
+                if acc_body.status == :dead do
+                  {acc_body, 0.0}
+                else
+                  case Body.mechanical_wound(%{
+                         part: part,
+                         dissipated_j: dissipated_j,
+                         mass_kg: mass_kg,
+                         contact_kind: :blunt,
+                         braced: braced
+                       }) do
+                    nil ->
+                      {acc_body, 0.0}
+
+                    wound ->
+                      {Body.trauma(acc_body, part, Map.take(wound, [:depth, :protein_g, :heal_s])),
+                       wound.depth}
+                  end
+                end
+
+              character_event(state, state, :movement_contact, %{
+                simulation_tick: tick,
+                collision_revision: revision,
+                life_generation: state.life_generation,
+                mass_kg: mass_kg,
+                v_pre: Tuple.to_list(v_pre),
+                v_post: Tuple.to_list(v_post),
+                contact_kind: :new_impact,
+                source: :kcc_effective_estimate,
+                part: part,
+                point: Tuple.to_list(point),
+                normal: Tuple.to_list(normal),
+                u_n: u_n,
+                impulse_n_ns: impulse_n_ns,
+                dissipated_j: dissipated_j,
+                braced: part == :legs and braced,
+                body_depth: wound_depth,
+                life_before: life_before,
+                life_after: Body.life(next_body)
+              })
+
+              brace_now? =
+                triggered? or
+                  (part == :legs and braced and acc_body.status != :dead and
+                     dissipated_j > legs_safe_j)
+
+              {next_body, brace_now?}
+          end
+        end)
+
+      body_changed? = body != state.body
+
+      state =
+        if brace_triggered? do
+          %{state | brace_recover_until_tick: state.tick + 1 + @brace_recovery_ticks}
+        else
+          state
+        end
+
+      state =
+        if body_changed? do
+          wounded? = body.traumas != state.body.traumas
+          next = %{state | body: body} |> persist_body()
+          next = if wounded?, do: interrupt_spell(next, :interrupted_wounded), else: next
+          next = publish_movement_scale(next, body)
+          report = Body.report(body, 1.0)
+          if report.key != next.body_sent, do: publish_body(next, report), else: next
+        else
+          if brace_triggered?, do: publish_movement_scale(state, state.body), else: state
+        end
+
+      state
+    end
+  end
+
+  # 设计 §7.1 部位映射：脚底／可站立坡面 → :legs；头顶／向下法线 → :head；其余 → :torso。
+  defp impact_part({_nx, ny, _nz}, local_y, pt) do
+    cos_slope = :math.cos(elem(pt, 14))
+    cap_y = elem(pt, 1) - elem(pt, 0)
+
+    cond do
+      ny >= cos_slope or local_y <= -cap_y -> :legs
+      ny <= -0.5 or local_y >= cap_y -> :head
+      true -> :torso
     end
   end
 
@@ -2426,6 +2592,7 @@ defmodule SceneServer.Movement.Player do
       state: state.state,
       origin_tick: state.origin,
       simulation_tick: state.simulation_tick,
+      mass_kg: elem(state.config.profile_tuple, 15),
       movement_factor: movement_factor,
       input_limit: input_limit,
       movement_apply_tick: movement_apply_tick,
