@@ -1,6 +1,6 @@
 # NPC 白天长空档：起因、机理与修法选项（决策稿，2026-12-01）
 
-> 状态：**草稿，待用户定修法**（单独代理会话起草，统筹核对）。只写起因、机理、以往决定与选项；修法由用户在 §五 的选项里定，本稿不改代码、不跑东西。
+> 状态：**③ 与 ⑤ 均已在离线重放中证伪，按 2026-12-01T09:28Z 用户约定均不实施，回到只记读数并报用户**。只写起因、机理、以往决定、选项与离线证伪结果；未改代码。
 > 上一轮：M-3j（[决策稿](2026-11-30-npc-m3j-gather-reach-readings-decision.md) §九 2026-12-01T09:04Z 第④条）。
 > 证据（不进 git，路径相对仓库根）：M-3j 按环节报告 `.demo/observe/npc-three-loop-m3j-20261130/report/per-link.md` §4.5、§9 第 4 条与 `report/results.json` 的 R-39、R-46–R-48；M-3i 报告 `.demo/observe/npc-three-loop-m3i-20261130/report/per-link.md` §4.3、§9 第 4 条；六次运行日志 `.demo/observe/npc-three-loop-m3j-20261130/runs/<运行>/log.jsonl`。
 > 代码引用指 M-3j 冻结版 harness `.demo/observe/npc-three-loop-m3j-20261130/harness/`。
@@ -180,3 +180,7 @@
 - 2026-12-01：§一–§七 填完。只读核过：M-3j 冻结 harness（`decide.py`、`queue_view.py`、`models.py`、`clock.py`、`inner.py`、`think.py`、`formats.py`、`g0_m3f.json`）；六次运行 `log.jsonl` 各取第一段空档的结局事实、Jev 请求末行与答案、之后的 `queue` 行；`results.json` R-39、R-46–R-48；以往决策稿 M-3f、M-3g、M-3h、M-3i、M-3j 与三循环稿。外部依据核了 Generative Agents §4.3 与 *Game AI Pro* 第 9 章原文。没改代码、没跑服务端、没调模型。待统筹核对、交用户定 §六。
 - 2026-12-01T09:14Z：统筹核对：`queue_view.py:744-746` 的 `plan_empty` 在有会自己开始的条目（`will_start`）时不成立，与 §三 相符；pit-1 Jev 判停问法末行原文 “…690 minutes from now.” 在 `log.jsonl`。交用户看、在 §六 选项里定。
 - 2026-12-01T09:28Z：**用户定**（统筹列三问与建议，用户都选建议项）：选 **③ + ⑤**（③ 日程约束段写一句后果；⑤ 借用已有 4 小时钟写“此刻几点”的事实交 Jev 判停，① 那句并进 ⑤ 的问法；**用户认可 ⑤ 不算“另加时钟”**）；两项实施前先用 M-3j 产品实际产出的请求离线重放证伪，**证伪不过（没有变化）的那项不实施、回到只记读数**并报用户。不做 ②、④。
+- 2026-12-01T10:43Z：**③ + ⑤ 离线重放证伪完成（均不过，不实施）**（单独代理会话在 `.demo/observe/npc-daytime-gap-replay-20261201/` 执行，总花费 **$0.1776 USD**，Jev 47 次 `$0.0295` + DeepSeek 45 次 `$0.1481`，远低于 `$1.50` 上限；未改 `apps/` 或 M-3j 冻结目录）：
+  - **⑤ + ①（彻底证伪）**：M-3j 15 次空档做完结局加 ① 末行句 → `stop_and_think` **0 / 15**（全 `carry_on`，平均置信 0.545）；13 段白天长空档内精确 32 个 4 小时整点（08:00/12:00/16:00，32/32 快照还原）加 ① 句 → `stop_and_think` **0 / 32**（全 `carry_on`，平均置信 0.684）。因 ⑤+① 已 0/32，省略不含 ① 消融省下 32 次请求。
+  - **③（实质证伪）**：13 个写出傍晚日程的独立表思考会话（发现 11/13 在 r1 先做世界查询，故从各自首次写日程轮 `r_first_sched` 切入离线多轮回环，避免 r1 假阴性）。白天日程总覆盖由 12.92h 增至 18.92h（+6.00h，全落在早间 06:15–10:00），但 **10:00–17:00 写入 = 0 / 13**，**消除 ≥ 180 分钟空档 = 0 / 13**（平均最大空档 620.8m → 603.1m）。推理原文显示模型完全读懂了后果句但主动选择留空（例 `pit-2_outer6` r4：`"Hmm, does the schedule wait idle between? Time gaps are fine."`；`pit-2_outer8` r4：`"But schedule items need not all be planned..."`）。
+  - **结论**：按 09:28Z 用户决定，③ 与 ⑤ 均不实施、不合入 M-3k，回到只记读数；并将实证结论与深层根因（Jev 判停问法对“平淡空等”结构性不敏感 + 单人孤岛场景缺白天动机）一并报用户定后续方向。产物见 `.demo/observe/npc-daytime-gap-replay-20261201/{report.md,results.json,replay_daytime_gap.py}`。
