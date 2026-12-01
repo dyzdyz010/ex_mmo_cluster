@@ -1,6 +1,6 @@
 # 动量切片 1 实施稿：本地跌落、静态接触与唯一外伤曲线
 
-> 状态：**实施规划（2026-11-30），未开工写代码；S1 待用户拍板，其余实施决策由设计方按本稿执行。**
+> 状态：**实施中（2026-11-30）；S1 已由用户拍板选 A，其余实施决策由设计方按本稿执行。**
 > 上游设计（唯一口径）：[动量、接触与角色操作设计](2026-11-04-momentum-contact-design.md) §4、§5、§6、§7、§9.2、§13、§15（E1–E6 已拍板）。本稿只写“怎么落地、按什么顺序、怎么验”，不复述公式。
 > 代码基线：`ex_mmo_cluster` 分支 `momentum-slice1-20261130` @ `61cc7ba2`（master `83297d0d` + 决策提交，Hello 49）；`Voxim` 分支 `momentum-slice1-20261130` @ `18a455b4`（origin/main）。
 > 工作区：`D:\hemifuture\ex_mmo_cluster-momentum-s1`、`D:\hemifuture\Voxim-momentum-s1`。WSL 测试时把同级 `Voxim` 链接指向后者（NIF 以相对路径 `../../../../../Voxim/Plugins/VoximMovement/Native` 引用运动核）。
@@ -72,10 +72,11 @@ flowchart LR
 | I4 | `brace` 收势与落地限速走既有 `movement_scales`（可靠 `:voxel` 流 + `apply_tick`），不加 State 字段 | 设计 §4.2 要求切片 1 State 零新增；该流已有回放与退休语义 |
 | I5 | 受伤后立即发布 SpeedScale | 现状最长延迟 1 s，跌落后跛行会晚到；这是自维护不变量（movement_factor 必须随 Body 即时一致） |
 | I6 | 切片 1 整体合并，1a/1b/1c 只是分支内提交顺序 | D4 要求不出现两套机械伤逻辑并存的发布态 |
+| I7 | **S1-A 的标定规则**：工具直接输入不扣全身安全速度项（$u_{\text{safe}}$ 描述的是整个人撞上表面，与工具局部打击无关），$E_{\text{eff}} = k_{\text{contact}} \cdot E_{\text{tool}}$，`:blunt` 取 $k = 1$、`:sharp` 取候选 $k_{\text{sharp}}$。以 `:torso` 为基准：depth 0.2 ⇒ $s = 0.2041$ ⇒ $E_{\text{eff}} = 0.4036\,E_{50,\text{torso}} \approx 1614\text{ J}$，据此反推三种工具的 `energy_j`。同一工具打头更深、打腿更浅（$E_{50}$ 分别为 2400 / 5500 J） | 老表三部位同深度是手填简化；统一曲线下部位差异是物理结果，不另加补偿 |
 
-## 4. 待拍板
+## 4. 已拍板
 
-**S1：工具伤口迁到统一曲线后，蛋白消耗与愈合时长会变。**
+**S1：工具伤口迁到统一曲线后，蛋白消耗与愈合时长会变。用户 2026-11-30 选 A：只按 depth = 0.2 标定工具能量，蛋白与愈合接受曲线结果（约 5.9 g、269 s）。**
 
 设计 D4 要求“工具经 `Body.mechanical_impact/2` 产出与既有等价的伤口”。核对后发现：三种已发布工具（`tool.pick`、`damage.impact.melee`、`damage.impact.area`）都是 `{depth 0.2, protein_g 2, heal_s 100}`；而设计 §7.2 的曲线把蛋白和愈合时长都绑在同一饱和度 $s$ 上（$\text{protein} = 1 + 24s$，$\text{heal} = 30 + 1170s$）。depth = 0.2 时 $s \approx 0.204$，曲线必然给出约 **5.9 g、269 s**，三个数无法同时与现表相等。
 
@@ -112,3 +113,4 @@ flowchart LR
 ## 7. 进度日志
 
 - 2026-11-30：建分支与两个 worktree；完成两仓改动面只读核对与本稿。确认 E4 映射现成（I1）、发现 D4 等价性冲突（S1）。未写代码、未运行测试、未建立 UDP 连接。
+- 2026-11-30：S1 拍板选 A；1a 运动核改写开工（Voxim worktree，Rust crate 内）。
