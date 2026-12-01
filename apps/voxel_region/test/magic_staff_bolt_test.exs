@@ -49,7 +49,8 @@ defmodule VoxelRegion.MagicStaffBoltTest do
   @bolt_bytes Base.decode16!(@bolt_hex, case: :lower)
   @bolt_total_mj 10_235_708
   @bolt_windup_s 1.184316
-  @grant_mj 497_084_850
+  @grant_mj 5_000_000_000
+  @grant_j 5_000_000.0
   @basic_windup_s 0.3
 
   setup do
@@ -430,33 +431,33 @@ defmodule VoxelRegion.MagicStaffBoltTest do
 
     log =
       ExUnit.CaptureLog.capture_log(fn ->
-        assert {:ok, %{energy_j: 497_084.85}} = send_state(c.w, c.a)
+        assert {:ok, %{energy_j: @grant_j}} = send_state(c.w, c.a)
       end)
 
     assert log =~ "voxel_caster_grant seq=#{seq + 1} cid=#{@cid} granted_mj=#{@grant_mj}"
     identity = c.a.identity
 
     assert_receive {:mmo_voxel_bytes, ^identity,
-                    <<0x83, 0::64, s::64, 497_084.85::float-64, 5.0e6::float-64, 16.0::float-64,
+                    <<0x83, 0::64, s::64, @grant_j::float-64, 5.0e6::float-64, 16.0::float-64,
                       _::binary-size(120)>>}
 
     assert s == seq + 1
-    assert ledger(observe(c.w), :caster_granted_j) == 497_084.85
+    assert ledger(observe(c.w), :caster_granted_j) == @grant_j
 
     no_grant = fn fun -> refute ExUnit.CaptureLog.capture_log(fun) =~ "voxel_caster_grant" end
 
-    no_grant.(fn -> assert {:ok, %{energy_j: 497_084.85}} = send_state(c.w, c.a) end)
+    no_grant.(fn -> assert {:ok, %{energy_j: @grant_j}} = send_state(c.w, c.a) end)
     assert [%{seq: grant_seq, caster_energy: %{@cid => @grant_mj}}] = ledger_txns(c.root, @cid)
     assert grant_seq == seq + 1
 
     c = restart(c)
-    assert energy(c.w) == 497_084.85
-    no_grant.(fn -> assert {:ok, %{energy_j: 497_084.85}} = send_state(c.w, c.a) end)
+    assert energy(c.w) == @grant_j
+    no_grant.(fn -> assert {:ok, %{energy_j: @grant_j}} = send_state(c.w, c.a) end)
     assert length(ledger_txns(c.root, @cid)) == 1
     assert :ok = World.compact(c.w)
     c = restart(c)
-    no_grant.(fn -> assert {:ok, %{energy_j: 497_084.85}} = send_state(c.w, c.a) end)
-    assert ledger(observe(c.w), :caster_granted_j) == 497_084.85
+    no_grant.(fn -> assert {:ok, %{energy_j: @grant_j}} = send_state(c.w, c.a) end)
+    assert ledger(observe(c.w), :caster_granted_j) == @grant_j
     no_grant.(fn -> assert {:ok, %{energy_j: +0.0}} = World.caster_state(c.w, 2002) end)
   end
 
@@ -514,17 +515,18 @@ defmodule VoxelRegion.MagicStaffBoltTest do
                     1.0e-9
   end
 
-  test "开户后〈取〉整数分账：石减 taken = gained + loss，施法者余额精确到 mJ", c do
-    {:ok, _} = send_state(c.w, c.a)
+  test "〈取〉整数分账：石减 taken = gained + loss，施法者余额精确到 mJ", c do
+    # 使用尚未开户（余额 0）的新角色从满能蓄能石〈取〉1 MJ，验证整笔 taken = gained + loss 与 mJ 精确分账（开户角色已满槽）。
+    empty = actor(4004)
     before = observe(c.w)
     assert battery(before).stored_j == 1.0e7
 
     assert {:ok, %{outcome: nil, caster: caster}} =
-             draw_cast(c, c.a, ir_program("draw_1mj"), 1_000_000)
+             draw_cast(c, empty, ir_program("draw_1mj"), 1_000_000)
 
     s = observe(c.w)
-    # 蓄能石 η = 0.95：余额 497 084 850 + gained 950 000 000 − 取能构型损耗 560 750 = 1 446 524 100 mJ = 1 446 524.1 J。
-    assert caster.energy_j == 1_446_524.1
+    # 蓄能石 η = 0.95：余额 0 + gained 950 000 000 − 取能构型损耗 560 750 = 949 439 250 mJ = 949 439.25 J。
+    assert caster.energy_j == 949_439.25
     assert caster.spent_j == 560.75
     assert_in_delta battery(s).stored_j, 9.0e6, 1.0e-6
     assert_in_delta ledger(s, :caster_drawn_j) - ledger(before, :caster_drawn_j), 950_000.0, 1.0e-9

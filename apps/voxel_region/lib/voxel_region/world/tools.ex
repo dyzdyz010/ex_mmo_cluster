@@ -52,6 +52,50 @@ defmodule VoxelRegion.World.Tools do
     Damage.raycast(actor.eye,r.direction,tool["range_macro"],state,at)
   end
 
+  @doc """
+  按服务端权威眼点序列解析目标：首射使用 `actor.eye`，若未命中满足 `match_fn` 的预期目标且 `actor` 携带
+  `SceneServer.Movement.Player` 经权威碰撞步进生成的额外 `aim_eyes`（消除客户端 `lead_ticks` 预测超前导致的移动平行射线偏移），
+  依次沿同一 `request.direction` 复验；全部不匹配时返回首射原始结果（不改变静止态与反例行为）。
+  """
+  def resolve_tool_target(state, actor, request, tool, match_fn) when is_function(match_fn, 1) do
+    first = tool_target(state, actor, request, tool)
+
+    case first do
+      {:ok, target, next_state} ->
+        if match_fn.(target) do
+          {:ok, target, actor.eye, next_state}
+        else
+          retry_aim_eyes(next_state, actor, request, tool, match_fn, first)
+        end
+
+      {:error, _reason, next_state} ->
+        retry_aim_eyes(next_state, actor, request, tool, match_fn, first)
+    end
+  end
+
+  defp retry_aim_eyes(state, actor, request, tool, match_fn, fallback) do
+    extras =
+      actor
+      |> Map.get(:aim_eyes, [])
+      |> Enum.reject(&(&1 == actor.eye))
+
+    Enum.reduce_while(extras, {:miss, state}, fn eye, {:miss, current} ->
+      case tool_target(current, %{actor | eye: eye}, request, tool) do
+        {:ok, target, next_state} ->
+          if match_fn.(target),
+            do: {:halt, {:ok, target, eye, next_state}},
+            else: {:cont, {:miss, next_state}}
+
+        {:error, _reason, next_state} ->
+          {:cont, {:miss, next_state}}
+      end
+    end)
+    |> case do
+      {:ok, target, eye, next_state} -> {:ok, target, eye, next_state}
+      {:miss, _} -> fallback
+    end
+  end
+
   # Real B7 thin water must not occlude the stone below, and a phase/ice aim
   # above the actual surface must not hit the collision slab's rounded top.
   def finite_phase_ray?(eye,direction,range,cell,height) do

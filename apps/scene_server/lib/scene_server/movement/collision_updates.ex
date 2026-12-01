@@ -49,14 +49,19 @@ defmodule SceneServer.Movement.CollisionUpdates do
     }
   end
 
-  @doc "在 FIFO 快照切点替换完整占用，旧版本保留到历史锚点退休。"
+  @doc "在 FIFO 快照切点替换完整占用，旧版本保留到历史锚点退休；未变化的 chunk 增量复用原 SharedShape 与 BVH。"
   def replace_window(updates, snapshot, tick) do
     true = snapshot.transaction_seq == updates.transaction_seq
+    new_chunks = Map.new(snapshot.chunks, &{&1.coord, &1})
+    old_chunks = Map.get(updates.artifacts, updates.revision, %{})
+    ops = window_diff_operations(old_chunks, new_chunks)
 
     {us, world} =
-      :timer.tc(fn ->
-        updates.native.set_chunks(updates.native.new_world(), operations(snapshot.chunks))
-      end)
+      if ops == [] do
+        {0, updates.world}
+      else
+        :timer.tc(fn -> updates.native.set_chunks(updates.world, ops) end)
+      end
 
     revision = updates.revision + 1
 
@@ -66,8 +71,24 @@ defmodule SceneServer.Movement.CollisionUpdates do
         revision: revision,
         build_us: updates.build_us + us,
         revisions: [{tick, revision, world} | updates.revisions],
-        artifacts: Map.put(updates.artifacts, revision, Map.new(snapshot.chunks, &{&1.coord, &1}))
+        artifacts: Map.put(updates.artifacts, revision, new_chunks)
     }
+  end
+
+  # 相邻换窗通常有 18/27 个 tile（1,152 个 chunk）完全不变：只对退场 chunk 发 remove、只对新增或内容变化的 chunk 发 set，
+  # 并按坐标严格升序排列以满足原生 NIF 契约。
+  defp window_diff_operations(old_chunks, new_chunks) do
+    removes =
+      for {coord, _} <- old_chunks,
+          not Map.has_key?(new_chunks, coord),
+          do: {:remove, coord}
+
+    sets =
+      for {coord, chunk} <- new_chunks,
+          Map.get(old_chunks, coord) != chunk,
+          do: {:set, chunk.coord, chunk.n, chunk.scale_m, chunk.origin_m, chunk.cells}
+
+    Enum.sort_by(removes ++ sets, &elem(&1, 1))
   end
 
   @doc "跨区导出仍需回放的窗口占用和尚未消费的 canonical 队列。"

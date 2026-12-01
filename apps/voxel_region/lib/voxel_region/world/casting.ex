@@ -76,8 +76,13 @@ defmodule VoxelRegion.World.Casting do
   @windup_interrupts [:interrupted_cancelled, :interrupted_moved, :interrupted_disrupted, :interrupted_wounded]
   # 报价限频的滑动窗口（World 单调时钟，毫秒）。
   @quote_window_ms 1_000
-  # 开户一次性充能（整数 mJ）：沿用 master 22d64628 的 497 084 850 mJ（497 084.85 J），随日志持久化，每角色至多一次。
-  @initial_charge_mj 50 * 9_941_697
+  # 开户一次性充能（整数 mJ）：5 000 000 000 mJ（5 000 kJ = 5 MJ，与目录默认容量上限对齐，grant/2 内再按目录上限钳制），
+  # 随日志持久化，每角色至多一次。
+  @initial_charge_mj 5_000_000_000
+  # 灵炁场自然吐纳回蓝（温和被动吸纳，远低于主动〈聚〉20 kW 与聚灵石/蓄能石）：
+  # 每 5 秒从角色周围灵炁场吸纳至多 25 kJ（5 kW），沿用同一 AnimaField 与 anima_ledger 守恒账本。
+  @passive_anima_interval_us 5_000_000
+  @passive_anima_power_w 5_000
   # 0x83 报价扩展段（偏移 73 起 11 个字段）的零值：只有报价回复带扩展段（决策稿 §3.2）。
   @no_extension %{
     x0: 0.0,
@@ -127,18 +132,20 @@ defmodule VoxelRegion.World.Casting do
   end
 
   defp grant(state, cid) do
+    granted_mj = min(@initial_charge_mj, trunc(state.magic.caster.capacity_j * 1000))
+
     next = %{
       state
       | seq: state.seq + 1,
-        caster_energy: Map.put(state.caster_energy, cid, @initial_charge_mj),
-        thermal: Thermal.ledger(state.thermal, :caster_granted_j, @initial_charge_mj / 1000)
+        caster_energy: Map.put(state.caster_energy, cid, granted_mj),
+        thermal: Thermal.ledger(state.thermal, :caster_granted_j, granted_mj / 1000)
     }
 
     txn = %{
       seq: next.seq,
       entries: [],
       coarse: [],
-      caster_energy: %{cid => @initial_charge_mj},
+      caster_energy: %{cid => granted_mj},
       thermal: next.thermal
     }
 
@@ -147,12 +154,143 @@ defmodule VoxelRegion.World.Casting do
         next = Log.remember_entry(next, txn)
         Observation.fanout(next, txn)
         Observation.fanout_canonical(next, txn, [], [], state)
-        Logger.info("voxel_caster_grant seq=#{next.seq} cid=#{cid} granted_mj=#{@initial_charge_mj}")
+        Logger.info("voxel_caster_grant seq=#{next.seq} cid=#{cid} granted_mj=#{granted_mj}")
         {:ok, next}
 
       {:error, reason} ->
         Logger.warning("voxel_caster_grant_failed cid=#{cid} reason=#{inspect(reason)}")
         {:error, reason}
+    end
+  end
+
+  @doc """
+  灵炁场自然吐纳回蓝：在线已开户且未满槽、存活且未在读条的角色，每 `5 s` 从周围 `gather_radius_m` 球内
+  真实灵炁场按 `5 kW` 温和吸纳（跳过他人保护区格），经同一 `AnimaField.take/7` 与 `anima_ledger` 闭合记账，
+  并立刻向客户端推送 `0x83` 刷新灵能环。满槽、未开户、死亡或无灵炁目录时零开销直返。
+  """
+  def passive_anima_absorb(%{magic: nil} = state, _cid, _feet), do: state
+  def passive_anima_absorb(%{magic: %{anima: nil}} = state, _cid, _feet), do: state
+
+  def passive_anima_absorb(state, cid, {fx, fy, fz}) do
+    capacity_mj = trunc(state.magic.caster.capacity_j * 1000)
+    balance_mj = balance_mj(state, cid)
+    {_identity, factor} = Map.get(state.caster_coherence, cid, {nil, 1.0})
+
+    cond do
+      not Map.has_key?(state.caster_energy, cid) ->
+        state
+
+      balance_mj >= capacity_mj ->
+        %{state | passive_anima_at: Map.delete(state.passive_anima_at, cid)}
+
+      factor <= 0.0 or Map.has_key?(state.pending_casts, cid) ->
+        state
+
+      true ->
+        now_us = MmoContracts.ServerTime.server_us(state.server_clock)
+
+        case Map.get(state.passive_anima_at, cid) do
+          nil ->
+            %{state | passive_anima_at: Map.put(state.passive_anima_at, cid, now_us)}
+
+          last_us when now_us - last_us < @passive_anima_interval_us ->
+            state
+
+          last_us ->
+            dt_s = min((now_us - last_us) / 1.0e6, @passive_anima_interval_us / 1.0e6)
+            requested_mj = trunc(@passive_anima_power_w * dt_s * 1000)
+            center = {fx, fy + 1.0, fz}
+
+            field_cells =
+              center
+              |> AnimaField.sphere(state.magic.anima.gather_radius_m)
+              |> Enum.filter(&Access.writable?({:character, cid}, state.protection, [&1]))
+
+            {mu_map, state} = anima_mu_map(state, field_cells)
+            mu_fn = &Map.fetch!(mu_map, &1)
+
+            {values, total_j} =
+              AnimaField.available(state.anima, field_cells, state.magic.anima, now_us, mu_fn)
+
+            available_field_mj = trunc(total_j * 1000)
+            draw = Cost.draw(requested_mj, available_field_mj, balance_mj, state.magic, :anima)
+            state = %{state | passive_anima_at: Map.put(state.passive_anima_at, cid, now_us)}
+
+            if draw.gained_mj <= 0 or draw.taken_mj <= 0 do
+              state
+            else
+              commit_passive_anima(state, cid, center, values, total_j, draw, now_us, mu_fn)
+            end
+        end
+    end
+  end
+
+  defp commit_passive_anima(state, cid, center, values, total_j, draw, now_us, mu_fn) do
+    change =
+      AnimaField.take(
+        state.anima,
+        values,
+        total_j,
+        draw.taken_mj / 1000,
+        state.magic.anima,
+        now_us,
+        mu_fn
+      )
+
+    ledger =
+      Map.merge(state.anima_ledger, %{
+        field_taken_mj: Map.get(state.anima_ledger, :field_taken_mj, 0) + draw.taken_mj,
+        field_loss_radiated_mj:
+          Map.get(state.anima_ledger, :field_loss_radiated_mj, 0) + draw.loss_mj,
+        field_background_j:
+          Map.get(state.anima_ledger, :field_background_j, 0.0) + change.background_j
+      })
+
+    thermal = Thermal.ledger(state.thermal, :caster_anima_j, draw.gained_mj / 1000)
+    balance_before_mj = balance_mj(state, cid)
+    left_mj = balance_before_mj + draw.gained_mj
+    seq = state.seq + 1
+
+    next = %{
+      state
+      | seq: seq,
+        thermal: thermal,
+        caster_energy: Map.put(state.caster_energy, cid, left_mj),
+        anima: AnimaField.apply_delta(state.anima, change.delta),
+        anima_ledger: ledger
+    }
+
+    txn = %{
+      seq: seq,
+      entries: [],
+      coarse: [],
+      caster_energy: %{cid => left_mj},
+      thermal: thermal,
+      anima: change.delta,
+      anima_ledger: ledger
+    }
+
+    case Log.append_log(state, next, txn, {:character, cid}) do
+      :ok ->
+        next = Log.remember_entry(next, txn)
+        Observation.fanout(next, txn)
+        Observation.fanout_canonical(next, txn, [], [], state)
+
+        if recipient = Map.get(next.caster_recipients, cid) do
+          publish_caster_state(recipient, 0, caster_status(next, cid))
+        end
+
+        Logger.info(
+          "voxel_anima_passive seq=#{seq} cid=#{cid} center=#{inspect(center)} " <>
+            "taken_mj=#{draw.taken_mj} gained_mj=#{draw.gained_mj} radiated_mj=#{draw.loss_mj} " <>
+            "energy_mj=#{left_mj} background_j=#{change.background_j}"
+        )
+
+        next
+
+      {:error, reason} ->
+        Logger.warning("voxel_anima_passive_failed cid=#{cid} reason=#{inspect(reason)}")
+        state
     end
   end
 
@@ -705,8 +843,13 @@ defmodule VoxelRegion.World.Casting do
   defp settle_structure(state, pending, checked, quote, funding) do
     %{actor: actor, request: request, program: %Program{groups: [group]} = program} = pending
     seq = state.seq + 1
+    launch_actor =
+      case Map.get(checked.effect, :aim_eye) do
+        nil -> actor
+        aim_eye -> %{actor | eye: aim_eye}
+      end
 
-    case Structures.launch(state, actor, request, group, checked.effect.target, quote, state.magic) do
+    case Structures.launch(state, launch_actor, request, group, checked.effect.target, quote, state.magic) do
       {:ok, launch, state} ->
         s = Structure.new({seq, 0}, group, quote, Structures.commit_tick(state))
         body =
@@ -940,12 +1083,13 @@ defmodule VoxelRegion.World.Casting do
          kind: :caster_action,
          action: %{id: "energy.draw", params: %{"energy_mj" => requested_mj}}
        }) do
-    with {:ok, target, distance, state} <- spell_target(state, actor, request) do
+    with {:ok, target, distance, aim_eye, state} <- spell_target(state, actor, request) do
       {:ok,
        %{
          kind: :caster_action,
          action: :draw,
          target: target,
+         aim_eye: aim_eye,
          requested_mj: requested_mj,
          formation: hand_cell(actor, request),
          formation_distance_m: distance,
@@ -996,13 +1140,14 @@ defmodule VoxelRegion.World.Casting do
          kind: :structure,
          groups: [%{form_anchor: %{id: "anchor.surface"}}]
        }) do
-    with {:ok, target, distance, state} <- spell_target(state, actor, request) do
+    with {:ok, target, distance, aim_eye, state} <- spell_target(state, actor, request) do
       cell = Damage.macro(target)
 
       {:ok,
        %{
          kind: :structure,
          target: target,
+         aim_eye: aim_eye,
          formation: cell,
          formation_distance_m: distance,
          cells: [cell]
@@ -1011,17 +1156,23 @@ defmodule VoxelRegion.World.Casting do
   end
 
   # 施法者眼睛射线（与工具同一权威射线，射程目录 `limits.range_m`）：射程内没命中为 :no_target（决策稿 P13），首个命中
-  # 必须是请求的目标。返回目标与形成距离：眼点到目标宏格中心 (x + 0.5, y + 0.5, z + 0.5)（设计 v2.10 E4）。
+  # 必须是请求的目标。支持服务端权威预测眼点序列（消除移动超前导致的平行射线偏移）。返回目标、形成距离与命中眼点。
   # 施法域只在报价的 T6 判一次（决策稿 §3.5），这里不判距离。
   defp spell_target(state, actor, request) do
-    case Tools.tool_target(state, actor, request, %{
-           "range_macro" => state.magic.limits.range_m,
-           "action" => "magic"
-         }) do
-      {:ok, target, state} ->
-        if Tools.same_tool_target?(target, request),
-          do: {:ok, target, formation_distance(actor, target), state},
-          else: {:error, :stale_target, state}
+    tool = %{"range_macro" => state.magic.limits.range_m, "action" => "magic"}
+
+    case Tools.resolve_tool_target(
+           state,
+           actor,
+           request,
+           tool,
+           &Tools.same_tool_target?(&1, request)
+         ) do
+      {:ok, target, matched_eye, state} ->
+        {:ok, target, formation_distance(%{actor | eye: matched_eye}, target), matched_eye, state}
+
+      {:ok, _other, state} ->
+        {:error, :stale_target, state}
 
       {:error, _reason, _state} = error ->
         error

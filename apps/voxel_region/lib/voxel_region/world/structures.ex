@@ -138,10 +138,10 @@ defmodule VoxelRegion.World.Structures do
   """
   require Logger
   alias MmoContracts.Voxel.Codec
-  alias VoxelRegion.{Access, Damage}
+  alias VoxelRegion.{Access, Damage, Phase}
   alias VoxelRegion.Magic.{Catalog, Semblance, Structure}
   alias VoxelRegion.Magic.Program.Group
-  alias VoxelRegion.World.{Bursts, MagicAdmission, Thermal}
+  alias VoxelRegion.World.{Bursts, MagicAdmission, Thermal, Tools}
   import VoxelRegion.World.Canonical
 
   # 空间网格边长（m）：每拍开始建一次，邻居查找只看相邻 27 格（设计 §5.3 第 1 步“8 m 空间网格”）。
@@ -215,12 +215,45 @@ defmodule VoxelRegion.World.Structures do
         {:ok, launch(trace, hand, velocity, massless), state}
 
       "anchor.surface" ->
-        # 施法域：〈附〉的准星格面只在 `limits.range_m` 内找（与 `World.Casting` 的眼睛射线同一射程）。
+        # 施法域：〈附〉的准星格面只在 `limits.range_m` 内找，求交规则与 `Tools.tool_target/4` 对齐（液体透明跳过与有限高度盒判定），
+        # 避免前摇校验通过却在释放瞬间因水层/有限高度格分叉误报 :stale_target。
         far =
           {ex + dx * catalog.limits.range_m, ey + dy * catalog.limits.range_m,
            ez + dz * catalog.limits.range_m}
 
-        case Semblance.segment(eye, far, half, state, &cast/4) do
+        surface_cast = fn origin, dir, length, s ->
+          at = fn micro, acc ->
+            {hit, acc} = target_at(micro, acc)
+
+            cond do
+              hit == nil ->
+                {nil, acc}
+
+              Phase.liquid?(hit.material) and request.material != hit.material ->
+                {nil, acc}
+
+              finite_target?(acc, hit) and Map.has_key?(acc.liquid_units, Damage.macro(hit)) and
+                  not Tools.finite_phase_ray?(
+                    origin,
+                    dir,
+                    length,
+                    Damage.macro(hit),
+                    acc.liquid_units[Damage.macro(hit)] / liquid_capacity(acc)
+                  ) ->
+                {nil, acc}
+
+              true ->
+                {{hit, micro}, acc}
+            end
+          end
+
+          case Damage.raycast(origin, dir, length, s, at) do
+            {:ok, hit, acc} -> {hit, acc}
+            {:error, :no_target, acc} -> {nil, acc}
+          end
+        end
+
+        case Semblance.segment(eye, far, half, state, surface_cast) do
           {{_fraction, point, hit}, state} ->
             if Damage.key(hit) == Damage.key(target) do
               # 〈附〉上的〈投〉自格面点抛出（已定：实现决策，见决策稿 §11.3 #8）；无〈投〉时静止在格面上，接触即目标格。

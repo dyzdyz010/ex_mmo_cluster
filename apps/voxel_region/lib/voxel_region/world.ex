@@ -849,6 +849,10 @@ defmodule VoxelRegion.World do
           # Scene 每秒报来的施法者相干度系数（cid => {identity, factor}）；identity 只界定派生状态推送的去重范围。
           # 相干度 = 目录相干度 × 它（`coherence/2`）；派生、不持久化，未报过按 1.0。
           caster_coherence: %{},
+          # 在线施法者的最新 0x83 推送目标（cid => {gate, identity}），供灵炁场自然吐纳及时推送客户端；派生、不持久化。
+          caster_recipients: %{},
+          # 灵炁场自然吐纳上次结算时刻（cid => server_us），控制 5 s 提交节流；派生、不持久化。
+          passive_anima_at: %{},
           # 身体闭环 H2：死亡掉落概率（用户 2026-09-27 定：先留接口、不掉任何东西，默认 0；`death_drop/3`）。
           death_drop_probability: Keyword.get(opts, :death_drop_probability, 0.0),
           # 施法间隔会话（按 Player 进程，断开即忘，不持久化），与工具会话同一 GCRA。
@@ -1409,6 +1413,8 @@ defmodule VoxelRegion.World do
 
   # 玩家施法者状态出口（QUIC 接纳与显式请求）：先开户（无键时一次性充能并提交），再按开户后的账发状态。
   defp call({:send_caster_state, cid, request_id, recipient}, from, state) do
+    state = %{state | caster_recipients: Map.put(state.caster_recipients, cid, recipient)}
+
     case Casting.open_account(state, cid) do
       {:ok, state} ->
         {:reply, result, state} = call({:caster_state, cid}, from, state)
@@ -1954,7 +1960,23 @@ defmodule VoxelRegion.World do
       "voxel_tool_owner request_id=#{request.request_id} node=#{node()} started_us=#{started} refresh_us=#{refreshed - started}"
     )
 
-    case Tools.tool_target(state, actor, request, tool) do
+    resolved =
+      if request.action == 0 do
+        Tools.tool_target(state, actor, request, tool)
+      else
+        match_fn = fn target ->
+          Tools.same_tool_target?(target, request) and
+            not (tool["action"] == "circuit.toggle" and target.granularity == 2 and
+                   target.micro != request.micro)
+        end
+
+        case Tools.resolve_tool_target(state, actor, request, tool, match_fn) do
+          {:ok, target, _eye, next_state} -> {:ok, target, next_state}
+          other -> other
+        end
+      end
+
+    case resolved do
       {:error, reason, _} ->
         {:reply, {:error, reason}, before}
 
@@ -2132,8 +2154,16 @@ defmodule VoxelRegion.World do
           immersed: immersed, sole: sole, at: context.arrival_ms}))
       end
 
-    {:noreply, Thermal.wake(%{state | bodies: bodies})}
+    state =
+      %{state | bodies: bodies}
+      |> Thermal.wake()
+      |> Casting.passive_anima_absorb(cid, body.feet)
+
+    {:noreply, state}
   end
+
+  defp info({:body_contact, cid, _pid, %{feet: feet}}, state),
+    do: {:noreply, Casting.passive_anima_absorb(state, cid, feet)}
 
   defp info({:body_contact, _cid, _pid, _body}, state), do: {:noreply, state}
 
@@ -2145,7 +2175,7 @@ defmodule VoxelRegion.World do
       _ -> state.bodies
     end
     send(pid, {:body_detached, ref})
-    {:noreply, %{state | bodies: bodies}}
+    {:noreply, %{state | bodies: bodies, passive_anima_at: Map.delete(state.passive_anima_at, cid)}}
   end
 
   # 身体系数变化沿既有 0x83 推送本人；request 0 只刷新状态，报价与支出仍属于各自请求。
@@ -2153,7 +2183,12 @@ defmodule VoxelRegion.World do
   defp info({:body_coherence, cid, factor, gate, identity}, state) do
     value = {identity, factor}
     changed = Map.get(state.caster_coherence, cid) != value
-    state = %{state | caster_coherence: Map.put(state.caster_coherence, cid, value)}
+
+    state = %{
+      state
+      | caster_coherence: Map.put(state.caster_coherence, cid, value),
+        caster_recipients: Map.put(state.caster_recipients, cid, {gate, identity})
+    }
 
     if changed and state.magic != nil do
       Casting.publish_caster_state({gate, identity}, 0, Casting.caster_status(state, cid))
