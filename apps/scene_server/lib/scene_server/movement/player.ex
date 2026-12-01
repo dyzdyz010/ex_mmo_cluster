@@ -1404,9 +1404,16 @@ defmodule SceneServer.Movement.Player do
     {{:ok, cut}, %{state | transfer: :sealed}}
   end
 
-  # 作用按类型结算（§1.1 响应各一处）：工具冲击 → 部位外伤；投射物热 → 局部组织待吸收热。
-  defp apply_effect(state, %{impact: impact} = hit) do
-    body = Body.trauma(state.body, hit.part, impact)
+  # 作用按类型结算（§1.1 响应各一处）：工具冲击 → 唯一机械外伤曲线 Body.mechanical_impact/2（切片 1 暂不施加 impulse_ns，留切片 2）；
+  # 投射物热 → 局部组织待吸收热。
+  defp apply_effect(state, %{impact: %{energy_j: energy_j, contact_kind: kind}} = hit) do
+    body =
+      Body.mechanical_impact(state.body, %{
+        part: hit.part,
+        energy_j: energy_j,
+        contact_kind: kind
+      })
+
     report = Body.report(body, 1.0)
 
     receipt = %{

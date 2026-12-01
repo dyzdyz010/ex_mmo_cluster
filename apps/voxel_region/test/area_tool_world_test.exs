@@ -17,7 +17,7 @@ defmodule VoxelRegion.AreaToolWorldTest do
     area = %{tool_id: 23, id: "area", action: "damage", power: 30.0,
       target_mode: "direction", range_macro: 3.0, interval_seconds: 0.8,
       area_offset_m: 2.0, area_radius_m: 1.0, aim_max_deg: 45.0,
-      body_impact: %{depth: 0.2, protein_g: 2.0, heal_s: 100.0}}
+      body_impact: %{energy_j: 1614.43, impulse_ns: 150.0, contact_kind: "blunt"}}
     single = Map.merge(area, %{tool_id: 22, id: "melee", target_mode: "object", interval_seconds: 0.5})
     pick = %{tool_id: 1, id: "pick", action: "damage", power: 30.0, range_macro: 6.0, interval_seconds: 0.5}
     File.write!(catalog, Jason.encode!(%{schema_version: 1, tags: [%{id: "damage"}],

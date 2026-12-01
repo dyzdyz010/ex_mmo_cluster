@@ -365,7 +365,7 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
       target: target_context,
       request_id: 42,
       part: :torso,
-      impact: %{depth: 0.2, protein_g: 2.0, heal_s: 100.0},
+      impact: %{energy_j: 1614.43, impulse_ns: 0.0, contact_kind: :blunt},
       actor: %{
         identity: identity(),
         position: target_context.position,

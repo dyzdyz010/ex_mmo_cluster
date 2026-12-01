@@ -66,6 +66,8 @@ defmodule SceneServer.Movement.ToolActionTest do
       # Scene.join 恒给角色 kind（0 玩家、1 NPC）；actor_context 据此给出施法快照的 controller（魔法 v2 切片 7）。
       kind: 0,
       effect_receipts: %{},
+      movement_scales: [{0, 1.0, 1.0}],
+      brace_recover_until_tick: nil,
       tool_action: nil,
       action: nil,
       tick: 40,
@@ -85,7 +87,8 @@ defmodule SceneServer.Movement.ToolActionTest do
       actor: actor,
       target: %{id: 20, identity: identity, life_generation: 99, position: state.state.position},
       part: :torso,
-      impact: %{depth: 0.2, protein_g: 2.0, heal_s: 100.0},
+      # 动量切片 1c（I7）：躯干 depth = 0.2 反推 1614.43 J 钝击。
+      impact: %{energy_j: 1614.43, impulse_ns: 0.0, contact_kind: :blunt},
       request_id: 42
     }
 
@@ -275,7 +278,7 @@ defmodule SceneServer.Movement.ToolActionTest do
       area_radius_m: 1.0,
       area_offset_m: 2.0,
       aim_max_deg: 45.0,
-      body_impact: %{depth: 0.2, protein_g: 2.0, heal_s: 100.0}
+      body_impact: %{energy_j: 1614.43, impulse_ns: 150.0, contact_kind: "blunt"}
     }
 
     single =
@@ -445,5 +448,32 @@ defmodule SceneServer.Movement.ToolActionTest do
              SceneServer.Movement.Scene.handle_call(:tool_candidates, nil, state)
 
     assert players == for(id <- 1..40, do: {:player, id})
+  end
+
+  test "工具经唯一机械外伤曲线（I7）：打头更深、打腿更浅且当拍立即发布 SpeedScale 跛行", c do
+    {:reply, {:ok, head_receipt}, _} =
+      Player.handle_call({:receive_effect, %{c.hit | part: :head}}, c.from, c.state)
+
+    assert head_receipt.body.life in 63..67
+
+    {:reply, {:ok, legs_receipt}, after_legs} =
+      Player.handle_call(
+        {:receive_effect, %{c.hit | key: MmoContracts.Action.key(c.identity, 12), part: :legs}},
+        c.from,
+        c.state
+      )
+
+    assert legs_receipt.body.life in 85..89
+    assert legs_receipt.body.life > 80
+    assert Body.movement_factor(after_legs.body) < 1.0
+
+    assert_receive {:wire,
+                    %MmoContracts.Movement.SpeedScale{
+                      apply_tick: 41,
+                      factor: factor,
+                      input_limit: 1.0
+                    }}
+
+    assert_in_delta factor, Body.movement_factor(after_legs.body), 1.0e-12
   end
 end

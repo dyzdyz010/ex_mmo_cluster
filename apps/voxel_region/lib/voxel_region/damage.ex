@@ -100,11 +100,24 @@ defmodule VoxelRegion.Damage do
 
     true = Enum.all?(tools, fn {_, tool} ->
       case tool["body_impact"] do
-        nil -> true
+        nil ->
+          true
+
+        %{"energy_j" => e, "impulse_ns" => j, "contact_kind" => kind} ->
+          String.starts_with?(tool["action"], "damage") and
+            is_number(e) and e > 0 and
+            is_number(j) and j >= 0 and
+            kind in ["blunt", "sharp"]
+
+        # 迁移期可见兼容（AGENTS §2-9、动量切片 1c）：仅允许加载既有只读历史目录快照（如 249f2442 / 79b3c5d7）
+        # 以支持 ParameterEvolution 在线升级至新格式目录；运行时 ToolAction 会显式拒绝旧格式（:unsupported_body_tool），
+        # 不保留第二套伤口结算逻辑。退出条件：全部现网世界升至新目录并归档历史快照夹具后删除该分支。
         %{"depth" => d, "protein_g" => p, "heal_s" => s} ->
           String.starts_with?(tool["action"], "damage") and is_number(d) and d > 0 and d < 1 and
             is_number(p) and p > 0 and is_number(s) and s > 0
-        _ -> false
+
+        _ ->
+          false
       end
     end)
 
