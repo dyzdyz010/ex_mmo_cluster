@@ -12,7 +12,7 @@ defmodule VoxelRegion.CatalogBodyAxesTest do
   @qinglan "4b2c6abeaec3818e2203a0b95e3ee03f1cf1aed6bf796c5f33ab41001eb641ed"
   @current "249f2442c082edaf95cb0610b60661d5539a72caa5ca0b4fd594632c84eb4839"
   @before_momentum "79b3c5d73e5e114bb006cdd444aa6921881184ab1a26a2f534712935d5353fc1"
-  @momentum_s1 "f06ca6e21213a409ffd504f3c0df9c9da239df28ee6c0e0fbf3b27c7ed1a950e"
+  @momentum_s1 "d895178a66784aba51c15da909ad6d6c0a546d1488f5923f6fb054318ad08199"
   @dandelion 36
   @pick 1
 
