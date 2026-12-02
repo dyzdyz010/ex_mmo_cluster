@@ -83,6 +83,8 @@ defmodule NpcServer.MindCore.Store do
     note_source: :sources_noted,
     advance_decide_cursor: :decide_cursor,
     advance_inner_cursor: :inner_cursor,
+    advance_retain_cursor: :retain_cursor,
+    advance_retain_diary_cursor: :retain_diary_cursor,
     set_awaiting_thought: :awaiting_thought,
     clear_awaiting_thought: :awaiting_thought,
     put_slot_answer: :slot_answers,
@@ -106,6 +108,8 @@ defmodule NpcServer.MindCore.Store do
     sources_noted: :accept,
     decide_cursor: :decide,
     inner_cursor: :inner,
+    retain_cursor: :memory,
+    retain_diary_cursor: :memory,
     awaiting_thought: :decide,
     slot_answers: :accept,
     boot: :boot
@@ -143,6 +147,7 @@ defmodule NpcServer.MindCore.Store do
     "boot",
     "seq"
   ]
+  @optional_map_keys ["retain_cursor", "retain_diary_cursor"]
 
   @type game_time :: %{day: integer(), minute: non_neg_integer()}
   @type window :: %{day: integer(), from: non_neg_integer(), to: non_neg_integer()}
@@ -176,6 +181,8 @@ defmodule NpcServer.MindCore.Store do
           sources_noted: %{optional(String.t()) => map()},
           decide_cursor: non_neg_integer(),
           inner_cursor: non_neg_integer(),
+          retain_cursor: non_neg_integer(),
+          retain_diary_cursor: non_neg_integer(),
           awaiting_thought: map() | nil,
           slot_answers: %{optional({String.t(), String.t()}) => map()},
           boot: map() | nil,
@@ -200,6 +207,8 @@ defmodule NpcServer.MindCore.Store do
             sources_noted: %{},
             decide_cursor: 0,
             inner_cursor: 0,
+            retain_cursor: 0,
+            retain_diary_cursor: 0,
             awaiting_thought: nil,
             slot_answers: %{},
             boot: nil,
@@ -505,6 +514,8 @@ defmodule NpcServer.MindCore.Store do
         Map.new(store.sources_noted, fn {name, s} -> {name, encode_source_noted(s)} end),
       "decide_cursor" => store.decide_cursor,
       "inner_cursor" => store.inner_cursor,
+      "retain_cursor" => store.retain_cursor,
+      "retain_diary_cursor" => store.retain_diary_cursor,
       "awaiting_thought" => encode_awaiting(store.awaiting_thought),
       "slot_answers" =>
         Enum.map(store.slot_answers, fn {{fid, slot}, ans} ->
@@ -521,7 +532,7 @@ defmodule NpcServer.MindCore.Store do
 
   def from_map(map) do
     missing = @required_map_keys -- Map.keys(map)
-    unknown = Map.keys(map) -- @required_map_keys
+    unknown = Map.keys(map) -- (@required_map_keys ++ @optional_map_keys)
 
     cond do
       missing != [] ->
@@ -557,6 +568,13 @@ defmodule NpcServer.MindCore.Store do
                decode_map_values(map["sources_noted"], &decode_source_noted/1, :sources_noted),
              {:ok, decide_cursor} <- decode_non_neg_int(map["decide_cursor"], :decide_cursor),
              {:ok, inner_cursor} <- decode_non_neg_int(map["inner_cursor"], :inner_cursor),
+             {:ok, retain_cursor} <-
+               decode_non_neg_int(Map.get(map, "retain_cursor", 0), :retain_cursor),
+             {:ok, retain_diary_cursor} <-
+               decode_non_neg_int(
+                 Map.get(map, "retain_diary_cursor", 0),
+                 :retain_diary_cursor
+               ),
              {:ok, awaiting} <- decode_awaiting(map["awaiting_thought"]),
              {:ok, slot_answers} <- decode_slot_answers(map["slot_answers"]),
              {:ok, boot} <- decode_boot(map["boot"]),
@@ -581,6 +599,8 @@ defmodule NpcServer.MindCore.Store do
              sources_noted: sources_noted,
              decide_cursor: decide_cursor,
              inner_cursor: inner_cursor,
+             retain_cursor: retain_cursor,
+             retain_diary_cursor: retain_diary_cursor,
              awaiting_thought: awaiting,
              slot_answers: slot_answers,
              boot: boot,
@@ -607,6 +627,7 @@ defmodule NpcServer.MindCore.Store do
           # P2-2 与 F-8 结构性保证：:said 与 :stuck 恒为 judged: true，永不自打断或重复交 Jev 判停。
           judged = kind in [:said, :stuck] or Map.get(payload, :judged, false) == true
           data = payload |> Map.get(:data, %{}) |> stringify_json_data()
+          at_ms = Map.get(payload, :at_ms, System.system_time(:millisecond))
 
           fact = %{
             id: fact_id,
@@ -614,6 +635,7 @@ defmodule NpcServer.MindCore.Store do
             writer: writer,
             text: text,
             at: at,
+            at_ms: at_ms,
             data: data,
             judged: judged
           }
@@ -1147,7 +1169,8 @@ defmodule NpcServer.MindCore.Store do
 
   defp apply_op(store, :append_diary, %{text: text} = payload) when is_binary(text) do
     with {:ok, at} <- fetch_time(payload, :at) do
-      entry = %{text: text, at: at}
+      at_ms = Map.get(payload, :at_ms, System.system_time(:millisecond))
+      entry = %{text: text, at: at, at_ms: at_ms}
       {:ok, %{store | version: store.version + 1, diary: store.diary ++ [entry]}}
     end
   end
@@ -1228,6 +1251,26 @@ defmodule NpcServer.MindCore.Store do
       {:ok, %{store | version: store.version + 1, inner_cursor: target}}
     else
       {:error, {:invalid_cursor, target, store.inner_cursor, max_id}}
+    end
+  end
+
+  defp apply_op(store, :advance_retain_cursor, %{to: target}) do
+    max_id = store.seq.fact
+
+    if is_integer(target) and target >= store.retain_cursor and target <= max_id do
+      {:ok, %{store | version: store.version + 1, retain_cursor: target}}
+    else
+      {:error, {:invalid_cursor, target, store.retain_cursor, max_id}}
+    end
+  end
+
+  defp apply_op(store, :advance_retain_diary_cursor, %{to: target}) do
+    max_len = length(store.diary)
+
+    if is_integer(target) and target >= store.retain_diary_cursor and target <= max_len do
+      {:ok, %{store | version: store.version + 1, retain_diary_cursor: target}}
+    else
+      {:error, {:invalid_cursor, target, store.retain_diary_cursor, max_len}}
     end
   end
 
@@ -1754,7 +1797,7 @@ defmodule NpcServer.MindCore.Store do
   defp decode_frame_progress(_), do: {:error, :invalid_frame_progress}
 
   defp encode_fact(f) do
-    %{
+    base = %{
       "id" => f.id,
       "kind" => Atom.to_string(f.kind),
       "writer" => Atom.to_string(f.writer),
@@ -1763,23 +1806,29 @@ defmodule NpcServer.MindCore.Store do
       "data" => f.data,
       "judged" => f.judged
     }
+
+    if is_integer(Map.get(f, :at_ms)), do: Map.put(base, "at_ms", f.at_ms), else: base
   end
 
-  defp decode_fact(%{
-         "id" => id,
-         "kind" => kind_str,
-         "writer" => writer_str,
-         "text" => text,
-         "at" => raw_at,
-         "data" => data,
-         "judged" => judged
-       })
+  defp decode_fact(
+         %{
+           "id" => id,
+           "kind" => kind_str,
+           "writer" => writer_str,
+           "text" => text,
+           "at" => raw_at,
+           "data" => data,
+           "judged" => judged
+         } = raw
+       )
        when is_integer(id) and id > 0 and is_binary(text) and is_map(data) and is_boolean(judged) do
     with {:ok, kind} <- decode_enum_atom(kind_str, Map.keys(@fact_writers), :fact_kind),
          {:ok, writer} <-
            decode_enum_atom(writer_str, [:slot, :body, :outer, :decide], :fact_writer),
-         {:ok, at} <- decode_time(raw_at) do
-      {:ok, %{id: id, kind: kind, writer: writer, text: text, at: at, data: data, judged: judged}}
+         {:ok, at} <- decode_time(raw_at),
+         {:ok, at_ms} <- decode_optional_int(Map.get(raw, "at_ms"), :fact_at_ms) do
+      base = %{id: id, kind: kind, writer: writer, text: text, at: at, data: data, judged: judged}
+      {:ok, if(at_ms != nil, do: Map.put(base, :at_ms, at_ms), else: base)}
     end
   end
 
@@ -1959,13 +2008,24 @@ defmodule NpcServer.MindCore.Store do
 
   defp decode_way_judgment(_), do: {:error, :invalid_way_judgment}
 
-  defp encode_diary_entry(d), do: %{"text" => d.text, "at" => encode_time(d.at)}
+  defp encode_diary_entry(d) do
+    base = %{"text" => d.text, "at" => encode_time(d.at)}
+    if is_integer(Map.get(d, :at_ms)), do: Map.put(base, "at_ms", d.at_ms), else: base
+  end
 
-  defp decode_diary_entry(%{"text" => text, "at" => raw_at}) when is_binary(text) do
-    with {:ok, at} <- decode_time(raw_at), do: {:ok, %{text: text, at: at}}
+  defp decode_diary_entry(%{"text" => text, "at" => raw_at} = raw) when is_binary(text) do
+    with {:ok, at} <- decode_time(raw_at),
+         {:ok, at_ms} <- decode_optional_int(Map.get(raw, "at_ms"), :diary_at_ms) do
+      base = %{text: text, at: at}
+      {:ok, if(at_ms != nil, do: Map.put(base, :at_ms, at_ms), else: base)}
+    end
   end
 
   defp decode_diary_entry(_), do: {:error, :invalid_diary_entry}
+
+  defp decode_optional_int(nil, _field), do: {:ok, nil}
+  defp decode_optional_int(v, _field) when is_integer(v), do: {:ok, v}
+  defp decode_optional_int(_, field), do: {:error, {:invalid_int, field}}
 
   defp encode_region_noted(r) do
     %{

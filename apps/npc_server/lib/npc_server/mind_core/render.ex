@@ -57,9 +57,9 @@ defmodule NpcServer.MindCore.Render do
     Enum.join(sections, "\n\n")
   end
 
-  @doc "渲染里思考使用的 4 段紧凑心智视图（此刻状态、近期事实、方式与统计、认识与日记）。"
-  @spec inner_view(Store.t(), map(), map()) :: String.t()
-  def inner_view(%Store{} = store, observe, now) when is_map(observe) do
+  @doc "渲染里思考使用的紧凑心智视图（此刻状态、长期召回记忆、近期事实、方式与统计、认识与日记）。"
+  @spec inner_view(Store.t(), map(), map(), keyword()) :: String.t()
+  def inner_view(%Store{} = store, observe, now, opts \\ []) when is_map(observe) do
     norm_now = Store.normalize_time(now)
 
     recent_facts =
@@ -72,10 +72,12 @@ defmodule NpcServer.MindCore.Render do
 
     [
       render_right_now(observe, norm_now),
+      render_recalled(Keyword.get(opts, :recalled)),
       render_recent_facts(recent_facts),
       render_ways(store, %{}),
       render_understanding_and_diary(store)
     ]
+    |> Enum.reject(&is_nil/1)
     |> Enum.join("\n\n")
   end
 

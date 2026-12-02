@@ -353,6 +353,12 @@ defmodule NpcServer.Registry do
           raise ArgumentError, "skills 必须是列表，收到 #{inspect(other)}"
       end
 
+    hindsight =
+      case Map.get(params, "hindsight_url") || System.get_env("NPC_LIFE_HINDSIGHT_URL") do
+        url when is_binary(url) and url != "" -> %{url: url}
+        _ -> nil
+      end
+
     base_profile = %{
       who: who,
       persona: card,
@@ -365,7 +371,8 @@ defmodule NpcServer.Registry do
       groups: nil,
       jev: jev_endpoint(),
       outer_endpoint: mind_core_endpoint(:interactive),
-      inner_endpoint: mind_core_endpoint(:background)
+      inner_endpoint: mind_core_endpoint(:background),
+      hindsight: hindsight
     }
 
     resolved_groups =

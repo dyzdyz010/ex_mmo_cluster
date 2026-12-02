@@ -176,4 +176,18 @@ flowchart LR
       - **M4**：冷重启 `voxim_server` release 后 `NpcServer.Bootstrap.status()` 自动拉起 `enabled: 3, running: 3`，3 名 NPC 的 `version`/`nodes`/`facts`/`cursor` 与重启前 PG16 快照完全一致（石砚 `53/1/16/15`、柳莺 `46/4/14/14`、林眺 `84/5/17/16`）；
       - **M5 与日志审计**：Boot 1 共完成 `outer_calls=40`、`dialogue_reply_calls=6`（真实触发 `answer_while_working`）、`jev_calls=53`，`release-boot1.log`（1921 行）与 `release-boot2.log`（125 行）全程 `0` 条 `[error]`、`0` 次 worker 崩溃、`0` 次 `say_rejected`；清理后 Windows UDP `114 → 117`、`Tcpip 4266` 最新 `RecordId=130995` 未增长。
     - **透明边界说明**：代理工具受限壳内拉起打包版 `Voxim.exe`（含匹配 Hello 44 的 `release-20261112-qinglan\Package\Windows\Voxim\Binaries\Win64\Voxim.exe`）会触发 Windows 加载器 `0xC0000142`（`STATUS_DLL_INIT_FAILED`），未做任何绕过；视觉桌面入场需在用户本机桌面会话手动启动该 `Voxim.exe` 直连本 release。
-  - 后续：如用户希望桌面实看，可起常驻 release 供本机 `Voxim.exe` 进入；或推进 **G-14 原地切换**（将默认 `"npc"` 切至 `MindCore` 并退役 `Offers`/`DayPlan`/`Tasks`）。
+- 2026-12-02：**MindCore ↔ Hindsight 0.10.3 长期情景记忆闭环落地 + 跨 20 条滑窗/冷重启实跑验收全绿（H1–H5）**：
+  - **实现与复用设计**（零重造轮子、正交解耦）：
+    - `MindCore.Store` 新增受 `:memory` 单写者保护的持久化游标 `retain_cursor` / `retain_diary_cursor` 与事实/日记 `at_ms` 时间戳（`from_map/1` 平滑兼容无新键的旧 PG 行）；
+    - 新增 `NpcServer.MindCore.Memory`（复用 `NpcServer.Life.Hindsight` 作为唯一 HTTP 适配器，bank 沿用 `"npc-life-<cid>"` 自动纳入 `NpcServer.SpendBudget` 计量；复用 `NpcServer.Mind.merge_recalled/1` 与 `Mind.recalled/2` 合并去重与相对时间渲染）：
+      - **后台 Retain**：过滤 `person_entered`/`person_left` 路人噪音，将高价值事实与日记写为第一人称且带 `名字 (actor <cid>)`、`actor:`/`place:`/`kind:` 标签和稳定幂等 `document_id`（`mc-<cid>-f<id>` / `mc-<cid>-d<idx>`），失败不推进游标并指数退避重试；
+      - **按处境多路 Recall**：表思考（`outer`）、边干边聊（`dialogue`）走 `:interactive` 车道，里思考（`inner`）走 `:background` 车道；按 R1（当前说话者优先 + 最近附近人，至多 2 路 `tags: ["actor:<cid>"]`）→ R2（16m 内最近已知区域 `tags: ["place:<name>"]`）→ R3（当前话题或未了关切语义召回）并行召回注入 `Render.mind/4` / `Render.inner_view/4` 的 `# What I remember (recalled)` 段；Jev 毫秒级快判不查 Hindsight；
+    - `Registry.brain("mind_core", _)` 自动接通 `NPC_LIFE_HINDSIGHT_URL`（支持注册参数 `hindsight_url` 覆盖）；离线/单测覆盖见 `mind_core_memory_test.exs`（MindCore 全套 46/46 全绿、0 警告、格式化通过）。
+  - **真实 Hindsight 0.10.3 跨滑窗 + 冷重启实跑证据**（产物位于 `.demo/observe/npc-mindcore-hindsight-20261202/hindsight-live-result.json`、`release-boot1.log`、`release-boot2.log`）：
+    - **环境**：生产镜像 `voxim-hindsight:e7-0.10.3-20261120`（独立容器 `127.0.0.1:27961`）+ 隔离 PG16 + 原味 WSL `voxim_server` release（`SpendBudget` 启用 `state=open, hindsight_read=ok, consolidation=ok`，自动计量 `product_usd=$0.020957` + `hindsight_usd=$0.008887`、`unpriced=0`）+ 真实 Hello-44 QUIC 玩家（`VaultOwner`）+ 真实 `deepseek-flash` + 真实 `jev-1.14.0`。
+    - **H1–H5 全绿（191.43s）**：
+      - **Boot 1（种入与写入）**：`VaultOwner` 经真实 QUIC 对石砚说出密语 `Amber-Crane-749` 与承诺“明早送三根橡木梁”；后台异步 retain 完成建库 `npc-life-89879744512` 并抽取 `total_nodes=10`（`experience: 3, observation: 2, world: 5`）、`total_links=49`，`retain_cursor` 推进至 `4`；
+      - **冷库滑窗彻底清空（H3）**：停服后向 PG16 注入 25 条无关日常事实（`total_facts=29, retain_cursor=29`）并清空本地 `diary`/`understanding`，断言最近 20 条事实含密语为 `false`；
+      - **Boot 2（冷重启纯 Hindsight 召回，H4）**：冷重启后 RAM `dialogue` 为空、PG16 恢复 `retain_cursor=29`；`VaultOwner` 以全新会话 `conversation_id=0` 再次经 QUIC 询问密语与约定 → 石砚触发 2 路并行召回（`routes=2 ok=2 failed=0 items=5 latency_ms=472`），一字不差答出 `Amber-Crane-749`、三根橡木梁及次日日期 `2026-12-03`；
+      - **日志与基线（H5）**：两轮日志 `0` 条 `[error]`、`0` 次崩溃；清理后 Windows UDP `124 → 120`、`Tcpip 4266 RecordId=130995` 不变。
+  - 后续：如用户希望桌面实看，可起常驻 release（含 Hindsight 0.10.3）供本机 `Voxim.exe` 进入；或推进 **G-14 原地切换**（将默认 `"npc"` 切至 `MindCore` 并退役 `Offers`/`DayPlan`/`Tasks`）。

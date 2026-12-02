@@ -35,6 +35,7 @@ defmodule NpcServer.Brain.MindCore do
     Executor,
     Formats,
     G0,
+    Memory,
     QueueView,
     Render,
     Store,
@@ -44,6 +45,10 @@ defmodule NpcServer.Brain.MindCore do
   @default_timer_scale_ms 2_500
   @default_outer_retry_base_ms 2_000
   @max_outer_retry_ms 30_000
+  @default_retain_batch_min 4
+  @default_retain_debounce_ms 3_000
+  @default_memory_retry_base_ms 5_000
+  @max_memory_retry_ms 60_000
   @max_pump_steps 8
   @max_recent_hits 16
   @memory_kind "mind_core"
@@ -65,7 +70,7 @@ defmodule NpcServer.Brain.MindCore do
     suspended_executors: %{},
     active_cmd: nil,
     pending_says: %{},
-    workers: %{jev: nil, outer: nil, inner: nil, tier: nil, dialogue: nil},
+    workers: %{jev: nil, outer: nil, inner: nil, tier: nil, dialogue: nil, memory: nil},
     timer_ref: nil,
     timer_token: 0,
     timer_target: nil,
@@ -75,6 +80,14 @@ defmodule NpcServer.Brain.MindCore do
     outer_backoff_until_ms: nil,
     outer_retry_ref: nil,
     outer_retry_token: 0,
+    memory_bank_ensured?: false,
+    memory_failures: 0,
+    memory_backoff_until_ms: nil,
+    memory_retry_ref: nil,
+    memory_retry_token: 0,
+    memory_debounce_ref: nil,
+    memory_debounce_token: 0,
+    last_retain_error: nil,
     paused_observation_lost: false,
     cmd_seq: 1,
     persisted_version: -1
@@ -118,6 +131,7 @@ defmodule NpcServer.Brain.MindCore do
     now = state.now
     qv = QueueView.compute(state.store, now)
     active = Store.active_frame(state.store)
+    mem_cfg = Memory.config(state.profile, state.cid)
 
     %{
       cid: state.cid,
@@ -130,8 +144,17 @@ defmodule NpcServer.Brain.MindCore do
         facts: length(state.store.facts),
         decide_cursor: state.store.decide_cursor,
         inner_cursor: state.store.inner_cursor,
+        retain_cursor: state.store.retain_cursor,
+        retain_diary_cursor: state.store.retain_diary_cursor,
         last_run: state.store.last_run,
         experience_stats: state.store.experience_stats
+      },
+      memory: %{
+        enabled: mem_cfg != nil,
+        bank: mem_cfg && mem_cfg.bank,
+        bank_ensured: state.memory_bank_ensured?,
+        failures: state.memory_failures,
+        last_retain_error: state.last_retain_error
       },
       active_frame:
         active &&
@@ -494,6 +517,55 @@ defmodule NpcServer.Brain.MindCore do
     end
   end
 
+  def handle_event({:mind_core, :flush_memory}, %__MODULE__{} = state) do
+    {[], maybe_schedule_memory_retain(state, true)}
+  end
+
+  def handle_event({:mind_core, tag, {:memory_retained, result}}, %__MODULE__{} = state) do
+    case state.workers.memory do
+      %{tag: ^tag, ref: ref, fact_cursor: fc, diary_cursor: dc, bank: bank} ->
+        Process.demonitor(ref, [:flush])
+        state = put_worker(state, :memory, nil)
+
+        state =
+          case result do
+            {:ok, %{ensured: true, retained: retained, facts: extracted}} ->
+              store1 = advance_retain_cursors(state.store, fc, dc)
+
+              Logger.info(
+                "npc_mind_core_memory_retained cid=#{inspect(state.cid)} bank=#{bank} retained=#{retained} facts=#{extracted} retain_cursor=#{store1.retain_cursor} diary_cursor=#{store1.retain_diary_cursor}"
+              )
+
+              %{
+                state
+                | store: store1,
+                  memory_bank_ensured?: true,
+                  last_retain_error: nil
+              }
+              |> clear_memory_backoff()
+              |> persist_if_changed()
+              |> maybe_schedule_memory_retain(false)
+
+            {:error, reason, ensured_now?} ->
+              Logger.warning(
+                "npc_mind_core_memory_retain_failed cid=#{inspect(state.cid)} bank=#{bank} reason=#{inspect(reason)}"
+              )
+
+              %{
+                state
+                | memory_bank_ensured?: state.memory_bank_ensured? or ensured_now?,
+                  last_retain_error: reason
+              }
+              |> enter_memory_backoff(reason)
+          end
+
+        {[], state}
+
+      _ ->
+        {[], state}
+    end
+  end
+
   def handle_event({:mind_core_timer, {:queue, token}}, %__MODULE__{timer_token: token} = state) do
     state = %{state | timer_ref: nil, timer_target: nil}
     pump(state)
@@ -513,6 +585,22 @@ defmodule NpcServer.Brain.MindCore do
       ) do
     state = %{state | outer_retry_ref: nil, outer_backoff_until_ms: nil}
     pump(state)
+  end
+
+  def handle_event(
+        {:mind_core_timer, {:memory_debounce, token}},
+        %__MODULE__{memory_debounce_token: token} = state
+      ) do
+    state = %{state | memory_debounce_ref: nil}
+    {[], maybe_schedule_memory_retain(state, true)}
+  end
+
+  def handle_event(
+        {:mind_core_timer, {:memory_retry, token}},
+        %__MODULE__{memory_retry_token: token} = state
+      ) do
+    state = %{state | memory_retry_ref: nil, memory_backoff_until_ms: nil}
+    {[], maybe_schedule_memory_retain(state, true)}
   end
 
   def handle_event({:mind_core_timer, _stale}, %__MODULE__{} = state), do: {[], state}
@@ -600,6 +688,19 @@ defmodule NpcServer.Brain.MindCore do
 
         {[], put_worker(state, :dialogue, nil)}
 
+      match?(%{ref: ^ref}, state.workers.memory) ->
+        Logger.warning(
+          "npc_mind_core_memory_crashed cid=#{inspect(state.cid)} reason=#{inspect(reason)}"
+        )
+
+        state =
+          state
+          |> put_worker(:memory, nil)
+          |> Map.put(:last_retain_error, {:crashed, reason})
+          |> enter_memory_backoff({:crashed, reason})
+
+        {[], state}
+
       true ->
         {[], state}
     end
@@ -618,11 +719,11 @@ defmodule NpcServer.Brain.MindCore do
   end
 
   defp do_pump(%{paused_observation_lost: true} = state, acc_cmds, _depth) do
-    {Enum.reverse(acc_cmds), state |> persist_if_changed() |> schedule_next_timer()}
+    {Enum.reverse(acc_cmds), finish_pump(state)}
   end
 
   defp do_pump(state, acc_cmds, depth) when depth >= @max_pump_steps do
-    {Enum.reverse(acc_cmds), state |> persist_if_changed() |> schedule_next_timer()}
+    {Enum.reverse(acc_cmds), finish_pump(state)}
   end
 
   defp do_pump(state, acc_cmds, depth) do
@@ -636,7 +737,7 @@ defmodule NpcServer.Brain.MindCore do
         if store_changed? do
           do_pump(state, acc_cmds, depth + 1)
         else
-          {Enum.reverse(acc_cmds), state |> persist_if_changed() |> schedule_next_timer()}
+          {Enum.reverse(acc_cmds), finish_pump(state)}
         end
 
       _ ->
@@ -647,9 +748,16 @@ defmodule NpcServer.Brain.MindCore do
         if has_sync_followup?(actions, state1) do
           do_pump(state1, acc_cmds, depth + 1)
         else
-          {Enum.reverse(acc_cmds), state1 |> persist_if_changed() |> schedule_next_timer()}
+          {Enum.reverse(acc_cmds), finish_pump(state1)}
         end
     end
+  end
+
+  defp finish_pump(state) do
+    state
+    |> persist_if_changed()
+    |> schedule_next_timer()
+    |> maybe_schedule_memory_retain(false)
   end
 
   defp has_sync_followup?(actions, state) do
@@ -1262,7 +1370,7 @@ defmodule NpcServer.Brain.MindCore do
     end
   end
 
-  # 边干边聊单轮写作：仅暴露 say 工具，不修改计划树、不阻塞执行层。
+  # 边干边聊单轮写作：仅暴露 say 工具，不修改计划树、不阻塞执行层；支持按对话者与话题召回长期记忆。
   defp run_real_dialogue_reply(store, fact, obs, now, profile, cid) do
     case Map.get(profile, :outer_endpoint) do
       nil ->
@@ -1274,13 +1382,25 @@ defmodule NpcServer.Brain.MindCore do
           |> Formats.outer_tools()
           |> Enum.filter(&(get_in(&1, ["function", "name"]) == "say"))
 
+        recalled =
+          recall_for_thinking(profile, cid, store, obs,
+            lane: :interactive,
+            focus_actor: fact.data["speaker_id"],
+            focus_actor_name: fact.data["speaker_name"],
+            focus_text: fact.data["text"]
+          )
+
         system_prompt =
           "You are replying briefly while continuing your current task without stopping. " <>
             "Respond naturally in character using the say tool once (reuse the speaker's conversation_id and target_id). " <>
             "Do not claim to stop working or promise actions you have not planned."
 
         user_prompt =
-          Render.mind(store, obs, now, persona: persona_text(profile), profile: profile) <>
+          Render.mind(store, obs, now,
+            persona: persona_text(profile),
+            profile: profile,
+            recalled: recalled
+          ) <>
             "\n\nIncoming speech to answer while working: #{fact.text}"
 
         messages = [
@@ -1422,10 +1542,16 @@ defmodule NpcServer.Brain.MindCore do
         {:error, :missing_outer_endpoint, store, %{}}
 
       endpoint ->
+        recall_opts =
+          [lane: :interactive] ++ outer_recall_focus(store, reason, meta)
+
+        recalled = recall_for_thinking(profile, cid, store, obs, recall_opts)
+
         mind_text =
           Render.mind(store, obs, now,
             persona: persona_text(profile),
             profile: profile,
+            recalled: recalled,
             with_atoms: true
           )
 
@@ -1462,7 +1588,7 @@ defmodule NpcServer.Brain.MindCore do
     You are the outer thinking mind of a resident in a voxel world.
     Your message contains your current mind snapshot:
     - # Who I am, # Right now (time, position, vitals, injuries, nearby people, dialogue, balances)
-    - # Regions, # Sources, # Designs, # Recent facts, # Understanding, # Journal
+    - # Regions, # Sources, # Designs, # What I remember (recalled long-term subjective memories, if present), # Recent facts, # Understanding, # Journal
     - # Today's schedule, # Plan items, # Active calls, # Ways I know, and # Basic actions the world provides
     - When triggered by an open slot, # Open slot to fill lists the waiting item, slot, and candidates.
 
@@ -1487,7 +1613,8 @@ defmodule NpcServer.Brain.MindCore do
         {:error, :missing_inner_endpoint, store, %{}}
 
       endpoint ->
-        user_prompt = Render.inner_view(store, obs, now)
+        recalled = recall_for_thinking(profile, cid, store, obs, lane: :background)
+        user_prompt = Render.inner_view(store, obs, now, recalled: recalled)
 
         system_prompt =
           "You are the reflective inner mind of an NPC resident during sleep. " <>
@@ -1821,6 +1948,178 @@ defmodule NpcServer.Brain.MindCore do
   end
 
   defp in_outer_backoff?(state), do: remaining_outer_backoff_ms(state) != nil
+
+  # ---------------------------------------------------------------- 长期记忆（Hindsight）后台写入与按处境召回
+
+  defp recall_for_thinking(profile, cid, store, obs, opts) do
+    # 尚未向 Hindsight 写入过任何经历的新建角色库尚不存在，跳过无意义的 404 召回；冷重启后游标 > 0 立即正常召回。
+    if store.retain_cursor == 0 and store.retain_diary_cursor == 0 and
+         not Keyword.get(opts, :force_recall, false) do
+      []
+    else
+      case Memory.recall(Memory.config(profile, cid), store, obs, opts) do
+        {:ok, %{items: items}} -> items
+        {:disabled, []} -> []
+      end
+    end
+  end
+
+  defp outer_recall_focus(store, reason, _meta) do
+    recent_heard =
+      store.facts
+      |> Enum.reverse()
+      |> Enum.find(&(&1.kind == :heard))
+
+    cond do
+      reason in [:heard, :stop_and_think] and recent_heard != nil ->
+        [
+          focus_actor: recent_heard.data["speaker_id"],
+          focus_actor_name: recent_heard.data["speaker_name"],
+          focus_text: recent_heard.data["text"]
+        ]
+
+      true ->
+        []
+    end
+  end
+
+  defp maybe_schedule_memory_retain(state, force?) do
+    case Memory.config(state.profile, state.cid) do
+      nil ->
+        state
+
+      cfg ->
+        cond do
+          state.workers.memory != nil ->
+            state
+
+          not force? and in_memory_backoff?(state) ->
+            state
+
+          true ->
+            obs = render_observe_snapshot(state)
+            names = observation_actor_names(obs)
+            pos = extract_position(obs)
+
+            case Memory.pending_episodes(state.store, state.cid, position: pos, names: names) do
+              {[], _, _} ->
+                state
+
+              {episodes, next_fc, next_dc} ->
+                batch_min = Map.get(state.profile, :retain_batch_min, @default_retain_batch_min)
+
+                debounce_ms =
+                  Map.get(state.profile, :retain_debounce_ms, @default_retain_debounce_ms)
+
+                if force? or length(episodes) >= batch_min or debounce_ms <= 0 do
+                  spawn_memory_worker(state, cfg, episodes, next_fc, next_dc)
+                else
+                  schedule_memory_debounce(state, debounce_ms)
+                end
+            end
+        end
+    end
+  end
+
+  defp schedule_memory_debounce(%{memory_debounce_ref: ref} = state, _ms) when ref != nil,
+    do: state
+
+  defp schedule_memory_debounce(state, delay_ms) do
+    token = state.memory_debounce_token + 1
+    ref = Process.send_after(state.owner, {:mind_core_timer, {:memory_debounce, token}}, delay_ms)
+    %{state | memory_debounce_ref: ref, memory_debounce_token: token}
+  end
+
+  defp spawn_memory_worker(state, cfg, episodes, fact_cursor, diary_cursor) do
+    if state.memory_debounce_ref, do: Process.cancel_timer(state.memory_debounce_ref)
+    owner = state.owner
+    tag = make_ref()
+    ensured? = state.memory_bank_ensured?
+
+    {pid, ref} =
+      spawn_monitor(fn ->
+        res = Memory.retain_batch(cfg, ensured?, episodes)
+        send(owner, {:mind_core, tag, {:memory_retained, res}})
+      end)
+
+    %{state | memory_debounce_ref: nil}
+    |> put_worker(:memory, %{
+      pid: pid,
+      ref: ref,
+      tag: tag,
+      bank: cfg.bank,
+      fact_cursor: fact_cursor,
+      diary_cursor: diary_cursor
+    })
+  end
+
+  defp advance_retain_cursors(store, fc, dc) do
+    store1 =
+      if is_integer(fc) and fc > store.retain_cursor and fc <= store.seq.fact do
+        Store.commit!(store, :memory, :advance_retain_cursor, %{to: fc})
+      else
+        store
+      end
+
+    if is_integer(dc) and dc > store1.retain_diary_cursor and dc <= length(store1.diary) do
+      Store.commit!(store1, :memory, :advance_retain_diary_cursor, %{to: dc})
+    else
+      store1
+    end
+  end
+
+  defp enter_memory_backoff(state, reason) do
+    if state.memory_retry_ref, do: Process.cancel_timer(state.memory_retry_ref)
+    failures = state.memory_failures + 1
+    base_ms = Map.get(state.profile, :memory_retry_base_ms, @default_memory_retry_base_ms)
+    delay_ms = min(@max_memory_retry_ms, base_ms * Integer.pow(2, min(failures - 1, 10)))
+    until_ms = System.monotonic_time(:millisecond) + delay_ms
+    token = state.memory_retry_token + 1
+    ref = Process.send_after(state.owner, {:mind_core_timer, {:memory_retry, token}}, delay_ms)
+
+    Logger.info(
+      "npc_mind_core_memory_backoff cid=#{inspect(state.cid)} failures=#{failures} backoff_ms=#{delay_ms} reason=#{inspect(reason)}"
+    )
+
+    %{
+      state
+      | memory_failures: failures,
+        memory_backoff_until_ms: until_ms,
+        memory_retry_ref: ref,
+        memory_retry_token: token
+    }
+  end
+
+  defp clear_memory_backoff(state) do
+    if state.memory_retry_ref, do: Process.cancel_timer(state.memory_retry_ref)
+
+    %{
+      state
+      | memory_failures: 0,
+        memory_backoff_until_ms: nil,
+        memory_retry_ref: nil
+    }
+  end
+
+  defp in_memory_backoff?(%{memory_backoff_until_ms: nil}), do: false
+
+  defp in_memory_backoff?(%{memory_backoff_until_ms: until_ms}),
+    do: until_ms > System.monotonic_time(:millisecond)
+
+  defp observation_actor_names(obs) when is_map(obs) do
+    entities = Map.get(obs, :entities) || Map.get(obs, "entities") || []
+
+    Enum.reduce(entities, %{}, fn e, acc ->
+      eid = field(e, :entity_id)
+      name = field(e, :name)
+
+      if is_integer(eid) and is_binary(name) and name != "" do
+        Map.put(acc, eid, name)
+      else
+        acc
+      end
+    end)
+  end
 
   defp build_decide_ctx(state) do
     obs = render_observe_snapshot(state)
