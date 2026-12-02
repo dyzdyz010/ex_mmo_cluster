@@ -322,6 +322,197 @@ defmodule GateServer.Session.Dispatch do
     {:ok, state}
   end
 
+  # Hello 50：登录接纳后自动下发一次云端法术书与 9 格战斗技能栏快照（request_id = 0）。
+  def handle({:spell_book_sync, request}, %{status: :in_scene, cid: cid} = state) do
+    spell_book_mod = Map.get(state, :spell_book_mod, DataService.CharacterSpells)
+    {gate, _} = state.sink.ref
+    snap = spell_book_mod.snapshot(cid)
+    send_spell_book_state(gate, state.identity, request.request_id, snap)
+
+    emit(state, "spell_book.sync", %{
+      request_id: request.request_id,
+      spell_count: length(snap.spells),
+      has_skill_bar: snap.has_skill_bar
+    })
+
+    {:ok, state}
+  end
+
+  # Hello 50：云端法术书与战斗技能栏上行操作（0=list, 1=create, 2=update, 3=delete, 4=save_skill_bar）。
+  def handle({:spell_book_action, request}, %{status: :in_scene, cid: cid} = state) do
+    spell_book_mod = Map.get(state, :spell_book_mod, DataService.CharacterSpells)
+    {gate, _} = state.sink.ref
+
+    case request.action do
+      0 ->
+        snap = spell_book_mod.snapshot(cid)
+
+        send_spell_book_result(
+          gate,
+          state.identity,
+          request.request_id,
+          0,
+          0,
+          "ok",
+          0,
+          0
+        )
+
+        send_spell_book_state(gate, state.identity, request.request_id, snap)
+
+      1 ->
+        with :ok <- validate_spell_program(state, request.catalog_digest, request.program),
+             {:ok, spell} <-
+               spell_book_mod.create(
+                 cid,
+                 request.name,
+                 request.program,
+                 request.catalog_digest
+               ) do
+          send_spell_book_result(
+            gate,
+            state.identity,
+            request.request_id,
+            1,
+            0,
+            "ok",
+            spell.spell_id,
+            spell.updated_at_ms
+          )
+
+          send_spell_book_state(
+            gate,
+            state.identity,
+            request.request_id,
+            spell_book_mod.snapshot(cid)
+          )
+        else
+          {:error, reason} ->
+            send_spell_book_result(
+              gate,
+              state.identity,
+              request.request_id,
+              1,
+              1,
+              to_string(reason),
+              0,
+              0
+            )
+        end
+
+      2 ->
+        with :ok <- validate_spell_program(state, request.catalog_digest, request.program),
+             {:ok, spell} <-
+               spell_book_mod.update(
+                 cid,
+                 request.spell_id,
+                 request.name,
+                 request.program,
+                 request.catalog_digest
+               ) do
+          send_spell_book_result(
+            gate,
+            state.identity,
+            request.request_id,
+            2,
+            0,
+            "ok",
+            spell.spell_id,
+            spell.updated_at_ms
+          )
+
+          send_spell_book_state(
+            gate,
+            state.identity,
+            request.request_id,
+            spell_book_mod.snapshot(cid)
+          )
+        else
+          {:error, reason} ->
+            send_spell_book_result(
+              gate,
+              state.identity,
+              request.request_id,
+              2,
+              1,
+              to_string(reason),
+              request.spell_id,
+              0
+            )
+        end
+
+      3 ->
+        case spell_book_mod.delete(cid, request.spell_id) do
+          :ok ->
+            send_spell_book_result(
+              gate,
+              state.identity,
+              request.request_id,
+              3,
+              0,
+              "ok",
+              request.spell_id,
+              0
+            )
+
+            send_spell_book_state(
+              gate,
+              state.identity,
+              request.request_id,
+              spell_book_mod.snapshot(cid)
+            )
+
+          {:error, reason} ->
+            send_spell_book_result(
+              gate,
+              state.identity,
+              request.request_id,
+              3,
+              1,
+              to_string(reason),
+              request.spell_id,
+              0
+            )
+        end
+
+      4 ->
+        case spell_book_mod.save_skill_bar(cid, request.skill_bar) do
+          :ok ->
+            send_spell_book_result(
+              gate,
+              state.identity,
+              request.request_id,
+              4,
+              0,
+              "ok",
+              0,
+              0
+            )
+
+            send_spell_book_state(
+              gate,
+              state.identity,
+              request.request_id,
+              spell_book_mod.snapshot(cid)
+            )
+
+          {:error, reason} ->
+            send_spell_book_result(
+              gate,
+              state.identity,
+              request.request_id,
+              4,
+              1,
+              to_string(reason),
+              0,
+              0
+            )
+        end
+    end
+
+    {:ok, state}
+  end
+
   # 只读余额取已鉴权的角色身份，不依赖移动 Ready 握手。
   def handle(
         {:voxel_production_intent, %{action: 0} = request},
@@ -828,6 +1019,76 @@ defmodule GateServer.Session.Dispatch do
       asset_id: d.asset_id,
       amount: d.amount,
       source_kind: source_code
+    }
+  end
+
+  defp validate_spell_program(%{world_ref: nil}, _catalog_digest, _program),
+    do: {:error, :magic_unavailable}
+
+  defp validate_spell_program(state, catalog_digest, program) do
+    world_mod = Map.get(state, :world_mod, VoxelRegion.World)
+    world_mod.validate_spell_program(state.world_ref, catalog_digest, program)
+  end
+
+  defp send_spell_book_state(gate, identity, request_id, snap) do
+    has_skill_bar = if snap.has_skill_bar in [true, 1], do: 1, else: 0
+
+    skill_bar =
+      if has_skill_bar == 1,
+        do: Enum.map(snap.skill_bar, &to_wire_skill_bar_slot/1),
+        else: []
+
+    Sink.reliable(gate, identity, :control, %MmoContracts.Session.SpellBookState{
+      identity: identity,
+      request_id: request_id,
+      max_spells: snap.max_spells,
+      spells: Enum.map(snap.spells, &to_wire_spell_entry/1),
+      has_skill_bar: has_skill_bar,
+      skill_bar: skill_bar
+    })
+  end
+
+  defp send_spell_book_result(
+         gate,
+         identity,
+         request_id,
+         action,
+         status,
+         reason,
+         spell_id,
+         updated_at_ms
+       ) do
+    Sink.reliable(gate, identity, :control, %MmoContracts.Session.SpellBookResult{
+      identity: identity,
+      request_id: request_id,
+      action: action,
+      status: status,
+      reason: reason,
+      spell_id: spell_id,
+      updated_at_ms: updated_at_ms
+    })
+  end
+
+  defp to_wire_spell_entry(%MmoContracts.Session.SpellEntry{} = entry), do: entry
+
+  defp to_wire_spell_entry(entry) do
+    %MmoContracts.Session.SpellEntry{
+      spell_id: entry.spell_id,
+      name: entry.name,
+      program: entry.program,
+      catalog_digest: entry.catalog_digest,
+      updated_at_ms: entry.updated_at_ms
+    }
+  end
+
+  defp to_wire_skill_bar_slot(%MmoContracts.Session.SkillBarSlot{} = slot), do: slot
+
+  defp to_wire_skill_bar_slot(slot) do
+    %MmoContracts.Session.SkillBarSlot{
+      kind: slot.kind,
+      tool_id: slot.tool_id,
+      spell_id: slot.spell_id,
+      preset_id: slot.preset_id
     }
   end
 end

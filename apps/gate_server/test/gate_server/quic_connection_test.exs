@@ -77,7 +77,8 @@ defmodule T1TransportTest do
            hello: hello,
            auth_module: T1Auth,
            route_module: T1Route,
-           scene_module: T1Scene
+           scene_module: T1Scene,
+           spell_book_mod: nil
          ]}
       )
 
@@ -1339,7 +1340,8 @@ defmodule M4aGateTransferTest do
         listener: listener,
         hello: hello,
         auth_module: T1Auth,
-        route_module: T1Route
+        route_module: T1Route,
+        spell_book_mod: nil
       )
 
     state = %{state | streams: %{control: %{purpose: 1, buffer: <<>>, started: true}}}

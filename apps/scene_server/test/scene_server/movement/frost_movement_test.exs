@@ -270,6 +270,11 @@ defmodule SceneServer.Movement.FrostMovementTest do
     {:noreply, state} =
       Player.handle_call({:spell, state.identity, request, %{}}, {self(), make_ref()}, state)
 
+    # `actor_context/1` 在起手瞬间沿当前在途速度外推 2 步预测眼点（不改权威位置）；先排空这 2 条探针步进，
+    # 再断言前摇期间 11..40 全部 30 个权威固定步同时受冻伤与前摇输入限制约束。
+    for _ <- 1..2, do: assert_receive({:stepped, _, _})
+    refute_receive {:stepped, _, _}, 0
+
     frames =
       for n <- 11..40,
           do: %Movement.InputFrame{

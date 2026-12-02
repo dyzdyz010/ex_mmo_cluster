@@ -37,6 +37,8 @@ defmodule GateServer.Session.QuicConnection do
             economy_wallet_reader: &DataService.Economy.wallet_state/1,
             economy_settler: &WorldServer.Economy.settle/1,
             market_mod: WorldServer.Market,
+            spell_book_mod: DataService.CharacterSpells,
+            world_mod: VoxelRegion.World,
             streams: %{},
             purposes: %{},
             max_datagram: 0,
@@ -85,6 +87,8 @@ defmodule GateServer.Session.QuicConnection do
          Keyword.get(opts, :economy_wallet_reader, &DataService.Economy.wallet_state/1),
        economy_settler: Keyword.get(opts, :economy_settler, &WorldServer.Economy.settle/1),
        market_mod: Keyword.get(opts, :market_mod, WorldServer.Market),
+       spell_book_mod: Keyword.get(opts, :spell_book_mod, DataService.CharacterSpells),
+       world_mod: Keyword.get(opts, :world_mod, VoxelRegion.World),
        reliable: %{1 => :queue.new(), 2 => :queue.new()},
        busy: MapSet.new(),
        pending_datagrams: :gb_trees.empty()
@@ -718,6 +722,8 @@ defmodule GateServer.Session.QuicConnection do
       economy_wallet_reader: state.economy_wallet_reader,
       economy_settler: state.economy_settler,
       market_mod: state.market_mod,
+      spell_book_mod: state.spell_book_mod,
+      world_mod: state.world_mod,
       identity: state.identity,
       cid: state.cid,
       received_us: queued_at,
@@ -777,7 +783,11 @@ defmodule GateServer.Session.QuicConnection do
           case result do
             {:ok, player} ->
               GateServer.Telemetry.session_start(join.cid)
-              %{state | player: player, joined_ms: System.monotonic_time(:millisecond)}
+              state = %{state | player: player, joined_ms: System.monotonic_time(:millisecond)}
+
+              if state.spell_book_mod != nil,
+                do: enqueue_edit(state, {:spell_book_sync, %{request_id: 0}}),
+                else: state
 
             {:error, :closed} ->
               state
@@ -948,6 +958,30 @@ defmodule GateServer.Session.QuicConnection do
       })
     else
       enqueue_edit(state, {:market_action, request})
+    end
+  end
+
+  defp control(%{identity: identity} = state, %Session.SpellBookAction{} = request)
+       when identity != nil do
+    reason =
+      cond do
+        request.identity != identity -> "invalid_session"
+        state.pending_transfer != nil -> "transfer_in_progress"
+        true -> nil
+      end
+
+    if reason do
+      send_message(state, 1, %Session.SpellBookResult{
+        identity: identity,
+        request_id: request.request_id,
+        action: request.action,
+        status: 1,
+        reason: reason,
+        spell_id: request.spell_id,
+        updated_at_ms: 0
+      })
+    else
+      enqueue_edit(state, {:spell_book_action, request})
     end
   end
 

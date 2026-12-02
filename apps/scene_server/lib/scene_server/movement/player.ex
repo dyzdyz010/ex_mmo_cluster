@@ -1752,7 +1752,10 @@ defmodule SceneServer.Movement.Player do
             tick = t + 1
             {x, z} = Movement.Codec.axes(frame)
             next_state = step_one.(cur, tick, {x, z, frame.jump_pressed}, frame.yaw)
-            mid = if idx == div(length(frames), 2), do: eye_position(next_state.position), else: mid
+
+            mid =
+              if idx == div(length(frames), 2), do: eye_position(next_state.position), else: mid
+
             {next_state, tick, {x, z, 0}, frame.yaw, mid}
           end
         )
@@ -1764,7 +1767,8 @@ defmodule SceneServer.Movement.Player do
       extra_steps = min(@max_aim_extrapolate_ticks, @max_aim_predict_ticks - length(frames))
 
       extrapolated_eye =
-        if extra_steps > 0 and (evx * evx + evy * evy + evz * evz > 1.0e-6 or last_input != {0.0, 0.0, 0}) do
+        if extra_steps > 0 and
+             (evx * evx + evy * evy + evz * evz > 1.0e-6 or last_input != {0.0, 0.0, 0}) do
           extrap_input =
             if frames == [] do
               {x, z} =

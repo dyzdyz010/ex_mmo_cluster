@@ -15,8 +15,11 @@ defmodule SceneServer.Movement.CollisionWindowDiffTest do
 
       next =
         Enum.reduce(ops, chunks, fn
-          {:remove, coord}, acc -> Map.delete(acc, coord)
-          {:set, coord, n, scale, origin, cells}, acc -> Map.put(acc, coord, {n, scale, origin, cells})
+          {:remove, coord}, acc ->
+            Map.delete(acc, coord)
+
+          {:set, coord, n, scale, origin, cells}, acc ->
+            Map.put(acc, coord, {n, scale, origin, cells})
         end)
 
       {:world, next}

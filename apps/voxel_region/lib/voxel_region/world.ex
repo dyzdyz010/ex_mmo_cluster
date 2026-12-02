@@ -560,6 +560,20 @@ defmodule VoxelRegion.World do
   def magic_digest(server), do: VoxelRegion.World.PageLoad.call(server, :magic_digest, 300_000)
 
   @doc """
+  全局系统功能（Hello 50 云端法术书）：校验咒语程序字节与当前魔法目录 digest 及 IR v2 / 签名合法性。
+  只读，不读页、不修改世界状态。
+  """
+  @spec validate_spell_program(GenServer.server(), binary(), binary()) ::
+          :ok | {:error, :magic_unavailable | :stale_magic_catalog | :invalid_program}
+  def validate_spell_program(server, catalog_digest, program) do
+    VoxelRegion.World.PageLoad.call(
+      server,
+      {:validate_spell_program, catalog_digest, program},
+      300_000
+    )
+  end
+
+  @doc """
   全局系统功能：由 World 有序出口发送登录施法者状态，和报价、结算及身体变化共用同一发送者。
   已加载魔法目录且该角色尚无施法者账时，先提交一笔开户一次性充能事务（`World.Casting.open_account/2`），
   所以这是写入口；只读查询用 `caster_state/2`。
@@ -1405,6 +1419,29 @@ defmodule VoxelRegion.World do
 
   defp call(:magic_range, _, state), do: {:reply, state.magic && state.magic.limits.range_m, state}
   defp call(:magic_digest, _, state), do: {:reply, state.magic && state.magic.digest, state}
+
+  defp call({:validate_spell_program, _catalog_digest, _program}, _, %{magic: nil} = state) do
+    {:reply, {:error, :magic_unavailable}, state}
+  end
+
+  defp call({:validate_spell_program, catalog_digest, program}, _, %{magic: magic} = state) do
+    reply =
+      cond do
+        catalog_digest != magic.digest ->
+          {:error, :stale_magic_catalog}
+
+        not is_binary(program) ->
+          {:error, :invalid_program}
+
+        true ->
+          case VoxelRegion.Magic.Program.diagnose_ir(program, magic) do
+            {:ok, _decoded} -> :ok
+            {:error, _reason} -> {:error, :invalid_program}
+          end
+      end
+
+    {:reply, reply, state}
+  end
 
   defp call({:caster_state, cid}, _, state) do
     reply = if state.magic, do: {:ok, Casting.caster_status(state, cid)}, else: {:error, :magic_unavailable}
