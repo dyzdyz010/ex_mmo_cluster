@@ -48,10 +48,24 @@ defmodule NpcServer.Skills.HouseDesign do
     }
   end
 
+  # 复杂多层建筑的单轮几何 edit 可能生成数千输出 token，耗时超过 Http 缺省 60s；
+  # 设计工作台本身运行在后台技能进程里，使用 :background 车道与 180s 单轮超时，避免误杀长几何编辑或挤占交互车道。
+  @design_timeout_ms 180_000
+
   @impl true
   def run(context, %{"goal" => goal, "anchor_micro" => anchor, "orientation" => o}, config)
       when is_binary(goal) and byte_size(goal) > 0 do
-    endpoint = Map.get(context.profile, :endpoint) || Map.get(context.profile, :outer_endpoint)
+    raw_endpoint =
+      Map.get(context.profile, :endpoint) || Map.get(context.profile, :outer_endpoint)
+
+    endpoint =
+      if is_map(raw_endpoint) do
+        raw_endpoint
+        |> Map.put_new(:timeout_ms, @design_timeout_ms)
+        |> Map.put(:lane, :background)
+      else
+        nil
+      end
 
     with %{} <- endpoint || {:error, :missing_endpoint},
          {:ok, anchor} <- NpcServer.Skill.anchor(anchor, o) do
