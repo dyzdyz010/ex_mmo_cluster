@@ -896,7 +896,8 @@ defmodule NpcServer.Skills.HouseDesign do
     "Design a habitable voxel house by editing, viewing, checking, repairing, and publishing. Start with the new empty draft shown in the input. Call exactly one tool per turn. " <>
       "Draft macro boxes use inclusive integer bounds; 1 macro = 1 metre, 8 micro = 1 metre, Y is up. " <>
       "walls fills only the XZ perimeter over its Y range, never the floor or roof; add those explicitly with fill. " <>
-      "clear deletes only macro cells; micro with material 0 deletes a micro cell. prefab replaces the child at the same slot; remove_prefab deletes that slot. " <>
+      "clear deletes only macro cells; micro / micro_fill / micro_walls edit local micro cells (8 micro = 1 m; material 0 deletes micro cells; up to 32768 micro cells). Use micro_fill and micro_walls in open macro cells (never overlapping an occupied macro cell) to sculpt fine architecture and interiors: walkable 4-micro (0.5 m) stair steps, upturned overhanging eaves, balcony balustrades, arched doorways, carved window mullions, thin room partitions, chandeliers, tables, chairs, beds, and bookshelves. " <>
+      "prefab replaces the child at the same slot; remove_prefab deletes that slot. " <>
       "Draft cells and prefab child anchors are local; check entry/inside feet and room rectangles are WORLD micro coordinates. " <>
       "orientations lists the transformed local axis directions; the anchor is the local origin, so cells along a negative axis extend below the anchor. " <>
       "Use supplied content IDs and labels for details. A view shows local geometry (+ means micro detail, not a filled macro). " <>
@@ -929,7 +930,16 @@ defmodule NpcServer.Skills.HouseDesign do
       properties: %{
         op: %{
           type: "string",
-          enum: ["fill", "walls", "clear", "micro", "prefab", "remove_prefab"]
+          enum: [
+            "fill",
+            "walls",
+            "clear",
+            "micro",
+            "micro_fill",
+            "micro_walls",
+            "prefab",
+            "remove_prefab"
+          ]
         },
         min: point,
         max: point,
@@ -954,7 +964,7 @@ defmodule NpcServer.Skills.HouseDesign do
     [
       tool(
         "edit",
-        "Atomic ordered edits: fill/walls/clear use inclusive macro boxes. walls is only the XZ perimeter, no floor/roof. clear removes macros only. micro uses cell and material (0 deletes). prefab uses slot/id/anchor_micro/orientation and replaces that slot; remove_prefab uses slot. Child anchors are local micro.",
+        "Atomic ordered edits: fill/walls/clear use inclusive macro boxes; walls is only the XZ perimeter, no floor/roof; clear removes macros only. micro uses cell and material (0 deletes). micro_fill/micro_walls use inclusive local micro boxes [min, max] and material (0 deletes) for fine architectural details (eaves, railings, 4-micro walkable stairs, thin partitions, furniture) — keep micro cells outside occupied macro cells. prefab uses slot/id/anchor_micro/orientation; remove_prefab uses slot.",
         %{ops: %{type: "array", items: operation}},
         ["ops"]
       ),

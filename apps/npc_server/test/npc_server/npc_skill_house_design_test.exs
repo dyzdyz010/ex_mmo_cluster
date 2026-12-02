@@ -892,12 +892,15 @@ defmodule NpcServer.NpcSkillDesignTest do
   @tag :real_ground
   test "OpenAI Chat Completions (DeepSeek) mode completes edit -> check -> publish with strict message alternation",
        c do
-    assert {:ok, _} = World.material_supply(c.world, 1001, "chat-house", %{11 => 33 * 512})
+    assert {:ok, _} = World.material_supply(c.world, 1001, "chat-house", %{11 => 40 * 512})
 
     opened = [
       %{op: "walls", min: [0, 0, 0], max: [2, 2, 2], material: 11},
       %{op: "fill", min: [0, 3, 0], max: [2, 3, 2], material: 11},
-      %{op: "clear", min: [1, 0, 0], max: [1, 1, 0]}
+      %{op: "clear", min: [1, 0, 0], max: [1, 1, 0]},
+      # 屋顶女儿墙用 micro_walls，门楣装饰用 micro_fill（均在开放宏格内，不挡 inside 脚点）
+      %{op: "micro_fill", min: [8, 15, 0], max: [15, 15, 7], material: 11},
+      %{op: "micro_walls", min: [0, 32, 0], max: [7, 34, 7], material: 11}
     ]
 
     chat_answer = fn n, name, arguments ->
@@ -976,12 +979,14 @@ defmodule NpcServer.NpcSkillDesignTest do
   test "Chat Completions mode sends thinking disabled without reasoning_effort when endpoint.thinking == disabled",
        c do
     assert {:ok, _} =
-             World.material_supply(c.world, 1001, "chat-house-nothink", %{11 => 33 * 512})
+             World.material_supply(c.world, 1001, "chat-house-nothink", %{11 => 40 * 512})
 
     opened = [
       %{op: "walls", min: [0, 0, 0], max: [2, 2, 2], material: 11},
       %{op: "fill", min: [0, 3, 0], max: [2, 3, 2], material: 11},
-      %{op: "clear", min: [1, 0, 0], max: [1, 1, 0]}
+      %{op: "clear", min: [1, 0, 0], max: [1, 1, 0]},
+      %{op: "micro_fill", min: [8, 15, 0], max: [15, 15, 7], material: 11},
+      %{op: "micro_walls", min: [0, 32, 0], max: [7, 34, 7], material: 11}
     ]
 
     chat_answer = fn n, name, arguments ->
