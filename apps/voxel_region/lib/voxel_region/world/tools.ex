@@ -189,6 +189,10 @@ defmodule VoxelRegion.World.Tools do
       tool["action"] in ["circuit.install", "circuit.feed", "heat"] ->
         {:reply, {:error, :retired_tool}, state}
 
+      # 徒手分选 ore.sort 走背包生产通道，不是对准世界格的 tool_intent；显式拒绝，禁止落入损伤分支。
+      tool["action"] == "ore.sort" ->
+        {:reply, {:error, :invalid_tool}, before}
+
       String.starts_with?(tool["action"], "combustion.") ->
         operate_combustion(before, state, actor, request, target, tool)
 
