@@ -178,8 +178,10 @@ defmodule NpcServer.MindCore.Memory do
           if is_integer(actor_id) and actor_id > 0, do: acc ++ ["actor:#{actor_id}"], else: acc
         end)
         |> then(fn acc ->
-          if is_binary(place) and String.trim(place) != "",
-            do: acc ++ ["place:#{String.trim(place)}"],
+          trimmed = if is_binary(place), do: String.trim(place), else: ""
+
+          if trimmed != "" and String.downcase(trimmed) not in ["null", "none"],
+            do: acc ++ ["place:#{trimmed}"],
             else: acc
         end)
 

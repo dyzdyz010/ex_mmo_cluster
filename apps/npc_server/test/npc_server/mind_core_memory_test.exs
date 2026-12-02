@@ -701,5 +701,124 @@ defmodule NpcServer.MindCoreMemoryTest do
                  desc[:tags_match] == "all_strict"
              end)
     end
+
+    test "默认合批参数下少量短经历先进 45s 防抖队列不立即碎写，达字符阈值或显式 flush_memory 时立刻合批写入" do
+      {:ok, stub_pid} = StubHindsight.start_link()
+      StubHindsight.set_agent(stub_pid)
+
+      # 使用默认 retain_batch_min=10 / retain_batch_chars=1800 / retain_debounce_ms=45_000
+      profile =
+        %{
+          who: "Shi Yan",
+          persona: "Practical stonemason.",
+          tools: %{1 => "Pickaxe"},
+          groups: [:move, :sense, :act, :build, :inventory, :dialogue, :skill],
+          memory_store: nil,
+          hindsight: %{adapter: StubHindsight},
+          fact_stop_fn: fn _, _ -> :carry_on end,
+          cid: 9706
+        }
+
+      state = Brain.MindCore.init(profile)
+
+      {_, state} =
+        Brain.MindCore.handle_event(
+          {:heard,
+           %{
+             speaker_id: 500,
+             speaker_name: "Alice",
+             conversation_id: 21,
+             target_id: 9706,
+             turn: 1,
+             text: "Short hello."
+           }},
+          state
+        )
+
+      # 1 条短消息未达合批阈值：挂防抖定时器，尚未启动 memory worker
+      assert state.workers.memory == nil
+      assert state.memory_debounce_ref != nil
+      assert StubHindsight.state(stub_pid).retained == []
+
+      # 显式 flush_memory 立即合批写入
+      {_, state} = Brain.MindCore.handle_event({:mind_core, :flush_memory}, state)
+      assert state.workers.memory != nil
+      assert_receive {:mind_core, _, {:memory_retained, {:ok, %{retained: 1}}}} = msg, 2_000
+      {_, state} = Brain.MindCore.handle_event(msg, state)
+      assert state.store.retain_cursor == 1
+    end
+
+    test "DeepSeek 返回 HTTP 402 余额不足时进入长退避并在重试探测期跳过 Hindsight 召回浪费" do
+      {:ok, stub_pid} =
+        StubHindsight.start_link(
+          bank_items: [
+            %{
+              "id" => "m1",
+              "text" => "Old note.",
+              "type" => "experience",
+              "at_ms" => 1_700_000_000_000,
+              "tags" => []
+            }
+          ]
+        )
+
+      StubHindsight.set_agent(stub_pid)
+
+      request_stub = fn _endpoint, _body ->
+        {:error, {402, ~s({"error":{"code":"insufficient_balance_error"}})}}
+      end
+
+      profile =
+        base_profile(%{
+          cid: 9707,
+          hindsight: %{adapter: StubHindsight},
+          billing_retry_base_ms: 40,
+          max_billing_retry_ms: 200,
+          outer_endpoint: %{
+            url: "https://api.deepseek.com/chat/completions",
+            key: Secret.wrap("sk-test"),
+            model: "deepseek-flash"
+          },
+          request: request_stub
+        })
+
+      state = Brain.MindCore.init(profile)
+
+      store =
+        state.store
+        |> Store.commit!(:slot, :append_fact, %{
+          kind: :outcome,
+          text: "Ready.",
+          at: %{day: 1, minute: 480},
+          judged: true
+        })
+        |> Store.commit!(:memory, :advance_retain_cursor, %{to: 1})
+
+      state = %{state | store: store}
+
+      obs = %{
+        self: %{entity_id: 9707, position: {20.0, 513.0, 32.0}},
+        entities: [],
+        balances: [],
+        world_time: %{day: 1, minute_of_day: 480}
+      }
+
+      # 第 1 次尝试：正常召回 1 次 -> 遇 DeepSeek 402 -> 标记 outer_billing_paused?: true
+      {_, state} = Brain.MindCore.handle_event({:observation, obs}, state)
+      assert_receive {:mind_core, _, {:outer_done, {:error, {402, _}, _, _}}} = err1, 2_000
+      {_, state} = Brain.MindCore.handle_event(err1, state)
+
+      assert state.outer_billing_paused? == true
+      recalls_after_first = length(StubHindsight.state(stub_pid).recalled)
+      assert recalls_after_first >= 1
+
+      # 第 2 次退避重试探测：跳过 Hindsight 召回（recalled 计数不增长）
+      assert_receive {:mind_core_timer, {:outer_retry, _}} = retry_msg, 1_000
+      {_, state} = Brain.MindCore.handle_event(retry_msg, state)
+      assert_receive {:mind_core, _, {:outer_done, {:error, {402, _}, _, _}}} = err2, 2_000
+      {_, _state} = Brain.MindCore.handle_event(err2, state)
+
+      assert length(StubHindsight.state(stub_pid).recalled) == recalls_after_first
+    end
   end
 end

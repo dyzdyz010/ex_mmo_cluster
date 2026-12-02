@@ -45,8 +45,11 @@ defmodule NpcServer.Brain.MindCore do
   @default_timer_scale_ms 2_500
   @default_outer_retry_base_ms 2_000
   @max_outer_retry_ms 30_000
-  @default_retain_batch_min 4
-  @default_retain_debounce_ms 3_000
+  @default_billing_retry_base_ms 30_000
+  @max_billing_retry_ms 300_000
+  @default_retain_batch_min 10
+  @default_retain_batch_chars 1_800
+  @default_retain_debounce_ms 45_000
   @default_memory_retry_base_ms 5_000
   @max_memory_retry_ms 60_000
   @max_pump_steps 8
@@ -80,6 +83,7 @@ defmodule NpcServer.Brain.MindCore do
     outer_backoff_until_ms: nil,
     outer_retry_ref: nil,
     outer_retry_token: 0,
+    outer_billing_paused?: false,
     memory_bank_ensured?: false,
     memory_failures: 0,
     memory_backoff_until_ms: nil,
@@ -833,6 +837,8 @@ defmodule NpcServer.Brain.MindCore do
   end
 
   defp dispatch_action(state, {:request_inner, reason}) do
+    state = maybe_schedule_memory_retain(state, true)
+
     if state.workers.inner != nil do
       {[], state}
     else
@@ -1233,6 +1239,7 @@ defmodule NpcServer.Brain.MindCore do
     obs = render_observe_snapshot(state)
     now = state.now
     cid = state.cid
+    skip_recall? = state.outer_billing_paused?
 
     say_fn = fn payload -> send(owner, {:mind_core, tag, {:say_action, payload}}) end
     query_fn = default_query_fn(profile, snapshot, obs, cid)
@@ -1253,7 +1260,18 @@ defmodule NpcServer.Brain.MindCore do
               normalize_outer_result(fun.(snapshot, reason, meta, ctx), snapshot)
 
             _ ->
-              run_real_outer(snapshot, reason, meta, obs, now, profile, cid, say_fn, query_fn)
+              run_real_outer(
+                snapshot,
+                reason,
+                meta,
+                obs,
+                now,
+                profile,
+                cid,
+                say_fn,
+                query_fn,
+                skip_recall?
+              )
           end
 
         send(owner, {:mind_core, tag, {:outer_done, result}})
@@ -1536,16 +1554,30 @@ defmodule NpcServer.Brain.MindCore do
     end
   end
 
-  defp run_real_outer(store, reason, meta, obs, now, profile, cid, say_fn, query_fn) do
+  defp run_real_outer(
+         store,
+         reason,
+         meta,
+         obs,
+         now,
+         profile,
+         cid,
+         say_fn,
+         query_fn,
+         skip_recall?
+       ) do
     case Map.get(profile, :outer_endpoint) do
       nil ->
         {:error, :missing_outer_endpoint, store, %{}}
 
       endpoint ->
-        recall_opts =
-          [lane: :interactive] ++ outer_recall_focus(store, reason, meta)
-
-        recalled = recall_for_thinking(profile, cid, store, obs, recall_opts)
+        recalled =
+          if skip_recall? do
+            []
+          else
+            recall_opts = [lane: :interactive] ++ outer_recall_focus(store, reason, meta)
+            recall_for_thinking(profile, cid, store, obs, recall_opts)
+          end
 
         mind_text =
           Render.mind(store, obs, now,
@@ -1919,18 +1951,28 @@ defmodule NpcServer.Brain.MindCore do
     %{state | wait_timer_ref: nil}
   end
 
-  # 表思考出错、崩溃或无进展时的指数退避（防 60Hz 观测循环引发 API 重试风暴）。
+  # 表思考出错、崩溃或无进展时的指数退避（防 60Hz 观测循环引发 API 重试风暴；HTTP 402 余额不足用长退避并暂跳过召回）。
   defp enter_outer_backoff(state, reason) do
     if state.outer_retry_ref, do: Process.cancel_timer(state.outer_retry_ref)
     failures = state.outer_failures + 1
-    base_ms = Map.get(state.profile, :outer_retry_base_ms, @default_outer_retry_base_ms)
-    delay_ms = min(@max_outer_retry_ms, base_ms * Integer.pow(2, min(failures - 1, 10)))
+    billing? = billing_error?(reason)
+
+    {base_ms, max_ms} =
+      if billing? do
+        {Map.get(state.profile, :billing_retry_base_ms, @default_billing_retry_base_ms),
+         Map.get(state.profile, :max_billing_retry_ms, @max_billing_retry_ms)}
+      else
+        {Map.get(state.profile, :outer_retry_base_ms, @default_outer_retry_base_ms),
+         @max_outer_retry_ms}
+      end
+
+    delay_ms = min(max_ms, base_ms * Integer.pow(2, min(failures - 1, 10)))
     until_ms = System.monotonic_time(:millisecond) + delay_ms
     token = state.outer_retry_token + 1
     ref = Process.send_after(state.owner, {:mind_core_timer, {:outer_retry, token}}, delay_ms)
 
     Logger.info(
-      "npc_mind_core_outer_backoff cid=#{inspect(state.cid)} failures=#{failures} backoff_ms=#{delay_ms} reason=#{inspect(reason)}"
+      "npc_mind_core_outer_backoff cid=#{inspect(state.cid)} failures=#{failures} backoff_ms=#{delay_ms} billing=#{billing?} reason=#{inspect(reason)}"
     )
 
     %{
@@ -1938,7 +1980,8 @@ defmodule NpcServer.Brain.MindCore do
       | outer_failures: failures,
         outer_backoff_until_ms: until_ms,
         outer_retry_ref: ref,
-        outer_retry_token: token
+        outer_retry_token: token,
+        outer_billing_paused?: billing?
     }
   end
 
@@ -1949,9 +1992,14 @@ defmodule NpcServer.Brain.MindCore do
       state
       | outer_failures: 0,
         outer_backoff_until_ms: nil,
-        outer_retry_ref: nil
+        outer_retry_ref: nil,
+        outer_billing_paused?: false
     }
   end
+
+  defp billing_error?({402, _}), do: true
+  defp billing_error?(:insufficient_balance), do: true
+  defp billing_error?(_), do: false
 
   defp remaining_outer_backoff_ms(%{outer_backoff_until_ms: nil}), do: nil
 
@@ -2104,10 +2152,17 @@ defmodule NpcServer.Brain.MindCore do
               {episodes, next_fc, next_dc} ->
                 batch_min = Map.get(state.profile, :retain_batch_min, @default_retain_batch_min)
 
+                batch_chars =
+                  Map.get(state.profile, :retain_batch_chars, @default_retain_batch_chars)
+
                 debounce_ms =
                   Map.get(state.profile, :retain_debounce_ms, @default_retain_debounce_ms)
 
-                if force? or length(episodes) >= batch_min or debounce_ms <= 0 do
+                total_chars =
+                  Enum.reduce(episodes, 0, fn ep, acc -> acc + byte_size(ep["text"] || "") end)
+
+                if force? or length(episodes) >= batch_min or total_chars >= batch_chars or
+                     debounce_ms <= 0 do
                   spawn_memory_worker(state, cfg, episodes, next_fc, next_dc)
                 else
                   schedule_memory_debounce(state, debounce_ms)

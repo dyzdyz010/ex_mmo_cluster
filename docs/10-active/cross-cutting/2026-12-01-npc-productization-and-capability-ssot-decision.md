@@ -200,4 +200,16 @@ flowchart LR
     - **冷库清空（E3）**：停服向 PG16 注入 25 条无关日常事实并清空 `diary`/`understanding`（`leaked=false`）；
     - **Boot 2（陌生人询问不在视野旧人与远处地点，E4）**：全新陌生人 `StrangerLin`（`cid=186847858689`，与 `OldZhou` 不同角色；`OldZhou` 不在视野、石砚不在 `north_bridge`）经真实 Hello-44 QUIC 询问青铜罗盘下落 → 石砚触发 2 路并行召回（`routes=2 ok=2 failed=0 items=4 latency_ms=366`），真实 DeepSeek `/beta` 严格模式零报错接受含 `recall_memory` 的完整工具表并原话准确答出 `Old Zhou`、`bronze compass` 与 `third arch of north_bridge`；
     - **日志与基线（E5）**：两轮日志 `0` 条 `[error]`、`0` 次 `recall_failed`、`SpendBudget` 自动计量 `total_usd=$0.020221`（`unpriced=0`）；清理后 Windows UDP `119 → 121`、`Tcpip 4266 RecordId=130995` 不变。
-  - 后续：如用户希望桌面实看，可起常驻 release（含 Hindsight 0.10.3）供本机 `Voxim.exe` 进入；或推进 **G-14 原地切换**（将默认 `"npc"` 切至 `MindCore` 并退役 `Offers`/`DayPlan`/`Tasks`）。
+- 2026-12-02：**5 分钟 3 并发 NPC + 生产 Hindsight 0.10.3（2048m）稳态压测与合批/402 调优验证全绿**：
+  - **基线压测暴露问题**（`.demo/observe/npc-mindcore-soak-20261202/soak-summary-before-tuning.json`）：
+    - 原 `retain_debounce_ms=3s / batch_min=4` 导致 3.25 分钟内碎写 29 批（2.1 条/批），Hindsight 占比达 41.4% 且召回 p50 拖慢到 `3,324ms`；另在 t≈195s 遇 DeepSeek `HTTP 402` 余额不足时，30s 退避重试探测仍空跑一次 Hindsight 召回。
+  - **最小正交调优**（[mind_core.ex](file:///D:/hemifuture/ex_mmo_cluster-npc/apps/npc_server/lib/npc_server/brain/mind_core.ex)、[memory.ex](file:///D:/hemifuture/ex_mmo_cluster-npc/apps/npc_server/lib/npc_server/mind_core/memory.ex)）：
+    - 提高默认合批阈值至 `retain_batch_min=10` / `retain_batch_chars=1_800` / `retain_debounce_ms=45_000`（睡眠进入里思考时自动立即 flush）；
+    - `HTTP 402` 余额不足切入 30s→300s 长退避并在探测期跳过 Hindsight 召回；
+    - 清洗 `recall_memory` 工具偶发字符串 `"null"`/`"none"` 的 `place` 入参。MindCore 单测扩至 50/50 全绿、0 警告。
+  - **调优后完整 5 分钟 3 并发实跑对比**（[soak-summary.json](file:///D:/hemifuture/ex_mmo_cluster-npc/.demo/observe/npc-mindcore-soak-20261202/soak-summary.json)、[soak-release.log](file:///D:/hemifuture/ex_mmo_cluster-npc/.demo/observe/npc-mindcore-soak-20261202/soak-release.log)）：
+    - **全链路零故障**：完整跑满 5 分钟，Wave 1 + Wave 2a（柳莺）+ Wave 2b（石砚）全绿；`outer_failed=0`、`crashes=0`、`errors=0`、`recall_failed_routes=0`；
+    - **延迟与合批大幅改善**：retain 批数 **`29 → 13`（-55%）**，召回 p50 **`3,324ms → 1,466ms`（快 2.3×）**，p95 **`5,242ms → 3,798ms`**，Prompt Cache 命中率 **`88.4% → 92.4%`**；
+    - **全四层闭环实景涌现**：睡眠里思考（`mind_core_inner`）触发 8 轮，石砚与柳莺在睡眠反思中**自主调用 `recall_memory` 共 7 次**回看旅人 `TravelerChen` 与广场旧事；Wave 2 回访时柳莺与石砚均准确答出东坡铜矿脉与“六根橡木换砌石”约定；
+    - **资源与稳态花费**：Hindsight 峰值 `1,230.8 MiB / 2,048 MiB`（60.1%，0 failed_ops），BEAM 峰值 `813.7 MiB`；进入稳态后（`t=111s..212s`）3 人 101 秒 DeepSeek 仅耗 `$0.0407`（折合 `~$0.48 / NPC·小时`，3 人全天 `~$35`，远低于 `$58.50` 停止线）；Windows UDP `120 → 121`、`Tcpip 4266 RecordId=130995` 不变。
+  - 后续：全部稳态门禁已达成，可随时启动 **G-14 原地切换**（将生产默认 `"npc"` 切至 `MindCore` 并退役 `Offers`/`DayPlan`/`Tasks`）。
