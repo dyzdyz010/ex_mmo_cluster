@@ -371,6 +371,14 @@ defmodule VoxelRegion.World.Structures do
        when s1 != s3 and abs(dz) > abs(dx),
        do: %{shape | "size1_mm" => s3, "size3_mm" => s1}
 
+  defp oriented_shape(
+         %{"shape" => "plate", "size1_mm" => s1, "size2_mm" => s2} = shape,
+         {dx, _dy, dz},
+         true
+       )
+       when s1 != s2 and abs(dz) > abs(dx),
+       do: %{shape | "size1_mm" => s2, "size2_mm" => s1}
+
   defp oriented_shape(shape, _dir, _contact?), do: shape
 
   # 弹道预测的下降高度 D（m）：出发点高出施法者脚下支撑格（与 `Canonical.foot_target/2` 同一格 y = ⌊y_脚 + 0.5⌋ − 1）

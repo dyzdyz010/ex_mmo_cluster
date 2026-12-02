@@ -14,7 +14,7 @@ defmodule VoxelRegion.MomentumSlice3cTest do
   alias VoxelRegion.Magic.{Catalog, Cost, Program, Structure}
   alias VoxelRegion.World.{Observation, Structures, WindowSnapshot}
 
-  @expected_digest "ba26001367704cf949e906e2e91a153875aac1e7a28cbb22c29a57e194c9ed05"
+  @expected_digest "8d44dedb28a496e7800d24b5b8562f5a2a4554150aea17fe68c83a2659b00732"
 
   @site %{
     ambient_k: 293.15,
@@ -158,10 +158,10 @@ defmodule VoxelRegion.MomentumSlice3cTest do
     assert Cost.staged_failure(q, 10_000_000_000, catalog.caster.resolution_omega) == nil
     [shape] = group.shape
     assert shape.id == "form.semblance"
-    assert shape.params["shape"] == "block"
+    assert shape.params["shape"] == "plate"
     assert shape.params["size1_mm"] == 2000
-    assert shape.params["size2_mm"] == 150
-    assert shape.params["size3_mm"] == 800
+    assert shape.params["size2_mm"] == 800
+    assert shape.params["size3_mm"] == 40
   end
 
   test "Structures.stationary_contact_solids 过滤静止有效接触结构并按 {seq, n} 严格升序输出", %{
@@ -209,13 +209,13 @@ defmodule VoxelRegion.MomentumSlice3cTest do
                seq: 10,
                n: 1,
                center_m: {6.0, 5.0, 4.0},
-               half_m: {0.12, 1.1, 0.8}
+               half_m: {0.03, 1.1, 0.8}
              },
              %SolidCollider{
                seq: 20,
                n: 0,
                center_m: {12.0, 5.0, 4.0},
-               half_m: {2.0, 0.15, 0.8}
+               half_m: {2.0, 0.04, 0.8}
              }
            ]
   end
@@ -250,7 +250,7 @@ defmodule VoxelRegion.MomentumSlice3cTest do
                seq: 300,
                n: 0,
                center_m: {10.0, 5.0, 10.0},
-               half_m: {0.12, 1.1, 0.8}
+               half_m: {0.03, 1.1, 0.8}
              }
            ]
 
@@ -272,7 +272,7 @@ defmodule VoxelRegion.MomentumSlice3cTest do
       |> Enum.filter(&VoxelRegion.PropertyObservation.solid_in_window?(&1, box))
 
     assert in_solids == [
-             %SolidCollider{seq: 300, n: 0, center_m: {10.0, 5.0, 10.0}, half_m: {0.12, 1.1, 0.8}}
+             %SolidCollider{seq: 300, n: 0, center_m: {10.0, 5.0, 10.0}, half_m: {0.03, 1.1, 0.8}}
            ]
 
     far_solids =
@@ -281,7 +281,7 @@ defmodule VoxelRegion.MomentumSlice3cTest do
       |> Enum.filter(&VoxelRegion.PropertyObservation.solid_in_window?(&1, far_box))
 
     assert far_solids == [
-             %SolidCollider{seq: 301, n: 0, center_m: {340.0, 5.0, 340.0}, half_m: {0.12, 1.1, 0.8}}
+             %SolidCollider{seq: 301, n: 0, center_m: {340.0, 5.0, 340.0}, half_m: {0.03, 1.1, 0.8}}
            ]
 
     # 3. Replica 镜像 :set → 镜像 :remove
@@ -487,17 +487,17 @@ defmodule VoxelRegion.MomentumSlice3cTest do
 
     actor = %{cid: 1, controller: :player}
     body_x = Structures.body(group, catalog, actor, launch_x, 0, :all)
-    assert body_x.half == {0.12, 1.10, 0.80}
-    assert body_x.size1_m == 0.12
+    assert body_x.half == {0.03, 1.10, 0.80}
+    assert body_x.size1_m == 0.03
     assert body_x.size2_mm == 1100
     assert body_x.size3_mm == 800
 
     launch_z = %{launch_x | direction: {0.0, 0.0, 1.0}}
     body_z = Structures.body(group, catalog, actor, launch_z, 0, :all)
-    assert body_z.half == {0.80, 1.10, 0.12}
+    assert body_z.half == {0.80, 1.10, 0.03}
     assert body_z.size1_m == 0.80
     assert body_z.size2_mm == 1100
-    assert body_z.size3_mm == 120
+    assert body_z.size3_mm == 30
   end
 
   defp drain_cursor(cursor, acc) do
