@@ -43,6 +43,14 @@ defmodule NpcServer.Skills.Travel do
           "结束原因：no_path = 某段终点没有站得下的地面（水面、悬崖外）或现在没有路，stuck = 路上被堵住；换个目标或过一会儿再试。" <>
           "stale_target = 那个角色已经不在眼前，target_moved = 他走远了没跟上。" <>
           "到了返回位置与段数。",
+      en_description:
+        "Walk to the horizontal point (x, z), or to a character (give entity_id and entity_epoch with x and z null; either the point or the character, the other pair null); " <>
+          "it can be far: it splits itself into straight segments of at most #{@leg} m; each segment first surveys the column at its end, picks the standable layer nearest my feet, then path-finds as usual " <>
+          "(around obstacles, up 1-cell steps, may drop, no jumping, no liquid); slopes and terraces are fine. " <>
+          "Walking to a character, it re-checks where they are at the start of each segment; within #{@near} m horizontally counts as arrived. " <>
+          "End reasons: no_path = no standable ground at a segment end (water, beyond a cliff) or no path now; stuck = blocked on the way; try another target or try later. " <>
+          "stale_target = that character is no longer in sight; target_moved = they moved away and I could not keep up. " <>
+          "On arrival it returns the position and the number of segments. Done: one final result when it ends (verb is the skill name, data the skill result).",
       parameters: %{
         type: "object",
         properties: %{
@@ -53,7 +61,9 @@ defmodule NpcServer.Skills.Travel do
         },
         required: ["x", "z", "entity_id", "entity_epoch"],
         additionalProperties: false
-      }
+      },
+      sem: %{x: :place, z: :place, entity_id: :person, entity_epoch: :person},
+      result_schema: %{}
     }
   end
 

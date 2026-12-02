@@ -37,6 +37,8 @@ defmodule NpcServer.Brain.Routine do
 
   def handle_event({:outcome, _}, state), do: {[], state}
 
-  # 固定脚本不响应对话；等待中的动作与下一个步骤保持不变。
-  def handle_event({kind, _}, state) when kind in [:dialogue, :heard], do: {[], state}
+  # 固定脚本不响应对话、受击与身体跃迁事件；等待中的动作与下一个步骤保持不变。
+  def handle_event({kind, _}, state)
+      when kind in [:dialogue, :heard, :hit, :projectile_hit, :body_changed],
+      do: {[], state}
 end

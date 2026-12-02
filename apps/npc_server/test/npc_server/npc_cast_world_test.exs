@@ -238,14 +238,17 @@ defmodule NpcServer.NpcCastWorldTest do
     assert %{status: :done, data: %{seq: seq, outcome: :misfire_energy, caster: caster}} =
              outcome(:cast)
 
-    assert System.monotonic_time(:millisecond) - started >= trunc(authority_quote().windup_s * 1000)
+    assert System.monotonic_time(:millisecond) - started >=
+             trunc(authority_quote().windup_s * 1000)
+
     assert is_integer(seq) and caster.seq == seq
     assert caster.energy_j == 0.0 and caster.spent_j == 0.0
     assert caster.quote_s == 1.0 and caster.capacity_j == 5.0e6 and caster.coherence == 4.0
     assert caster.quote_j == authority_quote().total_j
 
-    # Observation 的 self.caster 只取自施法回复（{:mmo_spell_reply, …}）。
+    # Observation 的 self.caster 会在进场 0x83 与施法结算回复后保持与 World 同步。
     assert_receive {:caster, %{energy_j: +0.0, capacity_j: 5.0e6, coherence: 4.0}}
+    assert %{energy_j: +0.0, capacity_j: 5.0e6, coherence: 4.0} == Body.observe(body).caster
     refute_receive {:outcome, %{id: :cast}}, 300
     assert {:ok, %{energy_j: +0.0}} = World.caster_state(world, @npc)
   end
@@ -253,19 +256,32 @@ defmodule NpcServer.NpcCastWorldTest do
   test "T4.2 取消：前摇中 cancel_cast 完成，原施法以 cast_cancelled 结束且不再结算；没有前摇时 no_active_cast",
        %{world: world, body: body} do
     handle = probe(body)
+
+    # P1-A 契约：进场即解码 World 推送的初始 0x83 施法者状态，不再等到首次施法后才出现。
+    assert_receive {:caster, %{energy_j: +0.0, capacity_j: 5.0e6, coherence: 4.0}}, 5_000
+    assert %{energy_j: +0.0, capacity_j: 5.0e6, coherence: 4.0} == Body.observe(body).caster
+
     {:ok, %{energy_j: energy}} = World.caster_state(world, @npc)
-    cast(body, :cast, handle)
-    Body.command(body, Abilities.command("cancel_cast", %{}, :cancel, @spells))
 
-    assert %{status: :done, data: data} = outcome(:cancel)
-    assert data == %{}
-    assert %{status: :rejected, reason: :cast_cancelled} = outcome(:cast)
+    level = Logger.level()
+    Logger.configure(level: :info)
+    on_exit(fn -> Logger.configure(level: level) end)
 
-    # 等过整段前摇：World 不在取消后结算。结算的回复会被 Body 忽略（id 已不在表中），能量 0 → 0 也看不出差别；
-    # 而 World 结算时先发给 caster_recipient 的施法者状态会经 Observation 的 self.caster 出现（初值 nil，会话一直在），
-    # 它不出现才说明没有结算。
-    refute_receive {:caster, _}, windup_ms() + 300
-    refute_received {:outcome, %{id: :cast}}
+    log =
+      capture_log(fn ->
+        cast(body, :cast, handle)
+        Body.command(body, Abilities.command("cancel_cast", %{}, :cancel, @spells))
+
+        assert %{status: :done, data: data} = outcome(:cancel)
+        assert data == %{}
+        assert %{status: :rejected, reason: :cast_cancelled} = outcome(:cast)
+
+        # 等过整段前摇：World 不在取消后结算（既不再次触发 self.caster 变化与 Outcome，也不产生 voxel_spell 结算日志）。
+        refute_receive {:caster, _}, windup_ms() + 300
+        refute_received {:outcome, %{id: :cast}}
+      end)
+
+    refute log =~ ~r/voxel_spell seq=\d+ cid=#{@npc} /
     assert {:ok, %{energy_j: ^energy}} = World.caster_state(world, @npc)
 
     Body.command(body, %{id: :late, verb: :cancel_cast})

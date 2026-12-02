@@ -235,6 +235,28 @@ defmodule MmoContracts.Voxel.Codec do
 
   def decode(<<0x82, _::binary>>), do: {:error, :invalid_message}
 
+  # 施法者状态 0x83（下行，大端，与 encode({:voxel_caster_state, _}) 互逆；供无头 NPC Body 等消费）。
+  def decode(
+        <<0x83, rid::64, seq::64, energy_j::float-64, capacity_j::float-64, coherence::float-64,
+          quote_j::float-64, quote_s::float-64, spent_j::float-64, quote_windup_s::float-64>>
+      ) do
+    {:ok,
+     {:voxel_caster_state,
+      %{
+        request_id: rid,
+        seq: seq,
+        energy_j: energy_j,
+        capacity_j: capacity_j,
+        coherence: coherence,
+        quote_j: quote_j,
+        quote_s: quote_s,
+        spent_j: spent_j,
+        quote_windup_s: quote_windup_s
+      }}}
+  end
+
+  def decode(<<0x83, _::binary>>), do: {:error, :invalid_message}
+
   # 传送信标出发（Hello 41，Voxim Docs/Gameplay/Beacon.md），大端：request_id u64、client_intent_seq u32、scene u64、
   # 出发信标 id（u8 长度 + UTF-8）、目的信标 id（同）。
   def decode(

@@ -55,7 +55,7 @@ defmodule NpcServer.Body do
   # transient：会话丢失由 Body 自己重新 claim，不经监督者；只有崩溃才重启，被同 cid 顶替（{:shutdown, :replaced}）不重启。
   use GenServer, restart: :transient
   require Logger
-  alias MmoContracts.{Movement, Session, WorldTime}
+  alias MmoContracts.{Movement, Session, Voxel, WorldTime}
   alias VoxelRegion.EditBounds
   alias SceneServer.Movement.{Intent, Path, Player, ToolAction}
   alias VoxelRegion.World
@@ -73,6 +73,10 @@ defmodule NpcServer.Body do
   # 会话丢失或 claim 失败后多久再 claim（毫秒）。
   @reclaim_ms 1_000
   @outcomes 32
+  # 最近受击 / 投射物命中记录上限（有界缓存，供 observe/1 读取）。
+  @recent_hits 16
+  # BodyState 单次生命下降触发 `:body_changed` 的最小阈值。
+  @body_life_drop_threshold 5.0
   # look 的上限：Brain 是外部输入，而快照在 World 进程内逐格求值、冷区域还会触发生成。
   @look_reach NpcServer.Perception.reach()
   # 寻路取盒：起终点包围盒水平外扩 @path_margin 格、上下各 @path_margin 格；单程水平不超过 @look_reach。
@@ -211,6 +215,10 @@ defmodule NpcServer.Body do
        processed: 0,
        # 本人身体的推导视图（Session.BodyState 原样，转成普通 map）；nil = 本会话还没收到。
        body_state: nil,
+       # 权威移动速度系数（Movement.SpeedScale：%{apply_tick, factor, input_limit}）；nil = 缺省 1.0。
+       speed_scale: nil,
+       # 最近受击与投射物命中记录（新在前，最多 @recent_hits 条）。
+       recent_hits: [],
        entities: %{},
        attention: Attention.new(),
        # 在途移动命令：%{id, verb, target, tolerance, zero_from, path, from, mark}；zero_from = 首个零输入帧的序号，
@@ -319,6 +327,7 @@ defmodule NpcServer.Body do
         processed: 0,
         # 新会话的 Player 入场时会再发一份。
         body_state: nil,
+        speed_scale: nil,
         # 重新入场后实体代次可能已变：关注随已同步实体一起清空，与换场景相同。
         entities: %{},
         attention: Attention.new()
@@ -357,8 +366,12 @@ defmodule NpcServer.Body do
         :entities,
         :attention,
         :balances,
-        :outcomes
+        :outcomes,
+        :body_state,
+        :caster,
+        :speed_scale
       ])
+      |> Map.put(:recent_hits, Enum.reverse(state.recent_hits))
 
     # Runtime 补自己的对话尾部后直接回复调用者，Body 不等待心智/记忆处理。
     send(state.mind, {:observe_body, from, snapshot})
@@ -426,7 +439,8 @@ defmodule NpcServer.Body do
       else: {:noreply, feed(state, ack.state, ack.server_tick, ack.processed_input_seq)}
   end
 
-  # 本人身体的推导视图（与玩家 HUD 同一条下行）：字段原样，结构体转成普通 map 进 Observation。
+  # 本人身体的推导视图（与玩家 HUD 同一条下行）：字段原样，结构体转成普通 map 进 Observation；
+  # 检测到关键跃迁（状态切换、伤病集合/等级变化、单次掉血 ≥ 阈值）时立即通知 Brain。
   def handle_info(
         {:mmo_reliable, identity, 1, %Session.BodyState{} = s},
         %{identity: identity} = state
@@ -435,7 +449,93 @@ defmodule NpcServer.Body do
       Map.take(s, [:life, :recoverable, :status, :core_k, :skin_k, :protein_g])
       |> Map.put(:injuries, Enum.map(s.injuries, &Map.from_struct/1))
 
-    {:noreply, %{state | body_state: body_state}}
+    prev = state.body_state
+    state = %{state | body_state: body_state}
+
+    if body_changed?(prev, body_state),
+      do: {:noreply, think(state, {:body_changed, %{previous: prev, current: body_state}})},
+      else: {:noreply, state}
+  end
+
+  # 工具机械受击回执（control 流）：存入有界最近受击列表并立即通知 Brain。
+  def handle_info(
+        {:mmo_reliable, identity, 1, %Session.ToolState{} = hit},
+        %{identity: identity} = state
+      ) do
+    receipt = hit |> Map.from_struct() |> Map.delete(:identity)
+    state = %{state | recent_hits: Enum.take([receipt | state.recent_hits], @recent_hits)}
+    {:noreply, think(state, {:hit, receipt})}
+  end
+
+  # 投射物热能命中回执（control 流）：存入有界最近受击列表并立即通知 Brain。
+  def handle_info(
+        {:mmo_reliable, identity, 1, %Session.ProjectileHit{} = hit},
+        %{identity: identity} = state
+      ) do
+    receipt = hit |> Map.from_struct() |> Map.delete(:identity)
+    state = %{state | recent_hits: Enum.take([receipt | state.recent_hits], @recent_hits)}
+    {:noreply, think(state, {:projectile_hit, receipt})}
+  end
+
+  # World 推送的 0x83 施法者状态字节：实时刷新 self.caster，解码失败只记日志不崩溃。
+  def handle_info(
+        {:mmo_voxel_bytes, identity, <<0x83, _::binary>> = bytes},
+        %{identity: identity} = state
+      ) do
+    case Voxel.Codec.decode(bytes) do
+      {:ok, {:voxel_caster_state, %{energy_j: _, capacity_j: _, coherence: _} = caster}} ->
+        {:noreply, %{state | caster: Map.take(caster, [:energy_j, :capacity_j, :coherence])}}
+
+      {:error, reason} ->
+        Logger.warning(
+          "npc_caster_state_decode_failed cid=#{state.cid} reason=#{inspect(reason)}"
+        )
+
+        {:noreply, state}
+    end
+  end
+
+  # 服务端权威瞬移（复活回出生点、传送等，voxel 流）：更新本地位置缓存并立即取消在途 move_to，
+  # 防止复活后的 NPC 继续按旧路径走向死亡前目标。
+  def handle_info(
+        {:mmo_reliable, identity, 2, %Voxel.Relocate{} = relocate},
+        %{identity: identity} = state
+      ) do
+    state = %{
+      state
+      | position: relocate.state.position,
+        velocity: relocate.state.velocity,
+        inflight: []
+    }
+
+    case state.move do
+      %{verb: :move_to} = move ->
+        {:noreply,
+         emit(%{state | move: nil}, %{
+           id: move.id,
+           verb: :move_to,
+           status: :rejected,
+           reason: :relocated,
+           data: %{position: relocate.state.position}
+         })}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  # 权威移动速度系数（冻伤 / 施法前摇限速，voxel 流）：缓存供 govern/3 限速与限幅使用。
+  def handle_info(
+        {:mmo_reliable, identity, 2, %Movement.SpeedScale{} = scale},
+        %{identity: identity} = state
+      ) do
+    speed_scale = %{
+      apply_tick: scale.apply_tick,
+      factor: scale.factor,
+      input_limit: scale.input_limit
+    }
+
+    {:noreply, %{state | speed_scale: speed_scale}}
   end
 
   # 台词自带权威发言人身份，不依赖 EntityEnter 的到达顺序；本人回声不作为外界唤醒。
@@ -528,9 +628,17 @@ defmodule NpcServer.Body do
 
     outcome =
       case result do
-        {:ok, %{} = data} -> %{id: id, verb: verb, status: :done, reason: nil, data: data}
-        {:ok, seq} -> %{id: id, verb: verb, status: :done, reason: nil, data: %{seq: seq}}
-        {:error, reason} -> %{id: id, verb: verb, status: :rejected, reason: reason, data: nil}
+        {:ok, %{} = data} ->
+          %{id: id, verb: verb, status: :done, reason: nil, data: data}
+
+        {:ok, seq} ->
+          %{id: id, verb: verb, status: :done, reason: nil, data: %{seq: seq}}
+
+        {:area, seq, receipts} ->
+          %{id: id, verb: verb, status: :done, reason: nil, data: area_data(seq, receipts)}
+
+        {:error, reason} ->
+          %{id: id, verb: verb, status: :rejected, reason: reason, data: nil}
       end
 
     {:noreply,
@@ -864,14 +972,19 @@ defmodule NpcServer.Body do
   defp flat({x, _, z}), do: {x, z}
 
   # 逐帧限速：按已送未处理的帧推算生效时的水平速度（带方向帧 +acceleration/hz，零输入帧按 braking 与摩擦减速），
-  # 超过 limit 的帧改成零输入。模型只用来决定夹不夹帧；位置真值始终是权威的 ACK。
+  # 超过 limit 的帧改成零输入。若已缓存权威 SpeedScale，则按 factor * input_limit 折算速度上限与拐弯限速，
+  # 并在 input_limit < 1.0 时按同一比例限幅方向输入。模型只用来决定夹不夹帧；位置真值始终是权威的 ACK。
   defp govern(state, frames, limit) do
     profile = state.profile
     {vx, _, vz} = state.velocity
+    {factor, input_limit} = speed_scale(state.speed_scale)
+    scale = factor * input_limit
+    max_speed = profile.speed * scale
+    effective_limit = limit * scale
 
     advance = fn speed, on ->
       if on,
-        do: min(profile.speed, speed + profile.acceleration / profile.fixed_hz),
+        do: min(max_speed, speed + profile.acceleration / profile.fixed_hz),
         else:
           max(
             0.0,
@@ -888,13 +1001,42 @@ defmodule NpcServer.Body do
 
     {frames, {_, sent}} =
       Enum.map_reduce(frames, {speed, []}, fn frame, {speed, sent} ->
-        on = (frame.axis_x != 0 or frame.axis_z != 0) and speed < limit
-        frame = if on, do: frame, else: %{frame | axis_x: 0, axis_z: 0}
+        on = (frame.axis_x != 0 or frame.axis_z != 0) and speed < effective_limit
+
+        frame =
+          cond do
+            not on ->
+              %{frame | axis_x: 0, axis_z: 0}
+
+            input_limit < 1.0 ->
+              %{
+                frame
+                | axis_x: round(frame.axis_x * input_limit),
+                  axis_z: round(frame.axis_z * input_limit)
+              }
+
+            true ->
+              frame
+          end
+
         {frame, {advance.(speed, on), [{frame.input_seq, on} | sent]}}
       end)
 
     {frames, state.inflight ++ Enum.reverse(sent)}
   end
+
+  defp speed_scale(nil), do: {1.0, 1.0}
+  defp speed_scale(%{factor: factor, input_limit: limit}), do: {factor, limit}
+
+  defp body_changed?(nil, _curr), do: false
+
+  defp body_changed?(prev, curr) do
+    prev.status != curr.status or
+      prev.life - curr.life >= @body_life_drop_threshold or
+      injury_signature(prev.injuries) != injury_signature(curr.injuries)
+  end
+
+  defp injury_signature(injuries), do: MapSet.new(injuries, &{&1.tag, &1.severity})
 
   defp distance({x, _, z}, {tx, tz}), do: :math.sqrt((tx - x) * (tx - x) + (tz - z) * (tz - z))
 
@@ -1552,7 +1694,11 @@ defmodule NpcServer.Body do
        })}
 
   defp outcome(_intent, {:body, receipt}), do: {:ok, ToolAction.public_receipt(receipt)}
+  defp outcome(_intent, {:area, seq, receipts}), do: {:ok, area_data(seq, receipts)}
   defp outcome(_intent, result), do: result
+
+  defp area_data(seq, receipts),
+    do: %{seq: seq, receipts: Enum.map(receipts, &ToolAction.public_receipt/1)}
 
   # 技能取上下文用：会话的 Player 已结束时如实回 session_lost。
   defp tool_context(player, identity) do

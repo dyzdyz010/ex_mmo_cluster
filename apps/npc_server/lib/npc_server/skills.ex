@@ -36,8 +36,11 @@ defmodule NpcServer.Skills do
         name: Atom.to_string(name),
         group: :skill,
         description: definition.description,
+        en_description: Map.get(definition, :en_description, definition.description),
         done: "技能运行期间不再询问；结束时只回一个终态（verb 是技能名，data 是技能结果）。",
         params: {:skill, definition.parameters},
+        sem: Map.get(definition, :sem, %{}),
+        result_schema: Map.get(definition, :result_schema, %{}),
         build: fn args, _ -> %{verb: :skill, skill: name, args: args} end
       }
     end

@@ -75,8 +75,27 @@ defmodule NpcServer.Route do
             "要放几格、用哪种材料多少、余额够不够、总秒数与终点。某类与更简单的一类相同就不重复列；列不出的类别在 omitted 里写原因：" <>
             "no_path = 附近没有这类路线，no_material = 没有能放的材料。" <>
             "undiggable 数出附近敲不了的格：protected（别人的保护区）、ineffective（这把工具敲不动）、placed_by_other（别人放的）、liquid（挨着液体）。",
+        en_description:
+          "Query routes from my current position to any standable cell in the inclusive integer column range (x0,z0)–(x1,z1) (at most #{columns} columns per side, every side within #{reach} m of me), without changing the world. " <>
+            "Lists up to three cheapest routes by category: walk (walking only), dig (may break blocking natural cells with tool_id), and dig_place (may also place solid cells to bridge gaps). " <>
+            "Each route provides ordered atomic calls (move_to / dig_cell / place), move count, cells dug by material, estimated hits and seconds (estimates only, actual execution may differ), cells placed with material and balance sufficiency, and endpoint. " <>
+            "Categories identical to a simpler category are omitted with a reason in omitted (no_path, same_as_walk, same_as_dig, no_material); undiggable counts nearby solid cells that cannot be broken (protected, ineffective, placed_by_other, liquid). " <>
+            "Done: data holds the routes computed from the world at query time (seq is the version); each step is still judged by the authority when executed.",
         done: "data 是查询那一刻的世界（seq 为版本）算出的路线，不改世界；照做时每一步仍由权威裁决。",
         params: [x0: :integer, z0: :integer, x1: :integer, z1: :integer, tool_id: :belt],
+        sem: %{
+          x0: :region_columns,
+          z0: :region_columns,
+          x1: :region_columns,
+          z1: :region_columns,
+          tool_id: :tool
+        },
+        result_schema: %{
+          ["seq"] => %{type: "integer"},
+          ["routes"] => %{type: "array", items: %{type: "object"}},
+          ["omitted"] => %{type: "array", items: %{type: "object"}},
+          ["undiggable"] => %{type: "object"}
+        },
         build: fn p, _ ->
           %{verb: :find_route, min: {p.x0, p.z0}, max: {p.x1, p.z1}, tool_id: p.tool_id}
         end

@@ -196,6 +196,9 @@ defmodule NpcServer.Brain.Llm do
         {:heard, _message} ->
           %{state | dirty: true}
 
+        {kind, _payload} when kind in [:hit, :projectile_hit, :body_changed] ->
+          state
+
         {:EXIT, body, _reason} when body == state.body ->
           exit(:shutdown)
 

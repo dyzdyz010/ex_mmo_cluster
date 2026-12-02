@@ -30,19 +30,29 @@ defmodule NpcServer.Skills.Build do
 
   @impl true
   def definition(_profile) do
+    micro = VoxelRegion.Spatial.micro_resolution()
+
     %{
       description:
         "将已发布的 definition 整体放到地图上，经现有 prefab_place 结算。锚点是 micro 坐标，" <>
-          "1 米 = #{VoxelRegion.Spatial.micro_resolution()} micro。够不着时技能自己走到建筑足迹四边外的站位" <>
+          "1 米 = #{micro} micro。够不着时技能自己走到建筑足迹四边外的站位" <>
           "（由近到远，远处也会分段走过去）再放；站位都走不到时以 unreachable 结束，走到了仍够不着时以 out_of_reach 结束。" <>
           "材料不够时也会先走到建筑旁，再以 insufficient_material 结束。",
+      en_description:
+        "Place a published definition as a whole on the map, settled through prefab_place. The anchor is in micro coordinates (1 m = #{micro} micro). " <>
+          "If out of reach, the skill walks by itself to a stand outside the four sides of the footprint (nearest first; far ones in segments) and places it from there; " <>
+          "if no stand can be reached it ends with unreachable, and if still out of reach after arriving, out_of_reach. " <>
+          "If material is short it still walks next to the building first and then ends with insufficient_material. " <>
+          "Done: one final result when it ends (verb is the skill name, data the skill result).",
       parameters: %{
         type: "object",
         properties:
           Map.put(NpcServer.Skill.placement_properties(), :definition, %{type: "string"}),
         required: ["definition", "anchor_micro", "orientation"],
         additionalProperties: false
-      }
+      },
+      sem: %{definition: :prefab, anchor_micro: :site, orientation: :site},
+      result_schema: %{}
     }
   end
 
@@ -73,7 +83,12 @@ defmodule NpcServer.Skills.Build do
 
   # 够不着：取这份定义在这个锚点与朝向的足迹，按站位由近到远逐个走过去再放。
   defp approach(context, command, state) do
-    case World.prefab_cells(context.world, command.definition_id, command.anchor, command.orientation) do
+    case World.prefab_cells(
+           context.world,
+           command.definition_id,
+           command.anchor,
+           command.orientation
+         ) do
       # 定义只有附件：prefab_cells 不含附件格（见 moduledoc 第 2 步），没有足迹就求不出站位（Blueprint.bounds/1 要非空），
       # 权威的够不着原样作为终态。
       {:ok, []} ->

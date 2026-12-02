@@ -42,7 +42,7 @@ defmodule VoxelRegion.World.Tools do
       {target,s}=target_at(micro,s)
       cond do
         target==nil -> {nil,s}
-        Phase.liquid?(target.material) and r.material != target.material and tool["action"] not in ["phase.cool","phase.heat"] -> {nil,s}
+        Phase.liquid?(target.material) and r.material != target.material and tool["action"] not in ["phase.cool","phase.heat","liquid.scoop"] -> {nil,s}
         finite_target?(s,target) and Map.has_key?(s.liquid_units,Damage.macro(target)) and
             not finite_phase_ray?(actor.eye,r.direction,tool["range_macro"],Damage.macro(target),
               s.liquid_units[Damage.macro(target)]/liquid_capacity(s)) -> {nil,s}

@@ -11,25 +11,38 @@ defmodule NpcServer.Memory do
   @failures 8
 
   @doc "记忆条目（group :memory，顺序固定）；条目形状见 `NpcServer.Abilities`，长度在 `execute/4` 校验。"
-  def entries,
-    do: [
+  def entries do
+    note_limit = DataService.NpcMemory.limits().notes
+
+    [
       %{
         name: "remember",
         group: :memory,
         description:
           "按键保存或覆盖长期记忆：计划、经历与约定。key 1–#{@key_limit} 字，text 1–#{@text_limit} 字。" <>
-            "最多保留最近写入的 #{DataService.NpcMemory.limits().notes} 条笔记，更早的会被淘汰；要长期保留的内容请合并进少数几个键。" <>
+            "最多保留最近写入的 #{note_limit} 条笔记，更早的会被淘汰；要长期保留的内容请合并进少数几个键。" <>
             "世界现状请重新查询。",
+        en_description:
+          "Save or overwrite a long-term note by key (plans, experiences, agreements): key 1–#{@key_limit} chars, text 1–#{@text_limit} chars. " <>
+            "At most #{note_limit} most recently written notes are kept and older ones are evicted; re-query the world for current facts. " <>
+            "Done: written to database (data.key, data.body).",
         done: "已写入数据库（data.key、data.body）。",
         params: [key: :string, text: :string],
+        sem: %{key: :text, text: :open},
+        result_schema: %{},
         build: fn %{key: key, text: text}, _ -> %{verb: :remember, key: key, text: text} end
       },
       %{
         name: "recall",
         group: :memory,
         description: "按键读取自己的长期记忆（key 1–#{@key_limit} 字）；不存在时 data.missing 为 true。记忆不是世界真值。",
+        en_description:
+          "Read one long-term note by key (1–#{@key_limit} chars); data.missing is true when absent. Notes are not current world truth. " <>
+            "Done: data.body holds the current note content.",
         done: "data.body 是该键当前的内容。",
         params: [key: :string],
+        sem: %{key: :text},
+        result_schema: %{},
         build: fn %{key: key}, _ -> %{verb: :recall, key: key} end
       },
       %{
@@ -38,8 +51,13 @@ defmodule NpcServer.Memory do
         description:
           "搜索自己的笔记和经历，不必知道键（query 1–#{@text_limit} 字）。英文词/中文片段匹配，最多 #{@matches} 条；" <>
             "换关键词可继续查。历史记忆不是当前世界真值。",
+        en_description:
+          "Search my notes and experiences without knowing keys (query 1–#{@text_limit} chars), returning up to #{@matches} lexical matches. Historical memory is not current world truth. " <>
+            "Done: data.matches lists matching records with timestamps.",
         done: "data.matches 是命中的记忆（带时间）。",
         params: [query: :string],
+        sem: %{query: :text},
+        result_schema: %{},
         build: fn %{query: query}, _ -> %{verb: :search_memory, query: query} end
       },
       %{
@@ -48,11 +66,17 @@ defmodule NpcServer.Memory do
         description:
           "保存或替换当前计划（最多 #{@text_limit} 字，空文本清除）。它每轮决策都会出现，跨重启保留，不被普通笔记淘汰。" <>
             "只写你打算做什么及原因；计划不是已完成事实，当前进度、材料和目标状况必须查世界。环境变化后可自行修改。",
+        en_description:
+          "Save or replace my current plan (up to #{@text_limit} chars; empty string clears it). Persists across restarts without note eviction; a plan is intention, not verified world state. " <>
+            "Done: data.current_plan is the saved intention (or null when cleared).",
         done: "data.current_plan 是保存的意图，null 表示清除；这不表示世界动作完成。",
         params: [text: :string],
+        sem: %{text: :open},
+        result_schema: %{},
         build: fn %{text: text}, _ -> %{verb: :set_plan, text: text} end
       }
     ]
+  end
 
   @doc "执行一条记忆命令（来自 Runtime）：长度或类型不合法回 `invalid_memory_arguments`、不写库；返回一个 Outcome。"
   def execute(memory, cid, position, %{id: id, verb: verb} = command) do

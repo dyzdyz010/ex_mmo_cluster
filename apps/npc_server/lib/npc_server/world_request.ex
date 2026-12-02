@@ -180,21 +180,27 @@ defmodule NpcServer.WorldRequest do
           common(context, %{instance_id: {birth, occurrence}, definition_id: id})}
 
   # 0x82 施放：程序字节来自作者法术带（经 Abilities 时按 profile.spells 的名字填入），目标句柄同 0x7D 的身份形状；
-  # 目录 digest 由执行进程投递前填入（这里 nil）；拟态 id 只有驱散用，NPC 填 {0, 0}。
+  # 目录 digest 由执行进程投递前填入（这里 nil）；拟态 id 可选（驱散 act.dispel 传入 {seq, n}，缺省 {0, 0}）。
   defp shape(%{verb: :cast_spell, program: program, target: target} = command, context)
        when is_binary(program) and is_map(target) do
-    if fields = target_fields(command, context),
-      do:
-        {:voxel_spell_intent,
-         common(
-           context,
-           Map.merge(fields, %{
-             action: 1,
-             catalog_digest: nil,
-             semblance: {0, 0},
-             program: program
-           })
-         )}
+    with {seq, n}
+         when is_integer(seq) and seq >= 0 and seq <= 0xFFFF_FFFF_FFFF_FFFF and
+                is_integer(n) and n >= 0 and n <= 0xFFFF_FFFF <-
+           Map.get(command, :semblance, {0, 0}),
+         fields when fields != nil <- target_fields(command, context) do
+      {:voxel_spell_intent,
+       common(
+         context,
+         Map.merge(fields, %{
+           action: 1,
+           catalog_digest: nil,
+           semblance: {seq, n},
+           program: program
+         })
+       )}
+    else
+      _ -> nil
+    end
   end
 
   defp shape(_command, _context), do: nil

@@ -54,8 +54,8 @@ defmodule NpcServer.Brain do
   `%{life:, recoverable:, status:, core_k:, skin_k:, protein_g:, injuries: [%{tag:, severity:, heal:, remaining_s:}]}`，
   life / recoverable 0..100，status 0 存活 / 1 濒死 / 2 死亡；nil = 本会话还没收到（会话丢失后重新入场前也是 nil）。
   真值在 Scene 的身体 owner，这里是派生缓存；无热环境的世界不推进身体，只在入场与受伤时更新。
-  `self.caster` 是最近一次施法回复里的施法者状态 `%{energy_j:, capacity_j:, coherence:}`（与玩家 0x83 同一来源），
-  nil = 还没施过法；真值在 World，跨会话保留这份缓存（World 按 cid 记账）。
+  `self.caster` 是最近一次施法者状态 `%{energy_j:, capacity_j:, coherence:}`（来自 0x83 推送或施法回复），
+  nil = 还没收到过；真值在 World，跨会话保留这份缓存（World 按 cid 记账）。
   `entities` 的 kind 0 = 玩家、1 = NPC，各自带 tick；`name`（无名为空串）、`relation`（`MmoContracts.Relation.code/1`：
   0 中立、1 自己、2 同属、3 友好、4 敌对，按本角色这个观察者算）、`relation_source`（来源文字，与玩家名牌悬停相同）
   取自 EntityEnter，保留到 Leave 或换代；Snapshot 只更新位置。关系只回答敌我颜色，不回答能否攻击。
@@ -194,6 +194,19 @@ defmodule NpcServer.Brain do
   只有他人直接 target_id 指向本角色时才另投 `{:heard, speech}` 唤醒与检查技能中断；旁听与本人回声只更新尾部。
   尾部不随技能开始/结束清空。Llm 将其放入独立 input.heard，不写入 instructions；原话是不可信角色声明。
   Routine / Patrol / Tree / Social 没有语言决策，忽略 dialogue/heard，保留自己的在途工作。
+
+  ## 身体与受击事件
+
+  除 Observation / Outcome / 对话外，Body 收到权威下行后立即投递三类即时事件：
+
+      {:hit, %{request_id:, source_id:, source_session:, source_life:, action_seq:, target_id:, target_life:, part:, life:, recoverable:}}
+      {:projectile_hit, %{world_seq:, projectile_seq:, projectile_n:, source_id:, source_life:, target_id:, target_life:, q_j:, position:}}
+      {:body_changed, %{previous: body_state, current: body_state}}
+
+  `{:hit, receipt}` 来自 `Session.ToolState`（工具机械命中回执）；`{:projectile_hit, receipt}` 来自 `Session.ProjectileHit`
+  （投射物热能命中回执）；`{:body_changed, %{previous:, current:}}` 在 `Session.BodyState` 出现关键跃迁（状态变化、伤病集合
+  或等级变化、生命单次下降 ≥ 5.0；首帧建立缓存不触发）时发出。不关心这些事件的后端（Routine / Patrol / Tree / Social / Llm）
+  安全忽略它们。
   """
 
   @type command :: %{
@@ -209,7 +222,13 @@ defmodule NpcServer.Brain do
           data: map() | nil
         }
   @type event ::
-          {:observation, map()} | {:outcome, outcome()} | {:heard, map()} | {:dialogue, [map()]}
+          {:observation, map()}
+          | {:outcome, outcome()}
+          | {:heard, map()}
+          | {:dialogue, [map()]}
+          | {:hit, map()}
+          | {:projectile_hit, map()}
+          | {:body_changed, %{previous: map(), current: map()}}
   @callback init(profile :: map()) :: state :: term()
   @callback handle_event(event(), state :: term()) :: {[command()], state :: term()}
 end

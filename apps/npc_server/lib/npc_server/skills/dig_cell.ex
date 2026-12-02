@@ -36,6 +36,14 @@ defmodule NpcServer.Skills.DigCell do
           "哪一枪命中恰是这一格的天然宏格，就沿那个方向用 tool_id 逐击挖，直到这一格成了空气；挖下的材料进自己的 balances。" <>
           "这一格已是空气时不用工具，直接完成（data 带 already_air: true）。" <>
           "没挖成时以原因结束：blocked = 格心与朝向自己的面心都被别的东西挡住或在射程外；foreign = 这一格不是天然宏格（如预制件）；protected_region = 在别人的保护区；ineffective_tool = 这把工具敲不动它。",
+      en_description:
+        "Dig out one natural macro cell (x, y, z) (1 cell = 1 m, integer cell coordinates) from where I stand now, without moving: " <>
+          "it probes from my eyes to the cell's centre, and when the centre is blocked it tries the face centres facing me; " <>
+          "aiming along the first probe that hits exactly that natural macro cell, it strikes it with tool_id again and again until the cell is air; the dug material goes into my balances. " <>
+          "If the cell is already air, it does not use the tool and ends as done (data includes already_air: true). " <>
+          "When the cell is not dug, it ends with a reason: blocked = the cell's centre and the face centres facing me are all blocked by something else or out of range; " <>
+          "foreign = the cell is not a natural macro cell (such as part of a prefab); protected_region = it is in someone else's protected region; ineffective_tool = this tool cannot break it. " <>
+          "Done: one final result when it ends (verb is the skill name, data the skill result).",
       parameters: %{
         type: "object",
         properties: %{
@@ -46,7 +54,9 @@ defmodule NpcServer.Skills.DigCell do
         },
         required: ["x", "y", "z", "tool_id"],
         additionalProperties: false
-      }
+      },
+      sem: %{x: :cell, y: :cell, z: :cell, tool_id: :tool},
+      result_schema: %{}
     }
   end
 

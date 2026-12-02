@@ -26,16 +26,24 @@ defmodule NpcServer.Skills.HouseDesign do
   @behaviour NpcServer.Skill
   @impl true
   def definition(_profile) do
+    reach = Perception.reach()
+
     %{
       description:
         "多轮设计一栋住宅：在无界面工作台组合目录部件、修改宏格、查看并检查，成功返回已发布定义 id。不会放到地图上。" <>
-          "anchor_micro 所在宏格各轴离自己不超过 #{Perception.reach()} 米，否则以 too_far 结束。",
+          "anchor_micro 所在宏格各轴离自己不超过 #{reach} 米，否则以 too_far 结束。",
+      en_description:
+        "Design a house over multiple workbench rounds by combining catalog parts, editing macro cells, and running checks; returns the published definition id without placing it on the map. " <>
+          "The anchor_micro macro cell must be within #{reach} m of me on each axis, otherwise it ends with too_far. " <>
+          "Done: one final result when it ends (verb is the skill name, data the skill result).",
       parameters: %{
         type: "object",
         properties: Map.put(NpcServer.Skill.placement_properties(), :goal, %{type: "string"}),
         required: ["goal", "anchor_micro", "orientation"],
         additionalProperties: false
-      }
+      },
+      sem: %{goal: :open, anchor_micro: :site, orientation: :site},
+      result_schema: %{}
     }
   end
 

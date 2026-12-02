@@ -59,6 +59,13 @@ defmodule NpcServer.Skills.Gather do
           "逐格探测后再挖，只挖材质为 material、没有放置记录的天然格，别人放下的格与预制件不挖。" <>
           "tool_id 用挖掘工具（见 read_catalog tools）。盒里不够时以 exhausted 结束；走到了盒子四周的站位，盒里的格也够数，" <>
           "却从站到的地方都够不着时（如盒子在坑底、被坑沿挡住）以 out_of_reach 结束；盒子四周都走不到时以 unreachable 结束。",
+      en_description:
+        "Dig natural cells from a quarry box until my balance of material has grown by units (same units as balances). " <>
+          "box is an inclusive integer cell range [[x0,y0,z0],[x1,y1,z1]] (1 cell = 1 m), limited to look's cell count; " <>
+          "the skill walks to stands around the box, probes each cell and digs only natural cells of that material with no placement record, never cells someone placed and never prefabs. " <>
+          "tool_id is a digging tool (see read_catalog tools). Ends with exhausted when the box does not hold enough; " <>
+          "out_of_reach when stands around the box were reached and the box holds enough cells, but none of them could be hit from where it stood (for example the box is at the bottom of a pit, behind its rim); " <>
+          "unreachable when no stand around the box can be reached. Done: one final result when it ends (verb is the skill name, data the skill result).",
       parameters: %{
         type: "object",
         properties: %{
@@ -74,7 +81,9 @@ defmodule NpcServer.Skills.Gather do
         },
         required: ["box", "material", "units", "tool_id"],
         additionalProperties: false
-      }
+      },
+      sem: %{box: :source, material: :source, units: :quantity, tool_id: :tool},
+      result_schema: %{}
     }
   end
 
