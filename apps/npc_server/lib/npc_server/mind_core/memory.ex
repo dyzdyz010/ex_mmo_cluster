@@ -119,12 +119,12 @@ defmodule NpcServer.MindCore.Memory do
   end
 
   @doc """
-  按当前处境构造至多 4 路 Hindsight 召回描述（供 `Hindsight.recall/3` 并行调用）。
+  按当前处境构造至多 5 路 Hindsight 召回描述（供 `Hindsight.recall/3` 并行调用）。
 
-  优先级：
-  - R1（至多 2 路）：优先 `focus_actor`（如刚搭话的说话者），其次观察中最近的附近人物；按 `tags: ["actor:<cid>"]` 严格过滤；
-  - R2（至多 1 路）：角色当前所在或 16m 内最近的已标注区域；按 `tags: ["place:<name>"]` 严格过滤；
-  - R3（1 路，不限 tags 语义召回）：有 `focus_text` 时查当前话题相关记忆，否则查未了约定/关切/计划。
+  优先级（模拟人类情景记忆的线索联想：眼前之人/思考之人 + 身处之地/计划之地 + 当下话题/任务）：
+  - R1（至多 2 路）：优先 `focus_actor`（刚搭话者或当前待办绑定的人物），其次观察中最近的附近人物；按 `tags: ["actor:<cid>"]` 严格过滤；
+  - R2（至多 2 路）：角色当前所在或 16m 内最近的已知区域，加上当前思考/待办指向的不同已知区域（`focus_place` 或文本提及的已标注区域）；按 `tags: ["place:<name>"]` 严格过滤；
+  - R3（1 路，不限 tags 语义召回）：有 `focus_text`（来话内容或当前活跃/卡住待办的 `what + why`）时查相关记忆，否则查未了约定/关切。
   """
   @spec build_recall_queries(Store.t(), map(), keyword()) :: [map()]
   def build_recall_queries(%Store{} = store, observe, opts \\ []) when is_map(observe) do
@@ -132,16 +132,102 @@ defmodule NpcServer.MindCore.Memory do
     self_pos = extract_position(observe)
     focus_actor = Keyword.get(opts, :focus_actor)
     focus_actor_name = Keyword.get(opts, :focus_actor_name)
+    focus_place = Keyword.get(opts, :focus_place)
     focus_text = Keyword.get(opts, :focus_text)
 
     people_routes =
       build_people_routes(observe, self_cid, self_pos, focus_actor, focus_actor_name)
 
-    place_routes = build_place_routes(store, self_pos)
+    place_routes = build_place_routes(store, self_pos, focus_place, focus_text)
     topic_route = build_topic_route(focus_text)
 
     people_routes ++ place_routes ++ [topic_route]
   end
+
+  @doc """
+  执行模型主动发起的只读情景记忆检索（供 `recall_memory` 工具调用）。
+
+  参数 `args` 支持：
+  - `"query"`（必填非空字符串）：想回忆的自然语言问题；
+  - `"actor_id"`（可选正整数或 `nil`）：限定 `actor:<id>` 标签；
+  - `"place"`（可选非空字符串或 `nil`）：限定 `place:<name>` 标签。
+
+  未配置 Hindsight 时显式返回空结果与说明；上游失败时显式记录告警并返回 `{:error, reason}`。
+  """
+  @spec query_memory(map() | nil, map(), keyword()) :: {:ok, map()} | {:error, term()}
+  def query_memory(cfg, args, opts \\ [])
+
+  def query_memory(nil, _args, _opts) do
+    {:ok, %{recalled: [], count: 0, note: "Long-term memory (Hindsight) is not configured."}}
+  end
+
+  def query_memory(%{adapter: adapter} = cfg, args, opts) when is_map(args) do
+    query = args["query"] || args[:query]
+    actor_id = args["actor_id"] || args[:actor_id]
+    place = args["place"] || args[:place]
+    cid = Keyword.get(opts, :cid)
+    now_ms = Keyword.get(opts, :now_ms, System.system_time(:millisecond))
+    lane = Keyword.get(opts, :lane, :interactive)
+
+    if not is_binary(query) or String.trim(query) == "" do
+      {:error, :empty_recall_query}
+    else
+      tags =
+        []
+        |> then(fn acc ->
+          if is_integer(actor_id) and actor_id > 0, do: acc ++ ["actor:#{actor_id}"], else: acc
+        end)
+        |> then(fn acc ->
+          if is_binary(place) and String.trim(place) != "",
+            do: acc ++ ["place:#{String.trim(place)}"],
+            else: acc
+        end)
+
+      desc =
+        @recall_common
+        |> Map.put(:query, String.slice(String.trim(query), 0, 240))
+        |> Map.put(:max_tokens, 800)
+        |> then(fn d ->
+          case tags do
+            [] -> d
+            [single] -> Map.merge(d, %{tags: [single], tags_match: "any_strict"})
+            many -> Map.merge(d, %{tags: many, tags_match: "all_strict"})
+          end
+        end)
+
+      base_cfg =
+        cfg
+        |> Map.take([:url, :bank])
+        |> Map.put(:timeout_ms, cfg.recall_timeout_ms)
+        |> then(fn c ->
+          if lane == :background, do: Hindsight.for_background_recall(c), else: c
+        end)
+
+      started = System.monotonic_time(:millisecond)
+
+      case adapter.recall(base_cfg, desc, now_ms) do
+        {:ok, %{results: results}} when is_list(results) ->
+          merged = Mind.merge_recalled([results])
+          items = Enum.map(merged, &Mind.recalled(&1, now_ms))
+          latency_ms = System.monotonic_time(:millisecond) - started
+
+          Logger.info(
+            "npc_mind_core_memory_tool_recalled cid=#{inspect(cid)} bank=#{cfg.bank} tags=#{inspect(tags)} items=#{length(items)} latency_ms=#{latency_ms}"
+          )
+
+          {:ok, %{recalled: items, count: length(items), bank: cfg.bank}}
+
+        {:error, reason} ->
+          Logger.warning(
+            "npc_mind_core_memory_tool_recall_failed cid=#{inspect(cid)} bank=#{cfg.bank} reason=#{inspect(reason)}"
+          )
+
+          {:error, reason}
+      end
+    end
+  end
+
+  def query_memory(_cfg, _args, _opts), do: {:error, :invalid_recall_args}
 
   @doc """
   执行按处境多路并行召回，合并去重后返回可直接喂给 `MindCore.Render` 的记忆文本列表。
@@ -445,22 +531,45 @@ defmodule NpcServer.MindCore.Memory do
     end)
   end
 
-  defp build_place_routes(store, self_pos) do
-    case nearest_noted_region(store, self_pos) do
-      nil ->
-        []
+  defp build_place_routes(store, self_pos, focus_place, focus_text) do
+    current_name =
+      case nearest_noted_region(store, self_pos) do
+        %{name: name} -> name
+        nil -> nil
+      end
 
-      %{name: name} ->
-        [
-          Map.merge(@recall_common, %{
-            query: ~s|What has happened at "#{name}"?|,
-            tags: ["place:#{name}"],
-            tags_match: "any_strict",
-            max_tokens: 600
-          })
-        ]
-    end
+    focus_name = resolve_focus_place(store, focus_place, focus_text)
+
+    [focus_name, current_name]
+    |> Enum.filter(&(is_binary(&1) and &1 != ""))
+    |> Enum.uniq()
+    |> Enum.take(2)
+    |> Enum.map(fn name ->
+      Map.merge(@recall_common, %{
+        query: ~s|What has happened at "#{name}"?|,
+        tags: ["place:#{name}"],
+        tags_match: "any_strict",
+        max_tokens: 600
+      })
+    end)
   end
+
+  defp resolve_focus_place(%Store{regions_noted: regions}, focus_place, _focus_text)
+       when is_binary(focus_place) and focus_place != "" do
+    if Map.has_key?(regions, focus_place), do: focus_place, else: nil
+  end
+
+  defp resolve_focus_place(%Store{regions_noted: regions}, _focus_place, focus_text)
+       when is_binary(focus_text) and focus_text != "" and map_size(regions) > 0 do
+    low = String.downcase(focus_text)
+
+    regions
+    |> Map.keys()
+    |> Enum.sort_by(&(-String.length(&1)))
+    |> Enum.find(fn name -> String.contains?(low, String.downcase(name)) end)
+  end
+
+  defp resolve_focus_place(_, _, _), do: nil
 
   defp build_topic_route(focus_text) when is_binary(focus_text) do
     trimmed = focus_text |> String.trim() |> String.slice(0, @max_focus_text_chars)

@@ -133,7 +133,7 @@ defmodule NpcServer.MindCore.Formats do
     mind_ops(atoms, all_specs) ++ query_ops(all_specs)
   end
 
-  @doc "返回里思考（`:inner`）的 3 个工具列表：`evaluate_experience`、`retire_experience`、`write_understanding`。"
+  @doc "返回里思考（`:inner`）的 4 个工具列表：`evaluate_experience`、`retire_experience`、`write_understanding`、`recall_memory`。"
   @spec inner_tools() :: [map()]
   def inner_tools do
     [
@@ -152,7 +152,8 @@ defmodule NpcServer.MindCore.Formats do
         "write_understanding",
         "Replace my whole understanding section with this text (at most #{@understanding_limit} characters).",
         strict_obj(%{"text" => %{"type" => "string"}})
-      )
+      ),
+      recall_memory_tool()
     ]
   end
 
@@ -675,7 +676,19 @@ defmodule NpcServer.MindCore.Formats do
         })
       )
 
-    profile_queries ++ [find_places]
+    profile_queries ++ [find_places, recall_memory_tool()]
+  end
+
+  defp recall_memory_tool do
+    tool_def(
+      "recall_memory",
+      "Search my long-term episodic memory for past events, people, places, or promises related to what I see, hear, or think right now. (Read-only subjective memory query; pass null for actor_id or place when not filtering.)",
+      strict_obj(%{
+        "query" => %{"type" => "string"},
+        "actor_id" => %{"type" => ["integer", "null"]},
+        "place" => %{"type" => ["string", "null"]}
+      })
+    )
   end
 
   defp write_experience_tool(atoms) do

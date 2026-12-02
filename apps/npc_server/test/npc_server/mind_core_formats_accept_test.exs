@@ -116,7 +116,8 @@ defmodule NpcServer.MindCoreFormatsAcceptTest do
               "read_catalog",
               "query_balances",
               "find_route",
-              "find_places"
+              "find_places",
+              "recall_memory"
             ] do
           assert required_op in names
         end
@@ -128,7 +129,8 @@ defmodule NpcServer.MindCoreFormatsAcceptTest do
       assert tool_names(inner) == [
                "evaluate_experience",
                "retire_experience",
-               "write_understanding"
+               "write_understanding",
+               "recall_memory"
              ]
     end
 

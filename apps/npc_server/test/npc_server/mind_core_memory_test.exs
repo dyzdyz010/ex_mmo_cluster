@@ -92,6 +92,11 @@ defmodule NpcServer.MindCoreMemoryTest do
                   Enum.any?(tags, &(&1 in (item["tags"] || [])))
                 end)
 
+              {tags, "all_strict"} when is_list(tags) and tags != [] ->
+                Enum.filter(st.bank_items, fn item ->
+                  Enum.all?(tags, &(&1 in (item["tags"] || [])))
+                end)
+
               _ ->
                 st.bank_items
             end
@@ -520,6 +525,181 @@ defmodule NpcServer.MindCoreMemoryTest do
       assert String.contains?(log, "npc_mind_core_memory_retain_failed")
       assert [{_bank, [ep]}] = StubHindsight.state(stub_pid).retained
       assert ep["id"] == "mc-9703-f1"
+    end
+  end
+
+  describe "4. 人类式情景联想（当前地点 + 目标地点 + 任务线索 + 主动 recall_memory 工具）" do
+    test "身处 A 区而思考 B 区任务时，R2 同时召回目标区与当前区，R3 按任务主题查询" do
+      now = %{day: 1, minute: 540}
+
+      store =
+        Store.new()
+        |> Store.commit!(:accept, :note_region, %{
+          name: "town_square",
+          min: [15, 500, 25],
+          max: [28, 520, 40],
+          note: "central square",
+          at: now
+        })
+        |> Store.commit!(:accept, :note_region, %{
+          name: "north_bridge",
+          min: [80, 500, 80],
+          max: [95, 520, 95],
+          note: "stone bridge",
+          at: now
+        })
+
+      obs = %{
+        self: %{entity_id: 9704, position: {20.0, 513.0, 32.0}},
+        entities: []
+      }
+
+      queries =
+        Memory.build_recall_queries(store, obs,
+          focus_text: "Repair the cracked pillar at north_bridge before dusk"
+        )
+
+      # R2 同时产出 north_bridge（思考提及的目标区）与 town_square（脚下所在区），外加 R3 任务主题
+      place_tags = queries |> Enum.flat_map(&(&1[:tags] || []))
+      assert "place:north_bridge" in place_tags
+      assert "place:town_square" in place_tags
+
+      assert String.contains?(
+               List.last(queries).query,
+               "Repair the cracked pillar at north_bridge"
+             )
+    end
+
+    test "表思考可主动调用 recall_memory(query, actor_id, place) 追查不在视野内的旧人旧地记忆" do
+      {:ok, stub_pid} =
+        StubHindsight.start_link(
+          bank_items: [
+            %{
+              "id" => "old-zhou-1",
+              "text" =>
+                "Old Zhou (actor 777) left a copper lantern under north_bridge for safekeeping. | When: 3 days ago",
+              "type" => "experience",
+              "at_ms" => 1_700_000_000_000,
+              "tags" => ["actor:777", "place:north_bridge"]
+            }
+          ]
+        )
+
+      StubHindsight.set_agent(stub_pid)
+      parent = self()
+      round_agent = start_supervised!({Agent, fn -> 0 end})
+
+      request_stub = fn endpoint, body ->
+        url = Map.get(endpoint, :url, "")
+
+        if String.contains?(url, "deepseek") do
+          round = Agent.get_and_update(round_agent, fn n -> {n + 1, n + 1} end)
+          msgs = Map.get(body, :messages) || Map.get(body, "messages") || []
+
+          if round == 1 do
+            {:ok,
+             %{
+               "choices" => [
+                 %{
+                   "finish_reason" => "tool_calls",
+                   "message" => %{
+                     "role" => "assistant",
+                     "content" => nil,
+                     "tool_calls" => [
+                       %{
+                         "id" => "call_mem_1",
+                         "type" => "function",
+                         "function" => %{
+                           "name" => "recall_memory",
+                           "arguments" =>
+                             Jason.encode!(%{
+                               "query" => "What did Old Zhou leave at north_bridge?",
+                               "actor_id" => 777,
+                               "place" => "north_bridge"
+                             })
+                         }
+                       }
+                     ]
+                   }
+                 }
+               ],
+               "usage" => %{"prompt_tokens" => 120, "completion_tokens" => 25}
+             }}
+          else
+            tool_reply =
+              msgs
+              |> Enum.find(fn m -> (m["role"] || m[:role]) == "tool" end)
+              |> then(fn m -> m && (m["content"] || m[:content]) end)
+
+            send(parent, {:recall_tool_result, Jason.decode!(tool_reply)})
+
+            {:ok,
+             %{
+               "choices" => [
+                 %{
+                   "finish_reason" => "stop",
+                   "message" => %{
+                     "role" => "assistant",
+                     "content" => "Found it: Old Zhou left a copper lantern under north_bridge."
+                   }
+                 }
+               ],
+               "usage" => %{"prompt_tokens" => 150, "completion_tokens" => 20}
+             }}
+          end
+        else
+          {:ok, %{"answers" => %{"activity" => %{"choice" => "carry_on", "confidence" => 0.9}}}}
+        end
+      end
+
+      profile =
+        base_profile(%{
+          cid: 9705,
+          hindsight: %{adapter: StubHindsight},
+          outer_endpoint: %{
+            url: "https://api.deepseek.com/chat/completions",
+            key: Secret.wrap("sk-test"),
+            model: "deepseek-flash"
+          },
+          request: request_stub
+        })
+
+      state = Brain.MindCore.init(profile)
+      # 推进 retain_cursor 让表思考启用记忆，然后触发 plan_empty 表思考
+      store =
+        state.store
+        |> Store.commit!(:slot, :append_fact, %{
+          kind: :outcome,
+          text: "Woke up.",
+          at: %{day: 1, minute: 480},
+          judged: true
+        })
+        |> Store.commit!(:memory, :advance_retain_cursor, %{to: 1})
+
+      state = %{state | store: store}
+
+      obs = %{
+        self: %{entity_id: 9705, position: {20.0, 513.0, 32.0}},
+        entities: [],
+        balances: [],
+        world_time: %{day: 1, minute_of_day: 480}
+      }
+
+      {_cmds, _state} = Brain.MindCore.handle_event({:observation, obs}, state)
+
+      assert_receive {:recall_tool_result, res}, 2_000
+      assert res["ok"] == true
+      assert res["data"]["count"] == 1
+      assert Enum.any?(res["data"]["recalled"], &String.contains?(&1, "copper lantern"))
+      refute Enum.any?(res["data"]["recalled"], &String.contains?(&1, "| When:"))
+
+      # 确认发给 Hindsight 的查询同时带 actor:777 与 place:north_bridge 且 tags_match 为 all_strict
+      recalled_calls = StubHindsight.state(stub_pid).recalled
+
+      assert Enum.any?(recalled_calls, fn {_cfg, desc} ->
+               desc[:tags] == ["actor:777", "place:north_bridge"] and
+                 desc[:tags_match] == "all_strict"
+             end)
     end
   end
 end

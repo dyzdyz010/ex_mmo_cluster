@@ -1593,7 +1593,8 @@ defmodule NpcServer.Brain.MindCore do
     - When triggered by an open slot, # Open slot to fill lists the waiting item, slot, and candidates.
 
     Rules for acting:
-    - During thinking, do NOT execute world-changing actions directly; plan them instead. Only read-only world queries (look, survey, inspect, query_balances, read_catalog, find_route, find_places) and say run immediately during thinking.
+    - During thinking, do NOT execute world-changing actions directly; plan them instead. Only read-only queries (look, survey, inspect, query_balances, read_catalog, find_route, find_places, recall_memory) and say run immediately during thinking.
+    - recall_memory: actively search your long-term episodic memory when something you see, hear, or think reminds you of past people, places, or promises (pass null for actor_id or place when not filtering).
     - add_plan_item: create a todo (window: null), a schedule item (use window only for time-bound activities; use after for ordering dependencies), or a subgoal (parent). Pass bindings: [] to let the runtime bind parameters, or [{"param": ..., "value": ...}] to pre-bind non-handle slots.
     - close_plan_item: close an item as done or given_up with a short note.
     - fill_slot: answer an open slot on a waiting plan item using pick ("v1".."vN") or direct values (never both). Runtime handle slots (target_handle, instance) are pick-only.
@@ -1618,7 +1619,18 @@ defmodule NpcServer.Brain.MindCore do
 
         system_prompt =
           "You are the reflective inner mind of an NPC resident during sleep. " <>
-            "Review recent facts and ways, and optionally evaluate or retire ways or update understanding."
+            "Review recent facts and ways, optionally use recall_memory to check past patterns, and evaluate or retire ways or update understanding."
+
+        inner_query_fn = fn
+          "recall_memory", args ->
+            Memory.query_memory(Memory.config(profile, cid), args,
+              cid: cid,
+              lane: :background
+            )
+
+          other, _args ->
+            {:error, {:unknown_query, other}}
+        end
 
         DeepSeek.run_session(
           store,
@@ -1630,6 +1642,7 @@ defmodule NpcServer.Brain.MindCore do
           now: now,
           profile: profile,
           cid: cid,
+          query_fn: inner_query_fn,
           check_spend: true,
           request: Map.get(profile, :request, &NpcServer.Http.request/2)
         )
@@ -1964,7 +1977,8 @@ defmodule NpcServer.Brain.MindCore do
     end
   end
 
-  defp outer_recall_focus(store, reason, _meta) do
+  # 按当下触发源与在途任务提取情景回忆线索（说话者 / 绑定人物、目标区域、来话或当前待办主题）。
+  defp outer_recall_focus(store, reason, meta) do
     recent_heard =
       store.facts
       |> Enum.reverse()
@@ -1978,9 +1992,91 @@ defmodule NpcServer.Brain.MindCore do
           focus_text: recent_heard.data["text"]
         ]
 
+      reason == :slot_open and is_map(meta) and is_binary(meta[:frame_id]) ->
+        frame_recall_focus(store, Map.get(store.frame_binding, meta[:frame_id]))
+
       true ->
+        case Store.active_frame(store) do
+          %{id: fid} ->
+            frame_recall_focus(store, Map.get(store.frame_binding, fid))
+
+          nil ->
+            open_node_recall_focus(store)
+        end
+    end
+  end
+
+  defp frame_recall_focus(_store, nil), do: []
+
+  defp frame_recall_focus(store, frame) do
+    node = Map.get(store.tree, frame.node)
+    bound = frame.bound || %{}
+    slot = get_in(frame.pending_slot || %{}, ["slot"])
+
+    text =
+      case node do
+        %{what: what, why: why} ->
+          base = if is_binary(why) and why != "", do: "#{what} — #{why}", else: what
+          if is_binary(slot) and slot != "", do: "#{base} (open slot: #{slot})", else: base
+
+        _ ->
+          nil
+      end
+
+    actor = extract_bound_actor(bound)
+    place = extract_bound_place(bound, store)
+
+    []
+    |> then(fn acc ->
+      if is_integer(actor), do: Keyword.put(acc, :focus_actor, actor), else: acc
+    end)
+    |> then(fn acc ->
+      if is_binary(place), do: Keyword.put(acc, :focus_place, place), else: acc
+    end)
+    |> then(fn acc ->
+      if is_binary(text) and text != "", do: Keyword.put(acc, :focus_text, text), else: acc
+    end)
+  end
+
+  defp open_node_recall_focus(store) do
+    open_root =
+      store.tree
+      |> Map.values()
+      |> Enum.filter(fn n -> n.parent == nil and Store.closed_by(store, n.id) == nil end)
+      |> Enum.sort_by(fn n -> {-Map.get(store.tier, n.id, 2), n.order} end)
+      |> List.first()
+
+    case open_root do
+      %{what: what, why: why} ->
+        text = if is_binary(why) and why != "", do: "#{what} — #{why}", else: what
+        if is_binary(text) and text != "", do: [focus_text: text], else: []
+
+      nil ->
         []
     end
+  end
+
+  defp extract_bound_actor(bound) when is_map(bound) do
+    Enum.find_value(bound, fn
+      {_k, %{"actor_id" => id}} when is_integer(id) and id > 0 -> id
+      {_k, %{"entity_id" => id}} when is_integer(id) and id > 0 -> id
+      {"person", id} when is_integer(id) and id > 0 -> id
+      {"target_id", id} when is_integer(id) and id > 0 -> id
+      _ -> nil
+    end)
+  end
+
+  defp extract_bound_place(bound, %Store{regions_noted: regions}) when is_map(bound) do
+    Enum.find_value(bound, fn
+      {_k, %{"region" => %{"name" => name}}} when is_binary(name) ->
+        if Map.has_key?(regions, name), do: name, else: nil
+
+      {_k, val} when is_binary(val) ->
+        if Map.has_key?(regions, val), do: val, else: nil
+
+      _ ->
+        nil
+    end)
   end
 
   defp maybe_schedule_memory_retain(state, force?) do
@@ -2152,25 +2248,45 @@ defmodule NpcServer.Brain.MindCore do
     }
   end
 
-  # 表思考缺省只读查询入口：优先使用显式注入的 `profile[:query_fn]`，否则路由到真实 `WorldQuery.run/6`。
+  # 表思考缺省只读查询入口：支持 `recall_memory` 主动情景记忆检索 + 世界只读查询（优先显式 `profile[:query_fn]`，否则 `WorldQuery.run/6`）。
   defp default_query_fn(profile, snapshot, obs, cid) do
-    case Map.get(profile, :query_fn) do
-      fun when is_function(fun, 2) ->
-        fun
+    mem_cfg = Memory.config(profile, cid)
 
-      nil ->
-        case WorldQuery.resolve_world(profile, obs, snapshot) do
-          nil ->
-            nil
+    world_fn =
+      case Map.get(profile, :query_fn) do
+        fun when is_function(fun, 2) ->
+          fun
 
-          world ->
-            position = extract_position(obs)
-            q_profile = query_profile(profile, obs)
+        nil ->
+          case WorldQuery.resolve_world(profile, obs, snapshot) do
+            nil ->
+              nil
 
-            fn tool_name, args ->
-              WorldQuery.run(world, cid, position, q_profile, tool_name, args)
-            end
-        end
+            world ->
+              position = extract_position(obs)
+              q_profile = query_profile(profile, obs)
+
+              fn tool_name, args ->
+                WorldQuery.run(world, cid, position, q_profile, tool_name, args)
+              end
+          end
+      end
+
+    fn
+      "recall_memory", args when mem_cfg != nil ->
+        Memory.query_memory(mem_cfg, args, cid: cid, lane: :interactive)
+
+      "recall_memory", args when is_function(world_fn, 2) ->
+        world_fn.("recall_memory", args)
+
+      "recall_memory", args ->
+        Memory.query_memory(nil, args, cid: cid, lane: :interactive)
+
+      tool_name, args when is_function(world_fn, 2) ->
+        world_fn.(tool_name, args)
+
+      tool_name, _args ->
+        {:error, {:query_unavailable, tool_name}}
     end
   end
 

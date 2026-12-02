@@ -190,4 +190,14 @@ flowchart LR
       - **冷库滑窗彻底清空（H3）**：停服后向 PG16 注入 25 条无关日常事实（`total_facts=29, retain_cursor=29`）并清空本地 `diary`/`understanding`，断言最近 20 条事实含密语为 `false`；
       - **Boot 2（冷重启纯 Hindsight 召回，H4）**：冷重启后 RAM `dialogue` 为空、PG16 恢复 `retain_cursor=29`；`VaultOwner` 以全新会话 `conversation_id=0` 再次经 QUIC 询问密语与约定 → 石砚触发 2 路并行召回（`routes=2 ok=2 failed=0 items=5 latency_ms=472`），一字不差答出 `Amber-Crane-749`、三根橡木梁及次日日期 `2026-12-03`；
       - **日志与基线（H5）**：两轮日志 `0` 条 `[error]`、`0` 次崩溃；清理后 Windows UDP `124 → 120`、`Tcpip 4266 RecordId=130995` 不变。
+- 2026-12-02：**人类式双通道情景记忆（情景线索联想 + 主动 `recall_memory` 工具）落地与跨人跨地实跑通过（E1–E5 全绿）**：
+  - **设计与实现**（依据 Tulving 编码特异性原则：直觉情景触发 + 主动战略检索双通道）：
+    - **事前情景线索增强（[memory.ex](file:///D:/hemifuture/ex_mmo_cluster-npc/apps/npc_server/lib/npc_server/mind_core/memory.ex)、[mind_core.ex](file:///D:/hemifuture/ex_mmo_cluster-npc/apps/npc_server/lib/npc_server/brain/mind_core.ex)）**：`outer_recall_focus/3` 在 `:slot_open` / `:stuck` / 活跃帧 / 开着的高优待办上自动提取任务主题（`what + why` + 当前待填槽位）、已绑定人物（`focus_actor`）与目标区域（`focus_place` 或文本提及的已标注区域）；`Memory.build_recall_queries/3` 的 R2 在“身处 A 区、思考 B 区”时同时并行召回目标区与脚下区，R3 按来话或当前任务主题语义召回；
+    - **主动检索工具 `recall_memory`（[formats.ex](file:///D:/hemifuture/ex_mmo_cluster-npc/apps/npc_server/lib/npc_server/mind_core/formats.ex)、[memory.ex](file:///D:/hemifuture/ex_mmo_cluster-npc/apps/npc_server/lib/npc_server/mind_core/memory.ex)）**：向表思考（`outer_tools`）与里思考（`inner_tools`）统一暴露只读工具 `recall_memory(query, actor_id, place)`（满足 DeepSeek `/beta` 严格模式零违例；单标签 `any_strict`、双标签 `all_strict`、无标签全库语义召回），经 `default_query_fn` / `inner_query_fn` 直连 `Memory.query_memory/3` 并记 `npc_mind_core_memory_tool_recalled`；
+    - **单测验证**：`mind_core_formats_accept_test.exs` 与 `mind_core_memory_test.exs` 新增场景全绿（MindCore 48/48 通过，0 警告，格式化通过）。
+  - **真实 Hindsight 0.10.3 陌生第三人跨人跨地实跑证据**（[episodic-live-result.json](file:///D:/hemifuture/ex_mmo_cluster-npc/.demo/observe/npc-mindcore-hindsight-20261202/episodic-live-result.json)）：
+    - **Boot 1**：`OldZhou`（`cid=168527138818`）告知石砚“把青铜罗盘藏在 `north_bridge` 第三个桥拱下”，后台 retain 写入 `npc-life-82053173248`（`nodes=3, links=16`）；
+    - **冷库清空（E3）**：停服向 PG16 注入 25 条无关日常事实并清空 `diary`/`understanding`（`leaked=false`）；
+    - **Boot 2（陌生人询问不在视野旧人与远处地点，E4）**：全新陌生人 `StrangerLin`（`cid=186847858689`，与 `OldZhou` 不同角色；`OldZhou` 不在视野、石砚不在 `north_bridge`）经真实 Hello-44 QUIC 询问青铜罗盘下落 → 石砚触发 2 路并行召回（`routes=2 ok=2 failed=0 items=4 latency_ms=366`），真实 DeepSeek `/beta` 严格模式零报错接受含 `recall_memory` 的完整工具表并原话准确答出 `Old Zhou`、`bronze compass` 与 `third arch of north_bridge`；
+    - **日志与基线（E5）**：两轮日志 `0` 条 `[error]`、`0` 次 `recall_failed`、`SpendBudget` 自动计量 `total_usd=$0.020221`（`unpriced=0`）；清理后 Windows UDP `119 → 121`、`Tcpip 4266 RecordId=130995` 不变。
   - 后续：如用户希望桌面实看，可起常驻 release（含 Hindsight 0.10.3）供本机 `Voxim.exe` 进入；或推进 **G-14 原地切换**（将默认 `"npc"` 切至 `MindCore` 并退役 `Offers`/`DayPlan`/`Tasks`）。
