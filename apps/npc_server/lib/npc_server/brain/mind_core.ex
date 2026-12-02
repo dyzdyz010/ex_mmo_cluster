@@ -26,7 +26,7 @@ defmodule NpcServer.Brain.MindCore do
   require Logger
 
   alias MmoContracts.WorldTime
-  alias NpcServer.{Dialogue, Jev, Persona}
+  alias NpcServer.{Dialogue, Jev, Perception, Persona}
 
   alias NpcServer.MindCore.{
     Candidates,
@@ -308,7 +308,8 @@ defmodule NpcServer.Brain.MindCore do
   def handle_event({:outcome, outcome}, %__MODULE__{} = state) when is_map(outcome) do
     case state.active_cmd do
       %{id: cmd_id, frame_id: fid} when outcome.id == cmd_id ->
-        handle_executor_outcome(%{state | active_cmd: nil}, fid, outcome)
+        projected = project_body_outcome(outcome)
+        handle_executor_outcome(%{state | active_cmd: nil}, fid, projected)
 
       _ ->
         case Map.pop(state.pending_says, outcome.id) do
@@ -711,6 +712,15 @@ defmodule NpcServer.Brain.MindCore do
   end
 
   def handle_event(_other, %__MODULE__{} = state), do: {[], state}
+
+  # Body 对 probe_toward 的原始回执不含 data.target；复用唯一 SSOT Perception.project/3 补齐标准目标句柄，
+  # 使经验中 {"$result": ..., "path": ["target"]} 能直接喂给 use_tool / dismantle / scoop / cast_spell。
+  defp project_body_outcome(%{verb: :probe_toward, status: :done} = outcome) do
+    [projected] = Perception.project(outcome, [], nil)
+    projected
+  end
+
+  defp project_body_outcome(outcome), do: outcome
 
   # ---------------------------------------------------------------- 决策推进与动作分发
 
@@ -1380,11 +1390,29 @@ defmodule NpcServer.Brain.MindCore do
   # ---------------------------------------------------------------- 生产默认 Jev / DeepSeek 调用
 
   defp ask_real_jev_fact_stop(profile, cid, fact, store, obs, now) do
+    in_design_workbench? =
+      Enum.any?(store.frame_progress, fn {fid, prog} ->
+        Map.get(prog, :state) == :running and
+          (Map.get(prog, :atom) == "design_house" or
+             case Map.get(store.frame_binding, fid) do
+               %{way: way} when is_binary(way) -> String.contains?(way, "design")
+               _ -> false
+             end)
+      end)
+
+    design_guard =
+      if in_design_workbench? do
+        " You are currently inside a multi-round architectural design workbench; choosing stop_and_think cancels the design and discards all progress. For routine teammate status updates or greetings, strongly prefer answer_while_working or carry_on unless it is urgent."
+      else
+        ""
+      end
+
     jev_profile =
       if fact.kind == :heard do
         %{
           instructions:
-            "Someone spoke nearby. If the speech is addressed to someone else (NOT to you), prefer carry_on unless it is urgent or directly involves you. Otherwise decide whether to ignore silently (carry_on), reply briefly while continuing the current task without stopping (answer_while_working), or stop the current task right now to think/replan/accept a request (stop_and_think).",
+            "Someone spoke nearby. If the speech is addressed to someone else (NOT to you), prefer carry_on unless it is urgent or directly involves you. Otherwise decide whether to ignore silently (carry_on), reply briefly while continuing the current task without stopping (answer_while_working), or stop the current task right now to think/replan/accept a request (stop_and_think)." <>
+              design_guard,
           activities: %{
             "carry_on" => "Ignore or defer this speech and keep doing the current task silently.",
             "answer_while_working" =>
@@ -1396,7 +1424,8 @@ defmodule NpcServer.Brain.MindCore do
       else
         %{
           instructions:
-            "A new event occurred for this character. Choose stop_and_think if it requires immediate reconsideration; otherwise choose carry_on.",
+            "A new event occurred for this character. Choose stop_and_think if it requires immediate reconsideration; otherwise choose carry_on." <>
+              design_guard,
           activities: %{
             "carry_on" => "Ignore or defer this event and continue the current plan.",
             "stop_and_think" =>
