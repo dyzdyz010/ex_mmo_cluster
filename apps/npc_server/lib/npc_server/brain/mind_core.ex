@@ -64,7 +64,8 @@ defmodule NpcServer.Brain.MindCore do
     executor: nil,
     suspended_executors: %{},
     active_cmd: nil,
-    workers: %{jev: nil, outer: nil, inner: nil, tier: nil},
+    pending_says: %{},
+    workers: %{jev: nil, outer: nil, inner: nil, tier: nil, dialogue: nil},
     timer_ref: nil,
     timer_token: 0,
     timer_target: nil,
@@ -276,7 +277,13 @@ defmodule NpcServer.Brain.MindCore do
         handle_executor_outcome(%{state | active_cmd: nil}, fid, outcome)
 
       _ ->
-        {[], state}
+        case Map.pop(state.pending_says, outcome.id) do
+          {nil, _} ->
+            {[], state}
+
+          {say_meta, rest_says} ->
+            handle_say_outcome(%{state | pending_says: rest_says}, say_meta, outcome)
+        end
     end
   end
 
@@ -284,10 +291,39 @@ defmodule NpcServer.Brain.MindCore do
     case state.workers.outer do
       %{tag: ^tag} ->
         {cmd, state} = build_say_command(state, payload)
+        state = track_pending_say(state, cmd, :outer)
         {[cmd], state}
 
       _ ->
         # 已被取消的旧表思考发来的延迟发言一律丢弃。
+        {[], state}
+    end
+  end
+
+  def handle_event({:mind_core, tag, {:dialogue_done, result}}, %__MODULE__{} = state) do
+    case state.workers.dialogue do
+      %{tag: ^tag, ref: ref, fact: fact} ->
+        Process.demonitor(ref, [:flush])
+        state = put_worker(state, :dialogue, nil)
+
+        case normalize_dialogue_result(result, fact) do
+          {:ok, payload} ->
+            {cmd, state} = build_say_command(state, payload)
+            state = track_pending_say(state, cmd, :dialogue)
+            {[cmd], state}
+
+          :silent ->
+            {[], state}
+
+          {:error, reason} ->
+            Logger.warning(
+              "npc_mind_core_dialogue_failed cid=#{inspect(state.cid)} reason=#{inspect(reason)}"
+            )
+
+            {[], state}
+        end
+
+      _ ->
         {[], state}
     end
   end
@@ -550,6 +586,13 @@ defmodule NpcServer.Brain.MindCore do
 
         {[], put_worker(state, :inner, nil)}
 
+      match?(%{ref: ^ref}, state.workers.dialogue) ->
+        Logger.warning(
+          "npc_mind_core_dialogue_crashed cid=#{inspect(state.cid)} reason=#{inspect(reason)}"
+        )
+
+        {[], put_worker(state, :dialogue, nil)}
+
       true ->
         {[], state}
     end
@@ -679,6 +722,22 @@ defmodule NpcServer.Brain.MindCore do
       {[], state}
     else
       {[], spawn_inner_worker(state, reason)}
+    end
+  end
+
+  # 边干边聊（正交对话通道）：不中断当前帧与移动/技能，最多一个并发回复 worker。
+  defp dispatch_action(state, {:answer_while_working, fact_id}) do
+    if state.workers.dialogue != nil do
+      Logger.info(
+        "npc_mind_core_dialogue_dropped cid=#{inspect(state.cid)} fact_id=#{fact_id} reason=:busy"
+      )
+
+      {[], state}
+    else
+      case Enum.find(state.store.facts, &(&1.id == fact_id)) do
+        nil -> {[], state}
+        fact -> {[], spawn_dialogue_worker(state, fact)}
+      end
     end
   end
 
@@ -1123,18 +1182,59 @@ defmodule NpcServer.Brain.MindCore do
     put_worker(state, :inner, %{pid: pid, ref: ref, tag: tag, reason: reason})
   end
 
+  defp spawn_dialogue_worker(state, fact) do
+    owner = state.owner
+    tag = make_ref()
+    profile = state.profile
+    snapshot = state.store
+    obs = render_observe_snapshot(state)
+    now = state.now
+    cid = state.cid
+
+    {pid, ref} =
+      spawn_monitor(fn ->
+        result =
+          case Map.get(profile, :dialogue_fn) do
+            fun when is_function(fun, 2) ->
+              fun.(fact, %{store: snapshot, observe: obs, now: now, profile: profile})
+
+            _ ->
+              run_real_dialogue_reply(snapshot, fact, obs, now, profile, cid)
+          end
+
+        send(owner, {:mind_core, tag, {:dialogue_done, result}})
+      end)
+
+    put_worker(state, :dialogue, %{pid: pid, ref: ref, tag: tag, fact: fact})
+  end
+
   # ---------------------------------------------------------------- 生产默认 Jev / DeepSeek 调用
 
   defp ask_real_jev_fact_stop(profile, cid, fact, store, obs, now) do
-    jev_profile = %{
-      instructions:
-        "A new event occurred for this character. Choose stop_and_think if it requires immediate reconsideration or reply; otherwise choose carry_on.",
-      activities: %{
-        "carry_on" => "Ignore or defer this event and continue the current plan.",
-        "stop_and_think" =>
-          "Interrupt or pause to think right now (e.g., direct speech, threat, injury, or major change)."
-      }
-    }
+    jev_profile =
+      if fact.kind == :heard do
+        %{
+          instructions:
+            "Someone spoke nearby. Decide whether to ignore silently (carry_on), reply briefly while continuing the current task without stopping (answer_while_working), or stop the current task right now to think/replan/accept a request (stop_and_think).",
+          activities: %{
+            "carry_on" => "Ignore or defer this speech and keep doing the current task silently.",
+            "answer_while_working" =>
+              "Reply briefly in this conversation while keeping the current work or movement going without stopping.",
+            "stop_and_think" =>
+              "Stop the current task right now to think, change plans, accept a new request, or handle an urgent matter."
+          }
+        }
+      else
+        %{
+          instructions:
+            "A new event occurred for this character. Choose stop_and_think if it requires immediate reconsideration; otherwise choose carry_on.",
+          activities: %{
+            "carry_on" => "Ignore or defer this event and continue the current plan.",
+            "stop_and_think" =>
+              "Interrupt or pause to think right now (e.g., threat, injury, or major world change)."
+          }
+        }
+      end
 
     situation =
       "New fact [##{fact.id} #{fact.kind}]: #{fact.text}\n\n" <>
@@ -1149,8 +1249,61 @@ defmodule NpcServer.Brain.MindCore do
            :carry_on
          ) do
       {:ok, "stop_and_think"} -> :stop_and_think
+      {:ok, "answer_while_working"} -> :answer_while_working
       {:ok, "carry_on"} -> :carry_on
       {:fallback, default} -> default
+    end
+  end
+
+  # 边干边聊单轮写作：仅暴露 say 工具，不修改计划树、不阻塞执行层。
+  defp run_real_dialogue_reply(store, fact, obs, now, profile, cid) do
+    case Map.get(profile, :outer_endpoint) do
+      nil ->
+        {:error, :missing_outer_endpoint}
+
+      endpoint ->
+        say_tools =
+          profile
+          |> Formats.outer_tools()
+          |> Enum.filter(&(&1.name == "say"))
+
+        system_prompt =
+          "You are replying briefly while continuing your current task without stopping. " <>
+            "Respond naturally in character using the say tool once (reuse the speaker's conversation_id and target_id). " <>
+            "Do not claim to stop working or promise actions you have not planned."
+
+        user_prompt =
+          Render.mind(store, obs, now, persona: persona_text(profile), profile: profile) <>
+            "\n\nIncoming speech to answer while working: #{fact.text}"
+
+        messages = [
+          %{"role" => "system", "content" => system_prompt},
+          %{"role" => "user", "content" => user_prompt}
+        ]
+
+        chat_opts = [
+          lane: :interactive,
+          operation: :mind_core_dialogue_reply,
+          trigger: :answer_while_working,
+          cid: cid,
+          max_tokens: 512,
+          reasoning_effort: "low",
+          request: Map.get(profile, :request, &NpcServer.Http.request/2)
+        ]
+
+        case DeepSeek.chat_once(endpoint, messages, say_tools, chat_opts) do
+          {:ok, %{tool_calls: [%{name: "say", arguments: {:ok, args}} | _]}} ->
+            {:ok, args}
+
+          {:ok, %{content: text}} when is_binary(text) ->
+            {:ok, %{"text" => text}}
+
+          {:ok, _} ->
+            :silent
+
+          {:error, reason} ->
+            {:error, reason}
+        end
     end
   end
 
@@ -1763,6 +1916,85 @@ defmodule NpcServer.Brain.MindCore do
     {cmd, state}
   end
 
+  defp track_pending_say(state, cmd, source) do
+    meta = %{
+      source: source,
+      text: cmd.text,
+      target_id: cmd.target_id,
+      conversation_id: cmd.conversation_id
+    }
+
+    %{state | pending_says: Map.put(state.pending_says, cmd.id, meta)}
+  end
+
+  defp handle_say_outcome(state, meta, %{status: :done} = outcome) do
+    if meta.source == :dialogue do
+      data = if is_map(outcome.data), do: outcome.data, else: %{}
+      conv = field(data, :conversation_id) || meta.conversation_id
+      turn = field(data, :turn)
+
+      store =
+        Store.commit!(state.store, :outer, :append_fact, %{
+          kind: :said,
+          text: meta.text,
+          at: state.now,
+          data: %{
+            "text" => meta.text,
+            "target_id" => meta.target_id,
+            "conversation_id" => conv,
+            "turn" => turn
+          }
+        })
+
+      {[], %{state | store: store} |> persist_if_changed()}
+    else
+      {[], state}
+    end
+  end
+
+  defp handle_say_outcome(state, meta, outcome) do
+    reason = format_reason_opt(outcome.reason)
+
+    Logger.info(
+      "npc_mind_core_say_rejected cid=#{inspect(state.cid)} source=#{meta.source} reason=#{inspect(outcome.reason)}"
+    )
+
+    store =
+      Store.commit!(state.store, :slot, :append_fact, %{
+        kind: :world_event,
+        judged: true,
+        text: "Could not speak (#{reason || "rejected"}): \"#{meta.text}\"",
+        at: state.now,
+        data: %{
+          "event" => "say_rejected",
+          "source" => Atom.to_string(meta.source),
+          "reason" => reason,
+          "target_id" => meta.target_id,
+          "conversation_id" => meta.conversation_id
+        }
+      })
+
+    {[], %{state | store: store} |> persist_if_changed()}
+  end
+
+  defp normalize_dialogue_result(:silent, _fact), do: :silent
+  defp normalize_dialogue_result({:error, reason}, _fact), do: {:error, reason}
+
+  defp normalize_dialogue_result({:ok, payload}, fact) when is_map(payload) do
+    text = payload |> field(:text, "") |> to_string() |> String.trim()
+
+    if text == "" do
+      :silent
+    else
+      fact_data = if is_map(fact && fact.data), do: fact.data, else: %{}
+      target_id = field(payload, :target_id) || field(fact_data, :speaker_id) || 0
+      conv_id = field(payload, :conversation_id) || field(fact_data, :conversation_id) || 0
+      {:ok, %{text: text, target_id: target_id, conversation_id: conv_id}}
+    end
+  end
+
+  defp normalize_dialogue_result(other, _fact), do: {:error, {:unexpected_dialogue_result, other}}
+
   defp alloc_cmd_id(%{cmd_seq: seq} = state) do
     {{:mind_core, seq}, %{state | cmd_seq: seq + 1}}
   end
@@ -1808,6 +2040,9 @@ defmodule NpcServer.Brain.MindCore do
   defp normalize_fact_verdict(:stop_and_think), do: :stop_and_think
   defp normalize_fact_verdict({:ok, :stop_and_think}), do: :stop_and_think
   defp normalize_fact_verdict("stop_and_think"), do: :stop_and_think
+  defp normalize_fact_verdict(:answer_while_working), do: :answer_while_working
+  defp normalize_fact_verdict({:ok, :answer_while_working}), do: :answer_while_working
+  defp normalize_fact_verdict("answer_while_working"), do: :answer_while_working
   defp normalize_fact_verdict(_), do: :carry_on
 
   defp normalize_slot_choice({:ok, choice}) when is_binary(choice), do: choice

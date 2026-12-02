@@ -25,6 +25,7 @@ defmodule NpcServer.MindCore.Decide do
           | {:ask_jev, :slot, String.t(), map(), Candidates.listing()}
           | {:request_tier, String.t()}
           | {:request_outer, :stop_and_think | :stuck | :slot_open | :plan_empty, map()}
+          | {:answer_while_working, pos_integer()}
           | {:cancel_outer, atom()}
           | {:request_inner, :sleep}
           | {:go_idle, String.t()}
@@ -68,17 +69,36 @@ defmodule NpcServer.MindCore.Decide do
   end
 
   @doc """
-  应用 Jev 对未判事实 `fact_id` 的判停结论（`:carry_on` 或 `:stop_and_think`）。
+  应用 Jev 对未判事实 `fact_id` 的判停结论（`:carry_on`、`:answer_while_working` 或 `:stop_and_think`）。
 
-  当 `:stop_and_think` 命中紧急事实（`:heard` / `:hit` / `:projectile_hit` / `:body_changed`）且已有在途
-  `awaiting_thought` 时，先发出 `{:cancel_outer, fact.kind}`，再发 `{:go_idle, active_fid}`（若有运行帧），
-  最后发新的 `{:request_outer, :stop_and_think, %{fact_id: fact_id, urgent: true}}`（修漏洞 1）。
+  - `:carry_on`：推进决策游标，不打断当前执行，不发言；
+  - `:answer_while_working`（边干边聊）：推进决策游标、**不中断当前运行帧**、**不占 `awaiting_thought`**，
+    仅发出 `{:answer_while_working, fact_id}` 由独立对话 worker 并发应答；
+  - `:stop_and_think`：命中紧急事实（`:heard` / `:hit` / `:projectile_hit` / `:body_changed`）且已有在途
+    `awaiting_thought` 时，先发出 `{:cancel_outer, fact.kind}`，再发 `{:go_idle, active_fid}`（若有运行帧），
+    最后发新的 `{:request_outer, :stop_and_think, %{fact_id: fact_id, urgent: true}}`（修漏洞 1）。
   """
-  @spec apply_fact_judgment(Store.t(), pos_integer(), :carry_on | :stop_and_think, map()) ::
-          {Store.t(), [action()]}
+  @spec apply_fact_judgment(
+          Store.t(),
+          pos_integer(),
+          :carry_on | :answer_while_working | :stop_and_think,
+          map()
+        ) :: {Store.t(), [action()]}
   def apply_fact_judgment(%Store{} = store, fact_id, :carry_on, _now) when is_integer(fact_id) do
     store1 = Store.commit!(store, :decide, :advance_decide_cursor, %{to: fact_id})
     {store1, []}
+  end
+
+  def apply_fact_judgment(%Store{} = store, fact_id, :answer_while_working, _now)
+      when is_integer(fact_id) do
+    store1 = Store.commit!(store, :decide, :advance_decide_cursor, %{to: fact_id})
+
+    actions =
+      if Enum.any?(store1.facts, &(&1.id == fact_id)),
+        do: [{:answer_while_working, fact_id}],
+        else: []
+
+    {store1, actions}
   end
 
   def apply_fact_judgment(%Store{} = store, fact_id, :stop_and_think, now)

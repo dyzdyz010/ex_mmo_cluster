@@ -768,4 +768,216 @@ defmodule NpcServer.MindCoreLiveWiringTest do
       assert_receive {:outer_attempt, 3, :stop_and_think}, 1_000
     end
   end
+
+  # ---------------------------------------------------------------- 7. 边干边聊与 say 权威回执
+
+  describe "7. 边干边聊（answer_while_working）与 say 权威回执" do
+    test "正在执行一次性指令时被搭话且 Jev 选 answer_while_working：不断帧、不断技能、边干边发 say、按 Scene 回执落 :said 或拒绝记录" do
+      test_pid = self()
+
+      # 用真实 Jev 请求体探针验证 :heard 提供 3 选项而 :hit 仅 2 选项
+      jev_request_stub = fn _ep, payload ->
+        criteria = get_in(payload, [:questions, :activity, :criteria]) || %{}
+        send(test_pid, {:jev_criteria_keys, Map.keys(criteria) |> Enum.sort()})
+
+        choice =
+          if Map.has_key?(criteria, "answer_while_working"),
+            do: "answer_while_working",
+            else: "carry_on"
+
+        {:ok, %{"answers" => %{"activity" => %{"choice" => choice, "confidence" => 0.78}}}}
+      end
+
+      profile =
+        base_profile(%{
+          cid: 9601,
+          jev: %{
+            api: :answers,
+            url: "https://api.typesafe.ai/v1/systemone",
+            key: Secret.wrap("ts-test"),
+            model: "jev-latest"
+          },
+          request: jev_request_stub,
+          tier_fn: fn _root, _ctx -> 3 end,
+          outer_fn: fn store, _reason, _meta, ctx ->
+            {:ok, s1, _} =
+              NpcServer.MindCore.Accept.accept(
+                store,
+                :outer,
+                "add_command",
+                %{
+                  "what" => "Walk to stone quarry",
+                  "why" => "Need stone",
+                  "calls" => [%{"atom" => "move_to", "args" => %{"x" => 5.0, "z" => 5.0}}]
+                },
+                ctx.now,
+                ctx.profile
+              )
+
+            {:ok, s1}
+          end,
+          dialogue_fn: fn fact, _ctx ->
+            {:ok,
+             %{
+               text: "Hey Alice, heading to the quarry right now!",
+               target_id: fact.data["speaker_id"],
+               conversation_id: fact.data["conversation_id"]
+             }}
+          end
+        })
+
+      state = Brain.MindCore.init(profile)
+
+      obs = %{
+        self: %{entity_id: 9601, scene_id: 1, position: {0.0, 65.0, 0.0}},
+        entities: [],
+        balances: [],
+        world_time: %{day: 1, minute_of_day: 480}
+      }
+
+      # 1. 启动并运行一次性指令 move_to（active_frame 正在执行中）
+      {_cmds, state} = Brain.MindCore.handle_event({:observation, obs}, state)
+      assert_receive {:mind_core, _, {:outer_done, _}} = outer_msg, 1_000
+      {_cmds, state} = Brain.MindCore.handle_event(outer_msg, state)
+      assert_receive {:mind_core, _, {:tier, _, _}} = tier_msg, 1_000
+      {move_cmds, state} = Brain.MindCore.handle_event(tier_msg, state)
+      assert [%{verb: :move_to, id: move_cmd_id}] = move_cmds
+      active_fid = Brain.MindCore.observe(state).active_frame.id
+      assert is_binary(active_fid)
+
+      # 2. 玩家搭话 -> Jev 收到 3 个选项并选 answer_while_working
+      {cmds_after_heard, state} =
+        Brain.MindCore.handle_event(
+          {:heard,
+           %{
+             speaker_id: 500,
+             speaker_name: "Alice",
+             conversation_id: 88,
+             target_id: 9601,
+             turn: 1,
+             text: "Hey! Where are you headed?"
+           }},
+          state
+        )
+
+      assert cmds_after_heard == []
+
+      assert_receive {:jev_criteria_keys, ["answer_while_working", "carry_on", "stop_and_think"]},
+                     1_000
+
+      assert_receive {:mind_core, _, {:jev, :fact_stop, _fid, :answer_while_working}} = jev_msg,
+                     1_000
+
+      {cmds_after_jev, state} = Brain.MindCore.handle_event(jev_msg, state)
+
+      # 核心不变量：不得发 stop / cancel_skill，不得清空 active_frame，不得占 awaiting_thought
+      assert cmds_after_jev == []
+      assert Brain.MindCore.observe(state).active_frame.id == active_fid
+      assert state.store.awaiting_thought == nil
+      assert Map.has_key?(Brain.MindCore.observe(state).active_workers, :dialogue)
+
+      # 3. 边干边答 worker 完成 -> 发出 :say 命令，仍不打断 move_to
+      assert_receive {:mind_core, _, {:dialogue_done, _}} = dlg_msg, 1_000
+      {say_cmds, state} = Brain.MindCore.handle_event(dlg_msg, state)
+
+      assert [
+               %{
+                 id: say_cmd_id,
+                 verb: :say,
+                 conversation_id: 88,
+                 target_id: 500,
+                 text: "Hey Alice, heading to the quarry right now!"
+               }
+             ] = say_cmds
+
+      assert Brain.MindCore.observe(state).active_frame.id == active_fid
+
+      # 4. Scene 接纳 :say 回执 -> 落 :said (judged: true)，不自打断；原 move_to 仍可正常完工
+      {_, state} =
+        Brain.MindCore.handle_event(
+          {:outcome,
+           %{
+             id: say_cmd_id,
+             verb: :say,
+             status: :done,
+             reason: nil,
+             data: %{conversation_id: 88, turn: 2}
+           }},
+          state
+        )
+
+      assert Enum.any?(state.store.facts, fn f ->
+               f.kind == :said and f.judged == true and f.data["conversation_id"] == 88
+             end)
+
+      assert Brain.MindCore.observe(state).active_frame.id == active_fid
+
+      # 5. 原一次性指令正常完工，没有被对话打废
+      {_, state} =
+        Brain.MindCore.handle_event(
+          {:outcome, %{id: move_cmd_id, verb: :move_to, status: :done, reason: nil, data: %{}}},
+          state
+        )
+
+      assert Enum.any?(state.store.facts, fn f ->
+               f.kind == :outcome and f.data["status"] == "completed"
+             end)
+
+      # 6. 非 :heard 事件（如 :hit）仅给 Jev 2 个选项，且 say 被 Scene 拒收时不伪造 :said
+      {_cmds, state} =
+        Brain.MindCore.handle_event(
+          {:hit, %{source_id: 600, part: 1, life: 80.0}},
+          state
+        )
+
+      assert_receive {:jev_criteria_keys, ["carry_on", "stop_and_think"]}, 1_000
+      assert_receive {:mind_core, _, {:jev, :fact_stop, _, :carry_on}} = hit_jev, 1_000
+      {_cmds, state} = Brain.MindCore.handle_event(hit_jev, state)
+
+      # 验证 say 拒收分支：再发一次 dialogue_done，模拟 Scene 返回 :target_unavailable
+      {_, state} =
+        Brain.MindCore.handle_event(
+          {:heard,
+           %{
+             speaker_id: 501,
+             speaker_name: "Bob",
+             conversation_id: 89,
+             target_id: 9601,
+             turn: 1,
+             text: "Hi!"
+           }},
+          state
+        )
+
+      assert_receive {:mind_core, _, {:jev, :fact_stop, _, :answer_while_working}} = bob_jev,
+                     1_000
+
+      {_, state} = Brain.MindCore.handle_event(bob_jev, state)
+      assert_receive {:mind_core, _, {:dialogue_done, _}} = bob_dlg, 1_000
+      {[%{id: bob_say_id, verb: :say}], state} = Brain.MindCore.handle_event(bob_dlg, state)
+
+      {_, state} =
+        Brain.MindCore.handle_event(
+          {:outcome,
+           %{
+             id: bob_say_id,
+             verb: :say,
+             status: :rejected,
+             reason: :target_unavailable,
+             data: nil
+           }},
+          state
+        )
+
+      refute Enum.any?(
+               state.store.facts,
+               &(&1.kind == :said and &1.data["conversation_id"] == 89)
+             )
+
+      assert Enum.any?(state.store.facts, fn f ->
+               f.kind == :world_event and f.judged == true and
+                 String.contains?(f.text, "target_unavailable")
+             end)
+    end
+  end
 end
