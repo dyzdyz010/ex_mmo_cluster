@@ -118,10 +118,17 @@ defmodule VoxelRegion.Magic.Semblance do
   end
 
   # 弦段进入命中微格的面：最大进入参数所在轴（slab 法）；起点已在格内时取 0。
+  # 若射线恰好落在地面微格棱边导致 Y 轴与水平轴进入参数平票（差值 ≤ 1e-6），优先取竖直 Y 面，
+  # 避免落地附着结构误按水平面推出而把下半截沉入地底。
   defp entry(a, d, micro) do
+    candidates = for i <- 0..2, elem(d, i) != 0.0, do: {i, near(a, d, micro, i)}
+    {_, max_s} = Enum.max_by(candidates, &elem(&1, 1))
+
     {axis, s} =
-      for(i <- 0..2, elem(d, i) != 0.0, do: {i, near(a, d, micro, i)})
-      |> Enum.max_by(&elem(&1, 1))
+      case Enum.find(candidates, fn {i, s} -> i == 1 and abs(s - max_s) <= 1.0e-6 end) do
+        nil -> Enum.max_by(candidates, &elem(&1, 1))
+        vertical -> vertical
+      end
 
     {axis, if(elem(d, axis) > 0, do: 1, else: -1), max(s, 0.0)}
   end

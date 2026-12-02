@@ -190,7 +190,8 @@ defmodule VoxelRegion.World.Structures do
   def launch(state, actor, request, %Group{} = group, target, quote, %Catalog{} = catalog) do
     {dx, dy, dz} = direction = request.direction
     {ex, ey, ez} = eye = actor.eye
-    shape = shape_params(group)
+    shape = oriented_shape(shape_params(group), direction, has_contact_coupling?(group))
+    has_contact? = has_contact_coupling?(group)
     half = half(shape)
     massless = shape["mass_g"] == nil
     velocity = throw_velocity(group, direction)
@@ -198,7 +199,12 @@ defmodule VoxelRegion.World.Structures do
 
     case group.form_anchor.id do
       "anchor.hand" ->
-        hand = hand_point(actor, direction)
+        # 静止承力结构（如随身护盾）沿施法者水平面朝方向在正前方展开并贴齐脚下地面，
+        # 避免必须低头找地板、刷进角色胶囊或下半截沉入地底；其他手边结构保持原有手边点。
+        hand =
+          if has_contact? and velocity == {0.0, 0.0, 0.0},
+            do: standing_front_point(actor, direction, half),
+            else: hand_point(actor, direction)
 
         {trace, state} =
           Semblance.trace(
@@ -338,6 +344,35 @@ defmodule VoxelRegion.World.Structures do
   defp hand_point(%{eye: {ex, ey, ez}}, {dx, dy, dz}),
     do: {ex + dx * hand_reach(), ey + dy * hand_reach(), ez + dz * hand_reach()}
 
+  # 静止承力结构的正前方落地中心：沿施法者水平朝向前推至安全间距（≥1.35 m，避开角色 0.36 m 胶囊），
+  # 竖直中心对齐 feet_y + half_y，确保底边贴地、顶边高出头顶而不沉入地下。
+  defp standing_front_point(%{eye: {ex, _ey, ez}, feet: {_, fy, _}}, {dx, _dy, dz}, {hx, hy, hz}) do
+    {ux, uz} = horizontal_unit(dx, dz)
+    facing_half = if abs(dz) > abs(dx), do: hz, else: hx
+    dist = max(1.35, 0.60 + facing_half)
+    {ex + ux * dist, fy + hy, ez + uz * dist}
+  end
+
+  defp horizontal_unit(dx, dz) do
+    len = :math.sqrt(dx * dx + dz * dz)
+    if len > 1.0e-4, do: {dx / len, dz / len}, else: {1.0, 0.0}
+  end
+
+  defp has_contact_coupling?(%Group{quality: quality}),
+    do: Enum.any?(quality, &(&1.id == "cpl.contact"))
+
+  # P1 轴对齐盒按施法者水平主轴朝向对齐：带 cpl.contact 且水平长宽不等的块（如薄护盾）
+  # 当面朝 ±Z 时自动交换 X/Z 半尺寸，保证薄面始终正对施法者朝向、宽面横挡身前。
+  defp oriented_shape(
+         %{"shape" => "block", "size1_mm" => s1, "size3_mm" => s3} = shape,
+         {dx, _dy, dz},
+         true
+       )
+       when s1 != s3 and abs(dz) > abs(dx),
+       do: %{shape | "size1_mm" => s3, "size3_mm" => s1}
+
+  defp oriented_shape(shape, _dir, _contact?), do: shape
+
   # 弹道预测的下降高度 D（m）：出发点高出施法者脚下支撑格（与 `Canonical.foot_target/2` 同一格 y = ⌊y_脚 + 0.5⌋ − 1）
   # 底面的高度，至少 1 m（出发点低于该面时仍预测一格下降）。
   defp drop_m(%{feet: {_, fy, _}}, y), do: max(y - (floor(fy + 0.5) - 1), 1.0)
@@ -410,7 +445,8 @@ defmodule VoxelRegion.World.Structures do
         t0_us,
         combat_scope
       ) do
-    shape = shape_params(group)
+    direction = Map.get(launch, :direction, {1.0, 0.0, 0.0})
+    shape = oriented_shape(shape_params(group), direction, has_contact_coupling?(group))
     flying = launch.velocity != {0.0, 0.0, 0.0} and launch.flight_s > 0
 
     %{

@@ -14,7 +14,7 @@ defmodule VoxelRegion.MomentumSlice3cTest do
   alias VoxelRegion.Magic.{Catalog, Cost, Program, Structure}
   alias VoxelRegion.World.{Observation, Structures, WindowSnapshot}
 
-  @expected_digest "d25f267e043aba4c7597d7faf2147a4c9a0999ae3d18307be873800f926b50fe"
+  @expected_digest "ba26001367704cf949e906e2e91a153875aac1e7a28cbb22c29a57e194c9ed05"
 
   @site %{
     ambient_k: 293.15,
@@ -209,7 +209,7 @@ defmodule VoxelRegion.MomentumSlice3cTest do
                seq: 10,
                n: 1,
                center_m: {6.0, 5.0, 4.0},
-               half_m: {0.2, 1.2, 1.2}
+               half_m: {0.12, 1.1, 0.8}
              },
              %SolidCollider{
                seq: 20,
@@ -250,7 +250,7 @@ defmodule VoxelRegion.MomentumSlice3cTest do
                seq: 300,
                n: 0,
                center_m: {10.0, 5.0, 10.0},
-               half_m: {0.2, 1.2, 1.2}
+               half_m: {0.12, 1.1, 0.8}
              }
            ]
 
@@ -272,7 +272,7 @@ defmodule VoxelRegion.MomentumSlice3cTest do
       |> Enum.filter(&VoxelRegion.PropertyObservation.solid_in_window?(&1, box))
 
     assert in_solids == [
-             %SolidCollider{seq: 300, n: 0, center_m: {10.0, 5.0, 10.0}, half_m: {0.2, 1.2, 1.2}}
+             %SolidCollider{seq: 300, n: 0, center_m: {10.0, 5.0, 10.0}, half_m: {0.12, 1.1, 0.8}}
            ]
 
     far_solids =
@@ -281,7 +281,7 @@ defmodule VoxelRegion.MomentumSlice3cTest do
       |> Enum.filter(&VoxelRegion.PropertyObservation.solid_in_window?(&1, far_box))
 
     assert far_solids == [
-             %SolidCollider{seq: 301, n: 0, center_m: {340.0, 5.0, 340.0}, half_m: {0.2, 1.2, 1.2}}
+             %SolidCollider{seq: 301, n: 0, center_m: {340.0, 5.0, 340.0}, half_m: {0.12, 1.1, 0.8}}
            ]
 
     # 3. Replica 镜像 :set → 镜像 :remove
@@ -454,6 +454,50 @@ defmodule VoxelRegion.MomentumSlice3cTest do
     s_hit = w_after_hit.thermal.structures[shield_id].structure
     assert s_hit.status == :running
     assert s_hit.failed_segments == 1
+  end
+
+  test "Semblance.segment 地面微格棱边平票时优先取 +Y 顶面，绝不把护盾下半截沉入地底" do
+    a = {20.5, 525.5, 9.5}
+    b = {20.5 + 8.0, 525.5 - 6.0, 9.5}
+    cast = fn _a, _d, _l, s -> {{%{micro: {180, 4191, 76}}, {180, 4191, 76}}, s} end
+
+    assert {{_frac, {cx, cy, cz}, _hit}, :s} =
+             VoxelRegion.Magic.Semblance.segment(a, b, {0.12, 1.10, 0.80}, :s, cast)
+
+    assert_in_delta cx, 22.5, 1.0e-6
+    assert_in_delta cy, 525.10, 1.0e-6
+    assert_in_delta cz, 9.5, 1.0e-6
+  end
+
+  test "默认 contact_shield（anchor.hand）在人正前方贴地展开，并按 ±X / ±Z 主轴自动对齐薄厚与宽面",
+       %{catalog: catalog} do
+    {_prog, group, quote} = preset!(catalog, "contact_shield")
+    assert group.form_anchor.id == "anchor.hand"
+    assert quote.life_s >= 20.0
+
+    # 校验 ±X 与 ±Z 两个主朝向下的物理体尺寸与落地中心
+    launch_x = %{
+      origin: {20.35, 525.10, 9.5},
+      velocity: {0.0, 0.0, 0.0},
+      flight_s: 0.0,
+      rest: {20.35, 525.10, 9.5},
+      contact: nil,
+      direction: {1.0, 0.0, 0.0}
+    }
+
+    actor = %{cid: 1, controller: :player}
+    body_x = Structures.body(group, catalog, actor, launch_x, 0, :all)
+    assert body_x.half == {0.12, 1.10, 0.80}
+    assert body_x.size1_m == 0.12
+    assert body_x.size2_mm == 1100
+    assert body_x.size3_mm == 800
+
+    launch_z = %{launch_x | direction: {0.0, 0.0, 1.0}}
+    body_z = Structures.body(group, catalog, actor, launch_z, 0, :all)
+    assert body_z.half == {0.80, 1.10, 0.12}
+    assert body_z.size1_m == 0.80
+    assert body_z.size2_mm == 1100
+    assert body_z.size3_mm == 120
   end
 
   defp drain_cursor(cursor, acc) do

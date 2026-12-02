@@ -141,4 +141,11 @@ flowchart LR
   - **薄盾实体挡人 + 裂纹 + 冷碎裂通行**（`momentum-s3c-shield-block.gif`）：`contact_shield` 经 `M1 collision solid_ops=1`（`logical_delta_m = 0.000000000`）以通透深蓝菱形晶格薄膜呈现；角色直撞被精确挡停在 `x = 21.74 m`（吸收 1.03 kJ 载荷未碎）；石弹二连击碎护盾触发冷青冰晶 `NS_ShieldShatter`（零火光）与 `SolidOp(:remove)`，随后角色顺利穿行。
   - **悬浮形影桥跨 4 m 裂谷 + `contact.pressure` 承重发亮**（`momentum-s3c-bridge-pressure.gif`）：`semblance_bridge`（`4.0 × 0.30 × 1.60 m`）横跨 4 m 裂谷且 `logical_delta_m = 0.000000000`；角色走上桥面平稳悬空站立，服务端实时回报载荷触发 Rule 0（`glow_w: 50 → 1000 W`，桥面亮起金青光辉），走下桥面触发 Rule 1（`glow_w: 1000 → 50 W`）熄回常亮。
   - 临时隔离演示服（`voxim-momentum-s1-demo`、`voxim-momentum-s1-db`、`Saved/Tests/momentum-s1-demo`）已停止并彻底清理。
+- **2026-12-02（护盾生成规则、沉地 Bug 修复与圆角六边形符文能量膜升级）**：
+  - 修复 [`Semblance.entry/3`](../../../apps/voxel_region/lib/voxel_region/magic/semblance.ex) 在地面微格棱边浮点平票时误选水平面导致护盾下半截沉入地底的缺陷（平票 `≤ 1e-6` 优先取 `+Y` 顶面）。
+  - 为带 `cpl.contact` 的静止结构确立通用生成与朝向规则（[`Structures`](../../../apps/voxel_region/lib/voxel_region/world/structures.ex)）：① `anchor.hand` 静止承力结构在施法者正前方安全间距（`max(1.35, 0.60 + facing_half)`）处展开且 `center_y = feet_y + half_y` 贴地不沉地；② P1 轴对齐盒按施法者水平主朝向（±X / ±Z）自动交换 X/Z 半尺寸，确保薄面始终正对前方、宽面横挡身前。
+  - 更新 `contact_shield` 预设至修长塔盾人体比例（`anchor.hand`、`0.24 × 2.20 × 1.60 m`，高出 `1.82 m` 角色头顶 38 cm、`total_j = 563.2 kJ`），发布新目录 `ba26001367704cf949e906e2e91a153875aac1e7a28cbb22c29a57e194c9ed05.json` 并同步 `DA_MagicCatalogV5`。
+  - 升级通用承力能量膜 `M_FX_ContactShield` 与 `NS_ContactShield`：圆角 SDF 裁剪弱化硬直角盒感、真实六边形蜂巢晶格 + 中心 12 刻度符文法阵环 + 放射锯齿裂纹 + 0.36 s 开盾绽放环；水平桥面自动分化为圆角六边形流光导轨桥面（承重时转为金青辉光）。
+  - 验证：WSL `voxel_region` 24/24 通过（含平票不沉地与 ±X/±Z 朝向自动对齐回归）；`L_Qinglan` 实机复录验证 `2.20 m` 修长六边形符文盾在角色正前方精确挡停（`x = 21.67 m`、`logical_delta_m = 0.000000000`）与 `semblance_bridge` 承重发亮。
+
 
