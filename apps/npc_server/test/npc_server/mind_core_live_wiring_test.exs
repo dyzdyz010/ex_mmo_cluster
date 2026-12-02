@@ -1077,5 +1077,85 @@ defmodule NpcServer.MindCoreLiveWiringTest do
 
       assert text == "Sure thing, chatting while I work!"
     end
+
+    test "heard 事实明确区分对本角色/对他人/广播，避免旁听 NPC 误抢答他人一对一对话" do
+      parent = self()
+
+      request_stub = fn _endpoint, body ->
+        send(parent, {:jev_body, body})
+
+        {:ok,
+         %{
+           "answers" => %{
+             "activity" => %{"choice" => "carry_on", "confidence" => 0.9}
+           }
+         }}
+      end
+
+      profile =
+        base_profile(%{
+          cid: 9603,
+          jev: %{
+            api: :answers,
+            url: "https://api.typesafe.ai/v1/systemone",
+            key: Secret.wrap("ts-test"),
+            model: "jev-latest"
+          },
+          request: request_stub
+        })
+
+      state = Brain.MindCore.init(profile)
+
+      {_, state} =
+        Brain.MindCore.handle_event(
+          {:heard,
+           %{
+             speaker_id: 500,
+             speaker_name: "Player",
+             conversation_id: 42,
+             target_id: 777,
+             turn: 1,
+             text: "Hey 777, what are you building?"
+           }},
+          state
+        )
+
+      {_, state} =
+        Brain.MindCore.handle_event(
+          {:heard,
+           %{
+             speaker_id: 500,
+             speaker_name: "Player",
+             conversation_id: 43,
+             target_id: 9603,
+             turn: 1,
+             text: "Hi 9603!"
+           }},
+          state
+        )
+
+      {_, state} =
+        Brain.MindCore.handle_event(
+          {:heard,
+           %{
+             speaker_id: 500,
+             speaker_name: "Player",
+             conversation_id: 44,
+             target_id: 0,
+             turn: 1,
+             text: "Hello everyone!"
+           }},
+          state
+        )
+
+      texts = Enum.map(state.store.facts, & &1.text)
+      assert Enum.any?(texts, &String.contains?(&1, "addressed to actor 777, NOT to you"))
+      assert Enum.any?(texts, &String.contains?(&1, "addressed to you"))
+      assert Enum.any?(texts, &String.contains?(&1, "broadcast nearby"))
+
+      assert_receive {:jev_body, body}, 1_000
+      assert String.contains?(body.state, "addressed to actor 777, NOT to you")
+      assert String.contains?(body.questions.activity.instructions, "NOT to you")
+    end
   end
 end

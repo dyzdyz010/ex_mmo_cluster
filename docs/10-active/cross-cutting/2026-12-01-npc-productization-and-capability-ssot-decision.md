@@ -163,4 +163,17 @@ flowchart LR
       - **G3（含漏洞 1 现网触发）**：注入 Alice 来话 `conversation_id=77` → `jev-1.14.0` 判 `stop_and_think (0.96)` → 立即触发 `npc_mind_core_cancel_outer reason=:heard` 强杀在途 `plan_empty` 表思考 worker → 新表思考携带 `conversation_id=77` 回复 Alice 并准确报出施工后的真实权威库存（8,388,608 石料/煤/蕨草与已建好的水池石沿）。
       - **G4/G5**：注入受击（`source=600`）与饥饿（`nutrition.hunger`）均写入事实、渲染可见并由 Jev 判停（`0.82`）；Body 停机冷重启后无损恢复 Store（`nodes=3, facts=5, decide_cursor=2`）。
     - **主机健康基线**：Windows UDP 端口 `115 → 117`（无泄漏），`Tcpip 4266` 最新 `RecordId=130995` 未增长，无残留临时 BEAM 进程。
-  - 后续：多 NPC + `voxim_server` release + 真实 Voxim UE 客户端联机短场景（接 PG/Hindsight 长期记忆），以及验证通过后按 G-14 原地替换旧 `"npc"` 内部并退役 `Offers`/`DayPlan`/`Tasks`。
+- 2026-12-02：**边干边聊（`answer_while_working`）正交通道 + Step 1 多 NPC 生产 release / PG16 / 真实 Hello-44 QUIC 联机实跑全部通过（M1–M5 全绿）**：
+  - **设计与增量补丁**（`201fab04` / `133120eb` / 本次寻址标识修复）：
+    - `Decide.apply_fact_judgment/4` 新增 `:answer_while_working` 分支（推进 `decide_cursor` 但**不发 `:go_idle`、不置 `awaiting_thought`**，仅派发 `{:answer_while_working, fact_id}`），让正在施工/巡逻的 NPC 无需强断任务即可边干边聊；
+    - `Brain.MindCore` 将 `:heard` 的 Jev 选项由 2 项扩为 3 项（`carry_on` / `answer_while_working` / `stop_and_think`，非 `:heard` 保持 2 项），增设正交 `workers.dialogue` 单轮写作通道（仅暴露 `say` 工具，最多 1 并发），并用 `pending_says` 追踪 `say` 权威回执（`:done` 落 `judged: true` `:said`，拒收记 `npc_mind_core_say_rejected` 并落 `judged: true` `:world_event`）；
+    - **现网联跑真实抓出的 2 个缺陷均完成 RED→GREEN 闭环**：① `run_real_dialogue_reply/6` 过滤 `Formats.outer_tools/1` 的 OpenAI 结构（`get_in(&1, ["function", "name"]) == "say"`，修复 `KeyError`）；② `:heard` 事实文本补充明确寻址标识（`addressed to you` / `addressed to actor X, NOT to you` / `broadcast nearby`）并提示 Jev 旁听他人一对一对话优先 `carry_on`，根治多 NPC 旁听误抢答与互相 ping-pong。`mind_core_live_wiring_test.exs` 11/11 全绿，0 警告。
+  - **Step 1 生产 release + PG16 + 真实 Hello-44 QUIC 多 NPC 实跑证据**（产物位于 `.demo/observe/npc-mindcore-ue-20261202/step1-result.json`、`quic-player-result.json`、`release-boot1.log`、`release-boot2.log`）：
+    - **环境**：原味 WSL Linux 生产版 `voxim_server` release（`/home/dyz/npc-mindcore-ue-20261202/voxim_server`，Hello 44，加载 `release-20261102/local-server` 真实地形世界与 `e6db8dee...json` 目录）+ 隔离 PostgreSQL 16 容器（`127.0.0.1:27950`）+ 3 名并发 `MindCore` NPC（石砚 / 柳莺 / 林眺）+ 真实 `AuthServer /ingame/auto_login` 与真实 TLS 1.3 `:quicer` Hello-44 玩家连接（`LivePlayer`）+ 真实 `deepseek-flash` + 真实 `jev-1.14.0`。
+    - **M1–M5 全绿（142.39s）**：
+      - **M1**：3 名 NPC 经 `NpcServer.Registry.put/2` 注册、在真实场景落地（`y=512.91/513.91`）并持久化 `mind_core` Store 至真实 PG16；
+      - **M2+M3**：真实玩家经 HTTP `/ingame/auto_login` + TLS 1.3 QUIC 完成 `Hello 44 → SessionStart → Ready → InputStart`，AOI 看见全部 3 名 NPC；完成 3 轮真实线上对话（Turn 1 问石砚正在做什么、Turn 2 复用同一 `conversation_id=16338543028027317861` 多轮追问、Turn 3 转向柳莺），3 轮 `SayResult` 全为 `"ok"` 且均收到贴合实况的真实回复（柳莺自然转述了石砚整袋与林眺勘雪的现况）；
+      - **M4**：冷重启 `voxim_server` release 后 `NpcServer.Bootstrap.status()` 自动拉起 `enabled: 3, running: 3`，3 名 NPC 的 `version`/`nodes`/`facts`/`cursor` 与重启前 PG16 快照完全一致（石砚 `53/1/16/15`、柳莺 `46/4/14/14`、林眺 `84/5/17/16`）；
+      - **M5 与日志审计**：Boot 1 共完成 `outer_calls=40`、`dialogue_reply_calls=6`（真实触发 `answer_while_working`）、`jev_calls=53`，`release-boot1.log`（1921 行）与 `release-boot2.log`（125 行）全程 `0` 条 `[error]`、`0` 次 worker 崩溃、`0` 次 `say_rejected`；清理后 Windows UDP `114 → 117`、`Tcpip 4266` 最新 `RecordId=130995` 未增长。
+    - **透明边界说明**：代理工具受限壳内拉起打包版 `Voxim.exe`（含匹配 Hello 44 的 `release-20261112-qinglan\Package\Windows\Voxim\Binaries\Win64\Voxim.exe`）会触发 Windows 加载器 `0xC0000142`（`STATUS_DLL_INIT_FAILED`），未做任何绕过；视觉桌面入场需在用户本机桌面会话手动启动该 `Voxim.exe` 直连本 release。
+  - 后续：如用户希望桌面实看，可起常驻 release 供本机 `Voxim.exe` 进入；或推进 **G-14 原地切换**（将默认 `"npc"` 切至 `MindCore` 并退役 `Offers`/`DayPlan`/`Tasks`）。

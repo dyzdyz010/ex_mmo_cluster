@@ -188,8 +188,15 @@ defmodule NpcServer.Brain.MindCore do
     target_id = field(msg, :target_id, 0)
     text = field(msg, :text, "")
 
+    addressing =
+      cond do
+        is_integer(state.cid) and target_id == state.cid -> "addressed to you"
+        is_integer(target_id) and target_id > 0 -> "addressed to actor #{target_id}, NOT to you"
+        true -> "broadcast nearby"
+      end
+
     fact_text =
-      "#{speaker_name} (speaker_id=#{speaker_id}, conversation_id=#{conversation_id}) said: \"#{text}\""
+      "#{speaker_name} (speaker_id=#{speaker_id}, #{addressing}, conversation_id=#{conversation_id}) said: \"#{text}\""
 
     store =
       Store.commit!(state.store, :body, :append_fact, %{
@@ -1215,7 +1222,7 @@ defmodule NpcServer.Brain.MindCore do
       if fact.kind == :heard do
         %{
           instructions:
-            "Someone spoke nearby. Decide whether to ignore silently (carry_on), reply briefly while continuing the current task without stopping (answer_while_working), or stop the current task right now to think/replan/accept a request (stop_and_think).",
+            "Someone spoke nearby. If the speech is addressed to someone else (NOT to you), prefer carry_on unless it is urgent or directly involves you. Otherwise decide whether to ignore silently (carry_on), reply briefly while continuing the current task without stopping (answer_while_working), or stop the current task right now to think/replan/accept a request (stop_and_think).",
           activities: %{
             "carry_on" => "Ignore or defer this speech and keep doing the current task silently.",
             "answer_while_working" =>
