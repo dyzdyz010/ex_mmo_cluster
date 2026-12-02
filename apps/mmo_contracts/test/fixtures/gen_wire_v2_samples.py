@@ -123,7 +123,7 @@ casts = {"id": "casts_fireball", "frame": "PropertyBatch casts（施放记录 v2
 # ---- 结构记录 v2（切片 4 决策稿 §3.1，每条 160 B）----
 # 位表（与决策稿 §3.1 逐字相同；codec 另有自己的定义，二者由本样本对拍）。
 FLAG_BITS = {"ends_on_contact": 0, "massless": 1}
-COUPLING_BITS = ["thermal", "glow", "capacity", "disrupt"]
+COUPLING_BITS = ["thermal", "glow", "capacity", "disrupt", "contact", "rate"]
 STATUS_BITS = ["overline", "folded", "feeding", "vent_damaged", "flying", "asleep"]
 
 def mask(table, names):
@@ -349,7 +349,7 @@ structure_negatives = [
     ("structure_flags_reserved", "invalid_structure", "lamp_born 偏移 22 的 flags 由 0x02 改为 0x06（第 2 位是保留位）", put_u8(lamp_hex, 22, 6)),
     ("structure_temperature_negative", "invalid_structure", "fireball_flight 偏移 31 的 temperature_k 改为 −1.0", put_hex(flight_hex, 31, f64(-1.0))),
     ("structure_live2_without_contact", "invalid_structure", "fireball_contact（live 2）偏移 22 的 flags 由 0x01 改为 0x00：接触终止要求 ends_on_contact", put_u8(contact_hex, 22, 0)),
-    ("structure_coupling_reserved", "invalid_structure", "lamp_born 偏移 141 的 coupling_mask 由 0x0002 改为 0x0012（第 4 位是保留位）", put_hex(lamp_hex, 141, u(0x12, 16))),
+    ("structure_coupling_reserved", "invalid_structure", "lamp_born 偏移 141 的 coupling_mask 由 0x0002 改为 0x0042（第 6 位是保留位，Hello 52 开放位 4–5）", put_hex(lamp_hex, 141, u(0x42, 16))),
     ("structure_status_reserved", "invalid_structure", "lamp_born 偏移 145 的 status 改为 0x40（第 6 位是保留位）", put_u8(lamp_hex, 145, 0x40)),
     ("structure_sphere_size2", "invalid_structure", "lamp_born（球）偏移 135 的 size2_mm 改为 1（球的尺寸 2、3 必须为 0）", put_hex(lamp_hex, 135, u(1, 16))),
     ("structure_anchor_type_2", "invalid_structure", "lamp_born 偏移 147 的 anchor_type 改为 2（只收 0 手边 / 1 格面）", put_u8(lamp_hex, 147, 2)),
@@ -382,7 +382,7 @@ NAN, POS_INF, NEG_INF = "7ff8000000000000", "7ff0000000000000", "fff000000000000
 F64_FIELDS = [("center_x", 21), ("center_y", 29), ("center_z", 37), ("radius_m", 45), ("temperature_k", 61)]
 burst_negatives = [
     ("burst_source_0", "fireball_contact 爆发偏移 0 的 source 改为 0（未定义）", put_u8(hot_hex, 0, 0)),
-    ("burst_source_2", "fireball_contact 爆发偏移 0 的 source 改为 2（保留，Hello 49 只定义 1 结构）", put_u8(hot_hex, 0, 2)),
+    ("burst_source_3", "fireball_contact 爆发偏移 0 的 source 改为 3（保留，Hello 52 只定义 1 结构 / 2 机械撞击）", put_u8(hot_hex, 0, 3)),
     ("burst_radius_zero", "fireball_contact 爆发偏移 45 的 radius_m 改为 0.0（半径必须为正）", put_hex(hot_hex, 45, f64(0.0))),
     ("burst_radius_negative", "fireball_contact 爆发偏移 45 的 radius_m 改为 −1.0", put_hex(hot_hex, 45, f64(-1.0))),
     ("burst_energy_zero", "fireball_contact 爆发偏移 53 的 energy_mj 改为 0（能量必须为正）", put_hex(hot_hex, 53, u(0, 64))),

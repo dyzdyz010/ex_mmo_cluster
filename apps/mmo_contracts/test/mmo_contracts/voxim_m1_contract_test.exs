@@ -6,11 +6,12 @@ defmodule MmoContracts.VoximM1ContractTest do
   @root Path.expand("../../../../../Voxim/Docs/M1", __DIR__)
   Code.require_file(Path.join(@root, "tools/capture_movement_wire.exs"))
 
-  # 历史双方样本保持冻结；Hello 51 双方黄金字节落在 movement-wire-v51。
+  # 历史双方样本保持冻结；Hello 52 双方黄金字节落在 movement-wire-v52。
   @fixtures Path.join(@root, "fixtures/movement-wire-v43")
   @v42 Path.join(@root, "fixtures/movement-wire-v42")
   @v50 Path.join(@root, "fixtures/movement-wire-v50")
   @v51 Path.join(@root, "fixtures/movement-wire-v51")
+  @v52 Path.join(@root, "fixtures/movement-wire-v52")
 
   defp replace(bytes, offset, value) do
     <<prefix::binary-size(^offset), _::binary-size(byte_size(^value)), rest::binary>> = bytes
@@ -76,12 +77,12 @@ defmodule MmoContracts.VoximM1ContractTest do
     end
   end
 
-  test "历史双方 v42/v43 Hello 与旧 122 B Profile 拒绝；Hello 50 匹配 v2 profile_id" do
+  test "历史双方 v42/v43/v50/v51 Hello 与旧 122 B Profile 拒绝；Hello 52 匹配 v2 profile_id" do
     {1, value, current} = packet("hello")
-    assert value.protocol_version == 51
+    assert value.protocol_version == 52
     assert {:ok, ^value} = Codec.decode(current)
 
-    for {version, fixtures} <- [{42, @v42}, {43, @fixtures}, {50, @v50}], producer <- ["elixir", "ue"] do
+    for {version, fixtures} <- [{42, @v42}, {43, @fixtures}, {50, @v50}, {51, @v51}], producer <- ["elixir", "ue"] do
       old = File.read!(Path.join(fixtures, "#{producer}_hello.bin"))
       assert binary_part(old, 9, 2) == <<version::16>>
       assert {:error, :invalid_m1_message} = Codec.decode(old)
@@ -93,19 +94,19 @@ defmodule MmoContracts.VoximM1ContractTest do
       assert {:error, :invalid_m1_message} = Codec.decode(old_start)
     end
 
-    # Hello 51 双方黄金字节全量逐字节对拍（含 hello / session_start / profile_order / profile / profile_id）。
+    # Hello 52 双方黄金字节全量逐字节对拍（含 hello / session_start / profile_order / profile / profile_id）。
     for {name, domain, value} <- VoximM1Vectors.vectors(), producer <- ["elixir", "ue"] do
-      golden = File.read!(Path.join(@v51, "#{producer}_#{name}.bin"))
+      golden = File.read!(Path.join(@v52, "#{producer}_#{name}.bin"))
       assert {:ok, ^value} = VoximM1Vectors.decode(domain, golden)
       assert {:ok, ^golden} = VoximM1Vectors.encode(domain, value)
     end
 
     for producer <- ["elixir", "ue"] do
       assert Codec.encode_profile(VoximM1Vectors.profile()) ==
-               File.read!(Path.join(@v51, "#{producer}_profile.bin"))
+               File.read!(Path.join(@v52, "#{producer}_profile.bin"))
 
       assert Codec.profile_id(VoximM1Vectors.profile(), VoximM1Vectors.blocking_hash()) ==
-               File.read!(Path.join(@v51, "#{producer}_profile_id.bin"))
+               File.read!(Path.join(@v52, "#{producer}_profile_id.bin"))
     end
   end
 

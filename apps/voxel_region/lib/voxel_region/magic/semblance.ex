@@ -198,6 +198,80 @@ defmodule VoxelRegion.Magic.Semblance do
   @doc "包围盒 {低角, 高角}（m）：中心 rest、半尺寸 half。"
   def box(%{rest: {x, y, z}, half: {a, b, c}}), do: {{x - a, y - b, z - c}, {x + a, y + b, z + c}}
 
+  @doc "点 `{px, py, pz}` 是否落在以 `center` 为中心、`half` 为半尺寸的 AABB 内（含边界）。"
+  def contains_point?({px, py, pz}, {cx, cy, cz}, {hx, hy, hz}) do
+    abs(px - cx) <= hx + @touch and abs(py - cy) <= hy + @touch and abs(pz - cz) <= hz + @touch
+  end
+
+  @doc """
+  动量切片 3b（C3 结构 ↔ 结构）：飞行体弦段 `a → b`（半尺寸 `half_a`）与目标 AABB（中心 `center_b`、半尺寸 `half_b`）
+  的 Minkowski 和扫掠求交（Slab 算法）。
+  命中返回 `{fraction, point, normal}`（`fraction ∈ [0, 1]`、`point` 为飞行体中心落点、`normal` 为由目标指向飞行体的单位法线）；
+  无命中返回 `nil`。
+  """
+  def segment_aabb(a, b, {hax, hay, haz}, {cx, cy, cz}, {hbx, hby, hbz}) do
+    {ax, ay, az} = a
+    {bx, by, bz} = b
+    {dx, dy, dz} = {bx - ax, by - ay, bz - az}
+    ex = hax + hbx
+    ey = hay + hby
+    ez = haz + hbz
+
+    axes = [
+      {0, ax, dx, cx - ex, cx + ex},
+      {1, ay, dy, cy - ey, cy + ey},
+      {2, az, dz, cz - ez, cz + ez}
+    ]
+
+    result =
+      Enum.reduce_while(axes, {0.0, 1.0, nil}, fn {axis, o, d, lo, hi}, {t_enter, t_exit, hit_face} ->
+        cond do
+          abs(d) <= 1.0e-12 ->
+            if o >= lo and o <= hi, do: {:cont, {t_enter, t_exit, hit_face}}, else: {:halt, :miss}
+
+          true ->
+            t1 = (lo - o) / d
+            t2 = (hi - o) / d
+            {near, far, sign} = if t1 <= t2, do: {t1, t2, -1.0}, else: {t2, t1, 1.0}
+
+            {next_enter, next_face} =
+              if near > t_enter, do: {near, {axis, sign}}, else: {t_enter, hit_face}
+
+            next_exit = min(t_exit, far)
+
+            if next_enter > next_exit or next_exit < 0.0 or next_enter > 1.0,
+              do: {:halt, :miss},
+              else: {:cont, {next_enter, next_exit, next_face}}
+        end
+      end)
+
+    case result do
+      :miss ->
+        nil
+
+      {t_enter, _t_exit, hit_face} ->
+        point = {ax + dx * t_enter, ay + dy * t_enter, az + dz * t_enter}
+
+        normal =
+          case hit_face do
+            {0, s} -> {s, 0.0, 0.0}
+            {1, s} -> {0.0, s, 0.0}
+            {2, s} -> {0.0, 0.0, s}
+            nil ->
+              # 起点已重叠在扩展盒内：取起点指向外部最浅穿透轴作为法线。
+              pen = [
+                {ex - abs(ax - cx), {if(ax >= cx, do: 1.0, else: -1.0), 0.0, 0.0}},
+                {ey - abs(ay - cy), {0.0, if(ay >= cy, do: 1.0, else: -1.0), 0.0}},
+                {ez - abs(az - cz), {0.0, 0.0, if(az >= cz, do: 1.0, else: -1.0)}}
+              ]
+
+              pen |> Enum.min_by(&elem(&1, 0)) |> elem(1)
+          end
+
+        {t_enter, point, normal}
+    end
+  end
+
   @doc "接触候选宏格：包围盒覆盖或贴面的全部宏格（热内核的种子与接触查找范围）。"
   def span(body) do
     {lo, hi} = box(body)

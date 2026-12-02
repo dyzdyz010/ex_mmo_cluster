@@ -426,7 +426,11 @@ defmodule VoxelRegion.World.Structures do
       massless: shape["mass_g"] == nil,
       ends_on_contact:
         Enum.any?(group.rules, fn rule ->
-          Enum.any?(rule.readings, &(&1.id == "cond.contact")) and
+          Enum.any?(rule.readings, fn
+            %{id: "cond.contact"} -> true
+            %{id: "cond.read", params: %{"signal_id" => "contact.hit"}} -> true
+            _ -> false
+          end) and
             Enum.any?(rule.responses, &(&1.id == "resp.release"))
         end),
       coupling:
@@ -435,7 +439,9 @@ defmodule VoxelRegion.World.Structures do
             thermal: "cpl.thermal",
             glow: "cpl.glow",
             capacity: "cpl.capacity",
-            disrupt: "int.disrupt"
+            disrupt: "int.disrupt",
+            contact: "cpl.contact",
+            rate: "cpl.rate"
           ],
           Enum.any?(group.quality, &(&1.id == id)),
           do: name
@@ -970,7 +976,9 @@ defmodule VoxelRegion.World.Structures do
           %{acc | step_us: [System.monotonic_time(:microsecond) - step_started | acc.step_us]}
         end)
 
-      state = acc.state
+      state =
+        %{acc.state | thermal: Map.delete(acc.state.thermal, :mech_dissipation_w)}
+
       ended = acc.ended
       log_triggers(state, tick, acc)
       log_sleep(tick, acc.sleep)
@@ -1175,11 +1183,287 @@ defmodule VoxelRegion.World.Structures do
   def land(state, id, age_s, point, target) do
     entry = Map.fetch!(all(state), id)
     body = %{entry.body | flight: nil, flight_s: age_s, rest: point, contact: contact(target)}
+    v_p = Semblance.velocity(body.velocity, age_s, body.massless)
+    has_contact_layer = Structure.contact_enabled?(entry.structure)
+
+    {state, damage_rows, dead_targets, impact_burst} =
+      if has_contact_layer and is_number(body.mass_g) and body.mass_g > 0 do
+        impact_mj = Momentum.structure_contact_load_mj(body.mass_g, v_p)
+        {state, rows, dead} = apply_voxel_mechanical_hit(state, body, target, impact_mj)
+        now_us = MmoContracts.ServerTime.server_us(state.server_clock)
+        rad = max(elem(body.half, 0) * 2.0, 0.5)
+        burst = Bursts.mechanical_impact(id, point, rad, impact_mj, now_us, entry.wire.temperature_k)
+        {state, rows, dead, burst}
+      else
+        {state, [], [], %{}}
+      end
+
     {s, kinetic} = Structure.settle_kinetic(entry.structure)
-    {s, triggered} = Structure.evaluate_rules(s, %{contact: true}, s.last_tick + 1, state.magic)
+
+    {s, triggered} =
+      Structure.evaluate_rules(s, %{contact: true, contact_hit: true}, s.last_tick + 1, state.magic)
+
     {site, state} = site_at(state, body)
-    finish_contact(state, id, %{entry | body: body}, s, [kinetic], triggered, site, :terrain)
+    {state, extra} = finish_contact(state, id, %{entry | body: body}, s, [kinetic], triggered, site, :terrain)
+    extra = merge_bursts(extra, impact_burst)
+
+    extra =
+      if damage_rows != [] or dead_targets != [] do
+        Map.put(extra, :_voxel_damage, %{rows: damage_rows, dead: dead_targets})
+      else
+        extra
+      end
+
+    {state, extra}
   end
+
+  @doc """
+  动量切片 3b（C3-B 结构 ↔ 结构）：飞行体 `id` 在 `age_s` / `point` 以法线 `normal` 撞击开启 `cpl.contact` 的结构 `target_id`。
+  1. 按 3b-E1 计算来袭接触载荷 `load_mj`，交 `Structure.apply_contact_load/3` 结算护盾欠账与最弱处失效分段（0..4）；
+     护盾超限即崩解（`live: 4`）并走 `release/6`，存活则立刻求值 `contact.hit` 规则并下发 `structure_states`；
+  2. 结算来袭飞行体的动能与接触规则（终止或停在碰撞点）；
+  3. 同事务广播机械撞击事件 `burst(source=2)` 供客户端驱动护盾挡弹/破盾粒子与冲击反馈。
+  """
+  def hit_structure(state, id, target_id, age_s, point, normal) do
+    entry = Map.fetch!(all(state), id)
+    shield_entry = Map.fetch!(all(state), target_id)
+    body = %{entry.body | flight: nil, flight_s: age_s, rest: point, contact: nil}
+    v_p = Semblance.velocity(body.velocity, age_s, body.massless)
+
+    load_mj =
+      Momentum.structure_contact_load_mj(body.mass_g, v_p,
+        normal: normal,
+        e_op_mj: entry.structure.e_op_mj
+      )
+
+    now_us = MmoContracts.ServerTime.server_us(state.server_clock)
+    {shield_s, load_out} = Structure.apply_contact_load(shield_entry.structure, load_mj, state.magic)
+    {shield_site, state} = site_at(state, shield_entry.body)
+    {state, shield_extra, shield_collapsed, shield_failed} =
+      settle_shield_hit(state, target_id, shield_entry, shield_s, load_out, shield_site)
+
+    Logger.info(
+      "voxel_structure_contact sid=#{inspect(id)} target_sid=#{inspect(target_id)} cid=#{body.caster} " <>
+        "load_mj=#{load_mj} shield_failed=#{shield_failed} shield_collapsed=#{shield_collapsed} point=#{inspect(point)}"
+    )
+
+    {s, kinetic} = Structure.settle_kinetic(entry.structure)
+
+    {s, triggered} =
+      Structure.evaluate_rules(s, %{contact: true, contact_hit: true}, s.last_tick + 1, state.magic)
+
+    {site, state} = site_at(state, body)
+    {state, proj_extra} =
+      finish_contact(state, id, %{entry | body: body}, s, [kinetic], triggered, site, :structure)
+
+    impact_radius = max(elem(shield_entry.body.half, 0), elem(body.half, 0))
+    impact_temp = max(entry.wire.temperature_k, shield_entry.wire.temperature_k)
+    impact_burst = Bursts.mechanical_impact(id, point, impact_radius, load_mj, now_us, impact_temp)
+
+    merged =
+      proj_extra
+      |> merge_extra(shield_extra)
+      |> merge_bursts(impact_burst)
+
+    {state, merged}
+  end
+
+  defp settle_shield_hit(state, target_id, shield_entry, shield_s, load_out, shield_site) do
+    {state, deposit} = execute(state, shield_site, load_out.requests)
+    state = account(state, [load_out.ledger], deposit)
+
+    if shield_s.status != :running do
+      {:terminated, ending} = shield_s.status
+      released_mj = Enum.sum(for {:terminated, _, %{released_mj: mj}} <- load_out.events, do: mj)
+      wire = Structure.refresh_wire(shield_s, shield_entry.wire, state.magic)
+      state = %{state | thermal: Map.update!(state.thermal, :structures, &Map.delete(&1, target_id))}
+      {state, bursts} = release(state, target_id, shield_entry.body.rest, released_mj, shield_entry.body, wire.temperature_k)
+      log_end(state, target_id, shield_entry.body, ending, shield_s.last_tick + 1, released_mj, deposit, shield_site, "hit=shield_collapsed")
+      extra = with_bursts(%{structures: %{target_id => record(shield_entry.body, wire, Codec.structure_end_live(ending))}}, bursts)
+      {state, extra, true, shield_s.failed_segments}
+    else
+      {shield_s, triggered} =
+        Structure.evaluate_rules(shield_s, %{contact: false, contact_hit: true}, shield_s.last_tick + 1, state.magic)
+
+      {final_s, resp_outs, ending} = apply_contact_triggers(shield_s, triggered, state.magic)
+      {state, resp_deposit} = execute(state, shield_site, Enum.flat_map(resp_outs, & &1.requests))
+      state = account(state, Enum.map(resp_outs, & &1.ledger), resp_deposit)
+      wire = Structure.refresh_wire(final_s, shield_entry.wire, state.magic)
+
+      if ending != nil do
+        released_mj = Enum.sum(for o <- resp_outs, {:terminated, _, %{released_mj: mj}} <- o.events, do: mj)
+        state = %{state | thermal: Map.update!(state.thermal, :structures, &Map.delete(&1, target_id))}
+        {state, bursts} = release(state, target_id, shield_entry.body.rest, released_mj, shield_entry.body, wire.temperature_k)
+        log_end(state, target_id, shield_entry.body, ending, final_s.last_tick + 1, released_mj, resp_deposit, shield_site, "hit=shield_rule")
+        extra = with_bursts(%{structures: %{target_id => record(shield_entry.body, wire, Codec.structure_end_live(ending))}}, bursts)
+        {state, extra, true, final_s.failed_segments}
+      else
+        state = put_entry(state, target_id, %{shield_entry | structure: final_s, wire: wire})
+        {state, %{structure_states: %{target_id => record(shield_entry.body, wire, 1)}}, false, final_s.failed_segments}
+      end
+    end
+  end
+
+  @doc """
+  动量切片 3b（C3-C）：返回点 `point` 处所有运行中 `cpl.rate(mech_dissipation)` 结构的合成等效倍率 `{k_eff, [field_id]}`。
+  """
+  def viscous_rate_at(%{magic: %Catalog{rate_modulation: %{} = rm} = catalog} = state, point) do
+    k_min = rm.rate_k_bp_min / 10_000.0
+    k_max = rm.rate_k_bp_max / 10_000.0
+
+    all(state)
+    |> Enum.sort()
+    |> Enum.reduce({1.0, []}, fn {fid, entry}, {k_acc, ids} ->
+      %{structure: s, body: body} = entry
+
+      case Map.get(s.rate_mods, :mech_dissipation) do
+        k_bp when is_integer(k_bp) and s.status == :running and not is_map_key(entry, :delivery) ->
+          if Semblance.contains_point?(point, body.rest, body.half) do
+            coh = Structure.coherence_value(s, catalog) |> max(0.0) |> min(1.0)
+            k_cmd = k_bp / 10_000.0
+            k_eff = (1.0 + (k_cmd - 1.0) * coh) |> max(k_min) |> min(k_max)
+            {(k_acc * k_eff) |> max(k_min) |> min(k_max), [fid | ids]}
+          else
+            {k_acc, ids}
+          end
+
+        _ ->
+          {k_acc, ids}
+      end
+    end)
+  end
+
+  def viscous_rate_at(_state, _point), do: {1.0, []}
+
+  @doc """
+  动量切片 3b（C3-C）：对位于黏滞减速场（`k_eff > 1.0`）中的带质量飞行结构施加一步指数阻尼，
+  刷新弹道锚点并产出 `live: 1` 记录通知客户端实时减速；扣除的动能整数 mJ 沉积为共处格有限热源，
+  同时登记耗散功率用于调速结构的扰乱反噬。返回 `{state, extra, damped?}`。
+  """
+  def apply_viscous_damping(state, id, age_s, dt_s, now_us) do
+    entry = Map.fetch!(all(state), id)
+    body = entry.body
+
+    if body.massless or not is_number(body.mass_g) or body.mass_g <= 0 or dt_s <= 0.0 do
+      {state, %{}, false}
+    else
+      pos = Semblance.position(body.origin, body.velocity, age_s, false)
+      {k_eff, field_ids} = viscous_rate_at(state, pos)
+
+      if k_eff <= 1.0 + 1.0e-6 do
+        {state, %{}, false}
+      else
+        v_now = Semblance.velocity(body.velocity, age_s, false)
+        damp = Momentum.viscous_damping(body.mass_g, v_now, entry.structure.kinetic_mj, k_eff: k_eff, dt_s: dt_s)
+        {s, out} = Structure.dissipate_kinetic(entry.structure, damp.dissipated_mj)
+        cell = {floor(elem(pos, 0)), floor(elem(pos, 1)), floor(elem(pos, 2))}
+        deposit_target = %{micro: {elem(cell, 0) * 8, elem(cell, 1) * 8, elem(cell, 2) * 8}, granularity: 0}
+        writable? = Access.writable?({:character, body.caster}, state.protection, [cell])
+        site = if writable?, do: %{deposit: deposit_target, protected: false}, else: %{deposit: nil, protected: true}
+        {state, deposit} = execute(state, site, out.requests)
+        state = account(state, [out.ledger], deposit)
+
+        # 把黏滞耗散功率记入调速结构的反噬功率表（每热拍消费后清空）。
+        power_w = if damp.dissipated_mj > 0, do: damp.dissipated_mj / 1000.0 / dt_s, else: 0.0
+
+        state =
+          if power_w > 0.0 and field_ids != [] do
+            share = power_w / length(field_ids)
+
+            %{
+              state
+              | thermal:
+                  Map.update(state.thermal, :mech_dissipation_w, Map.new(field_ids, &{&1, share}), fn map ->
+                    Enum.reduce(field_ids, map, fn fid, acc -> Map.update(acc, fid, share, &(&1 + share)) end)
+                  end)
+            }
+          else
+            state
+          end
+
+        next_body = %{
+          body
+          | origin: pos,
+            velocity: damp.velocity,
+            t0_us: now_us,
+            flight_s: 0.0,
+            rest: pos,
+            flight: %{body.flight | age_s: 0.0}
+        }
+
+        state = put_entry(state, id, %{entry | structure: s, body: next_body})
+
+        Logger.info(
+          "voxel_structure_viscous sid=#{inspect(id)} k_eff=#{Float.round(k_eff, 3)} " <>
+            "v_before=#{Float.round(damp.speed_before, 2)} v_after=#{Float.round(damp.speed_after, 2)} " <>
+            "dissipated_mj=#{damp.dissipated_mj}"
+        )
+
+        {state, %{structures: %{id => record(next_body, entry.wire, 1)}}, true}
+      end
+    end
+  end
+
+  @doc "返回所有当前开启 `cpl.contact` 且未冻结交付的运行中结构（排除 `exclude_id`），供 C3 结构求交。"
+  def contact_targets(state, exclude_id) do
+    for {id, %{structure: s, body: body} = entry} <- all(state),
+        id != exclude_id,
+        not Map.has_key?(entry, :delivery),
+        Structure.contact_enabled?(s),
+        do: {id, body}
+  end
+
+  # C3-A 石弹砸体素机械扣血：仅对可写、非保护、非液体的实占用格按防御扣血；HP 归零标记销毁。
+  defp apply_voxel_mechanical_hit(%{properties: nil} = state, _body, _target, _impact_mj),
+    do: {state, [], []}
+
+  defp apply_voxel_mechanical_hit(state, body, target, impact_mj) do
+    macro = Damage.macro(target)
+
+    cond do
+      not Access.writable?({:character, body.caster}, state.protection, [macro]) ->
+        {state, [], []}
+
+      VoxelRegion.Phase.liquid?(target.material) ->
+        {state, [], []}
+
+      true ->
+        material = Map.get(state.properties.materials, target.material)
+        defense = if material, do: Map.get(material, "defense", 0.0), else: 0.0
+        dmg = Momentum.voxel_mechanical_damage(impact_mj, defense)
+
+        if dmg <= 0.0 do
+          {state, [], []}
+        else
+          key = Damage.key(target)
+          existing = Map.get(state.damage, key, target)
+          next_hp = max(0.0, existing.hp - dmg)
+          row = %{existing | hp: next_hp, seq: state.seq + 1, request_id: 0}
+          dead = if next_hp == 0.0, do: [row], else: []
+
+          Logger.info(
+            "voxel_structure_voxel_impact cid=#{body.caster} cell=#{inspect(macro)} material=#{target.material} " <>
+              "impact_mj=#{impact_mj} dmg_hp=#{Float.round(dmg, 3)} hp_before=#{Float.round(existing.hp, 3)} hp_after=#{Float.round(next_hp, 3)}"
+          )
+
+          {state, [row], dead}
+        end
+    end
+  end
+
+  defp merge_extra(a, b) do
+    Map.merge(a, b, fn
+      :structures, m1, m2 -> Map.merge(m1, m2)
+      :structure_states, m1, m2 -> Map.merge(m1, m2)
+      :bursts, m1, m2 -> Map.merge(m1, m2)
+      _k, _v1, v2 -> v2
+    end)
+  end
+
+  defp merge_bursts(extra, bursts) when map_size(bursts) == 0, do: extra
+
+  defp merge_bursts(extra, bursts),
+    do: Map.update(extra, :bursts, bursts, &Map.merge(&1, bursts))
 
   @doc """
   人物命中（只对 `ends_on_contact` 结构采样，Q5-4）：飞行结束在命中时刻的弹道点，按 `last_tick + 1` 求值〈遇〉。
@@ -1253,23 +1537,17 @@ defmodule VoxelRegion.World.Structures do
     end
   end
 
-  # 地形落地与人物命中（丢失）的共同收尾：执行动能与（触发时）释放请求、记账，产出终止记录或停住的存在记录。
+  # 地形落地、结构碰撞与人物命中（丢失）的共同收尾：按优先级依次执行非终止响应（如 resp.adjust），
+  # 遇 resp.release 即终止并记账；产出终止记录或停住的存在记录。
   defp finish_contact(state, id, entry, s, outputs, triggered, site, hit) do
     # `ending` 是终止事件（未触发时为 nil，结构停住）；线上 live 与日志 type 都由它求出。
-    {final, outputs, ending} =
-      case release_trigger(triggered) do
-        {release, contact?} ->
-          {ended, out} = Structure.respond(s, release, state.magic)
-          {ended, outputs ++ [out], release_end(contact?)}
-
-        nil ->
-          {s, outputs, nil}
-      end
+    {final, resp_outs, ending} = apply_contact_triggers(s, triggered, state.magic)
+    outputs = outputs ++ resp_outs
 
     {state, deposit} = execute(state, site, Enum.flat_map(outputs, & &1.requests))
     state = account(state, Enum.map(outputs, & &1.ledger), deposit)
     body = entry.body
-    wire = with_flight(entry.wire, false)
+    wire = final |> Structure.refresh_wire(with_flight(entry.wire, false), state.magic)
 
     Logger.info(
       "voxel_structure_flight sid=#{inspect(id)} cid=#{body.caster} phase=#{if body.ends_on_contact, do: "contact", else: "landed"} " <>
@@ -1474,8 +1752,8 @@ defmodule VoxelRegion.World.Structures do
     end
   end
 
-  # 速率耦合扰乱反噬（目录 v6 R5）：共处可写体素内活跃燃烧功率按 disturbance_per_kw 计入结构 env。
-  defp rate_disturbance_env(state, %Structure{rate_mods: mods}, body, %Catalog{
+  # 速率耦合扰乱反噬（目录 v6 R5）：共处可写体素内活跃燃烧功率 + 本拍黏滞减速耗散功率按 disturbance_per_kw 计入结构 env。
+  defp rate_disturbance_env(state, %Structure{id: id, rate_mods: mods}, body, %Catalog{
          rate_modulation: %{} = rm
        })
        when map_size(mods) > 0 do
@@ -1488,10 +1766,37 @@ defmodule VoxelRegion.World.Structures do
           else: sum
       end)
 
-    active_power_w / 1000.0 * rm.disturbance_per_kw
+    mech_power_w =
+      state.thermal
+      |> Map.get(:mech_dissipation_w, %{})
+      |> Map.get(id, 0.0)
+
+    (active_power_w + mech_power_w) / 1000.0 * rm.disturbance_per_kw
   end
 
   defp rate_disturbance_env(_state, _s, _body, _catalog), do: 0.0
+
+  # 接触事件即时触发执行（C3）：按优先级依次执行各触发中的响应（如 contact.hit → resp.adjust），遇 resp.release 立即终止。
+  defp apply_contact_triggers(s, triggered, catalog) do
+    Enum.reduce_while(triggered, {s, [], nil}, fn trigger, {curr_s, outs, _ending} ->
+      {next_s, resp_outs} =
+        Enum.reduce_while(trigger.responses, {curr_s, outs}, fn resp, {st, acc} ->
+          {updated, out} = Structure.respond(st, resp, catalog)
+
+          if updated.status == :running do
+            {:cont, {updated, acc ++ [out]}}
+          else
+            {:halt, {updated, acc ++ [out]}}
+          end
+        end)
+
+      if next_s.status != :running do
+        {:halt, {next_s, resp_outs, release_end(trigger.contact)}}
+      else
+        {:cont, {next_s, resp_outs, nil}}
+      end
+    end)
+  end
 
   # 投射物提交点（〈遇〉命中）：按优先级取第一个带〈散〉的触发。事件驱动、不计入每拍触发预算。
   defp release_trigger(triggered) do

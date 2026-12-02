@@ -2197,18 +2197,20 @@ defmodule SceneServer.Movement.Player do
 
   @brace_recovery_ticks 21
 
-  defp brace_recovering?(%{brace_recover_until_tick: nil}, _apply_tick), do: false
-  defp brace_recovering?(%{brace_recover_until_tick: until}, apply_tick), do: apply_tick < until
+  defp brace_recovering?(%{brace_recover_until_tick: until}, apply_tick) when is_integer(until),
+    do: apply_tick < until
 
-  defp expire_brace_recovery(%{brace_recover_until_tick: nil} = state), do: state
+  defp brace_recovering?(_state, _apply_tick), do: false
 
-  defp expire_brace_recovery(%{brace_recover_until_tick: until} = state) do
+  defp expire_brace_recovery(%{brace_recover_until_tick: until} = state) when is_integer(until) do
     if state.tick + 1 >= until do
       publish_movement_scale(%{state | brace_recover_until_tick: nil}, state.body)
     else
       state
     end
   end
+
+  defp expire_brace_recovery(state), do: state
 
   defp publish_movement_scale(state, body) do
     factor = Body.movement_factor(body)

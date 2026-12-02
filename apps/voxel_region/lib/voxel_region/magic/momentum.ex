@@ -14,10 +14,19 @@ defmodule VoxelRegion.Magic.Momentum do
   @frontal_area_m2 0.70
   # 地面贴近爆心时的最小径向抬升分量（归一化前），避免地面爆炸把角色压进地板摩擦锁死，同时严格保持 |r_hat|=1 与 ΔK=E_t。
   @min_blast_lift_y 0.35
+  # 切片 3b 候选标定：带〈层〉+ 质量的石弹砸墙机械伤换算（200 J/HP，见 2026-12-01-momentum-slice3b-implementation.md 3b-5）。
+  @voxel_damage_j_per_hp 200.0
+  @voxel_damage_min_j 100.0
+  # 切片 3b 候选标定：mech_dissipation 速率耦合指数阻尼基准系数 γ0（s⁻¹，3b-6）。
+  @viscous_gamma_per_s 2.0
 
   @doc "爆发能量中分配给机械冲击波的比例 η_mech。"
   @spec eta_mech() :: float()
   def eta_mech, do: @eta_mech
+
+  @doc "切片 3b 候选标定：mech_dissipation 黏滞阻尼基准系数 γ0（s⁻¹）。"
+  @spec viscous_gamma_per_s() :: float()
+  def viscous_gamma_per_s, do: @viscous_gamma_per_s
 
   @doc """
   带质量投射物与目标角色的非弹性接触唯一分账（设计 §8.2，e = 0）。
@@ -172,6 +181,95 @@ defmodule VoxelRegion.Magic.Momentum do
   end
 
   def throw_recoil(_, _), do: nil
+
+  @doc """
+  动量切片 3b（C3-A / C3-B）：结构碰撞接触载荷（整数 mJ，3b-E1）。
+  - 带质量飞行体（`mass_g > 0`）：沿接触法线 `normal` 取法向接近速度 `u_n = max(0, -v_p · normal)`（法线未知时取速率），
+    计算法向冲击动能 `round(0.5 * m_p * u_n^2 * 1000)`；不低于结构尚存的 `kinetic_mj`（受重力加速时可高于初动能）与 0。
+  - 无质量结构（光弹等 `mass_g == nil`）：受击方带〈层〉挡弹时，按来袭结构可用释放能量 `e_op_mj` 的 50% 作为接触载荷代理，
+    保证无质量光弹打护盾也能消耗护盾承载。
+  """
+  def structure_contact_load_mj(mass_g, v_p, opts \\ [])
+
+  def structure_contact_load_mj(mass_g, {vx, vy, vz}, opts)
+      when is_number(mass_g) and mass_g > 0 do
+    normal = Keyword.get(opts, :normal)
+
+    u_n =
+      case normal do
+        {nx, ny, nz} ->
+          dot = -(vx * nx + vy * ny + vz * nz)
+          if dot > 1.0e-6, do: dot, else: :math.sqrt(vx * vx + vy * vy + vz * vz)
+
+        _ ->
+          :math.sqrt(vx * vx + vy * vy + vz * vz)
+      end
+
+    m_p = mass_g / 1000.0
+    max(0, round(0.5 * m_p * u_n * u_n * 1000.0))
+  end
+
+  def structure_contact_load_mj(_mass_g, _v_p, opts) do
+    e_op_mj = Keyword.get(opts, :e_op_mj, 0)
+    max(0, div(e_op_mj, 2))
+  end
+
+  @doc """
+  动量切片 3b（C3-A 石弹砸墙）：将法向机械冲击能 `impact_mj` 按体素 `defense` 换算为体素扣血量 `damage_hp`。
+  低于门槛 `@voxel_damage_min_j` 或受防御完全抵消时返回 `0.0`。
+  """
+  def voxel_mechanical_damage(impact_mj, defense)
+      when is_integer(impact_mj) and impact_mj > 0 and is_number(defense) do
+    impact_j = impact_mj / 1000.0
+
+    if impact_j < @voxel_damage_min_j do
+      0.0
+    else
+      raw_hp = impact_j / @voxel_damage_j_per_hp
+      max(0.0, raw_hp - max(0.0, defense * 1.0))
+    end
+  end
+
+  def voxel_mechanical_damage(_, _), do: 0.0
+
+  @doc """
+  动量切片 3b（C3-C `cpl.rate(mech_dissipation)` 黏滞减速场）：
+  对带质量飞行体（`mass_g > 0`）在有效倍率 `k_eff > 1.0`、步长 `dt_s > 0` 下施加指数阻尼：
+  `v' = v * exp(-(k_eff - 1.0) * γ0 * dt_s)`，返回 `%{velocity, dissipated_mj, speed_before, speed_after}`。
+  `dissipated_mj` 严格钳制在当前结构可用 `kinetic_mj` 内，确保能量账整数闭合。
+  """
+  def viscous_damping(mass_g, {vx, vy, vz} = v, kinetic_mj, opts)
+      when is_number(mass_g) and mass_g > 0 and is_integer(kinetic_mj) and kinetic_mj >= 0 do
+    k_eff = Keyword.get(opts, :k_eff, 1.0)
+    dt_s = Keyword.get(opts, :dt_s, 0.0)
+
+    if k_eff > 1.0 + 1.0e-6 and dt_s > 0.0 do
+      factor = :math.exp(-(k_eff - 1.0) * @viscous_gamma_per_s * dt_s)
+      next_v = {vx * factor, vy * factor, vz * factor}
+      s2_before = vx * vx + vy * vy + vz * vz
+      s2_after = s2_before * factor * factor
+      # 按动能比例 (1 - factor²) 从 kinetic_mj 精确扣除整数 mJ，保证账目严格闭合且不依赖重力功估算。
+      loss_frac = max(0.0, min(1.0, 1.0 - factor * factor))
+      dissipated_mj = min(kinetic_mj, round(kinetic_mj * loss_frac))
+
+      %{
+        velocity: next_v,
+        dissipated_mj: dissipated_mj,
+        speed_before: :math.sqrt(s2_before),
+        speed_after: :math.sqrt(s2_after),
+        factor: factor
+      }
+    else
+      speed = :math.sqrt(vx * vx + vy * vy + vz * vz)
+      %{velocity: v, dissipated_mj: 0, speed_before: speed, speed_after: speed, factor: 1.0}
+    end
+  end
+
+  def viscous_damping(_mass_g, v, _kinetic_mj, _opts) do
+    {vx, vy, vz} = v
+    speed = :math.sqrt(vx * vx + vy * vy + vz * vz)
+    %{velocity: v, dissipated_mj: 0, speed_before: speed, speed_after: speed, factor: 1.0}
+  end
 
   defp unit_vec({x, y, z}, fallback) do
     len = :math.sqrt(x * x + y * y + z * z)

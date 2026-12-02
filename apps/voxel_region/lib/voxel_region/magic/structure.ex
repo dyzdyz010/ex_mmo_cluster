@@ -237,6 +237,9 @@ defmodule VoxelRegion.Magic.Structure do
     rate_mods: %{},
     knob_cooldowns: %{},
     thermal_enabled: true,
+    # 动量切片 3b（C3）：接触层〈层〉配置与累计承载（%{load_cap_mj, thickness_mm, enabled, absorbed_mj}）及最弱处失效段数（0..4）
+    contact_layer: nil,
+    failed_segments: 0,
     # 欠账（1e-6 相干度）与其中来自干预剂量的部分
     debt_micro: 0,
     debt_int_micro: 0,
@@ -289,8 +292,9 @@ defmodule VoxelRegion.Magic.Structure do
     :rules,
     :status
   ]
-  @record_keys @v5_record_keys ++ [:rate_mods, :knob_cooldowns, :thermal_enabled]
-  @rate_blocks [:thermal_transport, :combustion_chem]
+  @v6_record_keys @v5_record_keys ++ [:rate_mods, :knob_cooldowns, :thermal_enabled]
+  @record_keys @v6_record_keys ++ [:contact_layer, :failed_segments]
+  @rate_blocks [:thermal_transport, :combustion_chem, :mech_dissipation]
   @signal_ops [:trigger, :gt, :lt, :eq, :rise, :fall]
 
   @doc """
@@ -329,11 +333,22 @@ defmodule VoxelRegion.Magic.Structure do
 
     with :ok <-
            check(
-             sorted_keys == Enum.sort(@record_keys) or sorted_keys == Enum.sort(@v5_record_keys),
+             sorted_keys == Enum.sort(@record_keys) or
+               sorted_keys == Enum.sort(@v6_record_keys) or
+               sorted_keys == Enum.sort(@v5_record_keys),
              :keys
            ),
          record <-
-           Map.merge(%{rate_mods: %{}, knob_cooldowns: %{}, thermal_enabled: true}, record),
+           Map.merge(
+             %{
+               rate_mods: %{},
+               knob_cooldowns: %{},
+               thermal_enabled: true,
+               contact_layer: nil,
+               failed_segments: 0
+             },
+             record
+           ),
          %{id: {seq, n}} when is_integer(seq) and seq >= 0 and is_integer(n) and n >= 0 <- record,
          :ok <- check(tick_pair?(record.born_tick, record.last_tick), :ticks),
          :ok <-
@@ -365,6 +380,12 @@ defmodule VoxelRegion.Magic.Structure do
          :ok <- check(rate_mods?(record.rate_mods), :rate_mods),
          :ok <- check(knob_cooldowns?(record.knob_cooldowns), :knob_cooldowns),
          :ok <- check(is_boolean(record.thermal_enabled), :thermal_enabled),
+         :ok <- check(contact_layer?(record.contact_layer), :contact_layer),
+         :ok <-
+           check(
+             is_integer(record.failed_segments) and record.failed_segments in 0..255,
+             :failed_segments
+           ),
          :ok <-
            check(
              is_integer(record.debt_micro) and record.debt_micro >= 0 and
@@ -398,6 +419,21 @@ defmodule VoxelRegion.Magic.Structure do
     do: positive?(p) and positive?(r) and non_negative?(d)
 
   defp activity?(_), do: false
+
+  defp contact_layer?(nil), do: true
+
+  defp contact_layer?(%{
+         load_cap_mj: cap,
+         thickness_mm: thick,
+         enabled: enabled,
+         absorbed_mj: absorbed
+       } = c)
+       when map_size(c) == 4 do
+    is_integer(cap) and cap > 0 and is_integer(thick) and thick > 0 and is_boolean(enabled) and
+      is_integer(absorbed) and absorbed >= 0
+  end
+
+  defp contact_layer?(_), do: false
 
   defp rate_mods?(mods) when is_map(mods) do
     Enum.all?(mods, fn {block, bp} ->
@@ -541,6 +577,7 @@ defmodule VoxelRegion.Magic.Structure do
       glow_w: glow_w(group.quality),
       activity: activity(group.quality, e_op, e_min),
       rate_mods: rate_mods(group.quality),
+      contact_layer: contact_layer(group.quality),
       rules: Enum.map(group.rules, &rule(&1, born_tick))
     }
   end
@@ -548,8 +585,35 @@ defmodule VoxelRegion.Magic.Structure do
   defp rate_mods(quality) do
     for %Glyph{id: "cpl.rate", params: %{"block" => block, "rate_k_bp" => bp}} <- quality,
         into: %{} do
-      {Map.fetch!(%{"thermal_transport" => :thermal_transport, "combustion_chem" => :combustion_chem}, block),
-       bp}
+      {Map.fetch!(
+         %{
+           "thermal_transport" => :thermal_transport,
+           "combustion_chem" => :combustion_chem,
+           "mech_dissipation" => :mech_dissipation
+         },
+         block
+       ), bp}
+    end
+  end
+
+  defp contact_layer(quality) do
+    case Enum.find(quality, &(&1.id == "cpl.contact")) do
+      %Glyph{
+        params: %{
+          "load_cap_mj" => load_cap_mj,
+          "thickness_mm" => thickness_mm,
+          "enabled_init" => enabled_init
+        }
+      } ->
+        %{
+          load_cap_mj: load_cap_mj,
+          thickness_mm: thickness_mm,
+          enabled: enabled_init == "on" or enabled_init == 1,
+          absorbed_mj: 0
+        }
+
+      nil ->
+        nil
     end
   end
 
@@ -944,6 +1008,112 @@ defmodule VoxelRegion.Magic.Structure do
   defp apply_knob(s, "thermal.enabled", value, _catalog),
     do: %{s | thermal_enabled: value != 0}
 
+  defp apply_knob(%__MODULE__{contact_layer: %{} = layer} = s, "contact.enabled", value, _catalog),
+    do: %{s | contact_layer: %{layer | enabled: value != 0}}
+
+  defp apply_knob(s, "contact.enabled", _value, _catalog), do: s
+
+  @doc "结构是否带有开启状态的接触层〈层〉（C3 护盾/硬墙阻挡判定）。"
+  @spec contact_enabled?(t()) :: boolean()
+  def contact_enabled?(%__MODULE__{status: :running, contact_layer: %{enabled: true}}), do: true
+  def contact_enabled?(_), do: false
+
+  @doc """
+  动量切片 3b（C3-B 护盾挡弹 / 〈破〉最弱处失效，3b-E1）：
+  结构承受一次法向机械冲击载荷 `load_mj`（整数 mJ）：
+  - 累计 `absorbed_mj`，按 `load_mj / load_cap_mj * segment_debt_limit` 增加相干欠账 `debt_micro`；
+  - 累计载荷跨越 `25% / 50% / 75% / 100%` 承载上限时，最弱分段依次失效（`failed_segments` 升至 `1..4`）；
+  - 若相干度跌破 `coherence_min` 或 `failed_segments >= 4`，立即触发 `:collapsed`（过载崩解，live 4）并闭合释放全部储能。
+  返回 `{new_structure, outputs}`，账目严格整数闭合。
+  """
+  @spec apply_contact_load(t(), non_neg_integer(), Catalog.t()) :: {t(), outputs()}
+  def apply_contact_load(%__MODULE__{status: :running, contact_layer: %{} = layer} = s, load_mj, %Catalog{
+        runtime: rt
+      })
+      when is_integer(load_mj) and load_mj > 0 do
+    before = stored_mj(s)
+    absorbed = layer.absorbed_mj + load_mj
+    # 载荷折算为欠账：单次承受满额 load_cap_mj 时欠账增量为 segment_debt_limit（与最弱处失效一致）。
+    delta_debt = max(1, round(load_mj / layer.load_cap_mj * rt.segment_debt_limit * @micro))
+    next_failed = min(4, max(s.failed_segments, div(absorbed * 4, layer.load_cap_mj)))
+
+    next_s = %{
+      s
+      | contact_layer: %{layer | absorbed_mj: absorbed},
+        debt_micro: s.debt_micro + delta_debt,
+        failed_segments: next_failed
+    }
+
+    if coherence(next_s, rt) < rt.coherence_min or next_failed >= 4 do
+      {ended, requests, out, event} = terminate(next_s, :collapsed, rt)
+
+      {ended,
+       %{
+         requests: requests,
+         events: [event],
+         triggered: [],
+         ledger: ledger(before, ended, %{}, out),
+         metrics: %{load_mj: load_mj, failed_segments: next_failed, collapsed: true}
+       }}
+    else
+      {next_s,
+       %{
+         requests: [],
+         events: [],
+         triggered: [],
+         ledger: ledger(before, next_s, %{}, %{}),
+         metrics: %{load_mj: load_mj, failed_segments: next_failed, collapsed: false}
+       }}
+    end
+  end
+
+  def apply_contact_load(%__MODULE__{} = s, _load_mj, _catalog) do
+    before = stored_mj(s)
+
+    {s,
+     %{
+       requests: [],
+       events: [],
+       triggered: [],
+       ledger: ledger(before, s, %{}, %{}),
+       metrics: %{load_mj: 0, failed_segments: s.failed_segments, collapsed: false}
+     }}
+  end
+
+  @doc """
+  动量切片 3b（C3-C `cpl.rate(mech_dissipation)`）：从飞行结构的 `kinetic_mj` 中扣除黏滞耗散 `dissipated_mj`，
+  作为有限热源沉积到共处体素格；账目严格整数闭合。
+  """
+  @spec dissipate_kinetic(t(), non_neg_integer()) :: {t(), outputs()}
+  def dissipate_kinetic(%__MODULE__{status: :running, kinetic_mj: kinetic} = s, dissipated_mj)
+      when is_integer(dissipated_mj) and dissipated_mj > 0 do
+    before = stored_mj(s)
+    actual = min(kinetic, dissipated_mj)
+    next_s = %{s | kinetic_mj: kinetic - actual}
+
+    {next_s,
+     %{
+       requests: deposit(actual, :kinetic),
+       events: [],
+       triggered: [],
+       ledger: ledger(before, next_s, %{}, %{kinetic_mj: actual}),
+       metrics: %{dissipated_mj: actual}
+     }}
+  end
+
+  def dissipate_kinetic(%__MODULE__{} = s, _dissipated_mj) do
+    before = stored_mj(s)
+
+    {s,
+     %{
+       requests: [],
+       events: [],
+       triggered: [],
+       ledger: ledger(before, s, %{}, %{}),
+       metrics: %{dissipated_mj: 0}
+     }}
+  end
+
   @doc """
   散解即终止（断供衰竭类型 `:exhausted`，线上 live 3）：不经规则、不收调整耗散，按释放形态一次释放全部储能。
   World 只在两处调用（决策稿 §5.1“恢复”、切片 5 §14）：冷重启恢复时仍在飞行的结构（飞行以墙钟与当时人物为准，
@@ -1200,16 +1370,17 @@ defmodule VoxelRegion.Magic.Structure do
   """
   @spec evaluate_rules(t(), %{contact: boolean()}, non_neg_integer(), Catalog.t()) ::
           {t(), [trigger()]}
-  def evaluate_rules(%__MODULE__{status: :running} = s, %{contact: contact}, tick, %Catalog{
+  def evaluate_rules(%__MODULE__{status: :running} = s, %{contact: contact} = obs, tick, %Catalog{
         runtime: rt
       }) do
+    contact_hit = Map.get(obs, :contact_hit, contact)
     lost = reading_lost?(s, tick, rt)
 
     {rules, triggered} =
       s.rules
       |> Enum.with_index()
       |> Enum.map_reduce([], fn {rule, index}, acc ->
-        observed = Enum.map(rule.readings, &observe(&1, s, contact, tick, rt))
+        observed = Enum.map(rule.readings, &observe(&1, s, {contact, contact_hit}, tick, rt))
         pending = %{rule | readings: Enum.map(observed, & &1.pending)}
 
         if rule.fired_tick == tick or not Enum.any?(observed, & &1.dirty) do
@@ -1261,8 +1432,8 @@ defmodule VoxelRegion.Magic.Structure do
 
   # 一个读数在本拍的观察：`pending` 为不消费时的新状态（吸收本拍新事件），`consumed` 为被未丢失的求值消费后的状态，
   # `dirty` 为本拍是否需要求值，`holds` 为条件是否成立。
-  defp observe(%{kind: :contact} = reading, _s, contact, _tick, _rt) do
-    pending = reading.pending or contact
+  defp observe(%{kind: :contact} = reading, _s, {contact, contact_hit}, _tick, _rt) do
+    pending = reading.pending or contact or contact_hit
 
     %{
       pending: %{reading | pending: pending},
@@ -1272,7 +1443,7 @@ defmodule VoxelRegion.Magic.Structure do
     }
   end
 
-  defp observe(%{kind: :timer, due_tick: due} = reading, _s, _contact, tick, _rt) do
+  defp observe(%{kind: :timer, due_tick: due} = reading, _s, _contacts, tick, _rt) do
     due? = tick >= due
 
     %{
@@ -1283,7 +1454,7 @@ defmodule VoxelRegion.Magic.Structure do
     }
   end
 
-  defp observe(%{kind: :load} = reading, s, _contact, _tick, rt) do
+  defp observe(%{kind: :load} = reading, s, _contacts, _tick, rt) do
     value = if reading.quantity == :load, do: load_ratio(s), else: coherence(s, rt)
     q = floor(value * @load_steps)
     holds = holds?(reading, q)
@@ -1297,7 +1468,7 @@ defmodule VoxelRegion.Magic.Structure do
   end
 
   # 通用端口读数（目录 v6 `cond.read`）：接触触发信号沿用待决语义；数值信号按算子判成立与脏标记。
-  defp observe(%{kind: :signal, signal: "thermal.contact"} = reading, _s, contact, _tick, _rt) do
+  defp observe(%{kind: :signal, signal: "thermal.contact"} = reading, _s, {contact, _contact_hit}, _tick, _rt) do
     pending = reading.pending or contact
 
     %{
@@ -1308,7 +1479,18 @@ defmodule VoxelRegion.Magic.Structure do
     }
   end
 
-  defp observe(%{kind: :signal} = reading, s, _contact, _tick, rt) do
+  defp observe(%{kind: :signal, signal: "contact.hit"} = reading, _s, {_contact, contact_hit}, _tick, _rt) do
+    pending = reading.pending or contact_hit
+
+    %{
+      pending: %{reading | pending: pending},
+      consumed: %{reading | pending: false},
+      dirty: pending,
+      holds: pending
+    }
+  end
+
+  defp observe(%{kind: :signal} = reading, s, _contacts, _tick, rt) do
     val = read_signal(reading.signal, s, rt)
 
     case reading.op do
@@ -1348,6 +1530,7 @@ defmodule VoxelRegion.Magic.Structure do
 
   defp contact_reading?(%{kind: :contact}), do: true
   defp contact_reading?(%{kind: :signal, signal: "thermal.contact"}), do: true
+  defp contact_reading?(%{kind: :signal, signal: "contact.hit"}), do: true
   defp contact_reading?(_), do: false
 
   defp read_signal("load.ratio", s, _rt), do: round(load_ratio(s) * @basis_points)
@@ -1448,7 +1631,7 @@ defmodule VoxelRegion.Magic.Structure do
       load: unit_byte(load_ratio(s)),
       coherence: unit_byte(coherence_without_debt(s)),
       status: if(x0 > x_star, do: [:overline], else: []),
-      failed_segments: 0,
+      failed_segments: s.failed_segments,
       temperature_k: wire_temperature(s, port_temperature(s)),
       glow_w: s.glow_w / 1
     }
@@ -1475,11 +1658,23 @@ defmodule VoxelRegion.Magic.Structure do
       status:
         Enum.filter([overline: x > x_star, feeding: feed_mj > 0], &elem(&1, 1))
         |> Enum.map(&elem(&1, 0)),
-      failed_segments: 0,
+      failed_segments: s.failed_segments,
       temperature_k: wire_temperature(s, port),
       # 运行中结构本拍必然已全额支付发光（未付全必触发 E_op < E_min 衰竭终止），
       # 取 s.glow_w/1 既与未改写时的 light_mj/@tick_ms 相等，又能立即反映同拍 resp.adjust 调亮/熄灭。
       glow_w: if(s.status == :running, do: s.glow_w / 1, else: light_mj / @tick_ms)
+    }
+  end
+
+  @doc "投射物接触/受击后按最新结构状态刷新线上动态字段（相干度、失效分段、装载与发光），供即时推送 `structure_states`。"
+  @spec refresh_wire(t(), map(), Catalog.t()) :: wire_fields()
+  def refresh_wire(%__MODULE__{} = s, wire, %Catalog{runtime: rt}) do
+    %{
+      wire
+      | load: if(s.status == :running, do: unit_byte(load_ratio(s)), else: wire.load),
+        coherence: unit_byte(coherence(s, rt)),
+        failed_segments: s.failed_segments,
+        glow_w: if(s.status == :running, do: s.glow_w / 1, else: wire.glow_w)
     }
   end
 

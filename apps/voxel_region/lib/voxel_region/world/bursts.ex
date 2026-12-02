@@ -72,4 +72,35 @@ defmodule VoxelRegion.World.Bursts do
       }
     }
   end
+
+  @doc """
+  动量切片 3b（Hello 52）：机械撞击瞬时事件（键 `{:mechanical_impact, id}`，source = 2）。
+  用于广播石弹砸墙、护盾挡弹与〈破〉击碎等瞬时机械冲击；不进能量账目，仅作客户端撞击粒子/波纹呈现驱动。
+  能量 `impact_mj <= 0` 时返回空 map。
+  """
+  @spec mechanical_impact(
+          {non_neg_integer(), non_neg_integer()},
+          {number(), number(), number()},
+          number(),
+          non_neg_integer(),
+          non_neg_integer(),
+          number()
+        ) :: t()
+  def mechanical_impact(_id, _center, _radius_m, impact_mj, _t0_us, _temperature_k \\ 0.0)
+
+  def mechanical_impact(_id, _center, _radius_m, impact_mj, _t0_us, _temperature_k)
+      when not is_integer(impact_mj) or impact_mj <= 0,
+      do: %{}
+
+  def mechanical_impact(id, {x, y, z}, radius_m, impact_mj, t0_us, temperature_k) do
+    %{
+      {:mechanical_impact, id} => %{
+        t0_us: t0_us,
+        center: {x * 1.0, y * 1.0, z * 1.0},
+        radius_m: max(radius_m * 1.0, 0.25),
+        energy_mj: impact_mj,
+        temperature_k: max(temperature_k * 1.0, 0.0)
+      }
+    }
+  end
 end

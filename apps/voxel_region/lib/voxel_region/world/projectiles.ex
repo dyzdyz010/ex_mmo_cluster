@@ -202,18 +202,37 @@ defmodule VoxelRegion.World.Projectiles do
     {terrain, state} = walk(segments, body.half, state)
     limit = if terrain, do: elem(terrain, 1), else: :infinity
 
+    # 动量切片 3b（C3 结构 ↔ 结构）：沿同一组弦段求与开启 `cpl.contact` 运行中结构的最早接触。
+    shield_hit = walk_structures(segments, body.half, Structures.contact_targets(state, id))
+    shield_limit = if shield_hit, do: elem(shield_hit, 1), else: :infinity
+
     person =
       case hit do
         {fraction, target} when age > from ->
           t = from + (age - from) * fraction
-          if limit == :infinity or t < limit, do: {t, target}
+          if t < limit and t < shield_limit, do: {t, target}
 
         _ ->
           nil
       end
 
-    case {person, terrain} do
-      {{t, target}, _} ->
+    earliest =
+      cond do
+        person != nil ->
+          {:person, person}
+
+        shield_hit != nil and shield_limit <= limit ->
+          shield_hit
+
+        terrain != nil ->
+          terrain
+
+        true ->
+          nil
+      end
+
+    case earliest do
+      {:person, {t, target}} ->
         point = Semblance.position(body.origin, body.velocity, t, body.massless)
 
         commit(
@@ -224,22 +243,90 @@ defmodule VoxelRegion.World.Projectiles do
           })
         )
 
-      {nil, {:terrain, t, point, target}} ->
+      {:structure, t, target_id, point, normal} ->
+        commit(Structures.hit_structure(state, id, target_id, t, point, normal))
+
+      {:terrain, t, point, target} ->
         commit(Structures.land(state, id, t, point, target))
 
-      {nil, {:domain, t, reason}} ->
+      {:domain, t, reason} ->
         Logger.warning(
           "voxel_structure_out_of_domain sid=#{inspect(id)} t_s=#{t} reason=#{inspect(reason)}"
         )
 
         state |> Structures.advance(id, t) |> Structures.dissipate(id, :out_of_domain) |> commit()
 
-      {nil, nil} ->
-        Structures.advance(state, id, age)
+      nil ->
+        # 动量切片 3b（C3-C）：未碰撞时检查是否处于 `cpl.rate(mech_dissipation)` 黏滞减速场内。
+        case Structures.apply_viscous_damping(state, id, age, max(0.0, age - from), sampled_us) do
+          {next_state, extra, true} ->
+            commit({next_state, extra})
+
+          {next_state, _extra, false} ->
+            Structures.advance(next_state, id, age)
+        end
     end
   end
 
-  defp commit({state, extra}), do: HeatCommit.thermal_commit(state, [], extra)
+  defp walk_structures(segments, _half, targets) when targets == [] or segments == [], do: nil
+
+  defp walk_structures(segments, half, targets) do
+    Enum.reduce_while(segments, nil, fn {t0, t1, a, b}, nil ->
+      best =
+        Enum.reduce(targets, nil, fn {tid, tbody}, acc ->
+          case Semblance.segment_aabb(a, b, half, tbody.rest, tbody.half) do
+            {frac, point, normal} ->
+              t = t0 + (t1 - t0) * frac
+
+              case acc do
+                nil -> {:structure, t, tid, point, normal}
+                {:structure, prev_t, _, _, _} when t < prev_t -> {:structure, t, tid, point, normal}
+                _ -> acc
+              end
+
+            nil ->
+              acc
+          end
+        end)
+
+      if best != nil, do: {:halt, best}, else: {:cont, nil}
+    end)
+  end
+
+  defp commit({state, extra}) do
+    case Map.pop(extra, :_voxel_damage) do
+      {nil, clean} ->
+        HeatCommit.thermal_commit(state, [], clean)
+
+      {%{rows: rows, dead: []}, clean} ->
+        HeatCommit.thermal_commit(state, rows, clean)
+
+      {%{rows: rows, dead: dead}, clean} ->
+        rows = Enum.map(rows, fn t -> if t.hp == 0.0, do: %{t | flags: 1}, else: t end)
+
+        state = %{
+          state
+          | damage: Enum.reduce(rows, state.damage, fn t, all -> Map.put(all, VoxelRegion.Damage.key(t), t) end)
+        }
+
+        macros = for t <- dead, t.granularity == 0, do: {VoxelRegion.Damage.macro(t), 0}
+        owners = MapSet.new(for t <- dead, t.granularity == 2, do: t.owner)
+        attachments = MapSet.new(for t <- dead, t.granularity == 3, do: t.incarnation)
+
+        {:ok, next} =
+          VoxelRegion.World.Liquids.commit_liquid(
+            state,
+            :system,
+            %{},
+            Map.merge(%{property_states: rows}, clean),
+            macros,
+            owners,
+            attachments
+          )
+
+        next
+    end
+  end
 
   # 逐弦段：先确认可读，再求 canonical 首接触。返回 {{:terrain, t, 中心落点, 目标} | {:domain, t, 原因} | nil, state}。
   defp walk([], _half, state), do: {nil, state}
