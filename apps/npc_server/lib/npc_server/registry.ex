@@ -647,12 +647,22 @@ defmodule NpcServer.Registry do
   end
 
   # MindCore 表思考（`:interactive`）与里思考（`:background`）共用的 DeepSeek /beta 入口：
-  # 优先取 `NPC_MIND_CORE_*`，缺省依次回落至 `NPC_REFLECT_*` / `NPC_LLM_*`。
+  # URL/Key/Model 优先取 `NPC_MIND_CORE_*`，缺省依次回落至 `NPC_REFLECT_*` / `NPC_LLM_*`。
+  # 思考档位仅接受 `NPC_MIND_CORE_EFFORT`（及里思考专属 `NPC_MIND_CORE_INNER_EFFORT`），不继承旧 Reflect 写作器的
+  # `NPC_REFLECT_EFFORT`（其缺省 "medium" 在 DeepSeek 上映射为 "high"，会违背 M-3e D-10 表思考缺省 "low" 的设计并导致 8K 截断）。
   defp mind_core_endpoint(lane) do
     url = first_env!(["NPC_MIND_CORE_URL", "NPC_REFLECT_URL", "NPC_LLM_URL"])
     key = first_secret_env!(["NPC_MIND_CORE_KEY", "NPC_REFLECT_KEY", "NPC_LLM_KEY"])
     model = first_env!(["NPC_MIND_CORE_MODEL", "NPC_REFLECT_MODEL", "NPC_LLM_MODEL"])
-    effort = System.get_env("NPC_MIND_CORE_EFFORT") || System.get_env("NPC_REFLECT_EFFORT")
+
+    effort =
+      case lane do
+        :background ->
+          System.get_env("NPC_MIND_CORE_INNER_EFFORT") || System.get_env("NPC_MIND_CORE_EFFORT")
+
+        _ ->
+          System.get_env("NPC_MIND_CORE_EFFORT")
+      end
 
     base = %{url: url, key: key, model: model, lane: lane}
     if effort != nil and effort != "", do: Map.put(base, :reasoning_effort, effort), else: base

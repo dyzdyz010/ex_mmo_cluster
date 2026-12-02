@@ -7,6 +7,7 @@ defmodule NpcServer.Skills.HouseDesign do
   token 预算按响应 usage 累计，超限响应不执行工具；这不是单次请求前的费用硬封顶。
   缺失 usage 时停止，metrics.usage_complete 为 false，已知累计值不会伪装成完整用量。
   """
+  require Logger
   alias VoxelRegion.{Prefab, World, Spatial}
   alias VoxelRegion.Prefab.Draft
   alias SceneServer.{PrefabDesigner, Movement.Scene}
@@ -54,6 +55,10 @@ defmodule NpcServer.Skills.HouseDesign do
 
     with %{} <- endpoint || {:error, :missing_endpoint},
          {:ok, anchor} <- NpcServer.Skill.anchor(anchor, o) do
+      Logger.info(
+        "npc_house_design_start cid=#{inspect(context.actor.cid)} anchor=#{inspect(anchor)} ori=#{o} chat_api=#{chat_completions_endpoint?(endpoint)}"
+      )
+
       run(
         Map.merge(context, %{
           endpoint: endpoint,
@@ -64,6 +69,10 @@ defmodule NpcServer.Skills.HouseDesign do
       )
     else
       {:error, reason} ->
+        Logger.warning(
+          "npc_house_design_rejected cid=#{inspect(context.actor.cid)} reason=#{inspect(reason)}"
+        )
+
         {:error, reason, @metrics}
     end
   end
@@ -76,9 +85,15 @@ defmodule NpcServer.Skills.HouseDesign do
   （远处读世界会触发冷区域生成）。
   """
   def run(context, args) do
-    if within_reach?(context.actor.position, args.anchor),
-      do: design(context, args),
-      else: {:error, :too_far, @metrics}
+    if within_reach?(context.actor.position, args.anchor) do
+      design(context, args)
+    else
+      Logger.warning(
+        "npc_house_design_too_far cid=#{inspect(context.actor.cid)} pos=#{inspect(context.actor.position)} anchor_cell=#{inspect(anchor_cell(args.anchor))}"
+      )
+
+      {:error, :too_far, @metrics}
+    end
   end
 
   # 守卫与 site 读取共用同一个锚点宏格。
@@ -193,8 +208,20 @@ defmodule NpcServer.Skills.HouseDesign do
   end
 
   # 目录行的尺寸与材料单只在 Perception.prefab_row/3 计算；这里只加上设计会话用的十六进制 id 与调用方标签。
+  # 大世界目录（数百个未加标签预制件）时保留全部已标注条目并截断未标注条目至 30 条，避免首轮提示词膨胀。
+  @unlabeled_catalog_cap 30
+
   defp catalog_rows(catalog, properties, labels) do
-    for {id, descriptor} <- Enum.sort(catalog) do
+    {labeled, unlabeled} =
+      catalog
+      |> Enum.sort()
+      |> Enum.split_with(fn {id, _desc} ->
+        Map.has_key?(labels, Base.encode16(id, case: :lower))
+      end)
+
+    selected = labeled ++ Enum.take(unlabeled, @unlabeled_catalog_cap)
+
+    for {id, descriptor} <- selected do
       hex = Base.encode16(id, case: :lower)
       row = Perception.prefab_row(id, descriptor, properties)
 
@@ -283,6 +310,10 @@ defmodule NpcServer.Skills.HouseDesign do
 
                 case execute(name, params, context, args, state) do
                   {:continue, result, next} ->
+                    Logger.info(
+                      "npc_house_design_step cid=#{inspect(context.actor.cid)} round=#{next.metrics.rounds} tool=#{name} ok=#{inspect(Map.get(result, :ok))} failed_checks=#{next.metrics.failed_checks} tokens=#{next.metrics.total_tokens}"
+                    )
+
                     result =
                       Map.put(result, :remaining_budget, %{
                         rounds: context.budget.rounds - next.metrics.rounds,
@@ -309,6 +340,16 @@ defmodule NpcServer.Skills.HouseDesign do
                     loop(context, args, %{next | history: next.history ++ [output]})
 
                   {:done, result} ->
+                    def_hex =
+                      case result[:definition_id] do
+                        <<_::256>> = bin -> Base.encode16(bin, case: :lower)
+                        other -> inspect(other)
+                      end
+
+                    Logger.info(
+                      "npc_house_design_published cid=#{inspect(context.actor.cid)} definition_id=#{def_hex} rounds=#{state.metrics.rounds} tokens=#{state.metrics.total_tokens}"
+                    )
+
                     {:ok, Map.put(result, :metrics, state.metrics)}
                 end
 
@@ -425,6 +466,9 @@ defmodule NpcServer.Skills.HouseDesign do
   @shared_profile %{groups: [:sense, :memory]}
   @tools ~w(edit view slice check publish) ++ @shared
 
+  defp call(%{"choices" => [%{"finish_reason" => "length"} | _]}, true),
+    do: {:error, :truncated}
+
   defp call(%{"choices" => [%{"message" => %{"tool_calls" => [tc | _]} = msg} | _]}, true) do
     id = tc["id"]
     name = get_in(tc, ["function", "name"])
@@ -475,8 +519,13 @@ defmodule NpcServer.Skills.HouseDesign do
 
   defp call(_, _), do: {:error, :invalid_model_response}
 
-  defp failed(reason, state),
-    do: {:error, reason, Map.put(state.metrics, :last_check, check_summary(state.last_check))}
+  defp failed(reason, state) do
+    Logger.warning(
+      "npc_house_design_failed reason=#{inspect(reason)} rounds=#{state.metrics.rounds} tokens=#{state.metrics.total_tokens} failed_checks=#{state.metrics.failed_checks}"
+    )
+
+    {:error, reason, Map.put(state.metrics, :last_check, check_summary(state.last_check))}
+  end
 
   defp check_summary(nil), do: nil
 
