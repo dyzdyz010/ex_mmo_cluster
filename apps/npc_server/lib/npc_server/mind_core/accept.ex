@@ -905,7 +905,6 @@ defmodule NpcServer.MindCore.Accept do
     slots = Formats.way_slots(store, atom_name, profile)
     param_schemas = Formats.way_param_schemas(store, atom_name, profile) || %{}
     forbidden = Abilities.forbidden_binding_sems()
-    has_prefab? = Enum.any?(slots, &(&1.sem == :prefab))
 
     Enum.all?(slots, fn slot ->
       cond do
@@ -913,8 +912,9 @@ defmodule NpcServer.MindCore.Accept do
           true
 
         slot.sem == :site ->
-          # :site 仅在同时具备 anchor_micro、orientation 且方式带 :prefab 时可由 site/4 列举。
-          has_prefab? and Map.has_key?(slot.fields, :anchor_micro) and
+          # :site 只要同时具备 anchor_micro 与 orientation，既可按已选 :prefab 走 find_places，
+          # 也可在 design_house 从零设计新建筑时由 WorldQuery 勘察区域平坦地面列举。
+          Map.has_key?(slot.fields, :anchor_micro) and
             Map.has_key?(slot.fields, :orientation)
 
         slot.sem in forbidden ->

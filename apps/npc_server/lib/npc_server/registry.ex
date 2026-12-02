@@ -359,6 +359,8 @@ defmodule NpcServer.Registry do
         _ -> nil
       end
 
+    outer_ep = mind_core_endpoint(:interactive)
+
     base_profile = %{
       who: who,
       persona: card,
@@ -370,7 +372,8 @@ defmodule NpcServer.Registry do
       designs: designs,
       groups: nil,
       jev: jev_endpoint(),
-      outer_endpoint: mind_core_endpoint(:interactive),
+      endpoint: outer_ep,
+      outer_endpoint: outer_ep,
       inner_endpoint: mind_core_endpoint(:background),
       hindsight: hindsight
     }

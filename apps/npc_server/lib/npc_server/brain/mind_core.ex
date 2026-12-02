@@ -1087,25 +1087,61 @@ defmodule NpcServer.Brain.MindCore do
       end
 
     reason_text = if reason != nil, do: " (#{inspect(reason)})", else: ""
+    {result_suffix, result_extra} = summarize_frame_result(done_exec.last_result)
 
     store =
       Store.commit!(store, :slot, :append_fact, %{
         kind: :outcome,
-        text: "Frame #{fid} (#{frame.way}) for #{node_id} ended with #{status}#{reason_text}.",
+        text:
+          "Frame #{fid} (#{frame.way}) for #{node_id} ended with #{status}#{reason_text}#{result_suffix}.",
         at: now,
         judged: status == :completed,
-        data: %{
-          "frame_id" => fid,
-          "node_id" => node_id,
-          "way" => frame.way,
-          "status" => Atom.to_string(status),
-          "reason" => format_reason_opt(reason)
-        }
+        data:
+          Map.merge(
+            %{
+              "frame_id" => fid,
+              "node_id" => node_id,
+              "way" => frame.way,
+              "status" => Atom.to_string(status),
+              "reason" => format_reason_opt(reason)
+            },
+            result_extra
+          )
       })
 
     %{state | store: store, executor: nil, active_cmd: nil}
     |> persist_if_changed()
   end
+
+  defp summarize_frame_result(%{} = data) do
+    def_hex =
+      case Map.get(data, :definition_id) || Map.get(data, "definition_id") do
+        <<_::256>> = raw -> Base.encode16(raw, case: :lower)
+        hex when is_binary(hex) and hex != "" -> hex
+        _ -> nil
+      end
+
+    inst =
+      Map.get(data, :instance_id) || Map.get(data, "instance_id") ||
+        Map.get(data, :instance) || Map.get(data, "instance")
+
+    parts =
+      []
+      |> then(fn acc -> if def_hex, do: acc ++ ["definition_id=#{def_hex}"], else: acc end)
+      |> then(fn acc -> if inst != nil, do: acc ++ ["instance=#{inspect(inst)}"], else: acc end)
+
+    extra =
+      %{}
+      |> then(fn acc -> if def_hex, do: Map.put(acc, "definition_id", def_hex), else: acc end)
+      |> then(fn acc ->
+        if inst != nil, do: Map.put(acc, "instance", inspect(inst)), else: acc
+      end)
+
+    suffix = if parts == [], do: "", else: " [" <> Enum.join(parts, ", ") <> "]"
+    {suffix, extra}
+  end
+
+  defp summarize_frame_result(_), do: {"", %{}}
 
   defp frame_program(store, frame, node) do
     cond do

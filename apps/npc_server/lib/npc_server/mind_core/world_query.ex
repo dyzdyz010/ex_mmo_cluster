@@ -501,21 +501,88 @@ defmodule NpcServer.MindCore.WorldQuery do
     if Map.get(ctx, :sites) != nil or pos == nil do
       ctx
     else
-      with {[x0, z0], [x1, z1]} <- bound_region(spec, ctx),
-           def_hex when is_binary(def_hex) <- bound_or_known_prefab(ctx, profile),
-           {:ok, %{sites: sites}} <-
-             run(world, cid, pos, profile, "find_places", %{
-               "definition" => def_hex,
-               "x0" => x0,
-               "z0" => z0,
-               "x1" => x1,
-               "z1" => z1
-             }) do
-        Map.put(ctx, :sites, sites)
-      else
-        _ -> ctx
+      case bound_region(spec, ctx) do
+        {[x0, z0], [x1, z1]} ->
+          case bound_or_known_prefab(ctx, profile) do
+            def_hex when is_binary(def_hex) ->
+              case run(world, cid, pos, profile, "find_places", %{
+                     "definition" => def_hex,
+                     "x0" => x0,
+                     "z0" => z0,
+                     "x1" => x1,
+                     "z1" => z1
+                   }) do
+                {:ok, %{sites: sites}} -> Map.put(ctx, :sites, sites)
+                _ -> ctx
+              end
+
+            nil ->
+              # 尚无已选预制件（例如 design_house 从零设计新建筑）时，从区域地表勘察生成平坦可建锚点候选。
+              sites = design_sites_in_region(world, cid, pos, profile, {x0, z0}, {x1, z1})
+              if sites == [], do: ctx, else: Map.put(ctx, :sites, sites)
+          end
+
+        _ ->
+          ctx
       end
     end
+  end
+
+  defp design_sites_in_region(world, cid, pos, profile, {x0, z0}, {x1, z1}) do
+    clearance = movement_profile(profile) |> Context.clearance()
+    cols = survey_columns_window(world, cid, pos, clearance, {x0, z0}, {x1, z1})
+
+    solid_cols =
+      for {{x, z}, col} <- cols,
+          is_integer(col.y),
+          is_integer(col.material) and col.material != 0,
+          MmoContracts.VoxelMaterialCatalog.blocks_movement?(col.material),
+          col.placed_by == nil and not col.refined,
+          into: %{},
+          do: {{x, z}, col.y}
+
+    flat_patch = fn span ->
+      for {{x, z}, y} <- solid_cols,
+          rem(x - x0, max(1, div(span, 2))) == 0 and rem(z - z0, max(1, div(span, 2))) == 0,
+          Enum.all?(x..(x + span - 1), fn xx ->
+            Enum.all?(z..(z + span - 1), &(Map.get(solid_cols, {xx, &1}) == y))
+          end),
+          do: {x, y, z}
+    end
+
+    anchors =
+      case flat_patch.(6) do
+        [] ->
+          case flat_patch.(3) do
+            [] ->
+              for {{x, z}, y} <- solid_cols,
+                  rem(x - x0, 2) == 0 and rem(z - z0, 2) == 0,
+                  do: {x, y, z}
+
+            list ->
+              list
+          end
+
+        list ->
+          list
+      end
+
+    micro = VoxelRegion.Spatial.micro_resolution()
+
+    anchors
+    |> Enum.sort()
+    |> Enum.map(fn {x, y, z} ->
+      %{
+        anchor_micro: [x * micro, (y + 1) * micro, z * micro],
+        orientation: 0,
+        stand: [x - 1, z],
+        stand_x: x - 1,
+        stand_z: z,
+        site_cell: [x, y + 1, z],
+        ground: y,
+        footprint_cells: [[x, y + 1, z]]
+      }
+    end)
   end
 
   defp ensure_routes(ctx, spec, world, cid, pos, profile) do

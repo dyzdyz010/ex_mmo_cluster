@@ -1157,5 +1157,161 @@ defmodule NpcServer.MindCoreLiveWiringTest do
       assert String.contains?(body.state, "addressed to actor 777, NOT to you")
       assert String.contains?(body.questions.activity.instructions, "NOT to you")
     end
+
+    test "design_house 无预制件时经 WorldQuery 产出平坦地面选址，且完成后 definition_id 写入 outcome 事实" do
+      def_id = :crypto.hash(:sha256, "villa-v1")
+      expected_hex = Base.encode16(def_id, case: :lower)
+      fixture = NpcWorld.start(production_materials: [11])
+      now = %{day: 1, minute: 480}
+
+      profile =
+        base_profile(%{
+          cid: 9609,
+          world_ref: fixture.world,
+          skills: %{
+            design_house: %{budget: %{rounds: 8, tokens: 40_000, max_output_tokens: 4096}},
+            build: %{}
+          },
+          tier_fn: fn _root, _ctx -> 3 end,
+          jev_fn: fn
+            :slot, %{listing: %{listed: [first | _]}} -> first.key
+            _, _ -> :carry_on
+          end,
+          outer_fn: fn store, reason, meta, ctx ->
+            case reason do
+              :slot_open ->
+                frame = Map.fetch!(store.frame_binding, meta.frame_id)
+
+                {:ok, next_store, _} =
+                  Accept.accept(
+                    store,
+                    :outer,
+                    "fill_slot",
+                    %{
+                      "item" => frame.node,
+                      "slot" => frame.pending_slot["slot"],
+                      "pick" => nil,
+                      "values" => [%{"param" => "goal", "value" => "4-story villa"}]
+                    },
+                    ctx.now,
+                    ctx.profile
+                  )
+
+                {:ok, next_store}
+
+              _ ->
+                {:ok, store}
+            end
+          end
+        })
+
+      state = Brain.MindCore.init(profile)
+
+      # 1. 验证 WorldQuery 为无预制件的 design_house :site 槽位自动勘察平坦地面锚点
+      site_spec =
+        Formats.way_slots(state.store, "design_house", profile)
+        |> Enum.find(&(&1.sem == :site))
+
+      assert site_spec != nil
+      region_slot = site_spec.region_from
+
+      enriched =
+        WorldQuery.enrich_candidates_ctx(
+          site_spec,
+          %{
+            store: state.store,
+            observe: %{self: %{entity_id: 9609, position: {4.0, 65.0, 10.0}}},
+            bound: %{
+              region_slot => %{
+                "region" => %{"name" => "villa_plot", "min" => [2, 6], "max" => [14, 18]}
+              }
+            }
+          },
+          fixture.world,
+          9609,
+          {4.0, 65.0, 10.0},
+          profile
+        )
+
+      listing = Candidates.list(site_spec, enriched)
+      assert listing.listed != []
+
+      # 2. 验证完整心智链：note_region -> add_plan_item(design_house) -> Jev 选 region/site -> outer fill_slot(goal) -> 派发技能 -> outcome 带 definition_id
+      {:ok, store, _} =
+        Accept.accept(
+          state.store,
+          :outer,
+          "note_region",
+          %{"name" => "villa_plot", "min" => [2, 6], "max" => [14, 18], "note" => "flat"},
+          now,
+          profile
+        )
+
+      {:ok, store, _} =
+        Accept.accept(
+          store,
+          :outer,
+          "add_plan_item",
+          %{
+            "what" => "Design 4-story villa",
+            "why" => "build manor house",
+            "how" => %{"way" => "design_house"},
+            "bindings" => [],
+            "window" => nil,
+            "not_before" => nil,
+            "parent" => nil,
+            "after" => []
+          },
+          now,
+          profile
+        )
+
+      state = %{state | store: store}
+
+      obs = %{
+        self: %{entity_id: 9609, position: {4.0, 65.0, 10.0}},
+        entities: [],
+        balances: [],
+        world_time: %{day: 1, minute_of_day: 480}
+      }
+
+      {cmds, state} = Brain.MindCore.handle_event({:observation, obs}, state)
+
+      # 驱动异步 tier / slot / outer 消息直到派发 :design_house 技能命令
+      drain = fn drain, acc_cmds, st ->
+        receive do
+          {:mind_core, _, _} = msg ->
+            {more, st2} = Brain.MindCore.handle_event(msg, st)
+            drain.(drain, acc_cmds ++ more, st2)
+        after
+          500 -> {acc_cmds, st}
+        end
+      end
+
+      {all_cmds, state} = drain.(drain, cmds, state)
+      design_cmd = Enum.find(all_cmds, &(&1.verb == :skill and &1.skill == :design_house))
+      assert design_cmd != nil
+      assert design_cmd.args["goal"] == "4-story villa"
+
+      {_cmds, state} =
+        Brain.MindCore.handle_event(
+          {:outcome,
+           %{
+             id: design_cmd.id,
+             status: :done,
+             verb: :design_house,
+             data: %{definition_id: def_id}
+           }},
+          state
+        )
+
+      outcome_fact =
+        Enum.find(state.store.facts, fn f ->
+          f.kind == :outcome and String.contains?(f.text || "", expected_hex)
+        end)
+
+      assert outcome_fact != nil
+      assert String.contains?(outcome_fact.text, "[definition_id=#{expected_hex}]")
+    end
   end
 end

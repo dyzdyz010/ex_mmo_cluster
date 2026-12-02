@@ -50,17 +50,19 @@ defmodule NpcServer.Skills.HouseDesign do
   @impl true
   def run(context, %{"goal" => goal, "anchor_micro" => anchor, "orientation" => o}, config)
       when is_binary(goal) and byte_size(goal) > 0 do
-    case NpcServer.Skill.anchor(anchor, o) do
-      {:ok, anchor} ->
-        run(
-          Map.merge(context, %{
-            endpoint: context.profile.endpoint,
-            labels: Map.get(config, :labels, %{}),
-            budget: Map.fetch!(config, :budget)
-          }),
-          %{goal: goal, anchor: anchor, orientation: o}
-        )
+    endpoint = Map.get(context.profile, :endpoint) || Map.get(context.profile, :outer_endpoint)
 
+    with %{} <- endpoint || {:error, :missing_endpoint},
+         {:ok, anchor} <- NpcServer.Skill.anchor(anchor, o) do
+      run(
+        Map.merge(context, %{
+          endpoint: endpoint,
+          labels: Map.get(config, :labels, %{}),
+          budget: Map.fetch!(config, :budget)
+        }),
+        %{goal: goal, anchor: anchor, orientation: o}
+      )
+    else
       {:error, reason} ->
         {:error, reason, @metrics}
     end
@@ -223,39 +225,47 @@ defmodule NpcServer.Skills.HouseDesign do
   end
 
   defp request_current(context, args, state) do
-    query =
-      args.goal <>
-        " " <> inspect(check_summary(state.last_check), limit: 20, printable_limit: 300)
+    chat_api? = chat_completions_endpoint?(context.endpoint)
 
-    memory = Memory.context(context.memory, context.actor.cid, query)
+    {state, body} =
+      if chat_api? do
+        state =
+          case state.history do
+            [%{"role" => "user", "content" => initial_json}] when state.metrics.rounds == 0 ->
+              turn_ctx = turn_context(context, args, state)
 
-    body = %{
-      model: context.endpoint.model,
-      instructions: instructions(),
-      input:
-        state.history ++
-          [
-            %{
-              "role" => "user",
-              "content" =>
-                encode(%{
-                  current_memory: memory,
-                  current_self: %{
-                    entity_id: context.actor.cid,
-                    position: context.actor.position,
-                    eye_m: context.actor.eye
-                  }
-                })
-            }
-          ],
-      tools: tools(),
-      tool_choice: "required",
-      parallel_tool_calls: false,
-      store: false,
-      reasoning: %{effort: Map.get(context.endpoint, :effort, "low")},
-      max_output_tokens:
-        min(context.budget.max_output_tokens, context.budget.tokens - state.metrics.total_tokens)
-    }
+              merged = %{
+                "role" => "user",
+                "content" => initial_json <> "\n" <> encode(turn_ctx)
+              }
+
+              %{state | history: [merged]}
+
+            _ ->
+              state
+          end
+
+        {state, chat_body(context, state)}
+      else
+        turn_user = %{"role" => "user", "content" => encode(turn_context(context, args, state))}
+
+        {state,
+         %{
+           model: context.endpoint.model,
+           instructions: instructions(),
+           input: state.history ++ [turn_user],
+           tools: tools(),
+           tool_choice: "required",
+           parallel_tool_calls: false,
+           store: false,
+           reasoning: %{effort: Map.get(context.endpoint, :effort, "low")},
+           max_output_tokens:
+             min(
+               context.budget.max_output_tokens,
+               context.budget.tokens - state.metrics.total_tokens
+             )
+         }}
+      end
 
     state = update_in(state.metrics.request_count, &(&1 + 1))
 
@@ -267,9 +277,9 @@ defmodule NpcServer.Skills.HouseDesign do
           {:ok, metrics} when metrics.total_tokens <= context.budget.tokens ->
             state = %{state | metrics: metrics}
 
-            case call(response) do
-              {:ok, id, name, params} ->
-                state = %{state | history: state.history ++ response["output"]}
+            case call(response, chat_api?) do
+              {:ok, id, name, params, assistant_items} ->
+                state = %{state | history: state.history ++ assistant_items}
 
                 case execute(name, params, context, args, state) do
                   {:continue, result, next} ->
@@ -279,11 +289,22 @@ defmodule NpcServer.Skills.HouseDesign do
                         tokens: context.budget.tokens - next.metrics.total_tokens
                       })
 
-                    output = %{
-                      "type" => "function_call_output",
-                      "call_id" => id,
-                      "output" => encode(result)
-                    }
+                    output =
+                      if chat_api? do
+                        enriched = Map.merge(result, turn_context(context, args, next))
+
+                        %{
+                          "role" => "tool",
+                          "tool_call_id" => id,
+                          "content" => encode(enriched)
+                        }
+                      else
+                        %{
+                          "type" => "function_call_output",
+                          "call_id" => id,
+                          "output" => encode(result)
+                        }
+                      end
 
                     loop(context, args, %{next | history: next.history ++ [output]})
 
@@ -307,6 +328,55 @@ defmodule NpcServer.Skills.HouseDesign do
     end
   end
 
+  defp turn_context(context, args, state) do
+    query =
+      args.goal <>
+        " " <> inspect(check_summary(state.last_check), limit: 20, printable_limit: 300)
+
+    %{
+      current_memory: Memory.context(context.memory, context.actor.cid, query),
+      current_self: %{
+        entity_id: context.actor.cid,
+        position: context.actor.position,
+        eye_m: context.actor.eye
+      }
+    }
+  end
+
+  defp chat_completions_endpoint?(%{api: :openai}), do: true
+
+  defp chat_completions_endpoint?(%{url: url}) when is_binary(url),
+    do: String.contains?(url, "/chat/completions")
+
+  defp chat_completions_endpoint?(_), do: false
+
+  defp chat_body(context, state) do
+    chat_tools =
+      Enum.map(tools(), fn t ->
+        %{
+          "type" => "function",
+          "function" => %{
+            "name" => t.name,
+            "description" => t.description,
+            "parameters" => t.parameters
+          }
+        }
+      end)
+
+    effort =
+      Map.get(context.endpoint, :reasoning_effort) || Map.get(context.endpoint, :effort) || "low"
+
+    %{
+      model: context.endpoint.model,
+      messages: [%{"role" => "system", "content" => instructions()} | state.history],
+      tools: chat_tools,
+      tool_choice: "auto",
+      reasoning_effort: to_string(effort),
+      max_tokens:
+        min(context.budget.max_output_tokens, context.budget.tokens - state.metrics.total_tokens)
+    }
+  end
+
   defp usage(
          %{
            "usage" => %{
@@ -328,6 +398,25 @@ defmodule NpcServer.Skills.HouseDesign do
      }}
   end
 
+  defp usage(
+         %{
+           "usage" => %{
+             "prompt_tokens" => input,
+             "completion_tokens" => output
+           }
+         },
+         metrics
+       )
+       when is_integer(input) and input >= 0 and is_integer(output) and output >= 0 do
+    {:ok,
+     %{
+       metrics
+       | input_tokens: metrics.input_tokens + input,
+         output_tokens: metrics.output_tokens + output,
+         total_tokens: metrics.total_tokens + input + output
+     }}
+  end
+
   defp usage(_, _), do: {:error, :usage_unavailable}
 
   # 与父脑共用的工具：定义（strict）与译码都取自 Abilities；它们只读世界或读写本角色的记忆。
@@ -336,12 +425,46 @@ defmodule NpcServer.Skills.HouseDesign do
   @shared_profile %{groups: [:sense, :memory]}
   @tools ~w(edit view slice check publish) ++ @shared
 
-  defp call(%{"output" => output} = response) when is_list(output) do
+  defp call(%{"choices" => [%{"message" => %{"tool_calls" => [tc | _]} = msg} | _]}, true) do
+    id = tc["id"]
+    name = get_in(tc, ["function", "name"])
+    raw_args = get_in(tc, ["function", "arguments"])
+
+    assistant_msg =
+      %{
+        "role" => "assistant",
+        "content" => msg["content"],
+        "tool_calls" => [tc]
+      }
+      |> then(fn m ->
+        if is_binary(msg["reasoning_content"]),
+          do: Map.put(m, "reasoning_content", msg["reasoning_content"]),
+          else: m
+      end)
+
+    cond do
+      not is_binary(id) ->
+        {:error, :expected_one_tool}
+
+      name not in @tools ->
+        {:error, {:unknown_tool, name}}
+
+      true ->
+        case Jason.decode(raw_args || "{}") do
+          {:ok, %{} = params} -> {:ok, id, name, params, [assistant_msg]}
+          _ -> {:error, :invalid_tool_arguments}
+        end
+    end
+  end
+
+  defp call(%{"choices" => _}, true), do: {:error, :expected_one_tool}
+
+  defp call(%{"output" => output} = response, false) when is_list(output) do
     case NpcServer.Responses.function_calls(response) do
       [%{call_id: id, name: name, arguments: arguments}] when is_binary(id) ->
         cond do
           name not in @tools -> {:error, {:unknown_tool, name}}
-          match?({:ok, _}, arguments) -> {:ok, id, name, elem(arguments, 1)}
+          match?({:ok, _}, arguments) -> {:ok, id, name, elem(arguments, 1), output}
           true -> arguments
         end
 
@@ -350,7 +473,7 @@ defmodule NpcServer.Skills.HouseDesign do
     end
   end
 
-  defp call(_), do: {:error, :invalid_model_response}
+  defp call(_, _), do: {:error, :invalid_model_response}
 
   defp failed(reason, state),
     do: {:error, reason, Map.put(state.metrics, :last_check, check_summary(state.last_check))}

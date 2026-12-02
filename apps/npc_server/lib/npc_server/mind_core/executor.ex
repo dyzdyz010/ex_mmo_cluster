@@ -27,6 +27,7 @@ defmodule NpcServer.MindCore.Executor do
           sleep_until: Store.game_time() | nil,
           stack: [term()],
           results: %{optional(String.t()) => term()},
+          last_result: term(),
           inflight: map() | {:wait, number()} | nil,
           step: non_neg_integer(),
           cmd_seq: pos_integer(),
@@ -44,6 +45,7 @@ defmodule NpcServer.MindCore.Executor do
     :sleep_until,
     stack: [],
     results: %{},
+    last_result: nil,
     inflight: nil,
     step: 0,
     cmd_seq: 1,
@@ -139,7 +141,18 @@ defmodule NpcServer.MindCore.Executor do
 
       outcome_succeeded?(outcome) ->
         next_results = maybe_capture_result(exec.results, exec.inflight, outcome)
-        exec1 = %{exec | results: next_results, inflight: nil, step_done: true}
+
+        last_res =
+          if is_map(outcome), do: Map.get(outcome, :data) || Map.get(outcome, "data"), else: nil
+
+        exec1 = %{
+          exec
+          | results: next_results,
+            last_result: last_res,
+            inflight: nil,
+            step_done: true
+        }
+
         advance_after_success(exec1)
 
       true ->
