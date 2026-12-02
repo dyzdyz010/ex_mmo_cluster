@@ -250,7 +250,12 @@ defmodule NpcServer.NpcStrikeTest do
                        }}},
                      2_000
 
-      Body.command(body, %{id: :vertical_only, verb: :strike, tool_id: 23, direction: {0.0, 1.0, 0.0}})
+      Body.command(body, %{
+        id: :vertical_only,
+        verb: :strike,
+        tool_id: 23,
+        direction: {0.0, 1.0, 0.0}
+      })
 
       assert_receive {:brain_event,
                       {:outcome,

@@ -187,7 +187,14 @@ defmodule SceneServer.Movement.ToolAction do
   """
   def public_receipt(receipt) do
     receipt
-    |> Map.take([:source_id, :source_session, :source_life, :action_seq, :target_id, :target_life])
+    |> Map.take([
+      :source_id,
+      :source_session,
+      :source_life,
+      :action_seq,
+      :target_id,
+      :target_life
+    ])
     |> Map.merge(%{
       part: to_string(receipt.part),
       life: receipt.body.life,

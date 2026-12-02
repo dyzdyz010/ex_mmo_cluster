@@ -1440,7 +1440,14 @@ defmodule NpcServer.Body do
     case WorldRequest.build(%{verb: :strike, tool_id: tool_id, direction: direction}, context) do
       nil ->
         log_rejected(state.cid, id, "verb=strike", :invalid_command)
-        emit(state, %{id: id, verb: :strike, status: :rejected, reason: :invalid_command, data: nil})
+
+        emit(state, %{
+          id: id,
+          verb: :strike,
+          status: :rejected,
+          reason: :invalid_command,
+          data: nil
+        })
 
       intent ->
         submit(state, id, intent)
@@ -1453,7 +1460,8 @@ defmodule NpcServer.Body do
     end
   end
 
-  defp yaw_for(hx, hz), do: rem(round(:math.atan2(hz, hx) * 65536 / (2 * :math.pi())) + 65536, 65536)
+  defp yaw_for(hx, hz),
+    do: rem(round(:math.atan2(hz, hx) * 65536 / (2 * :math.pi())) + 65536, 65536)
 
   # 关注命令的结果带本角色的采样版本（自身 tick、场景、会话代次）。
   defp attention_result(state, command, {:ok, attention, data}) do

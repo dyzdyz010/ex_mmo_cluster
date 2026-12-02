@@ -353,6 +353,7 @@ defmodule NpcServer.NpcCastWorldTest do
   test "T4.2 取消：前摇中 cancel_cast 完成，原施法以 interrupted_cancelled 结束且不再结算；没有前摇时 no_active_cast",
        %{world: world, body: body} do
     handle = probe(body)
+
     # 先消费进场时 World 主动推送的 0x83 初始状态，之后验证取消施法不再产生新的结算推送。
     assert_receive {:caster, %{energy_j: +0.0, capacity_j: 5.0e6, resolution_eff: 16.0}}, 5_000
     cast(body, :cast, handle)
@@ -417,6 +418,7 @@ defmodule NpcServer.NpcCastWorldTest do
   test "T4.3b 前摇中 Player 被 kill：恰好一个终态（World 的 invalid_session 与 Body 的 session_lost 先到者）",
        %{body: body} do
     handle = probe(body)
+
     # 先消费进场时 World 主动推送的 0x83 初始状态，之后验证取消施法不再产生新的结算推送。
     assert_receive {:caster, %{energy_j: +0.0, capacity_j: 5.0e6, resolution_eff: 16.0}}, 5_000
     cast(body, :cast, handle)

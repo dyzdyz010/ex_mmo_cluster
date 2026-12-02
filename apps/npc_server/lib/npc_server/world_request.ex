@@ -93,7 +93,9 @@ defmodule NpcServer.WorldRequest do
   水平朝向单位向量 `{hx, 0.0, hz}`（自 `from` 指向 `to`，单位米）；水平距离短于 `1.0e-6` 返回 nil。
   与 `VoxelRegion.World.AreaTool` 的水平判定球朝向同口径。
   """
-  def horizontal_toward({fx, _fy, fz}, {tx, _ty, tz}), do: horizontal_unit({tx - fx, 0.0, tz - fz})
+  def horizontal_toward({fx, _fy, fz}, {tx, _ty, tz}),
+    do: horizontal_unit({tx - fx, 0.0, tz - fz})
+
   def horizontal_toward(_, _), do: nil
 
   @doc "将任意三维向量投影到水平面并归一化为 `{hx, 0.0, hz}`；水平分量短于 `1.0e-6` 返回 nil。"
