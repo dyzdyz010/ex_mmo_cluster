@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 516" width="1200" height="516">
+<defs>
+<pattern id="dot-grid" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="#E2E8F0"/></pattern>
+<marker id="arrow-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#4E7E78"/></marker>
+<marker id="arrow-start-teal" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#4E7E78"/></marker>
+<marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#517092"/></marker>
+<marker id="arrow-start-blue" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#517092"/></marker>
+<marker id="arrow-indigo" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#5B6391"/></marker>
+<marker id="arrow-start-indigo" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#5B6391"/></marker>
+<marker id="arrow-violet" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#73608F"/></marker>
+<marker id="arrow-start-violet" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#73608F"/></marker>
+<marker id="arrow-fuchsia" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#8C6181"/></marker>
+<marker id="arrow-start-fuchsia" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#8C6181"/></marker>
+<marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#9C7152"/></marker>
+<marker id="arrow-start-amber" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#9C7152"/></marker>
+<marker id="arrow-emerald" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#4D7C62"/></marker>
+<marker id="arrow-start-emerald" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#4D7C62"/></marker>
+<marker id="arrow-rose" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#995E64"/></marker>
+<marker id="arrow-start-rose" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#995E64"/></marker>
+<marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#646E7A"/></marker>
+<marker id="arrow-start-slate" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#646E7A"/></marker>
+</defs>
+    <rect x="1" y="1" width="1198" height="514" rx="20" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5"/>
+    <rect x="1" y="1" width="1198" height="514" rx="20" fill="url(#dot-grid)"/>
+    <text x="36" y="32" font-family="'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, monospace" font-size="11" font-weight="700" letter-spacing="1.6" fill="#9C7152">BEAM X RUST HYBRID ARCHITECTURE</text>
+    <text x="36" y="58" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="21" font-weight="800" fill="#0F172A">BEAM 无锁并发编排 × Rust 逐位一致计算</text>
+    <g><rect x="1041.6" y="28" width="124.4" height="24" rx="12" fill="#FFFFFF" stroke="#DBC7B4" stroke-width="1"/><circle cx="1053.6" cy="40" r="4" fill="#9C7152"/><text x="1063.6" y="44" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11" font-weight="600" fill="#334155">Rustler NIF 内核</text></g><g><rect x="889.5" y="28" width="142.2" height="24" rx="12" fill="#FFFFFF" stroke="#B4CFCB" stroke-width="1"/><circle cx="901.5" cy="40" r="4" fill="#4E7E78"/><text x="911.5" y="44" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11" font-weight="600" fill="#334155">独立 Player 历史碰撞</text></g><g><rect x="751.4" y="28" width="128.1" height="24" rx="12" fill="#FFFFFF" stroke="#C9BEDB" stroke-width="1"/><circle cx="763.4" cy="40" r="4" fill="#73608F"/><text x="773.4" y="44" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11" font-weight="600" fill="#334155">Elixir / OTP 编排</text></g>
+    <line x1="36" y1="74" x2="1164" y2="74" stroke="#E2E8F0" stroke-width="1.2"/>
+    <g>
+<rect x="36" y="102" width="718" height="384" rx="16" fill="#FAF9FC" stroke="#C9BEDB" stroke-width="1.3" stroke-dasharray="6 5"/>
+<rect x="50" y="91" width="294.1" height="22" rx="11" fill="#FFFFFF" stroke="#C9BEDB" stroke-width="1.15"/>
+<text x="61" y="106" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11.5" font-weight="700" fill="#73608F">Elixir / OTP 并发编排（零跨玩家物理同步屏障）</text>
+<rect x="648.5" y="92" width="91.5" height="20" rx="10" fill="#FFFFFF" stroke="#C9BEDB" stroke-width="1"/><text x="694.2" y="105.5" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, monospace" font-size="10.5" font-weight="600" fill="#4F4066" opacity="0.8">BEAM Runtime</text>
+</g>
+<g>
+<rect x="58" y="126" width="224" height="100" rx="14" fill="#F7F5FA" stroke="#C9BEDB" stroke-width="1.4"/>
+<rect x="59.5" y="140" width="3.5" height="72" rx="2" fill="#73608F"/>
+<g transform="translate(74.0,142.0) scale(0.750)" fill="none" stroke="#73608F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></g>
+<text x="100" y="156" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="14.5" font-weight="700" fill="#0F172A">CollisionUpdates</text>
+<text x="76" y="180.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.0" fill="#475569">Scene 60 Hz 公开拍</text>
+<text x="76" y="200.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.0" fill="#475569">异步发布不可变只读版本</text>
+</g>
+<g><rect x="314.4" y="164.5" width="79.1" height="23.0" rx="11.5" fill="#ECEFF2" stroke="#CBD1D8" stroke-width="1"/><text x="354.0" y="180.3" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, monospace" font-size="12" font-weight="600" fill="#434B54">vR (历史)</text></g>
+<g><rect x="423.7" y="164.5" width="92.6" height="23.0" rx="11.5" fill="#E4F0E8" stroke="#B5CFBE" stroke-width="1"/><text x="470.0" y="180.3" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, monospace" font-size="12" font-weight="600" fill="#345744">vR+1 (最新)</text></g>
+<g><rect x="550.8" y="164.5" width="74.3" height="23.0" rx="11.5" fill="#ECE7F5" stroke="#C9BEDB" stroke-width="1"/><text x="588.0" y="180.3" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, monospace" font-size="12" font-weight="600" fill="#4F4066">vR+2 ...</text></g>
+<path d="M 282 176 L 306 176" fill="none" stroke="#73608F" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow-violet)"/>
+<path d="M 402 176 L 418 176" fill="none" stroke="#4D7C62" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow-emerald)"/>
+<path d="M 522 176 L 542 176" fill="none" stroke="#73608F" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="6 4" marker-end="url(#arrow-violet)"/>
+<g>
+<rect x="58" y="256" width="286" height="94" rx="14" fill="#F4F8F7" stroke="#B4CFCB" stroke-width="1.4"/>
+<rect x="59.5" y="270" width="3.5" height="66" rx="2" fill="#4E7E78"/>
+<g transform="translate(74.0,272.0) scale(0.750)" fill="none" stroke="#4E7E78" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></g>
+<text x="100" y="286" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="14.5" font-weight="700" fill="#0F172A">Player A · 独立进程</text>
+<rect x="272.3" y="270" width="59.7" height="20" rx="10" fill="#E4EFED" stroke="#B4CFCB" stroke-width="1"/><text x="302.2" y="283.5" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, monospace" font-size="10.5" font-weight="600" fill="#355954">实时推进</text>
+<text x="76" y="310.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.0" fill="#475569">正常消费最新碰撞 vR+1</text>
+<text x="76" y="330.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.0" fill="#475569">按需退休旧历史引用</text>
+</g>
+<g>
+<rect x="374" y="256" width="356" height="94" rx="14" fill="#F4F7FA" stroke="#B8C9DB" stroke-width="1.4"/>
+<rect x="375.5" y="270" width="3.5" height="66" rx="2" fill="#517092"/>
+<g transform="translate(390.0,272.0) scale(0.750)" fill="none" stroke="#517092" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></g>
+<text x="416" y="286" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="14.5" font-weight="700" fill="#0F172A">Player B · 网络抖动 / 补帧</text>
+<rect x="658.3" y="270" width="59.7" height="20" rx="10" fill="#E5EDF5" stroke="#B8C9DB" stroke-width="1"/><text x="688.2" y="283.5" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, monospace" font-size="10.5" font-weight="600" fill="#384F69">零锁重放</text>
+<text x="392" y="310.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.0" fill="#475569">保留历史 vR 引用精确重放输入</text>
+<text x="392" y="330.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.0" fill="#475569">完全不阻塞 Player A 或整张地图</text>
+</g>
+<path d="M 470 192 L 470 230 L 201 230 L 201 256" fill="none" stroke="#4D7C62" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow-emerald)"/>
+<path d="M 354 192 L 354 222 L 552 222 L 552 256" fill="none" stroke="#646E7A" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="6 4" marker-end="url(#arrow-slate)"/>
+<g>
+<rect x="58" y="384" width="256" height="78" rx="14" fill="#F5F6FA" stroke="#BDC2DB" stroke-width="1.4"/>
+<rect x="59.5" y="398" width="3.5" height="50" rx="2" fill="#5B6391"/>
+<g transform="translate(74.0,400.0) scale(0.750)" fill="none" stroke="#5B6391" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></g>
+<text x="100" y="414" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="14.5" font-weight="700" fill="#0F172A">Replication 调度器</text>
+<text x="76" y="438.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.0" fill="#475569">每拍构帧一次 · 广播不可变帧</text>
+</g>
+<g><rect x="383.0" y="393.8" width="146.0" height="22.5" rx="11.2" fill="#E8EAF5" stroke="#BDC2DB" stroke-width="1"/><text x="456.0" y="409.1" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, monospace" font-size="11.5" font-weight="600" fill="#3E4469">AOI Worker 1</text></g>
+<g><rect x="561.0" y="393.8" width="146.0" height="22.5" rx="11.2" fill="#E8EAF5" stroke="#BDC2DB" stroke-width="1"/><text x="634.0" y="409.1" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, monospace" font-size="11.5" font-weight="600" fill="#3E4469">AOI Worker 2</text></g>
+<g><rect x="383.0" y="431.8" width="146.0" height="22.5" rx="11.2" fill="#E8EAF5" stroke="#BDC2DB" stroke-width="1"/><text x="456.0" y="447.1" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, monospace" font-size="11.5" font-weight="600" fill="#3E4469">AOI Worker 3</text></g>
+<g><rect x="561.0" y="431.8" width="146.0" height="22.5" rx="11.2" fill="#E8EAF5" stroke="#BDC2DB" stroke-width="1"/><text x="634.0" y="447.1" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, monospace" font-size="11.5" font-weight="600" fill="#3E4469">AOI Worker 4</text></g>
+<path d="M 186 350 L 186 384" fill="none" stroke="#4E7E78" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow-teal)"/>
+<path d="M 552 350 L 552 368 L 246 368 L 246 384" fill="none" stroke="#517092" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow-blue)"/>
+<path d="M 314 423 L 356 423 L 356 405 L 382 405" fill="none" stroke="#5B6391" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow-indigo)"/>
+<path d="M 356 423 L 356 443 L 382 443" fill="none" stroke="#5B6391" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow-indigo)"/>
+<g>
+<rect x="796" y="102" width="368" height="384" rx="16" fill="#FCFBF8" stroke="#DBC7B4" stroke-width="1.3" stroke-dasharray="6 5"/>
+<rect x="810" y="91" width="206.2" height="22" rx="11" fill="#FFFFFF" stroke="#DBC7B4" stroke-width="1.15"/>
+<text x="821" y="106" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11.5" font-weight="700" fill="#9C7152">Rust 原生内核 (Rustler 0.37.3)</text>
+<rect x="1049.9" y="92" width="100.1" height="20" rx="10" fill="#FFFFFF" stroke="#DBC7B4" stroke-width="1"/><text x="1099.9" y="105.5" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, monospace" font-size="10.5" font-weight="600" fill="#6E4E37" opacity="0.8">Native Compute</text>
+</g>
+<g>
+<rect x="816" y="128" width="328" height="96" rx="14" fill="#FAF7F3" stroke="#DBC7B4" stroke-width="1.4"/>
+<rect x="817.5" y="142" width="3.5" height="68" rx="2" fill="#9C7152"/>
+<g transform="translate(832.0,144.0) scale(0.750)" fill="none" stroke="#9C7152" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></g>
+<text x="858" y="158" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="14.5" font-weight="700" fill="#0F172A">voxim_movement_nif</text>
+<rect x="1072.3" y="142" width="59.7" height="20" rx="10" fill="#F3EAE0" stroke="#DBC7B4" stroke-width="1"/><text x="1102.2" y="155.5" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, monospace" font-size="10.5" font-weight="600" fill="#6E4E37">逐位一致</text>
+<text x="834" y="182.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.0" fill="#475569">与 UE 客户端共享移动积分内核</text>
+<text x="834" y="202.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.0" fill="#475569">QUIC 握手强校验 kernel_id 哈希</text>
+</g>
+<g>
+<rect x="816" y="246" width="328" height="96" rx="14" fill="#FAF7F3" stroke="#DBC7B4" stroke-width="1.4"/>
+<rect x="817.5" y="260" width="3.5" height="68" rx="2" fill="#9C7152"/>
+<g transform="translate(832.0,262.0) scale(0.750)" fill="none" stroke="#9C7152" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/></g>
+<text x="858" y="276" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="14.5" font-weight="700" fill="#0F172A">voxim_thermal</text>
+<rect x="1066.9" y="260" width="65.1" height="20" rx="10" fill="#F3EAE0" stroke="#DBC7B4" stroke-width="1"/><text x="1099.4" y="273.5" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, monospace" font-size="10.5" font-weight="600" fill="#6E4E37">DirtyCpu</text>
+<text x="834" y="300.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.0" fill="#475569">DirtyCpu 批量热网络与相变步进</text>
+<text x="834" y="320.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.0" fill="#475569">不直接改世界 · 结果交回 World 提交</text>
+</g>
+<g>
+<rect x="816" y="364" width="328" height="96" rx="14" fill="#FAF7F3" stroke="#DBC7B4" stroke-width="1.4"/>
+<rect x="817.5" y="378" width="3.5" height="68" rx="2" fill="#9C7152"/>
+<g transform="translate(832.0,380.0) scale(0.750)" fill="none" stroke="#9C7152" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></g>
+<text x="858" y="394" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="14.5" font-weight="700" fill="#0F172A">voxim_worldgen</text>
+<rect x="1072.3" y="378" width="59.7" height="20" rx="10" fill="#F3EAE0" stroke="#DBC7B4" stroke-width="1"/><text x="1102.2" y="391.5" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, monospace" font-size="10.5" font-weight="600" fill="#6E4E37">单源常量</text>
+<text x="834" y="418.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.0" fill="#475569">确定性地形与区域列生成内核</text>
+<text x="834" y="438.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.0" fill="#475569">编译期同步 UE VoxelSpatialConstants.h</text>
+</g>
+<path d="M 730 296 L 775 296 L 775 176 L 816 176" fill="none" stroke="#9C7152" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" marker-start="url(#arrow-start-amber)" marker-end="url(#arrow-amber)"/>
+<g><rect x="741.8" y="213.0" width="66.4" height="22" rx="11" fill="#FFFFFF" stroke="#DBC7B4" stroke-width="1.2"/><text x="775.0" y="228.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11.0" font-weight="600" fill="#6E4E37">NIF 积分</text></g>
+</svg>
