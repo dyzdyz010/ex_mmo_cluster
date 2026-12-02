@@ -979,5 +979,103 @@ defmodule NpcServer.MindCoreLiveWiringTest do
                  String.contains?(f.text, "target_unavailable")
              end)
     end
+
+    test "真实默认 run_real_dialogue_reply 经 Formats.outer_tools 过滤出 say 工具并解析工具调用（非 dialogue_fn 替身）" do
+      test_pid = self()
+
+      request_stub = fn endpoint, payload ->
+        if Map.has_key?(payload, :tools) do
+          send(test_pid, {:real_dialogue_req, endpoint.url, payload.tools})
+
+          {:ok,
+           %{
+             "choices" => [
+               %{
+                 "finish_reason" => "tool_calls",
+                 "message" => %{
+                   "role" => "assistant",
+                   "content" => nil,
+                   "tool_calls" => [
+                     %{
+                       "id" => "call_quick_say",
+                       "type" => "function",
+                       "function" => %{
+                         "name" => "say",
+                         "arguments" =>
+                           Jason.encode!(%{
+                             "text" => "Sure thing, chatting while I work!",
+                             "target_id" => 500,
+                             "conversation_id" => 91
+                           })
+                       }
+                     }
+                   ]
+                 }
+               }
+             ],
+             "usage" => %{"prompt_tokens" => 100, "completion_tokens" => 20}
+           }}
+        else
+          {:ok,
+           %{
+             "answers" => %{
+               "activity" => %{"choice" => "answer_while_working", "confidence" => 0.88}
+             }
+           }}
+        end
+      end
+
+      profile =
+        base_profile(%{
+          cid: 9602,
+          jev: %{
+            api: :answers,
+            url: "https://api.typesafe.ai/v1/systemone",
+            key: Secret.wrap("ts-test"),
+            model: "jev-latest"
+          },
+          outer_endpoint: %{
+            url: "https://api.deepseek.com/chat/completions",
+            key: Secret.wrap("sk-test"),
+            model: "deepseek-flash"
+          },
+          request: request_stub
+        })
+
+      state = Brain.MindCore.init(profile)
+
+      {_, state} =
+        Brain.MindCore.handle_event(
+          {:heard,
+           %{
+             speaker_id: 500,
+             speaker_name: "Alice",
+             conversation_id: 91,
+             target_id: 9602,
+             turn: 1,
+             text: "Working hard?"
+           }},
+          state
+        )
+
+      assert_receive {:mind_core, _, {:jev, :fact_stop, _, :answer_while_working}} = jev_msg,
+                     1_000
+
+      {_, state} = Brain.MindCore.handle_event(jev_msg, state)
+
+      assert_receive {:real_dialogue_req, "https://api.deepseek.com/beta/chat/completions",
+                      tools},
+                     1_000
+
+      assert Enum.map(tools, &get_in(&1, ["function", "name"])) == ["say"]
+
+      assert_receive {:mind_core, _, {:dialogue_done, {:ok, args}}} = dlg_msg, 1_000
+      assert args["text"] == "Sure thing, chatting while I work!"
+
+      {[%{verb: :say, conversation_id: 91, target_id: 500, text: text}], _state} =
+        Brain.MindCore.handle_event(dlg_msg, state)
+
+      assert text == "Sure thing, chatting while I work!"
+    end
   end
 end

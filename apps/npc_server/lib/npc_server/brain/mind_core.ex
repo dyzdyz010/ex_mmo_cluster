@@ -1265,7 +1265,7 @@ defmodule NpcServer.Brain.MindCore do
         say_tools =
           profile
           |> Formats.outer_tools()
-          |> Enum.filter(&(&1.name == "say"))
+          |> Enum.filter(&(get_in(&1, ["function", "name"]) == "say"))
 
         system_prompt =
           "You are replying briefly while continuing your current task without stopping. " <>
