@@ -130,6 +130,30 @@ defmodule NpcServer.Actions do
         end
       },
       %{
+        name: "probe_cell",
+        group: :act,
+        description:
+          "按世界宏格坐标 (x, y, z) 直瞄该格中心：Body 自动从当前眼位算精确方向并发起与 probe_toward 相同的工具探测，" <>
+            "适合对已知坐标的开关（tool_id=7）、煤炉（tool_id=9）、方块或液体精确命中；没有目标会被拒绝。",
+        en_description:
+          "Aim straight from my eyes at the centre of world macro cell (x, y, z) and probe with tool_id (same authoritative probe as probe_toward, without manually estimating a 3D direction vector). " <>
+            "Ideal for known cells such as a Switch (tool_id=7), CoalOre hearth (tool_id=9), block, or liquid. " <>
+            "Done: data is the identity of what was hit; pass data.target unchanged to use_tool / dismantle / scoop / cast_spell as target.",
+        done:
+          "data 是命中目标的身份，其中 data.target 原样交给 use_tool / dismantle / scoop / cast_spell 的 target。",
+        params: cell ++ [tool_id: :belt],
+        sem: %{x: :cell, y: :cell, z: :cell, tool_id: :tool},
+        result_schema: %{
+          ["target"] => Abilities.spec_schema(handle([0, 1, 2, 3])),
+          ["material"] => %{type: "integer"},
+          ["micro"] => %{type: "array", items: %{type: "integer"}, minItems: 3, maxItems: 3},
+          ["granularity"] => %{type: "integer"}
+        },
+        build: fn %{x: x, y: y, z: z, tool_id: tool}, _ ->
+          %{verb: :probe_toward, tool_id: tool, aim_cell: {x, y, z}}
+        end
+      },
+      %{
         name: "use_tool",
         group: :act,
         description:

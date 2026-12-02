@@ -58,6 +58,8 @@ defmodule NpcServer.NpcAbilitiesTest do
       # 方向 [3,0,4] 长 5 → 单位向量 (0.6, 0, 0.8)。
       {"probe_toward", %{"direction" => [3, 0, 4], "tool_id" => 1},
        %{verb: :probe_toward, tool_id: 1, direction: {0.6, 0.0, 0.8}}},
+      {"probe_cell", %{"x" => 23, "y" => 518, "z" => 23, "tool_id" => 1},
+       %{verb: :probe_toward, tool_id: 1, aim_cell: {23, 518, 23}}},
       {"use_tool", %{"tool_id" => 1, "target" => pillar},
        %{
          verb: :use_tool,
@@ -439,6 +441,8 @@ defmodule NpcServer.NpcAbilitiesTest do
         %{verb: :prefab_place} -> assert name == "prefab"
         # 创世的两个条目都构造同一个 Body 动词（盒与逐格只是两种写法）。
         %{verb: :genesis_edit} -> assert name in ["fill_box", "set_cells"]
+        # 探测的两个条目都构造同一个 Body 动词（方向向量与按宏格直瞄只是两种写法）。
+        %{verb: :probe_toward} -> assert name in ["probe_toward", "probe_cell"]
         %{verb: verb} -> assert Atom.to_string(verb) == name
       end
     end
@@ -457,7 +461,7 @@ defmodule NpcServer.NpcAbilitiesTest do
   end
 
   test "the Demo LLM profile projects exactly the hand-listed tools; dialogue follows its own group" do
-    assert ~w(move_to stop teleport_to_spawn probe_toward use_tool dismantle place attach detach prefab look survey inspect query_balances read_catalog find_route remember recall search_memory set_plan) ==
+    assert ~w(move_to stop teleport_to_spawn probe_toward probe_cell use_tool dismantle place attach detach prefab look survey inspect query_balances read_catalog find_route remember recall search_memory set_plan) ==
              Enum.map(Abilities.tools(@demo), & &1.name)
 
     llm = %{goal: "g", endpoint: %{model: "m"}} |> Map.merge(@demo)
@@ -468,7 +472,7 @@ defmodule NpcServer.NpcAbilitiesTest do
       balances: nil
     }
 
-    assert ~w(move_to stop teleport_to_spawn probe_toward use_tool dismantle place attach detach prefab look survey inspect query_balances read_catalog find_route remember recall search_memory set_plan wait) ==
+    assert ~w(move_to stop teleport_to_spawn probe_toward probe_cell use_tool dismantle place attach detach prefab look survey inspect query_balances read_catalog find_route remember recall search_memory set_plan wait) ==
              Enum.map(NpcServer.Brain.Llm.body(llm, observation, []).tools, & &1.name)
 
     # instructions 只依赖 profile 的工具表：不点名被 groups 裁掉的工具（Demo 没有 :attend 组，也没配技能）。
@@ -477,7 +481,7 @@ defmodule NpcServer.NpcAbilitiesTest do
     pruned =
       Enum.map(Abilities.entries(@full), & &1.name) --
         String.split(
-          "move_to stop teleport_to_spawn probe_toward use_tool dismantle place attach detach prefab look survey inspect query_balances read_catalog find_route remember recall search_memory set_plan"
+          "move_to stop teleport_to_spawn probe_toward probe_cell use_tool dismantle place attach detach prefab look survey inspect query_balances read_catalog find_route remember recall search_memory set_plan"
         )
 
     assert "get_aim" in pruned and "design_house" in pruned

@@ -64,6 +64,22 @@ defmodule NpcServer.NpcWorldRequestTest do
       )
     end
 
+    test "a0 probe_cell（aim_cell）由眼位直瞄格心 (x+0.5, y+0.5, z+0.5)，缺眼位或零向量显式拒绝" do
+      cmd = %{verb: :probe_toward, tool_id: 7, aim_cell: {23, 518, 23}}
+      assert WorldRequest.aims?(cmd)
+      assert WorldRequest.build(cmd, @context) == nil
+
+      # 眼位 (23.5, 518.5, 24.5) 朝向格 (23, 518, 23) 格心 (23.5, 518.5, 23.5) -> (0, 0, -1)
+      ctx = %{@context | eye: {23.5, 518.5, 24.5}}
+      assert {:voxel_tool_intent, req} = WorldRequest.build(cmd, ctx)
+      assert req.action == 0
+      assert req.tool_id == 7
+      assert req.direction == {0.0, 0.0, -1.0}
+
+      # 眼位就在格心上（零向量）返回 nil
+      assert WorldRequest.build(cmd, %{@context | eye: {23.5, 518.5, 23.5}}) == nil
+    end
+
     test "a1 地形格 g0（负 micro）与附件 g3（非零 owner）按探测返回的身份寻址" do
       same(
         "7D" <>

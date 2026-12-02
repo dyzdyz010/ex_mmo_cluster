@@ -41,7 +41,11 @@ defmodule NpcServer.WorldRequest do
   @doc "本模块拼装的全部规范动词（Body 据此拼成线同形请求：施法 0x82 交给 `Player.cast_spell/5`，其余进 `Intent.run/3`）。"
   def verbs, do: @verbs
 
-  @doc "该命令是否要由 Body 按眼点补方向（`use_tool` / `dismantle` / `cast_spell` 给了目标句柄、没给方向）；眼点未知时 Body 回 `:invalid_session`。"
+  @doc "该命令是否要由 Body 按眼点补方向（`use_tool` / `dismantle` / `cast_spell` 给了目标句柄、没给方向，或 `probe_toward` 给了 `aim_cell`）；眼点未知时 Body 回 `:invalid_session`。"
+  def aims?(%{verb: :probe_toward, aim_cell: {x, y, z}})
+      when is_integer(x) and is_integer(y) and is_integer(z),
+      do: true
+
   def aims?(%{verb: verb} = command) when verb in [:use_tool, :dismantle, :cast_spell],
     do: Map.get(command, :direction) == nil and is_map(Map.get(command, :target))
 
@@ -205,15 +209,22 @@ defmodule NpcServer.WorldRequest do
 
   defp shape(_command, _context), do: nil
 
-  # 0x7D 与 0x82 同一目标表示：方向（命令给了就用，否则按句柄从眼点瞄准）+ 句柄的身份字段（缺的取零值）；
+  # 0x7D 与 0x82 同一目标表示：方向（命令给了就用，否则按 aim_cell 格心或句柄从眼点瞄准）+ 句柄的身份字段（缺的取零值）；
   # 方向或句柄不合法返回 nil。
   defp target_fields(command, context) do
     target = Map.get(command, :target)
 
     direction =
-      if aims?(command),
-        do: aim(context.eye, target),
-        else: vector(Map.get(command, :direction))
+      case command do
+        %{verb: :probe_toward, aim_cell: {x, y, z}}
+        when is_integer(x) and is_integer(y) and is_integer(z) ->
+          if is_tuple(context.eye), do: toward(context.eye, {x + 0.5, y + 0.5, z + 0.5})
+
+        _ ->
+          if aims?(command),
+            do: aim(context.eye, target),
+            else: vector(Map.get(command, :direction))
+      end
 
     if direction != nil and handle?(target) do
       %{

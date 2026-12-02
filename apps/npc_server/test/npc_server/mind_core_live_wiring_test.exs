@@ -1446,5 +1446,140 @@ defmodule NpcServer.MindCoreLiveWiringTest do
       assert use_cmd.target.material == 41
       assert use_cmd.target.micro == {184, 4072, 112}
     end
+
+    test "probe_cell 按宏格坐标直瞄生成 aim_cell，经 Perception.project 后通过 $result.target 驱动 use_tool" do
+      now = %{day: 1, minute: 480}
+
+      profile =
+        base_profile(%{
+          cid: 9611,
+          tools: %{1 => "Pickaxe", 7 => "Circuit Toggle Switch"},
+          tier_fn: fn _root, _ctx -> 3 end,
+          jev_fn: fn _, _ -> :carry_on end,
+          outer_fn: fn store, _reason, _meta, _ctx -> {:ok, store} end
+        })
+
+      state = Brain.MindCore.init(profile)
+
+      {:ok, store, _} =
+        Accept.accept(
+          state.store,
+          :outer,
+          "write_experience",
+          %{
+            "name" => "toggle_cell",
+            "intent" => "Aim directly at cell (x,y,z) and toggle it with a tool.",
+            "params" => [
+              %{"name" => "x", "type" => "integer", "sem" => "cell", "description" => "Cell X."},
+              %{"name" => "y", "type" => "integer", "sem" => "cell", "description" => "Cell Y."},
+              %{"name" => "z", "type" => "integer", "sem" => "cell", "description" => "Cell Z."},
+              %{
+                "name" => "tool_id",
+                "type" => "integer",
+                "sem" => "tool",
+                "description" => "Tool id."
+              }
+            ],
+            "steps" => %{
+              "do_in_order" => [
+                %{
+                  "atom" => "probe_cell",
+                  "args" => %{
+                    "x" => %{"$param" => "x"},
+                    "y" => %{"$param" => "y"},
+                    "z" => %{"$param" => "z"},
+                    "tool_id" => %{"$param" => "tool_id"}
+                  },
+                  "as" => "hit"
+                },
+                %{
+                  "atom" => "use_tool",
+                  "args" => %{
+                    "tool_id" => %{"$param" => "tool_id"},
+                    "target" => %{"$result" => "hit", "path" => ["target"]}
+                  }
+                }
+              ]
+            },
+            "based_on" => nil,
+            "note" => ""
+          },
+          now,
+          profile
+        )
+
+      {:ok, store, _} =
+        Accept.accept(
+          store,
+          :outer,
+          "add_plan_item",
+          %{
+            "what" => "Toggle switch at (23, 518, 23)",
+            "why" => "light courtyard",
+            "how" => %{"way" => "toggle_cell"},
+            "bindings" => [
+              %{"param" => "x", "value" => 23},
+              %{"param" => "y", "value" => 518},
+              %{"param" => "z", "value" => 23},
+              %{"param" => "tool_id", "value" => 7}
+            ],
+            "window" => nil,
+            "not_before" => nil,
+            "parent" => nil,
+            "after" => []
+          },
+          now,
+          profile
+        )
+
+      state = %{state | store: store}
+
+      obs = %{
+        self: %{entity_id: 9611, position: {23.5, 518.9, 24.5}},
+        entities: [],
+        balances: [],
+        world_time: %{day: 1, minute_of_day: 480}
+      }
+
+      {cmds, state} = Brain.MindCore.handle_event({:observation, obs}, state)
+
+      drain = fn drain, acc_cmds, st ->
+        receive do
+          {:mind_core, _, _} = msg ->
+            {more, st2} = Brain.MindCore.handle_event(msg, st)
+            drain.(drain, acc_cmds ++ more, st2)
+        after
+          300 -> {acc_cmds, st}
+        end
+      end
+
+      {all_cmds, state} = drain.(drain, cmds, state)
+      probe_cmd = Enum.find(all_cmds, &(&1.verb == :probe_toward))
+      assert probe_cmd != nil
+      assert probe_cmd.aim_cell == {23, 518, 23}
+      assert probe_cmd.tool_id == 7
+
+      raw_probe_data = %{
+        granularity: 0,
+        micro: {184, 4144, 184},
+        incarnation: 0,
+        owner: {0, 0},
+        material: 41,
+        direction: {0.0, -0.5, -0.866}
+      }
+
+      {next_cmds, _state} =
+        Brain.MindCore.handle_event(
+          {:outcome,
+           %{id: probe_cmd.id, status: :done, verb: :probe_toward, data: raw_probe_data}},
+          state
+        )
+
+      use_cmd = Enum.find(next_cmds, &(&1.verb == :use_tool))
+      assert use_cmd != nil
+      assert use_cmd.tool_id == 7
+      assert use_cmd.target.material == 41
+      assert use_cmd.target.micro == {184, 4144, 184}
+    end
   end
 end
