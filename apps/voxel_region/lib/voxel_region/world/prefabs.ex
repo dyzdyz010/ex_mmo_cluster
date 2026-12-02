@@ -571,7 +571,7 @@ defmodule VoxelRegion.World.Prefabs do
         log_done = System.monotonic_time(:microsecond)
         state = Log.remember_entry(state, txn)
         Observation.fanout(state, txn)
-        Observation.fanout_canonical(state, txn, chunks, keys, before)
+        state = Observation.fanout_canonical(state, txn, chunks, keys, before)
 
         Logger.info(
           "voxel_prefab seq=#{state.seq} cells=#{length(cells)} regions=#{region_count} structure_cells=#{length(structure_cells)} " <>

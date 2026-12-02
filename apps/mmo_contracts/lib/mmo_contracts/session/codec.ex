@@ -5,7 +5,9 @@ defmodule MmoContracts.Session.Codec do
   #           Voxel.Relocate（kind 6）末尾追加 `flags: :u8`（bit 0 清除待应用冲量，默认 1；bit 1 保留现有速度，默认 0）。
   # Hello 52：动量切片 3b——Voxel.Codec 结构 `coupling_mask` 开放位 4（`:contact`）与位 5（`:rate`），
   #           `PropertyBatch.bursts`（69 B 不变）扩展 `source = 2`（`:mechanical_impact`，用于结构/体素机械撞击广播）。
-  @protocol_version 52
+  # Hello 53：动量切片 3c（C4）——Voxel.CollisionApplied 末尾追加 `solid_ops`（LE `SolidOp` 数组），
+  #           Voxel.CanonicalBootstrap 与 Voxel.CollisionWindow 末尾追加 `solids`（LE 60 B `SolidCollider` 数组）。
+  @protocol_version 53
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
   def protocol_version, do: @protocol_version

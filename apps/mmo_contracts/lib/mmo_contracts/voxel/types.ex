@@ -4,6 +4,18 @@ defmodule MmoContracts.Voxel.ChunkOccupancy do
   defstruct @enforce_keys
 end
 
+defmodule MmoContracts.Voxel.SolidCollider do
+  @moduledoc "静止结构运动学碰撞体（Hello 53）：唯一权威结构 id (seq, n) 与米制中心/半尺寸。"
+  @enforce_keys [:seq, :n, :center_m, :half_m]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Voxel.SolidOp do
+  @moduledoc "静止结构运动学碰撞体增量操作（Hello 53）：op 为 :remove (0) 或 :set (1)。"
+  @enforce_keys [:op, :seq, :n]
+  defstruct @enforce_keys ++ [center_m: nil, half_m: nil]
+end
+
 defmodule MmoContracts.Voxel.CanonicalSnapshot do
   @moduledoc "M1 CanonicalSnapshot 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2。"
   @enforce_keys [
@@ -14,19 +26,19 @@ defmodule MmoContracts.Voxel.CanonicalSnapshot do
     :regions,
     :chunks
   ]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [solids: []]
 end
 
 defmodule MmoContracts.Voxel.CanonicalDelta do
   @moduledoc "M1 CanonicalDelta 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2。"
   @enforce_keys [:transaction_seq, :transaction, :chunks]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [solid_ops: []]
 end
 
 defmodule MmoContracts.Voxel.CollisionApplied do
   @moduledoc "M1 CollisionApplied 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2。"
   @enforce_keys [:identity, :collision_revision, :transaction_seq, :apply_tick, :changed_chunks]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [solid_ops: []]
 end
 
 defmodule MmoContracts.Voxel.CanonicalBootstrap do
@@ -42,7 +54,7 @@ defmodule MmoContracts.Voxel.CanonicalBootstrap do
     :travel_max_exclusive_m,
     :regions
   ]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [solids: []]
 end
 
 defmodule MmoContracts.Voxel.TimelineFence do
@@ -65,7 +77,7 @@ defmodule MmoContracts.Voxel.CollisionWindow do
     :travel_max_exclusive_m,
     :regions
   ]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [solids: []]
 end
 
 defmodule MmoContracts.Voxel.Relocate do

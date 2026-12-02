@@ -136,7 +136,8 @@ defmodule VoxelRegion.World.WindowSnapshot do
         # 自然chunk只运输不可变紧凑正文；发送端观察仍枚举原globalXYZ世代。
         epochs: Map.take(state.epochs, chunks),
         protection: %{regions: state.protection.regions},
-        thermal: state.thermal && Map.take(state.thermal, [:config]),
+        # 动量切片 3c（C4）：保留热环境中的运行结构表，供发送进程同时投影线上结构记录与静止运动学碰撞体。
+        thermal: state.thermal && Map.take(state.thermal, [:config, :structures]),
         magic: state.magic && Map.take(state.magic, [:anima]),
         anima:
           if(state.magic && state.magic.anima,

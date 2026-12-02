@@ -5,6 +5,13 @@ defmodule VoxelRegion.PropertyObservation do
   @doc "宏格是否位于完整 XYZ tile 窗口。"
   def contains?(cell, box), do: CollisionSource.in_box?(CollisionSource.chunk_coord(cell), box)
 
+  @doc "静止结构运动学碰撞体中心是否位于完整 XYZ tile 窗口（与 `in_window?/2` 同一宏格判据）。"
+  def solid_in_window?(%{center_m: center}, box), do: solid_point_in_window?(center, box)
+
+  @doc "米制坐标点所在宏格是否位于完整 XYZ tile 窗口。"
+  def solid_point_in_window?(point, box),
+    do: contains?(VoxelRegion.Magic.Semblance.macro(point), box)
+
   @doc "普通格按位置、叶子按实际占用区域与删除前区域并集筛选。"
   def relevant?(%{granularity: g, observation_cells: cells}, box) when g in [2,3],
     do: Enum.any?(cells, &contains?(&1, box))

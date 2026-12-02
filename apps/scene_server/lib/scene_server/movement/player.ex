@@ -58,6 +58,8 @@ defmodule SceneServer.Movement.Player do
 
   @push_attribution_ttl_ticks 600
   @push_attribution_steady_ticks 90
+  # 动量切片 3c（C4）：静止结构单向载荷聚合刷新间隔（15 模拟拍 ≈ 250 ms）。
+  @structure_load_flush_interval_ticks 15
 
   @doc "由 Scene 的 DynamicSupervisor 创建；断线不从派生状态重启。"
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -285,6 +287,9 @@ defmodule SceneServer.Movement.Player do
         impulse_seq: 0,
         # 动量切片 2（设计 §11.2 F2）：单槽推落归因标签（外力推飞后 10 s 内二次撞伤归责，站稳 1.5 s 或主动起跳清除）。
         push_attribution: nil,
+        # 动量切片 3c（C4）：静止结构单向载荷聚合器（%{{seq, n} => %{impulse_ns, support_ticks, max_approach_mps, hit_count}}）与上次刷新拍号。
+        pending_structure_loads: %{},
+        structure_load_flush_tick: 0,
         action: nil,
         action_seq: 0,
         # 只持有本Player转交的施法/报价等待；World接纳和支付真值仍由原owner维护。
@@ -1401,7 +1406,7 @@ defmodule SceneServer.Movement.Player do
        do: complete_body_detach(push_presence(state, :absent), :stop, [{:stop, from}])
 
   defp begin_body_detach(state, action, from) do
-    state = push_presence(state, :absent)
+    state = state |> flush_structure_loads() |> push_presence(:absent)
 
     state =
       Enum.reduce(
@@ -2551,7 +2556,7 @@ defmodule SceneServer.Movement.Player do
             )
 
           next = from_pod(constrained, yaw)
-          {_v_pre, impulse_dk, _fric_j, _cap_j, _dropped} = energy
+          {_v_pre, impulse_dk, _fric_j, _cap_j, _dropped, _support_seq, _support_n} = energy
 
           state = %{
             state
@@ -2574,7 +2579,9 @@ defmodule SceneServer.Movement.Player do
           # 运行域保护（constrain_travel 拦截越界）不具备物理耗散含义，绝不产生撞伤或接触日志（设计 §6）。
           state =
             if constrained == result do
-              apply_movement_contacts(state, tick, revision, action_flags, result, contacts, energy)
+              state
+              |> apply_movement_contacts(tick, revision, action_flags, result, contacts, energy)
+              |> accumulate_structure_loads(tick, contacts, energy)
             else
               state
             end
@@ -2599,7 +2606,8 @@ defmodule SceneServer.Movement.Player do
   # 动量切片 1b（设计 §7、§13.2）：消费运动核的分类接触事实，只对 NewImpact 映射部位、同部位合并后经唯一
   # Body.mechanical_wound/1 产伤；受伤或蓄势缓冲收势当拍立即发布 SpeedScale（I5、I4），不等 1 Hz body_tick。
   defp apply_movement_contacts(state, tick, revision, action_flags, result, contacts, energy) do
-    {v_pre, _impulse_dk, _fric_j, safety_cap_removed_j, _dropped} = energy
+    {v_pre, _impulse_dk, _fric_j, safety_cap_removed_j, _dropped, _support_seq, _support_n} =
+      energy
     {_pos, v_post, _grounded} = result
     pt = state.config.profile_tuple
     mass_kg = elem(pt, 15)
@@ -2640,7 +2648,9 @@ defmodule SceneServer.Movement.Player do
             {:ok, group} ->
               dissipated_j = Enum.sum(for c <- group, do: elem(c, 6))
               rep = Enum.max_by(group, &elem(&1, 3))
-              {point, normal, _local_y, u_n, _u_t, impulse_n_ns, _dj, _kind, _walkable} = rep
+
+              {point, normal, _local_y, u_n, _u_t, impulse_n_ns, _dj, _kind, _walkable,
+               _struct_seq, _struct_n} = rep
               life_before = Body.life(acc_body)
 
               {next_body, wound_depth} =
@@ -2735,6 +2745,89 @@ defmodule SceneServer.Movement.Player do
     end
   end
 
+  # 动量切片 3c（C4）：从固定步接触与支撑事实聚合静止结构接触载荷；
+  # 存在新鲜法向冲量或距上次汇报满 @structure_load_flush_interval_ticks（15 拍 / ~250 ms）即单向刷新到 World。
+  defp accumulate_structure_loads(state, tick, contacts, energy) do
+    {_v_pre, _impulse_dk, _fric_j, _cap_j, _dropped, support_seq, support_n} = energy
+
+    {loads, fresh_impact?} =
+      Enum.reduce(contacts, {state.pending_structure_loads, false}, fn
+        {_p, _n, _ly, approach_mps, _t, impulse_n_ns, _dj, _kind, _walkable, seq, n},
+        {acc, hit?}
+        when seq > 0 ->
+          key = {seq, n}
+          imp = max(impulse_n_ns * 1.0, 0.0)
+          app = max(approach_mps * 1.0, 0.0)
+
+          entry =
+            Map.get(acc, key, %{
+              impulse_ns: 0.0,
+              support_ticks: 0,
+              max_approach_mps: 0.0,
+              hit_count: 0
+            })
+
+          updated = %{
+            entry
+            | impulse_ns: entry.impulse_ns + imp,
+              max_approach_mps: max(entry.max_approach_mps, app),
+              hit_count: entry.hit_count + if(imp > 0.0, do: 1, else: 0)
+          }
+
+          {Map.put(acc, key, updated), hit? or imp > 0.0}
+
+        _, acc ->
+          acc
+      end)
+
+    loads =
+      if support_seq > 0 do
+        key = {support_seq, support_n}
+
+        entry =
+          Map.get(loads, key, %{
+            impulse_ns: 0.0,
+            support_ticks: 0,
+            max_approach_mps: 0.0,
+            hit_count: 0
+          })
+
+        Map.put(loads, key, %{entry | support_ticks: entry.support_ticks + 1})
+      else
+        loads
+      end
+
+    state = %{state | pending_structure_loads: loads}
+
+    if map_size(loads) > 0 and
+         (fresh_impact? or
+            tick - state.structure_load_flush_tick >= @structure_load_flush_interval_ticks) do
+      flush_structure_loads(state)
+    else
+      state
+    end
+  end
+
+  defp flush_structure_loads(%{pending_structure_loads: loads} = state)
+       when map_size(loads) == 0,
+       do: state
+
+  defp flush_structure_loads(state) do
+    if authority = Map.get(state, :authority_ref) do
+      pt = state.config.profile_tuple
+      weight_n = elem(pt, 15) * elem(pt, 9)
+
+      payload =
+        Map.new(state.pending_structure_loads, fn {key, entry} ->
+          {key, Map.put(entry, :weight_n, weight_n)}
+        end)
+
+      VoxelRegion.World.structure_contact_load(authority, state.id, self(), payload)
+    end
+
+    %{state | pending_structure_loads: %{}, structure_load_flush_tick: state.simulation_tick}
+  end
+
   defp fail(state, reason), do: %{state | failure: reason}
   defp finish(%{failure: nil} = state), do: {:noreply, state}
 
@@ -2800,12 +2893,14 @@ defmodule SceneServer.Movement.Player do
             PlayerWire.property_box(domain_at(state, tick))
           )
 
-          if chunks != [],
+          solid_ops = Map.get(delta, :solid_ops, [])
+
+          if chunks != [] or solid_ops != [],
             do:
               reliable(
                 state,
                 :voxel,
-                PlayerWire.collision_applied(state.identity, tick, n, r, chunks)
+                PlayerWire.collision_applied(state.identity, tick, n, r, chunks, solid_ops)
               )
       end
     end

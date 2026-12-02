@@ -100,6 +100,33 @@ defmodule MmoContracts.Session.Wire do
   defp write(:profile, value), do: write_fields(@profile, value)
   defp write(:region, {coord, bytes}), do: [write(:coord, coord), write(:bytes, bytes)]
 
+  # Hello 53（动量切片 3c）：静止结构运动学碰撞体（60 B 小端）与增量操作（remove 13 B / set 61 B 小端）。
+  defp write(:solid, %MmoContracts.Voxel.SolidCollider{
+         seq: seq,
+         n: n,
+         center_m: {cx, cy, cz},
+         half_m: {hx, hy, hz}
+       }) do
+    <<seq::unsigned-little-64, n::unsigned-little-32, cx::float-little-64, cy::float-little-64,
+      cz::float-little-64, hx::float-little-64, hy::float-little-64, hz::float-little-64>>
+  end
+
+  defp write(:solid_op, %MmoContracts.Voxel.SolidOp{op: :remove, seq: seq, n: n}) do
+    <<0::8, seq::unsigned-little-64, n::unsigned-little-32>>
+  end
+
+  defp write(:solid_op, %MmoContracts.Voxel.SolidOp{
+         op: :set,
+         seq: seq,
+         n: n,
+         center_m: {cx, cy, cz},
+         half_m: {hx, hy, hz}
+       }) do
+    <<1::8, seq::unsigned-little-64, n::unsigned-little-32, cx::float-little-64,
+      cy::float-little-64, cz::float-little-64, hx::float-little-64, hy::float-little-64,
+      hz::float-little-64>>
+  end
+
   defp write({:array, count_type, type}, values),
     do: [write(count_type, length(values)), Enum.map(values, &write(type, &1))]
 
@@ -156,6 +183,46 @@ defmodule MmoContracts.Session.Wire do
     {coord, bytes} = read(:coord, bytes)
     {payload, rest} = read(:bytes, bytes)
     {{coord, payload}, rest}
+  end
+
+  # Hello 53：小端解出静止结构碰撞体与增量操作；float-little-64 自动拒绝 NaN/±Inf，并校 seq >= 1 与 half > 0。
+  defp read(
+         :solid,
+         <<seq::unsigned-little-64, n::unsigned-little-32, cx::float-little-64,
+           cy::float-little-64, cz::float-little-64, hx::float-little-64, hy::float-little-64,
+           hz::float-little-64, rest::binary>>
+       )
+       when seq >= 1 and hx > 0.0 and hy > 0.0 and hz > 0.0 do
+    {%MmoContracts.Voxel.SolidCollider{
+       seq: seq,
+       n: n,
+       center_m: {cx, cy, cz},
+       half_m: {hx, hy, hz}
+     }, rest}
+  end
+
+  defp read(
+         :solid_op,
+         <<0::8, seq::unsigned-little-64, n::unsigned-little-32, rest::binary>>
+       )
+       when seq >= 1 do
+    {%MmoContracts.Voxel.SolidOp{op: :remove, seq: seq, n: n}, rest}
+  end
+
+  defp read(
+         :solid_op,
+         <<1::8, seq::unsigned-little-64, n::unsigned-little-32, cx::float-little-64,
+           cy::float-little-64, cz::float-little-64, hx::float-little-64, hy::float-little-64,
+           hz::float-little-64, rest::binary>>
+       )
+       when seq >= 1 and hx > 0.0 and hy > 0.0 and hz > 0.0 do
+    {%MmoContracts.Voxel.SolidOp{
+       op: :set,
+       seq: seq,
+       n: n,
+       center_m: {cx, cy, cz},
+       half_m: {hx, hy, hz}
+     }, rest}
   end
 
   defp read({:array, count_type, type}, bytes) do

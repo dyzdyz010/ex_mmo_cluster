@@ -807,7 +807,13 @@ defmodule VoxelRegion.Magic.Structure do
       case termination(s, x_now, x_star, rt) do
         nil ->
           # 第 12 步：条件求值（只产出触发，响应由 World 按触发预算调用 `respond/2` 执行）。
-          {s, triggered} = evaluate_rules(s, %{contact: contact}, tick, catalog)
+          obs = %{
+            contact: contact,
+            contact_hit: Map.get(inputs, :contact_hit, contact),
+            contact_pressure: Map.get(inputs, :contact_pressure, 0)
+          }
+
+          {s, triggered} = evaluate_rules(s, obs, tick, catalog)
           {s, requests, outflow, [], triggered}
 
         type ->
@@ -1374,13 +1380,20 @@ defmodule VoxelRegion.Magic.Structure do
         runtime: rt
       }) do
     contact_hit = Map.get(obs, :contact_hit, contact)
+
+    obs_ctx = %{
+      contact: contact,
+      contact_hit: contact_hit,
+      contact_pressure: Map.get(obs, :contact_pressure, 0)
+    }
+
     lost = reading_lost?(s, tick, rt)
 
     {rules, triggered} =
       s.rules
       |> Enum.with_index()
       |> Enum.map_reduce([], fn {rule, index}, acc ->
-        observed = Enum.map(rule.readings, &observe(&1, s, {contact, contact_hit}, tick, rt))
+        observed = Enum.map(rule.readings, &observe(&1, s, obs_ctx, tick, rt))
         pending = %{rule | readings: Enum.map(observed, & &1.pending)}
 
         if rule.fired_tick == tick or not Enum.any?(observed, & &1.dirty) do
@@ -1432,7 +1445,7 @@ defmodule VoxelRegion.Magic.Structure do
 
   # 一个读数在本拍的观察：`pending` 为不消费时的新状态（吸收本拍新事件），`consumed` 为被未丢失的求值消费后的状态，
   # `dirty` 为本拍是否需要求值，`holds` 为条件是否成立。
-  defp observe(%{kind: :contact} = reading, _s, {contact, contact_hit}, _tick, _rt) do
+  defp observe(%{kind: :contact} = reading, _s, %{contact: contact, contact_hit: contact_hit}, _tick, _rt) do
     pending = reading.pending or contact or contact_hit
 
     %{
@@ -1443,7 +1456,7 @@ defmodule VoxelRegion.Magic.Structure do
     }
   end
 
-  defp observe(%{kind: :timer, due_tick: due} = reading, _s, _contacts, tick, _rt) do
+  defp observe(%{kind: :timer, due_tick: due} = reading, _s, _obs, tick, _rt) do
     due? = tick >= due
 
     %{
@@ -1454,7 +1467,7 @@ defmodule VoxelRegion.Magic.Structure do
     }
   end
 
-  defp observe(%{kind: :load} = reading, s, _contacts, _tick, rt) do
+  defp observe(%{kind: :load} = reading, s, _obs, _tick, rt) do
     value = if reading.quantity == :load, do: load_ratio(s), else: coherence(s, rt)
     q = floor(value * @load_steps)
     holds = holds?(reading, q)
@@ -1468,7 +1481,7 @@ defmodule VoxelRegion.Magic.Structure do
   end
 
   # 通用端口读数（目录 v6 `cond.read`）：接触触发信号沿用待决语义；数值信号按算子判成立与脏标记。
-  defp observe(%{kind: :signal, signal: "thermal.contact"} = reading, _s, {contact, _contact_hit}, _tick, _rt) do
+  defp observe(%{kind: :signal, signal: "thermal.contact"} = reading, _s, %{contact: contact}, _tick, _rt) do
     pending = reading.pending or contact
 
     %{
@@ -1479,7 +1492,7 @@ defmodule VoxelRegion.Magic.Structure do
     }
   end
 
-  defp observe(%{kind: :signal, signal: "contact.hit"} = reading, _s, {_contact, contact_hit}, _tick, _rt) do
+  defp observe(%{kind: :signal, signal: "contact.hit"} = reading, _s, %{contact_hit: contact_hit}, _tick, _rt) do
     pending = reading.pending or contact_hit
 
     %{
@@ -1490,8 +1503,8 @@ defmodule VoxelRegion.Magic.Structure do
     }
   end
 
-  defp observe(%{kind: :signal} = reading, s, _contacts, _tick, rt) do
-    val = read_signal(reading.signal, s, rt)
+  defp observe(%{kind: :signal} = reading, s, obs, _tick, rt) do
+    val = read_signal(reading.signal, s, obs, rt)
 
     case reading.op do
       :rise ->
@@ -1533,16 +1546,18 @@ defmodule VoxelRegion.Magic.Structure do
   defp contact_reading?(%{kind: :signal, signal: "contact.hit"}), do: true
   defp contact_reading?(_), do: false
 
-  defp read_signal("load.ratio", s, _rt), do: round(load_ratio(s) * @basis_points)
-  defp read_signal("coherence.ratio", s, rt), do: round(max(0.0, coherence(s, rt)) * @basis_points)
-  defp read_signal("glow.power", s, _rt), do: s.glow_w
+  defp read_signal("load.ratio", s, _obs, _rt), do: round(load_ratio(s) * @basis_points)
+  defp read_signal("coherence.ratio", s, _obs, rt), do: round(max(0.0, coherence(s, rt)) * @basis_points)
+  defp read_signal("glow.power", s, _obs, _rt), do: s.glow_w
 
-  defp read_signal("rate.k", s, _rt) do
+  defp read_signal("rate.k", s, _obs, _rt) do
     case Enum.sort(s.rate_mods) do
       [{_block, bp} | _] -> bp
       [] -> @basis_points
     end
   end
+
+  defp read_signal("contact.pressure", _s, obs, _rt), do: Map.get(obs, :contact_pressure, 0)
 
   defp compare_signal(:gt, val, threshold), do: val > threshold
   defp compare_signal(:lt, val, threshold), do: val < threshold

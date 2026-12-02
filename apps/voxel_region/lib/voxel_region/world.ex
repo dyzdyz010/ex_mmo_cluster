@@ -514,6 +514,10 @@ defmodule VoxelRegion.World do
   @doc "异步停止旧 Player 的身体接触；同一 World 发出的既有 body_heat 先于 body_detached 到达。"
   def body_detach(server, cid, pid, ref), do: send(server, {:body_detach, cid, pid, ref})
 
+  @doc "动量切片 3c（C4）：角色 owner 单向回报静止结构接触载荷（法向冲量、支撑拍数与体重）。"
+  def structure_contact_load(server, cid, ref, loads) when is_map(loads),
+    do: send(server, {:structure_contact_load, cid, ref, loads})
+
   @doc "人物工具作用的世界授权：当前 canonical 遮挡和既有工具频率；身体提交由目标 owner 完成。"
   def body_tool(server, actor, request, distance) do
     prepare(server, Tools.tool_regions(actor, distance), fn ->
@@ -864,6 +868,8 @@ defmodule VoxelRegion.World do
           # 魔法增量 4：Scene 每秒报来的身体接触（cid => 几何、皮肤温度与本次接触边），派生、不持久化；
           # 过期（2.5 s 未续报）即丢。身体真值在 Scene（SceneServer.Body）。
           bodies: %{},
+          # 动量切片 3c（C4）：已向 canonical 订阅者与 Replica 发布的静止接触结构碰撞体快照，派生、不持久化。
+          published_contact_solids: %{},
           magic: Catalogs.load_magic(opts),
           material_supplies: %{},
           # 跨 World 交易结算的幂等收据（settlement_id => {:committed, seq} | :cancelled）；随日志/页表 globals 持久化。
@@ -999,6 +1005,8 @@ defmodule VoxelRegion.World do
         state = VoxelRegion.World.SemblanceMigration.migrate(state)
         # 冷重启时仍在飞行的结构以 live 3 散解（决策稿 W5-5）；冻结的人物命中交付照常重投。
         state = state |> VoxelRegion.World.Projectiles.settle_restored() |> VoxelRegion.World.Projectiles.wake()
+        # 动量切片 3c（C4）：启动恢复完成后初始化已发布静止接触碰撞体表，避免首笔提交产生重复 :set。
+        state = %{state | published_contact_solids: VoxelRegion.World.Structures.stationary_contact_solids_map(state)}
         {:ok, state}
 
       error -> error
@@ -1021,7 +1029,7 @@ defmodule VoxelRegion.World do
   # 热提交进行中，原生热域可能有尚未写回的节点：调用先写回属性记录（唯一真值），读到的与逐步写回时相同。
   # 豁免的消息整条处理链都不读写属性记录（区域载荷、工具目录、版本号），不必写回；身体接触只读脚格温度，
   # 由 Thermal.body_contacts 直接读原生侧当前值。
-  @unflushed [:serve_item, :serve_result, :tool_definition, :content_version, :seq, :body_coherence, :caster_presence, :body_contact, :interactions_since,
+  @unflushed [:serve_item, :serve_result, :tool_definition, :content_version, :seq, :body_coherence, :caster_presence, :body_contact, :structure_contact_load, :interactions_since,
     :window_input, :window_geometry, :window_finished, :simulation_windows]
 
   # 装页任务与 World 的往来（M2b `World.PageLoad`）：不过闸、不写回热域。
@@ -2136,6 +2144,15 @@ defmodule VoxelRegion.World do
   end
 
   defp info({:body_contact, _cid, _pid, _body}, state), do: {:noreply, state}
+
+  # 动量切片 3c（C4）：Scene Player 批量回报静止结构单向接触载荷，只累入临时待结算表并唤醒热拍，不改写体素。
+  defp info({:structure_contact_load, cid, _ref, loads}, %{thermal: thermal} = state)
+       when thermal != nil and is_map(loads) do
+    {state, matched?} = VoxelRegion.World.Structures.record_contact_load(state, cid, loads)
+    {:noreply, if(matched?, do: Thermal.wake(state), else: state)}
+  end
+
+  defp info({:structure_contact_load, _cid, _ref, _loads}, state), do: {:noreply, state}
 
   # 全局系统功能：Scene seal/退出等待此 fence，先吸收旧 owner 已收到的热量，再交接身体。
   # 热内核每步同步回传；后续步从当前 bodies 取节点。迟到的旧 PID 不得摘掉新 Scene 的接触。

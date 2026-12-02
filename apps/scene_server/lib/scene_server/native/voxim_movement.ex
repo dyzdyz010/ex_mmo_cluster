@@ -14,6 +14,15 @@ defmodule SceneServer.Native.VoximMovement do
   def world_stats(_world), do: :erlang.nif_error(:nif_not_loaded)
   @doc "按唯一 coord 升序构建新只读版本，返回新句柄；原句柄不变，BVH 仅刷新一次。"
   def set_chunks(_world, _operations), do: :erlang.nif_error(:nif_not_loaded)
+  @doc "按唯一 (seq, n) 升序批量设置或移除静止结构碰撞体，返回新只读句柄；原句柄不变，BVH 仅刷新一次。"
+  def set_structures(_world, _operations), do: :erlang.nif_error(:nif_not_loaded)
+  @doc "单次克隆并原子应用有序 chunk 与静止结构碰撞体变更，返回新只读句柄，BVH 仅刷新一次。"
+  def apply_updates(_world, _chunk_operations, _solid_operations),
+    do: :erlang.nif_error(:nif_not_loaded)
+  @doc "设置或替换单个静止结构长方体碰撞体，返回新只读句柄；原句柄不变。"
+  def set_structure(_world, _seq, _n, _center_m, _half_m), do: :erlang.nif_error(:nif_not_loaded)
+  @doc "移除单个静止结构碰撞体（不存在时幂等），返回新只读句柄；原句柄不变。"
+  def remove_structure(_world, _seq, _n), do: :erlang.nif_error(:nif_not_loaded)
   @doc "按 entity_id 升序以 1/60 秒各推进一次（输入项为 {id, state, {x, z, action_flags}, movement_factor, input_limit, impulses}，每笔冲量为 {{jx, jy, jz}, source_kind}），返回同序 {id, state, contacts, energy}。"
   def step_characters(_world, _profile, _characters), do: :erlang.nif_error(:nif_not_loaded)
   @doc "返回共享内核本步查询的保守米制 AABB（impulse_dv_bound 为本步外力冲量 Δv 上界）。"

@@ -68,15 +68,20 @@
 ## 4. 进度日志
 
 - 2026-12-01：完成双仓代码接缝审计与本实施稿，开始推进客户端呈现补齐与切片 3b 双端实现。
-- 2026-12-01（服务端 + 协议 Hello 52）：完成魔法目录 v6（`51e93ad5...json`，开放 `cpl.contact`、`mech_dissipation`、`contact.hit`、`contact.enabled` 与 3 个预设）、`mmo_contracts` Hello 52（`coupling_mask` 0..63、`PropertyBatch.bursts` `source=2` `:mechanical_impact`）及 `voxel_region` C3 完整求解（`Semblance.segment_aabb/5`、`Projectiles.flown/4` 地形/结构/人物三路竞争、`Structures.hit_structure/6`、`Structures.apply_viscous_damping/5`、`Bursts.mechanical_impact/6`）。
-  - 验证：`mmo_contracts` 全量 **241/241 通过**（含 v52 双向 36 条黄金字节逐位对拍）；`voxel_region` `momentum_slice3b_test.exs` 等 7 组 **89/89 通过**。
-- 2026-12-01（客户端 Hello 52 + 动量与 3b 全链路表现 + 资产）：完成 `FMmoPrediction` 撞击/击退表现事件队列与去重、`AVoximM1Character` 蓄势蹲姿与 0.35 s 缓冲落地/重击动作与扫掠安全相机反馈、`AVoximRemoteCharacter` 远端 Δv 受击表现、`UVoxelAudioComponent::PresentImpact`、HUD 蓄势徽章与撞击提示、`DA_MagicCatalogV5` 同步至 `51e93ad5...`、`DA_PresentationCatalog` 及 6 套新 Niagara 资产（`NS_BraceLand`、`NS_MomentumImpact`、`NS_MomentumKnockback`、`NS_ContactShield`、`NS_ViscousField`、`NS_MechanicalImpact`）。
-  - 验证：`VoximEditor Win64 Development` 0 错误通过；`Voxim.M1.Codec.*`、`Voxim.M1.Prediction.ImpactAndImpulsePresentationEvents`、`Voxim.Magic.WireV2.Golden`、`Voxim.Presentation.MomentumSlice3bAtoms` 及全套 `Voxim.Presentation.*` 全部通过。
-- 2026-12-01（真实 UE5.8 `L_Qinglan` + WSL `voxim_server` Hello 52 实机联调与视觉验收）：
-  - **实机暴露并根治 2 处真实缺陷**：
-    1. **客户端帧卡顿/服务端代填跨越着陆拍漏播表现**：`FMmoPrediction::ConfirmAck` 在 `!Historical && Ack.SimulationTick > PreAckTick` 直接从空中高速态切到落地静止态时未补发 `FMmoImpactEvent`。已在 `MmoPrediction.cpp` 补齐连续减速检测与单调水位补发，并在 `VoxelM1PredictionTests.cpp` 增加场景 3 回归用例通过。
-    2. **服务端护盾挡弹后存活增量缺少空间投影字段**：`Structures.hit_structure/6`（`structures.ex:1302`）向 `structure_states` 写入裸 `Codec.structure_state(wire)` 而非带 `rest`/`origin` 的完整 `record/3`，触发 `PropertyObservation.project/2` 崩溃。已改为 `record(shield_entry.body, wire, 1)`，并在 `momentum_slice3b_test.exs` 补齐 `PropertyObservation.project/2` 回归断言（10/10 通过）。
-  - **实机视觉与结构化日志双验证通过**：
-    - **10 m 坠落未蓄势 vs 按住 `LeftControl` 蓄势缓冲**：同帧对比动图与帧检查清晰呈现空中前倾收膝蓄势姿态 + `蓄势缓冲 · 空中就绪` HUD、`MM_Land` 缓冲落地 + `NS_BraceLand` 扩散尘环 + `蓄势缓冲 · 缓冲落地`（`audio.impact kind=brace_land`）对比未蓄势 `重摔冲击` + `NS_MomentumImpact` 尘爆 + 镜头震动（`audio.impact kind=hard_land`）。
-    - **切片 3b C3 实战演练**：`contact_shield` 青蓝护盾（`NS_ContactShield`）→ 破盾石弹 #1 挡弹（`shield_failed=2/4`，`mechanical.impact` 1436 J 火花）→ 石弹 #2 击碎过载崩解（`shield_failed=4/4`，`live=4`，361 kJ 爆发 + 火花）→ 石弹 #3 穿盾砸碎/损伤花岗岩墙（1499 J 机械撞击）→ `viscous_field` 黏滞减速场（`NS_ViscousField`）→ 石弹 #4 穿场降能。
-  - 已停止并清理隔离演示服务（`voxim-momentum-s1-demo`、`voxim-momentum-s1-db`）及临时测试目录。
+- 2026-12-01（服务端 + 协议 Hello 52）：完成魔法目录 v6（最终发布 `291cf1150cb151859a2d7e713198277f316239520b4ff180363ec97a9256c9f9.json`，开放 `cpl.contact`、`mech_dissipation`、`contact.hit`、`contact.enabled` 与 3 个预设）、`mmo_contracts` Hello 52（`coupling_mask` 0..63、`PropertyBatch.bursts` `source=2` `:mechanical_impact`）及 `voxel_region` C3 完整求解（`Semblance.segment_aabb/5`、`Projectiles.flown/4` 地形/结构/人物三路竞争、`Structures.hit_structure/6`、`Structures.apply_viscous_damping/5`、`Bursts.mechanical_impact/6`）。
+  - 验证：`mmo_contracts` 全量 **241/241 通过**（含 `movement-wire-v52` 双向黄金字节对拍）；`voxel_region` `momentum_slice3b_test.exs` **11/11 通过**；`scene_server` `cast_action_test.exs` + `momentum_test.exs` **15/15 通过**。
+- 2026-12-01（客户端 Hello 52 + 动量与 3b 全链路表现 + 资产）：完成 `FMmoPrediction` 撞击/击退表现事件队列与去重、`AVoximM1Character` 蓄势蹲姿与 0.35 s 缓冲落地/重击动作与扫掠安全相机反馈、`AVoximRemoteCharacter` 远端 Δv 受击表现、`UVoxelAudioComponent::PresentImpact`、HUD 蓄势徽章与撞击提示、`DA_MagicCatalogV5` 同步至 `291cf115...`、新增 1 个动画资产（`AS_BracePose`）、7 套半透明 HLSL 特效材质/实例、6 套 Niagara 系统（`NS_BraceLand`、`NS_MomentumImpact`、`NS_MomentumKnockback`、`NS_ContactShield`、`NS_ViscousField`、`NS_MechanicalImpact`）及 8 个表现目录原子并入 `DA_PresentationCatalog`（共 37 键）。
+  - 验证：`VoximEditor Win64 Development` 编译通过；UE Automation `Voxim.M1.Codec.*`、`Voxim.M1.Prediction.ImpactAndImpulsePresentationEvents`、`Voxim.Magic.*`、`Voxim.Presentation.*`、`Voxim.Dialogue.Wire`、`Voxim.Economy.WalletWire` 全部通过。
+- 2026-12-01（真实 UE5.8 `L_Qinglan` + WSL `voxim_server` Hello 52 实机视觉复验与根因修复）：
+  - **实机视觉复验暴露并根治 4 处真实缺陷**：
+    1. **护盾挡弹后 `structure_states` 缺少空间投影字段导致 `World` 崩溃**：`Structures.settle_shield_hit`（`structures.ex:1302`）原写入裸线编码表而非 `record(shield_entry.body, wire, 1)`，触发 `PropertyObservation.in_window?/2` 崩溃。已修复并在 `momentum_slice3b_test.exs` 补回归测试。
+    2. **破盾石弹砸中无伤体素时 `KeyError :hp` 导致 `World` 崩溃**：`Structures.apply_voxel_mechanical_hit/4`（`structures.ex:1438`）原假设射线命中表带 `:hp` 键。已改为经 `VoxelRegion.World.Canonical.property_state(state, target)` 派生规范属性行，并在 `momentum_slice3b_test.exs` 补无伤体素回归测试。
+    3. **施法前摇误触发蓄势蹲姿态**：`VoxelMagicPresentation.cpp:564` 原判 `IsBraceHeld() || InputLimit < 0.99`，但施法前摇也会把 `input_limit` 设为 `0.35`。已改为仅在 `LocalM1->IsBraceHeld()` 为真时进入蓄势蹲。
+    4. **切片 3b 两个驻场预设维护功率过高、实机仅存活 0.72–0.83 s 即衰竭**：初版 `contact_shield`（`0.9×1.2×0.9 m`，80 kJ）与 `viscous_field`（`1.0×1.0×1.0 m`，100 kJ）维护功耗 >108 kW。已收敛为实用战斗规格：`contact_shield` 薄盾板（`0.20×1.20×1.20 m`，450 kJ，总价 784.8 kJ，`life_s = 20.53 s`）与 `viscous_field` 黏滞柱（`0.60×1.00×0.60 m`，500 kJ，总价 1001.3 kJ，`life_s = 16.06 s`），更新目录至 `291cf115...json` 并同步 `DA_MagicCatalogV5`，同时在 `momentum_slice3b_test.exs` 加入 `q.life_s >= 10.0` 回归门禁。
+  - **5 组真实 `L_Qinglan` 实机截图（已逐帧人工/视觉审查 `Saved/Tests/momentum-s3b-visual-verify/`）**：
+    1. **蓄势缓冲蹲 + 12 m 缓冲落地**（`brace_crouch_and_land`）：按住 `LeftControl` 清晰呈现深前倾蓄势蹲姿态（`AS_BracePose`）与左上 `蓄势缓冲` 徽章；12 m 蓄势着陆（14.68 m/s，8016 J）切为 `蓄势缓冲 · 缓冲落地`，播放屈膝吸收动作（`MM_Land`）并生成扩散缓冲尘环（`NS_BraceLand`），无重摔外伤。
+    2. **12 m 未蓄势重摔冲击**（`unbraced_fall_impact`）：14.51 m/s（7826 J）硬着陆显示 `重摔冲击` 提示、冷青白冲击环 + 径向尘云 + 高亮动能火花（`NS_MomentumImpact`）、踉跄受击动作（`MM_HitReact_Front_Med_01`）与左下躯干/腿部橙色创伤标记。
+    3. **火球冲击波击飞**（`knockback_blast`）：施法前摇保持站姿无误蹲，权威 `momentum.impulse`（`delta_speed = 6.22 m/s`）触发 `冲击击飞` 提示、方向性青白气浪锥（`NS_MomentumKnockback`）与受击姿态，随后落地衔接 `movement.impact`。
+    4. **破盾石弹砸木墙（`Burst source=2`）**（`slice3b_c3_showcase`）：站姿投掷无误蹲，命中木墙权威触发 `Burst(source=2, :mechanical_impact, 1476 J)`，画面呈现冷白撞击闪光、翻涌尘云与钢青色高速溅射火花（`NS_MechanicalImpact`）并正常扣除体素血量、服务端零崩溃。
+    5. **切片 3b C3 护盾 + 黏滞场 + 石弹撞盾与连锁崩解**（`slice3b_c3_showcase`，`s3b_vis_c3_5`）：经 10 MJ 蓄能石正式 `draw_2mj` 充能后同框释放冰青色晶格薄盾 `contact_shield`（`NS_ContactShield`）与琥珀紫红旋涡力场 `viscous_field`（`NS_ViscousField`）；`kinetic_boulder` 拖曳亮白气锥直击护盾触发 `voxel_structure_contact`（`hit=structure`）与 `NS_MechanicalImpact`，随后近距释放剂量引发护盾过载崩解（`live=4`，270 kJ 碎裂闪光与黑曜碎片飞溅）并连锁震碎邻近黏滞场（`live=4`，335 kJ 二次冲击云）。
+  - 临时隔离验证环境（`voxim-s3b-verify`、`voxim-s3b-verify-db`）已全部停止并清理。

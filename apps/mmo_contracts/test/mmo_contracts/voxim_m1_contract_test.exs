@@ -6,12 +6,13 @@ defmodule MmoContracts.VoximM1ContractTest do
   @root Path.expand("../../../../../Voxim/Docs/M1", __DIR__)
   Code.require_file(Path.join(@root, "tools/capture_movement_wire.exs"))
 
-  # 历史双方样本保持冻结；Hello 52 双方黄金字节落在 movement-wire-v52。
+  # 历史双方样本保持冻结；Hello 53 双方黄金字节落在 movement-wire-v53。
   @fixtures Path.join(@root, "fixtures/movement-wire-v43")
   @v42 Path.join(@root, "fixtures/movement-wire-v42")
   @v50 Path.join(@root, "fixtures/movement-wire-v50")
   @v51 Path.join(@root, "fixtures/movement-wire-v51")
   @v52 Path.join(@root, "fixtures/movement-wire-v52")
+  @v53 Path.join(@root, "fixtures/movement-wire-v53")
 
   defp replace(bytes, offset, value) do
     <<prefix::binary-size(^offset), _::binary-size(byte_size(^value)), rest::binary>> = bytes
@@ -67,9 +68,15 @@ defmodule MmoContracts.VoximM1ContractTest do
              "3f500289511b3b112e428b5e5b3724d4f4dd581dc2cdbd332e6a74283b41c0ea"
   end
 
-  test "非 Hello/Profile 消息仍消费实际双方冻结样本并逐字节相等" do
+  test "非 Hello/Profile/Solids 消息仍消费实际双方冻结样本并逐字节相等" do
     for {name, domain, value} <- VoximM1Vectors.vectors(),
-        name not in ["hello", "session_start", "profile_order"],
+        name not in [
+          "hello",
+          "session_start",
+          "profile_order",
+          "collision_applied",
+          "canonical_bootstrap"
+        ],
         producer <- ["elixir", "ue"] do
       golden = File.read!(Path.join(@fixtures, "#{producer}_#{name}.bin"))
       assert {:ok, ^value} = VoximM1Vectors.decode(domain, golden)
@@ -77,36 +84,132 @@ defmodule MmoContracts.VoximM1ContractTest do
     end
   end
 
-  test "历史双方 v42/v43/v50/v51 Hello 与旧 122 B Profile 拒绝；Hello 52 匹配 v2 profile_id" do
+  test "历史双方 v42/v43/v50/v51/v52 Hello、旧 122 B Profile 与无 solids 的旧 Voxel 帧拒绝；Hello 53 匹配 v2 profile_id" do
     {1, value, current} = packet("hello")
-    assert value.protocol_version == 52
+    assert value.protocol_version == 53
     assert {:ok, ^value} = Codec.decode(current)
 
-    for {version, fixtures} <- [{42, @v42}, {43, @fixtures}, {50, @v50}, {51, @v51}], producer <- ["elixir", "ue"] do
+    for {version, fixtures} <- [
+          {42, @v42},
+          {43, @fixtures},
+          {50, @v50},
+          {51, @v51},
+          {52, @v52}
+        ],
+        producer <- ["elixir", "ue"] do
       old = File.read!(Path.join(fixtures, "#{producer}_hello.bin"))
       assert binary_part(old, 9, 2) == <<version::16>>
       assert {:error, :invalid_m1_message} = Codec.decode(old)
     end
 
-    # 旧 122 B SessionStart 在新 154 B 解码器上必须显式拒绝。
+    # 旧 122 B SessionStart 与旧版未携带 solids/solid_ops 的 Voxel 帧在新解码器上必须显式拒绝。
     for producer <- ["elixir", "ue"] do
       old_start = File.read!(Path.join(@fixtures, "#{producer}_session_start.bin"))
       assert {:error, :invalid_m1_message} = Codec.decode(old_start)
+
+      old_applied = File.read!(Path.join(@v52, "#{producer}_collision_applied.bin"))
+      assert {:error, :invalid_m1_message} = Voxel.Codec.decode_m1(old_applied)
+
+      old_boot = File.read!(Path.join(@v52, "#{producer}_canonical_bootstrap.bin"))
+      assert {:error, :invalid_m1_message} = Voxel.Codec.decode_m1(old_boot)
     end
 
-    # Hello 52 双方黄金字节全量逐字节对拍（含 hello / session_start / profile_order / profile / profile_id）。
+    # Hello 53 双方黄金字节全量逐字节对拍（含 hello / collision_applied solid_ops / canonical_bootstrap solids / profile / profile_id）。
     for {name, domain, value} <- VoximM1Vectors.vectors(), producer <- ["elixir", "ue"] do
-      golden = File.read!(Path.join(@v52, "#{producer}_#{name}.bin"))
+      golden = File.read!(Path.join(@v53, "#{producer}_#{name}.bin"))
       assert {:ok, ^value} = VoximM1Vectors.decode(domain, golden)
       assert {:ok, ^golden} = VoximM1Vectors.encode(domain, value)
     end
 
     for producer <- ["elixir", "ue"] do
       assert Codec.encode_profile(VoximM1Vectors.profile()) ==
-               File.read!(Path.join(@v52, "#{producer}_profile.bin"))
+               File.read!(Path.join(@v53, "#{producer}_profile.bin"))
 
       assert Codec.profile_id(VoximM1Vectors.profile(), VoximM1Vectors.blocking_hash()) ==
-               File.read!(Path.join(@v52, "#{producer}_profile_id.bin"))
+               File.read!(Path.join(@v53, "#{producer}_profile_id.bin"))
+    end
+  end
+
+  test "Hello 53 静止结构 SolidCollider / SolidOp 往返且拒绝乱序、重复、seq=0、非正半尺寸与非有限浮点" do
+    {3, applied, applied_bytes} = packet("collision_applied")
+    assert {:ok, ^applied} = Voxel.Codec.decode_m1(applied_bytes)
+    assert length(applied.solid_ops) == 2
+
+    # 乱序与重复 (seq, n) 均拒绝。
+    for bad <- [
+          %{applied | solid_ops: Enum.reverse(applied.solid_ops)},
+          %{applied | solid_ops: [hd(applied.solid_ops), hd(applied.solid_ops)]},
+          %{applied | solid_ops: [%Voxel.SolidOp{op: :remove, seq: 0, n: 0}]},
+          %{
+            applied
+            | solid_ops: [
+                %Voxel.SolidOp{
+                  op: :set,
+                  seq: 100,
+                  n: 0,
+                  center_m: {0.0, 1.0, 0.0},
+                  half_m: {0.0, 1.0, 1.0}
+                }
+              ]
+          },
+          %{
+            applied
+            | solid_ops: [
+                %Voxel.SolidOp{
+                  op: :set,
+                  seq: 100,
+                  n: 0,
+                  center_m: {0.0, 1.0, 0.0},
+                  half_m: {1.0, -0.5, 1.0}
+                }
+              ]
+          }
+        ] do
+      {:ok, bad_bytes} = Voxel.Codec.encode_m1(bad)
+      assert {:error, :invalid_m1_message} = Voxel.Codec.decode_m1(bad_bytes)
+    end
+
+    # 非法 op=2 与 NaN 浮点均拒绝。
+    bad_op_offset = byte_size(applied_bytes) - 61 - 13
+    assert {:error, :invalid_m1_message} =
+             Voxel.Codec.decode_m1(replace(applied_bytes, bad_op_offset, <<2>>))
+
+    nan_offset = byte_size(applied_bytes) - 8
+    assert {:error, :invalid_m1_message} =
+             Voxel.Codec.decode_m1(replace(applied_bytes, nan_offset, <<0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x7F>>))
+
+    # CanonicalBootstrap 与 CollisionWindow 的 solids 往返及异常拒收。
+    boot = VoximM1Vectors.bootstrap()
+    {:ok, boot_bytes} = Voxel.Codec.encode_m1(boot)
+    assert {:ok, ^boot} = Voxel.Codec.decode_m1(boot_bytes)
+
+    window = %Voxel.CollisionWindow{
+      identity: boot.identity,
+      apply_tick: 0x100000123,
+      content_version: boot.content_version,
+      collision_revision: boot.collision_revision,
+      transaction_seq: boot.transaction_seq,
+      l0_min: boot.l0_min,
+      l0_max_exclusive: boot.l0_max_exclusive,
+      travel_min_m: boot.travel_min_m,
+      travel_max_exclusive_m: boot.travel_max_exclusive_m,
+      regions: boot.regions,
+      solids: boot.solids
+    }
+
+    {:ok, window_bytes} = Voxel.Codec.encode_m1(window)
+    assert {:ok, ^window} = Voxel.Codec.decode_m1(window_bytes)
+
+    for bad <- [
+          %{boot | solids: Enum.reverse(boot.solids)},
+          %{boot | solids: [hd(boot.solids), hd(boot.solids)]},
+          %{boot | solids: [%{hd(boot.solids) | seq: 0}]},
+          %{boot | solids: [%{hd(boot.solids) | half_m: {0.25, 0.0, 1.5}}]},
+          %{boot | solids: [%{hd(boot.solids) | half_m: {0.25, 1.25, -0.1}}]},
+          %{window | solids: Enum.reverse(window.solids)}
+        ] do
+      {:ok, bad_bytes} = Voxel.Codec.encode_m1(bad)
+      assert {:error, :invalid_m1_message} = Voxel.Codec.decode_m1(bad_bytes)
     end
   end
 
@@ -416,6 +519,7 @@ defmodule MmoContracts.VoximM1ContractTest do
     assert Map.keys(delta) |> Enum.sort() == [
              :__struct__,
              :chunks,
+             :solid_ops,
              :transaction,
              :transaction_seq
            ]

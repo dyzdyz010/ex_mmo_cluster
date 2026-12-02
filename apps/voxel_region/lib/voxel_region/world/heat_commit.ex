@@ -79,7 +79,7 @@ defmodule VoxelRegion.World.HeatCommit do
     remembered = System.monotonic_time(:microsecond)
     Observation.fanout(state, txn)
     fanned = System.monotonic_time(:microsecond)
-    Observation.fanout_canonical(state, txn, [], [], state)
+    state = Observation.fanout_canonical(state, txn, [], [], state)
     broadcast = System.monotonic_time(:microsecond)
 
     Logger.info(

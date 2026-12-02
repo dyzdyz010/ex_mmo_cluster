@@ -137,7 +137,7 @@ defmodule VoxelRegion.World.Structures do
     穿过（手感项，8b 实跑请用户确认，#28）。
   """
   require Logger
-  alias MmoContracts.Voxel.Codec
+  alias MmoContracts.Voxel.{Codec, SolidCollider}
   alias VoxelRegion.{Access, Damage}
   alias VoxelRegion.Magic.{Catalog, Momentum, Semblance, Structure}
   alias VoxelRegion.Magic.Program.Group
@@ -565,6 +565,101 @@ defmodule VoxelRegion.World.Structures do
   @doc "全部运行中结构的存在记录（live 1），观察快照用。"
   def records(state), do: Map.new(all(state), fn {id, e} -> {id, record(e.body, e.wire, 1)} end)
 
+  @doc """
+  动量切片 3c（C4）：返回全部可作为角色运动学碰撞体的静止 `cpl.contact` 结构列表，
+  按 `{seq, n}` 严格升序排列（过滤飞行中、冻结交付、`contact.enabled == false` 及非正半尺寸）。
+  """
+  def stationary_contact_solids(%{thermal: nil}), do: []
+
+  def stationary_contact_solids(%{thermal: thermal}),
+    do: stationary_contact_solids(Map.get(thermal, :structures, %{}))
+
+  def stationary_contact_solids(structures) when is_map(structures) do
+    for {{seq, n}, %{structure: s, body: body} = entry} <- Enum.sort(structures),
+        is_integer(seq) and seq >= 1 and is_integer(n) and n >= 0,
+        not Map.has_key?(entry, :delivery),
+        Structure.contact_enabled?(s),
+        body.flight == nil and zero_velocity?(body.velocity),
+        {hx, hy, hz} = body.half,
+        hx > 0 and hy > 0 and hz > 0,
+        {cx, cy, cz} = body.rest do
+      %SolidCollider{
+        seq: seq,
+        n: n,
+        center_m: {cx / 1, cy / 1, cz / 1},
+        half_m: {hx / 1, hy / 1, hz / 1}
+      }
+    end
+  end
+
+  @doc "同 `stationary_contact_solids/1`，返回 `%{{seq, n} => %SolidCollider{}}` 供 World 差异追踪。"
+  def stationary_contact_solids_map(state_or_structures),
+    do: Map.new(stationary_contact_solids(state_or_structures), fn s -> {{s.seq, s.n}, s} end)
+
+  defp zero_velocity?({vx, vy, vz}), do: vx == 0 and vy == 0 and vz == 0
+  defp zero_velocity?(_), do: false
+
+  @doc """
+  动量切片 3c（C4）：累计角色 `cid` 上报的单向结构接触载荷到本拍待结算表 `thermal.pending_contact_loads`；
+  仅对当前运行中结构累计（不持久化），返回 `{state, any_matched?}`。
+  """
+  def record_contact_load(%{thermal: nil} = state, _cid, _loads), do: {state, false}
+
+  def record_contact_load(state, cid, loads) when is_map(loads) do
+    structures = all(state)
+
+    {pending, matched?} =
+      Enum.reduce(loads, {Map.get(state.thermal, :pending_contact_loads, %{}), false}, fn
+        {sid, load}, {acc, hit?} when is_map(load) ->
+          if Map.has_key?(structures, sid) do
+            by_cid =
+              acc
+              |> Map.get(sid, %{})
+              |> Map.update(cid, normalize_contact_load(load), fn prev ->
+                %{
+                  impulse_ns: prev.impulse_ns + non_neg_float(Map.get(load, :impulse_ns, 0.0)),
+                  support_ticks:
+                    prev.support_ticks + non_neg_int(Map.get(load, :support_ticks, 0)),
+                  max_approach_mps:
+                    max(
+                      prev.max_approach_mps,
+                      non_neg_float(Map.get(load, :max_approach_mps, 0.0))
+                    ),
+                  hit_count: prev.hit_count + non_neg_int(Map.get(load, :hit_count, 0)),
+                  weight_n: max(prev.weight_n, non_neg_float(Map.get(load, :weight_n, 0.0)))
+                }
+              end)
+
+            {Map.put(acc, sid, by_cid), true}
+          else
+            {acc, hit?}
+          end
+
+        _, acc ->
+          acc
+      end)
+
+    if matched?,
+      do: {%{state | thermal: Map.put(state.thermal, :pending_contact_loads, pending)}, true},
+      else: {state, false}
+  end
+
+  defp normalize_contact_load(load) do
+    %{
+      impulse_ns: non_neg_float(Map.get(load, :impulse_ns, 0.0)),
+      support_ticks: non_neg_int(Map.get(load, :support_ticks, 0)),
+      max_approach_mps: non_neg_float(Map.get(load, :max_approach_mps, 0.0)),
+      hit_count: non_neg_int(Map.get(load, :hit_count, 0)),
+      weight_n: non_neg_float(Map.get(load, :weight_n, 0.0))
+    }
+  end
+
+  defp non_neg_float(v) when is_number(v) and v > 0, do: v * 1.0
+  defp non_neg_float(_), do: 0.0
+
+  defp non_neg_int(v) when is_integer(v) and v > 0, do: v
+  defp non_neg_int(_), do: 0
+
   # Q4-4 固定分箱（决策稿 §3.3）：装载、相干各 ⌊v·32⌋（v 取线上 u8 / 255）；温度 ⌊T / 25 K⌋；发光 0 单列，
   # 其余 ⌊ln(glow) / ln 1.1⌋；状态位与失效段直接比较。
   defp bins(wire) do
@@ -577,9 +672,15 @@ defmodule VoxelRegion.World.Structures do
   # 持久化（Q4-7）
   # ---------------------------------------------------------------------------
 
-  @doc "写出前的 `thermal`：结构条目换成显式字段 map（`Log` 的事务元数据与分页全局行共用）。"
-  def persisted_thermal(%{structures: structures} = thermal),
-    do: %{thermal | structures: Map.new(structures, fn {id, e} -> {id, to_record(e)} end)}
+  @doc "写出前的 `thermal`：结构条目换成显式字段 map（`Log` 的事务元数据与分页全局行共用），并剔除临时载荷表。"
+  def persisted_thermal(%{structures: structures} = thermal) do
+    thermal
+    |> Map.drop([:pending_contact_loads, :mech_dissipation_w])
+    |> Map.put(:structures, Map.new(structures, fn {id, e} -> {id, to_record(e)} end))
+  end
+
+  def persisted_thermal(%{} = thermal),
+    do: Map.drop(thermal, [:pending_contact_loads, :mech_dissipation_w])
 
   def persisted_thermal(thermal), do: thermal
 
@@ -934,6 +1035,9 @@ defmodule VoxelRegion.World.Structures do
       {releases, state} = take_releases(state)
       doses = release_doses(releases, ordered, neighbors, tick, catalog)
 
+      # 动量切片 3c（C4）：拍首取走本拍累计的角色单向接触载荷并清空待结算表。
+      {contact_loads, state} = take_contact_loads(state)
+
       # 触发预算（设计 §5.4，规则在 `MagicAdmission`）：拍首先按（首次推迟拍号, id）为推迟队列预占，余下的给本拍新触发。
       queued =
         for {id, e} <- ordered, item <- Map.get(e, :deferred, []), do: {id, e.body.caster, item}
@@ -958,7 +1062,12 @@ defmodule VoxelRegion.World.Structures do
       acc =
         Enum.reduce(ordered, acc, fn {id, entry}, acc ->
           step_started = System.monotonic_time(:microsecond)
-          imposed = %{fields: Map.get(fields, id, []), release_doses: Map.get(doses, id, [])}
+
+          imposed = %{
+            fields: Map.get(fields, id, []),
+            release_doses: Map.get(doses, id, []),
+            contact_loads: Map.get(contact_loads, id, %{})
+          }
 
           acc =
             step_one(
@@ -1036,132 +1145,183 @@ defmodule VoxelRegion.World.Structures do
             "woke=#{MagicAdmission.asleep?(entry)}"
         )
 
-    rate_env = rate_disturbance_env(state, s, body, catalog)
+    # 动量切片 3c（C4）：汇总本热拍（0.5 s）内角色对本结构的单向接触载荷，求出 contact.pressure（N，lin16）
+    # 与机械冲击载荷；静立支撑不触发冲量破坏，高速撞击按 cpl.contact 既有承载曲线扣减分段。
+    {pressure_n, mech_hit?, impact_load_mj} =
+      summarize_contact_loads(Map.get(imposed, :contact_loads, %{}), s)
 
-    inputs = %{
-      net_heat_j: heat_j,
-      feed_w: 0,
-      temperature_k: site.temperature_k,
-      cell_heat_capacity_j_per_k: site.cell_c,
-      embedded: site.embedded,
-      neighbors: neighbors_of(neighbors, id, site.position, catalog),
-      fields: imposed.fields,
-      release_doses: imposed.release_doses,
-      contact: first_edge,
-      rate_env: rate_env
-    }
-
-    {stepped, out} = Structure.step(s, inputs, tick, catalog)
-
-    # 第 12 步之后（设计 §5.4、魔法 v3）：先执行本结构已预占预算的推迟项（按首次推迟拍号），再按优先级为本拍新触发取预算；
-    # 取不到的推迟（同一规则至多一项）。非终止响应（resp.adjust）执行后继续推进其余触发；遇到终止响应（resp.release）即终止。
-    claimed = Map.get(acc.claimed, id, [])
-    queue = Map.get(entry, :deferred, []) -- claimed
-
-    {final, responses_out, contact?, budget, queue, fired} =
-      if stepped.status == :running do
-        candidates = Enum.map(claimed, &{:paid, &1}) ++ Enum.map(out.triggered, &{:new, &1})
-        run_triggers(stepped, candidates, acc.budget, queue, body.caster, tick, catalog, 0, [])
+    {s, state, collapsed_out} =
+      if impact_load_mj > 0 do
+        {s_loaded, load_out} = Structure.apply_contact_load(s, impact_load_mj, catalog)
+        {state, load_deposit} = execute(state, site, load_out.requests)
+        state = account(state, [load_out.ledger], load_deposit)
+        {s_loaded, state, {load_out, load_deposit}}
       else
-        # 本拍先行终止（衰竭等）：预占的预算退回给其后的结构，推迟队列随结构消失。
-        {stepped, [], false,
-         Enum.reduce(claimed, acc.budget, fn _, b ->
-           MagicAdmission.return_trigger(b, body.caster)
-         end), [], 0}
+        {s, state, nil}
       end
 
-    acc = %{acc | budget: budget, fired: acc.fired + fired}
+    if s.status != :running do
+      {:terminated, ending} = s.status
+      {load_out, load_deposit} = collapsed_out
+      claimed = Map.get(acc.claimed, id, [])
 
-    requests = out.requests ++ Enum.flat_map(responses_out, & &1.requests)
-    {state, deposit} = execute(state, site, requests)
-    ledgers = [out.ledger | Enum.map(responses_out, & &1.ledger)]
-    state = account(state, ledgers, deposit)
-    rounding = out.ledger.heat_rounding_mj
-    wire_source = if final.status == :running, do: final, else: stepped
-    wire = with_flight(Structure.wire({wire_source, out}), body.flight != nil)
+      budget =
+        Enum.reduce(claimed, acc.budget, fn _, b ->
+          MagicAdmission.return_trigger(b, body.caster)
+        end)
 
-    case final.status do
-      :running ->
-        # 第 11 步热节点休眠（设计 §5.3.2、Q7-W2，规则在 `MagicAdmission`）：已落地的热结构拍末判平静，连续计数达到
-        # `sleep_after/0` 即休眠（下一拍起不进热内核、线上 status 位 5）。飞行中与无〈热〉的结构不判，计数为 0。
-        was_asleep = MagicAdmission.asleep?(entry)
+      released_mj =
+        Enum.sum(for {:terminated, _, %{released_mj: mj}} <- load_out.events, do: mj)
 
-        calm =
-          if s.c_th_j_per_k != nil and body.flight == nil do
-            port_k = elem(port(final, 0.0, catalog), 0)
-            net_w = heat_j / (Structure.tick_ms() / 1000)
+      wire = Structure.refresh_wire(s, entry.wire, catalog)
+      state = %{state | thermal: Map.update!(state.thermal, :structures, &Map.delete(&1, id))}
+      {state, bursts} = release(state, id, site.position, released_mj, body, wire.temperature_k)
+      {body, _flight} = settle_flight(body)
+      log_end(state, id, body, ending, tick, released_mj, load_deposit, site, "hit=character_load")
 
-            calm? =
-              MagicAdmission.calm?(port_k, contact_temperatures(state, body), net_w, catalog)
+      %{
+        acc
+        | state: state,
+          budget: budget,
+          records:
+            Map.put(
+              acc.records,
+              id,
+              record(body, with_flight(wire, false), Codec.structure_end_live(ending))
+            ),
+          bursts: Map.merge(acc.bursts, bursts),
+          ended: acc.ended + 1
+      }
+    else
+      rate_env = rate_disturbance_env(state, s, body, catalog)
 
-            MagicAdmission.next_calm(Map.get(entry, :calm, 0), calm?)
-          else
-            0
-          end
+      inputs = %{
+        net_heat_j: heat_j,
+        feed_w: 0,
+        temperature_k: site.temperature_k,
+        cell_heat_capacity_j_per_k: site.cell_c,
+        embedded: site.embedded,
+        neighbors: neighbors_of(neighbors, id, site.position, catalog),
+        fields: imposed.fields,
+        release_doses: imposed.release_doses,
+        contact: first_edge,
+        contact_hit: first_edge or mech_hit?,
+        contact_pressure: pressure_n,
+        rate_env: rate_env
+      }
 
-        asleep = calm >= MagicAdmission.sleep_after()
-        wire = with_sleep(wire, asleep)
-        acc = %{acc | sleep: sleep_counts(acc.sleep, was_asleep, asleep)}
-        changed = bins(wire) != bins(entry.wire)
-        states = if changed, do: Map.put(acc.states, id, record(body, wire, 1)), else: acc.states
+      {stepped, out} = Structure.step(s, inputs, tick, catalog)
 
-        # 可观测面（AGENTS §3）：随状态增量（分箱改变时，每结构每拍至多一行）记下装载、稳态线与 env，越线可直接对照 x*。
-        if changed,
-          do:
-            Logger.info(
-              "voxel_structure_state sid=#{inspect(id)} tick=#{tick} load=#{out.metrics.load} x_star=#{out.metrics.steady_load} " <>
-                "env=#{out.metrics.env} coherence=#{out.metrics.coherence} status=#{inspect(wire.status)} temperature_k=#{site.temperature_k}"
+      # 第 12 步之后（设计 §5.4、魔法 v3）：先执行本结构已预占预算的推迟项（按首次推迟拍号），再按优先级为本拍新触发取预算；
+      # 取不到的推迟（同一规则至多一项）。非终止响应（resp.adjust）执行后继续推进其余触发；遇到终止响应（resp.release）即终止。
+      claimed = Map.get(acc.claimed, id, [])
+      queue = Map.get(entry, :deferred, []) -- claimed
+
+      {final, responses_out, contact?, budget, queue, fired} =
+        if stepped.status == :running do
+          candidates = Enum.map(claimed, &{:paid, &1}) ++ Enum.map(out.triggered, &{:new, &1})
+          run_triggers(stepped, candidates, acc.budget, queue, body.caster, tick, catalog, 0, [])
+        else
+          # 本拍先行终止（衰竭等）：预占的预算退回给其后的结构，推迟队列随结构消失。
+          {stepped, [], false,
+           Enum.reduce(claimed, acc.budget, fn _, b ->
+             MagicAdmission.return_trigger(b, body.caster)
+           end), [], 0}
+        end
+
+      acc = %{acc | budget: budget, fired: acc.fired + fired}
+
+      requests = out.requests ++ Enum.flat_map(responses_out, & &1.requests)
+      {state, deposit} = execute(state, site, requests)
+      ledgers = [out.ledger | Enum.map(responses_out, & &1.ledger)]
+      state = account(state, ledgers, deposit)
+      rounding = out.ledger.heat_rounding_mj
+      wire_source = if final.status == :running, do: final, else: stepped
+      wire = with_flight(Structure.wire({wire_source, out}), body.flight != nil)
+
+      case final.status do
+        :running ->
+          # 第 11 步热节点休眠（设计 §5.3.2、Q7-W2，规则在 `MagicAdmission`）：已落地的热结构拍末判平静，连续计数达到
+          # `sleep_after/0` 即休眠（下一拍起不进热内核、线上 status 位 5）。飞行中与无〈热〉的结构不判，计数为 0。
+          was_asleep = MagicAdmission.asleep?(entry)
+
+          calm =
+            if s.c_th_j_per_k != nil and body.flight == nil do
+              port_k = elem(port(final, 0.0, catalog), 0)
+              net_w = heat_j / (Structure.tick_ms() / 1000)
+
+              calm? =
+                MagicAdmission.calm?(port_k, contact_temperatures(state, body), net_w, catalog)
+
+              MagicAdmission.next_calm(Map.get(entry, :calm, 0), calm?)
+            else
+              0
+            end
+
+          asleep = calm >= MagicAdmission.sleep_after()
+          wire = with_sleep(wire, asleep)
+          acc = %{acc | sleep: sleep_counts(acc.sleep, was_asleep, asleep)}
+          changed = bins(wire) != bins(entry.wire)
+          states = if changed, do: Map.put(acc.states, id, record(body, wire, 1)), else: acc.states
+
+          # 可观测面（AGENTS §3）：随状态增量（分箱改变时，每结构每拍至多一行）记下装载、稳态线与 env，越线可直接对照 x*。
+          if changed,
+            do:
+              Logger.info(
+                "voxel_structure_state sid=#{inspect(id)} tick=#{tick} load=#{out.metrics.load} x_star=#{out.metrics.steady_load} " <>
+                  "env=#{out.metrics.env} coherence=#{out.metrics.coherence} status=#{inspect(wire.status)} temperature_k=#{site.temperature_k}"
+              )
+
+          entry =
+            %{entry | structure: final, wire: wire}
+            |> optional(:deferred, queue, [])
+            |> optional(:calm, calm, 0)
+            |> optional(:conducted, Map.get(entry, :conducted, false) or first_edge, false)
+
+          state = put_entry(state, id, entry)
+          %{acc | state: state, states: states, rounding: acc.rounding + rounding}
+
+        {:terminated, type} ->
+          # 终止类型即线上事件（Codec 唯一定义编号）。在飞行中终止（衰竭、〈满〉〈时〉触发的〈散〉等）的结构就地释放：
+          # 终态快照的落点与飞行终点取飞行驱动已推进到的位置（释放落不进格，全部计入辐射账，见 `site/3`）。
+          ending = if contact?, do: :contact, else: type
+          live = Codec.structure_end_live(ending)
+
+          released_mj =
+            Enum.sum(
+              for {:terminated, _, %{released_mj: mj}} <-
+                    out.events ++ Enum.flat_map(responses_out, & &1.events),
+                  do: mj
             )
 
-        entry =
-          %{entry | structure: final, wire: wire}
-          |> optional(:deferred, queue, [])
-          |> optional(:calm, calm, 0)
-          |> optional(:conducted, Map.get(entry, :conducted, false) or first_edge, false)
+          state = %{state | thermal: Map.update!(state.thermal, :structures, &Map.delete(&1, id))}
 
-        state = put_entry(state, id, entry)
-        %{acc | state: state, states: states, rounding: acc.rounding + rounding}
+          {state, bursts} =
+            release(state, id, site.position, released_mj, body, wire.temperature_k)
 
-      {:terminated, type} ->
-        # 终止类型即线上事件（Codec 唯一定义编号）。在飞行中终止（衰竭、〈满〉〈时〉触发的〈散〉等）的结构就地释放：
-        # 终态快照的落点与飞行终点取飞行驱动已推进到的位置（释放落不进格，全部计入辐射账，见 `site/3`）。
-        ending = if contact?, do: :contact, else: type
-        live = Codec.structure_end_live(ending)
+          {body, flight} = settle_flight(body)
+          cell_count = deposit |> Map.get(:cells, MapSet.new()) |> MapSet.size()
 
-        released_mj =
-          Enum.sum(
-            for {:terminated, _, %{released_mj: mj}} <-
-                  out.events ++ Enum.flat_map(responses_out, & &1.events),
-                do: mj
+          Logger.info(
+            "voxel_structure_end seq=#{state.seq + 1} sid=#{inspect(id)} cid=#{body.caster} live=#{live} type=#{ending} tick=#{tick} " <>
+              "released_mj=#{released_mj} heat_mj=#{deposit.heat_mj} radiation_mj=#{deposit.radiation_mj} " <>
+              "thermal_mj=#{deposit.thermal_mj} cell=#{inspect(site.deposit && Damage.macro(site.deposit))} protected=#{site.protected}" <>
+              if(cell_count > 1, do: " cells=#{cell_count}", else: "") <>
+              if(flight,
+                do: " in_flight=true flight_s=#{body.flight_s} path_m=#{path_m(body)}",
+                else: ""
+              )
           )
 
-        state = %{state | thermal: Map.update!(state.thermal, :structures, &Map.delete(&1, id))}
-
-        {state, bursts} =
-          release(state, id, site.position, released_mj, body, wire.temperature_k)
-
-        {body, flight} = settle_flight(body)
-        cell_count = deposit |> Map.get(:cells, MapSet.new()) |> MapSet.size()
-
-        Logger.info(
-          "voxel_structure_end seq=#{state.seq + 1} sid=#{inspect(id)} cid=#{body.caster} live=#{live} type=#{ending} tick=#{tick} " <>
-            "released_mj=#{released_mj} heat_mj=#{deposit.heat_mj} radiation_mj=#{deposit.radiation_mj} " <>
-            "thermal_mj=#{deposit.thermal_mj} cell=#{inspect(site.deposit && Damage.macro(site.deposit))} protected=#{site.protected}" <>
-            if(cell_count > 1, do: " cells=#{cell_count}", else: "") <>
-            if(flight,
-              do: " in_flight=true flight_s=#{body.flight_s} path_m=#{path_m(body)}",
-              else: ""
-            )
-        )
-
-        %{
-          acc
-          | state: state,
-            records: Map.put(acc.records, id, record(body, with_flight(wire, false), live)),
-            bursts: Map.merge(acc.bursts, bursts),
-            ended: acc.ended + 1,
-            rounding: acc.rounding + rounding
-        }
+          %{
+            acc
+            | state: state,
+              records: Map.put(acc.records, id, record(body, with_flight(wire, false), live)),
+              bursts: Map.merge(acc.bursts, bursts),
+              ended: acc.ended + 1,
+              rounding: acc.rounding + rounding
+          }
+      end
     end
   end
 
@@ -1435,8 +1595,7 @@ defmodule VoxelRegion.World.Structures do
         if dmg <= 0.0 do
           {state, [], []}
         else
-          key = Damage.key(target)
-          existing = Map.get(state.damage, key, target)
+          existing = VoxelRegion.World.Canonical.property_state(state, target)
           next_hp = max(0.0, existing.hp - dmg)
           row = %{existing | hp: next_hp, seq: state.seq + 1, request_id: 0}
           dead = if next_hp == 0.0, do: [row], else: []
@@ -2332,6 +2491,44 @@ defmodule VoxelRegion.World.Structures do
   defp take_releases(%{thermal: thermal} = state) do
     {releases, thermal} = Map.pop(thermal, :structure_releases, [])
     {releases, %{state | thermal: thermal}}
+  end
+
+  # 热拍拍首取走本拍累计的角色单向接触载荷（用完清空：键随之删除）。
+  defp take_contact_loads(%{thermal: thermal} = state) do
+    {loads, thermal} = Map.pop(thermal, :pending_contact_loads, %{})
+    {loads, %{state | thermal: thermal}}
+  end
+
+  # 动量切片 3c（C4）：把单热拍（dt = 0.5 s = 30 个 60 Hz 模拟拍）内各角色对同一结构的载荷汇总为：
+  # - `pressure_n`（牛顿近似，lin16 `0..65535`）：Σ impulse_ns / 0.5 + Σ_cid min(support_ticks / 30.0, 1.0) * weight_n
+  # - `mech_hit?`：本拍是否发生法向接触冲击
+  # - `impact_load_mj`：仅对明显撞击（max_approach_mps >= 1.5 m/s 且 impulse_ns > 0）换算机械冲击能量，
+  #   避免角色静立或轻步行走在桥面上消耗护盾/桥板承载分段。
+  defp summarize_contact_loads(by_cid, _s) when map_size(by_cid) == 0, do: {0, false, 0}
+
+  defp summarize_contact_loads(by_cid, s) do
+    dt_s = Structure.tick_ms() / 1000.0
+
+    {total_impulse_ns, total_hits, max_approach, support_force_n} =
+      Enum.reduce(by_cid, {0.0, 0, 0.0, 0.0}, fn {_cid, l}, {imp, hits, app, sup} ->
+        {
+          imp + l.impulse_ns,
+          hits + l.hit_count,
+          max(app, l.max_approach_mps),
+          sup + min(l.support_ticks / 30.0, 1.0) * l.weight_n
+        }
+      end)
+
+    raw_n = total_impulse_ns / dt_s + support_force_n
+    pressure_n = raw_n |> max(0.0) |> min(65_535.0) |> round()
+    mech_hit? = total_impulse_ns > 0.0 or total_hits > 0
+
+    impact_load_mj =
+      if total_impulse_ns > 0.0 and max_approach >= 1.5 and Structure.contact_enabled?(s),
+        do: round(0.5 * total_impulse_ns * max_approach * 1000),
+        else: 0
+
+    {pressure_n, mech_hit?, impact_load_mj}
   end
 
   # 第 6 步的剂量输入（`Structure.step/4` 的 `release_doses`）：`releases` 是上一热拍以来的全部释放事件（按终止先后），

@@ -1,13 +1,15 @@
 defmodule SceneServer.Movement.CollisionUpdates do
   @moduledoc "World 的唯一 FIFO：自然事务一次安装，marker 截断本 tick 的前缀。"
-  alias MmoContracts.Voxel.{CanonicalDelta, CanonicalSnapshot}
+  alias MmoContracts.Voxel.{CanonicalDelta, CanonicalSnapshot, SolidCollider, SolidOp}
 
   defstruct [
     :world,
     :native,
     :baseline_world,
     :baseline_transaction_seq,
+    baseline_solids: %{},
     artifacts: %{},
+    solid_artifacts: %{},
     revisions: [],
     queue: :queue.new(),
     revision: 0,
@@ -16,13 +18,22 @@ defmodule SceneServer.Movement.CollisionUpdates do
     queue_wait_us: 0
   ]
 
-  @doc "Scene 发布只读派生 world；覆盖 artifact 只引用收到的不可变 chunk。"
+  @doc "Scene 发布只读派生 world；覆盖 artifact 只引用收到的不可变 chunk 与静止结构碰撞体。"
   def new(native), do: %__MODULE__{native: native, world: native.new_world()}
+
+  @doc "当前已安装碰撞版本对应的静止结构碰撞体表（%{{seq, n} => %SolidCollider{}}）。"
+  def solids(updates), do: Map.get(updates.solid_artifacts, updates.revision, %{})
 
   @doc "仅在无角色的首次快照安装完整世界。"
   def initialize(updates, %CanonicalSnapshot{} = snapshot) do
+    solids = Map.get(snapshot, :solids, [])
+
     {us, world} =
-      :timer.tc(fn -> updates.native.set_chunks(updates.world, operations(snapshot.chunks)) end)
+      :timer.tc(fn ->
+        apply_native(updates.native, updates.world, snapshot.chunks, solids)
+      end)
+
+    solids_map = solids_map(solids)
 
     %{
       updates
@@ -32,8 +43,10 @@ defmodule SceneServer.Movement.CollisionUpdates do
         build_us: us,
         baseline_world: world,
         baseline_transaction_seq: snapshot.transaction_seq,
+        baseline_solids: solids_map,
         revisions: [{0, 1, world}],
-        artifacts: %{1 => %{}}
+        artifacts: %{1 => %{}},
+        solid_artifacts: %{1 => solids_map}
     }
   end
 
@@ -45,17 +58,19 @@ defmodule SceneServer.Movement.CollisionUpdates do
       updates
       | artifacts: %{1 => Map.new(snapshot.chunks, &{&1.coord, &1})},
         baseline_world: nil,
-        baseline_transaction_seq: nil
+        baseline_transaction_seq: nil,
+        baseline_solids: %{}
     }
   end
 
   @doc "在 FIFO 快照切点替换完整占用，旧版本保留到历史锚点退休。"
   def replace_window(updates, snapshot, tick) do
     true = snapshot.transaction_seq == updates.transaction_seq
+    solids = Map.get(snapshot, :solids, [])
 
     {us, world} =
       :timer.tc(fn ->
-        updates.native.set_chunks(updates.native.new_world(), operations(snapshot.chunks))
+        apply_native(updates.native, updates.native.new_world(), snapshot.chunks, solids)
       end)
 
     revision = updates.revision + 1
@@ -66,32 +81,46 @@ defmodule SceneServer.Movement.CollisionUpdates do
         revision: revision,
         build_us: updates.build_us + us,
         revisions: [{tick, revision, world} | updates.revisions],
-        artifacts: Map.put(updates.artifacts, revision, Map.new(snapshot.chunks, &{&1.coord, &1}))
+        artifacts: Map.put(updates.artifacts, revision, Map.new(snapshot.chunks, &{&1.coord, &1})),
+        solid_artifacts: Map.put(updates.solid_artifacts, revision, solids_map(solids))
     }
   end
 
-  @doc "跨区导出仍需回放的窗口占用和尚未消费的 canonical 队列。"
+  @doc "跨区导出仍需回放的窗口占用、静止结构碰撞体和尚未消费的 canonical 队列。"
   def export_stream_checkpoint(updates, tick) do
     revisions =
       retained_revisions(updates.revisions, tick)
       |> Enum.map(fn {t, r, _} -> {t, r, Map.fetch!(updates.artifacts, r)} end)
 
+    revision_ids = Enum.map(revisions, &elem(&1, 1))
+
     %{
       transaction_seq: updates.transaction_seq,
       revision: updates.revision,
       revisions: revisions,
+      solid_artifacts: Map.take(updates.solid_artifacts, revision_ids),
       queue: updates.queue
     }
   end
 
-  @doc "仅从交接的权威占用重建历史碰撞，不依赖目标 Scene 的初始窗口。"
+  @doc "仅从交接的权威占用与静止结构碰撞体重建历史碰撞，不依赖目标 Scene 的初始窗口。"
   def import_stream_checkpoint(updates, checkpoint) do
+    solid_arts = Map.get(checkpoint, :solid_artifacts, %{})
+
     revisions =
       Enum.map(checkpoint.revisions, fn {tick, revision, chunks} ->
+        solids =
+          solid_arts
+          |> Map.get(revision, %{})
+          |> Map.values()
+          |> Enum.sort_by(&{&1.seq, &1.n})
+
         world =
-          updates.native.set_chunks(
+          apply_native(
+            updates.native,
             updates.native.new_world(),
-            chunks |> Map.values() |> Enum.sort_by(& &1.coord) |> operations()
+            chunks |> Map.values() |> Enum.sort_by(& &1.coord),
+            solids
           )
 
         {tick, revision, world}
@@ -101,9 +130,12 @@ defmodule SceneServer.Movement.CollisionUpdates do
       updates
       | baseline_world: nil,
         baseline_transaction_seq: nil,
+        baseline_solids: %{},
         world: elem(hd(revisions), 2),
         revisions: revisions,
         artifacts: Map.new(checkpoint.revisions, fn {_, r, chunks} -> {r, chunks} end),
+        solid_artifacts:
+          Map.new(checkpoint.revisions, fn {_, r, _} -> {r, Map.get(solid_arts, r, %{})} end),
         transaction_seq: checkpoint.transaction_seq,
         revision: checkpoint.revision,
         queue: checkpoint.queue
@@ -119,9 +151,15 @@ defmodule SceneServer.Movement.CollisionUpdates do
   @doc "提交本世界 tick 的派生碰撞版本；不可变 binary 与旧版本共享。"
   def record_tick(updates, tick, events) do
     Enum.reduce(events, updates, fn
-      {:delta, %{chunks: [_ | _] = chunks}, revision, _}, u ->
-        u = record_artifact(u, revision, chunks)
-        %{u | revisions: [{tick, revision, u.world} | u.revisions]}
+      {:delta, %{chunks: chunks} = delta, revision, _}, u ->
+        solid_ops = Map.get(delta, :solid_ops, [])
+
+        if chunks != [] or solid_ops != [] do
+          u = u |> record_artifact(revision, chunks) |> record_solid_artifact(revision, solid_ops)
+          %{u | revisions: [{tick, revision, u.world} | u.revisions]}
+        else
+          u
+        end
 
       _, u ->
         u
@@ -132,8 +170,17 @@ defmodule SceneServer.Movement.CollisionUpdates do
   def ingest_publication(updates, _tick, seq, revision, versions, events) do
     updates =
       Enum.reduce(events, updates, fn
-        {_, _, r, [_ | _] = chunks, _}, u -> record_artifact(u, r, chunks)
-        _, u -> u
+        {_, _, r, chunks, delta}, u ->
+          solid_ops = if is_map(delta), do: Map.get(delta, :solid_ops, []), else: []
+
+          if chunks != [] or solid_ops != [] do
+            u |> record_artifact(r, chunks) |> record_solid_artifact(r, solid_ops)
+          else
+            u
+          end
+
+        _, u ->
+          u
       end)
 
     world =
@@ -159,36 +206,45 @@ defmodule SceneServer.Movement.CollisionUpdates do
         {tick, revision, Map.fetch!(updates.artifacts, revision)}
       end)
 
+    revision_ids = Enum.map(revisions, &elem(&1, 1))
+
     %{
       baseline_transaction_seq: updates.baseline_transaction_seq,
       transaction_seq: updates.transaction_seq,
       revision: updates.revision,
-      revisions: revisions
+      revisions: revisions,
+      solid_artifacts: Map.take(updates.solid_artifacts, revision_ids)
     }
   end
 
   @doc "从共同初始基线恢复源历史；目标当前进度不改变源已发布的 tick/N/R。"
   def import_checkpoint(updates, %{baseline_transaction_seq: baseline} = checkpoint)
       when baseline == updates.baseline_transaction_seq do
-    {us, {revisions, _, _}} =
+    solid_arts = Map.get(checkpoint, :solid_artifacts, %{})
+
+    {us, {revisions, _, _, _}} =
       :timer.tc(fn ->
         checkpoint.revisions
         |> Enum.reverse()
         |> Enum.reduce(
-          {[], updates.baseline_world, %{}},
-          fn {tick, revision, overrides}, {revisions, previous_world, previous_overrides} ->
+          {[], updates.baseline_world, %{}, updates.baseline_solids},
+          fn {tick, revision, overrides},
+             {revisions, previous_world, previous_overrides, previous_solids} ->
             chunks =
               overrides
               |> Enum.reject(fn {coord, chunk} -> Map.get(previous_overrides, coord) == chunk end)
               |> Enum.sort_by(&elem(&1, 0))
               |> Enum.map(&elem(&1, 1))
 
-            world =
-              if chunks == [],
-                do: previous_world,
-                else: updates.native.set_chunks(previous_world, operations(chunks))
+            next_solids = Map.get(solid_arts, revision, previous_solids)
+            solid_ops = diff_solids(previous_solids, next_solids)
 
-            {[{tick, revision, world} | revisions], world, overrides}
+            world =
+              if chunks == [] and solid_ops == [],
+                do: previous_world,
+                else: apply_native(updates.native, previous_world, chunks, solid_ops)
+
+            {[{tick, revision, world} | revisions], world, overrides, next_solids}
           end
         )
       end)
@@ -196,12 +252,18 @@ defmodule SceneServer.Movement.CollisionUpdates do
     artifacts =
       Map.new(checkpoint.revisions, fn {_, revision, overrides} -> {revision, overrides} end)
 
+    solid_artifacts =
+      Map.new(checkpoint.revisions, fn {_, revision, _} ->
+        {revision, Map.get(solid_arts, revision, updates.baseline_solids)}
+      end)
+
     {:ok,
      %{
        updates
        | world: elem(hd(revisions), 2),
          revisions: revisions,
          artifacts: artifacts,
+         solid_artifacts: solid_artifacts,
          transaction_seq: checkpoint.transaction_seq,
          revision: checkpoint.revision,
          queue: :queue.new(),
@@ -221,8 +283,10 @@ defmodule SceneServer.Movement.CollisionUpdates do
   @doc "所有角色已执行的最早模拟 tick 之前只保留一份锚点版本。"
   def retire_before(updates, tick) do
     revisions = retained_revisions(updates.revisions, tick)
-    artifacts = Map.take(updates.artifacts, Enum.map(revisions, &elem(&1, 1)))
-    %{updates | revisions: revisions, artifacts: artifacts}
+    keep = Enum.map(revisions, &elem(&1, 1))
+    artifacts = Map.take(updates.artifacts, keep)
+    solid_artifacts = Map.take(updates.solid_artifacts, keep)
+    %{updates | revisions: revisions, artifacts: artifacts, solid_artifacts: solid_artifacts}
   end
 
   defp retained_revisions(revisions, tick) do
@@ -239,6 +303,12 @@ defmodule SceneServer.Movement.CollisionUpdates do
     %{updates | artifacts: Map.put(updates.artifacts, revision, overrides)}
   end
 
+  defp record_solid_artifact(updates, revision, solid_ops) do
+    prev = Map.get(updates.solid_artifacts, revision - 1, %{})
+    next = apply_solid_ops(prev, solid_ops)
+    %{updates | solid_artifacts: Map.put(updates.solid_artifacts, revision, next)}
+  end
+
   defp consume(updates, now, changed, events) do
     case :queue.peek(updates.queue) do
       :empty ->
@@ -248,20 +318,23 @@ defmodule SceneServer.Movement.CollisionUpdates do
         {{:value, _}, queue} = :queue.out(updates.queue)
         {%{updates | queue: queue}, Enum.reverse([{:marker, ref, snapshot} | events])}
 
-      {:value, {%CanonicalDelta{chunks: chunks}, _}} when changed and chunks != [] ->
+      {:value, {%CanonicalDelta{chunks: chunks, solid_ops: solid_ops}, _}}
+      when changed and (chunks != [] or solid_ops != []) ->
         {updates, Enum.reverse(events)}
 
       {:value, {%CanonicalDelta{} = delta, received}} ->
         {{:value, _}, queue} = :queue.out(updates.queue)
         true = delta.transaction_seq == updates.transaction_seq + 1
+        solid_ops = Map.get(delta, :solid_ops, [])
+        has_collision = delta.chunks != [] or solid_ops != []
 
         {us, revision, world} =
-          if delta.chunks == [] do
+          if not has_collision do
             {0, updates.revision, updates.world}
           else
             {us, world} =
               :timer.tc(fn ->
-                updates.native.set_chunks(updates.world, operations(delta.chunks))
+                apply_native(updates.native, updates.world, delta.chunks, solid_ops)
               end)
 
             {us, updates.revision + 1, world}
@@ -277,14 +350,62 @@ defmodule SceneServer.Movement.CollisionUpdates do
             queue_wait_us: max(updates.queue_wait_us, now - received)
         }
 
-        consume(updates, now, changed or delta.chunks != [], [
+        consume(updates, now, changed or has_collision, [
           {:delta, delta, revision, us} | events
         ])
     end
   end
 
+  # 无静止结构变更时走原有 set_chunks 入口，兼容仅代理 set_chunks 的测试观测探针。
+  defp apply_native(native, world, chunks, []),
+    do: native.set_chunks(world, operations(chunks))
+
+  defp apply_native(native, world, chunks, solid_ops),
+    do: native.apply_updates(world, operations(chunks), solid_operations(solid_ops))
+
+  defp solids_map(solids),
+    do: Map.new(solids, fn %SolidCollider{seq: seq, n: n} = s -> {{seq, n}, s} end)
+
+  defp apply_solid_ops(solids, ops) do
+    Enum.reduce(ops, solids, fn
+      %SolidOp{op: :remove, seq: seq, n: n}, acc ->
+        Map.delete(acc, {seq, n})
+
+      %SolidOp{op: :set, seq: seq, n: n, center_m: c, half_m: h}, acc ->
+        Map.put(acc, {seq, n}, %SolidCollider{seq: seq, n: n, center_m: c, half_m: h})
+    end)
+  end
+
+  defp diff_solids(prev, curr) when prev == curr, do: []
+
+  defp diff_solids(prev, curr) do
+    keys = (Map.keys(prev) ++ Map.keys(curr)) |> Enum.uniq() |> Enum.sort()
+
+    Enum.flat_map(keys, fn {seq, n} = key ->
+      case {Map.get(prev, key), Map.get(curr, key)} do
+        {same, same} ->
+          []
+
+        {_, %SolidCollider{center_m: c, half_m: h}} ->
+          [%SolidOp{op: :set, seq: seq, n: n, center_m: c, half_m: h}]
+
+        {%SolidCollider{}, nil} ->
+          [%SolidOp{op: :remove, seq: seq, n: n}]
+      end
+    end)
+  end
+
   @doc "按 W1 已保证的坐标序交 P1，仅转换 POD，不重新查询 World。"
   def operations(chunks) do
     Enum.map(chunks, fn c -> {:set, c.coord, c.n, c.scale_m, c.origin_m, c.cells} end)
+  end
+
+  @doc "把有序 `SolidCollider` / `SolidOp` 列表转换为共享运动核 NIF 接受的 POD tuple。"
+  def solid_operations(ops) do
+    Enum.map(ops, fn
+      %SolidOp{op: :remove, seq: seq, n: n} -> {:remove, seq, n}
+      %SolidOp{op: :set, seq: seq, n: n, center_m: c, half_m: h} -> {:set, seq, n, c, h}
+      %SolidCollider{seq: seq, n: n, center_m: c, half_m: h} -> {:set, seq, n, c, h}
+    end)
   end
 end

@@ -146,7 +146,7 @@ defmodule VoxelRegion.World.Casting do
       :ok ->
         next = Log.remember_entry(next, txn)
         Observation.fanout(next, txn)
-        Observation.fanout_canonical(next, txn, [], [], state)
+        next = Observation.fanout_canonical(next, txn, [], [], state)
         Logger.info("voxel_caster_grant seq=#{next.seq} cid=#{cid} granted_mj=#{@initial_charge_mj}")
         {:ok, next}
 
@@ -878,7 +878,7 @@ defmodule VoxelRegion.World.Casting do
         unless checked.previous, do: Process.monitor(actor.player)
         next = Log.remember_entry(next, txn)
         Observation.fanout(next, txn)
-        Observation.fanout_canonical(next, txn, [], [], before)
+        next = Observation.fanout_canonical(next, txn, [], [], before)
 
         Logger.info(
           "voxel_spell seq=#{seq} cid=#{cid} request_id=#{request.request_id} kind=#{program.kind} " <>
@@ -910,7 +910,7 @@ defmodule VoxelRegion.World.Casting do
     with :ok <- Log.append_log(state, next, txn, principal) do
       next = Log.remember_entry(next, txn)
       Observation.fanout(next, txn)
-      Observation.fanout_canonical(next, txn, [], [], state)
+      next = Observation.fanout_canonical(next, txn, [], [], state)
       {:ok, next}
     end
   end

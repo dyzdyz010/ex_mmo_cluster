@@ -9,7 +9,8 @@ defmodule MmoContracts.Voxel.Codec do
          collision_revision: :u64,
          transaction_seq: :u64,
          apply_tick: :u64,
-         changed_chunks: {:array, :u32, :coord}
+         changed_chunks: {:array, :u32, :coord},
+         solid_ops: {:array, :u32, :solid_op}
        ]},
     2 =>
       {Voxel.CanonicalBootstrap,
@@ -22,7 +23,8 @@ defmodule MmoContracts.Voxel.Codec do
          l0_max_exclusive: :coord,
          travel_min_m: :vec3,
          travel_max_exclusive_m: :vec3,
-         regions: {:array, :u32, :region}
+         regions: {:array, :u32, :region},
+         solids: {:array, :u32, :solid}
        ]},
     3 =>
       {Voxel.TimelineFence,
@@ -39,7 +41,8 @@ defmodule MmoContracts.Voxel.Codec do
          l0_max_exclusive: :coord,
          travel_min_m: :vec3,
          travel_max_exclusive_m: :vec3,
-         regions: {:array, :u32, :region}
+         regions: {:array, :u32, :region},
+         solids: {:array, :u32, :solid}
        ]},
     5 =>
       {Voxel.PropertyBatch,
@@ -1249,8 +1252,10 @@ defmodule MmoContracts.Voxel.Codec do
 
   defp decode_coarse(_, _, _), do: {:error, :invalid_entry}
 
-  defp accept_m1(%Voxel.CollisionApplied{changed_chunks: chunks}),
-    do: MmoContracts.Session.Wire.ordered!(chunks)
+  defp accept_m1(%Voxel.CollisionApplied{changed_chunks: chunks, solid_ops: solid_ops}) do
+    MmoContracts.Session.Wire.ordered!(chunks)
+    MmoContracts.Session.Wire.ordered!(Enum.map(solid_ops, &{&1.seq, &1.n}))
+  end
 
   defp accept_m1(%module{} = value)
        when module in [Voxel.CanonicalBootstrap, Voxel.CollisionWindow] do
@@ -1274,6 +1279,8 @@ defmodule MmoContracts.Voxel.Codec do
 
       {:ok, _} = Voxel.Payload.decode_body(raw, header.version)
     end)
+
+    MmoContracts.Session.Wire.ordered!(Enum.map(value.solids, &{&1.seq, &1.n}))
   end
 
   defp accept_m1(%Voxel.PropertyBatch{

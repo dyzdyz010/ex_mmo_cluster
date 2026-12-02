@@ -10,9 +10,9 @@ defmodule VoxelRegion.World.Observation do
   alias VoxelRegion.Damage
   alias VoxelRegion.{CollisionSource, Prefab}
   alias VoxelRegion.AnimaField
-  alias MmoContracts.Voxel.{CanonicalDelta, CanonicalSnapshot, Codec}
+  alias MmoContracts.Voxel.{CanonicalDelta, CanonicalSnapshot, Codec, SolidCollider, SolidOp}
   import VoxelRegion.World.Canonical
-  alias VoxelRegion.World.{Payloads}
+  alias VoxelRegion.World.{Payloads, Structures}
 
   # ---- 订阅
 
@@ -51,9 +51,21 @@ defmodule VoxelRegion.World.Observation do
       regions_done = System.monotonic_time(:microsecond)
       state = if geometry == nil, do: prepare_component_cache(state, box), else: state
 
+      solids =
+        state
+        |> Structures.stationary_contact_solids()
+        |> Enum.filter(&VoxelRegion.PropertyObservation.solid_in_window?(&1, box))
+
       snapshot =
-        %CanonicalSnapshot{content_version: state.cv, transaction_seq: state.seq, l0_min: l0_min,
-          l0_max_exclusive: l0_max, regions: regions, chunks: []}
+        %CanonicalSnapshot{
+          content_version: state.cv,
+          transaction_seq: state.seq,
+          l0_min: l0_min,
+          l0_max_exclusive: l0_max,
+          regions: regions,
+          chunks: [],
+          solids: solids
+        }
         |> Map.merge(property_snapshot(state, box, geometry))
         |> Map.put(:food_receipts, state.food_receipts)
 
@@ -526,14 +538,64 @@ defmodule VoxelRegion.World.Observation do
     end
   end
 
+  @doc "比较前后静止接触碰撞体表，产出按 `{seq, n}` 严格升序排列的最小 `SolidOp` 增量列表。"
+  def diff_contact_solids(prev, curr) when prev == curr, do: []
+
+  def diff_contact_solids(prev, curr) do
+    keys = (Map.keys(prev) ++ Map.keys(curr)) |> Enum.uniq() |> Enum.sort()
+
+    Enum.flat_map(keys, fn {seq, n} = key ->
+      case {Map.get(prev, key), Map.get(curr, key)} do
+        {same, same} ->
+          []
+
+        {_, %SolidCollider{center_m: c, half_m: h}} ->
+          [%SolidOp{op: :set, seq: seq, n: n, center_m: c, half_m: h}]
+
+        {%SolidCollider{}, nil} ->
+          [%SolidOp{op: :remove, seq: seq, n: n}]
+      end
+    end)
+  end
+
+  @doc "按订阅窗口 `box` 投影静止接触碰撞体增量，保持 `{seq, n}` 严格升序且不向无关窗口广播移除。"
+  def project_solid_ops([], _prev_solids, _box), do: []
+
+  def project_solid_ops(ops, prev_solids, box) do
+    Enum.flat_map(ops, fn
+      %SolidOp{op: :set, seq: seq, n: n, center_m: center} = op ->
+        cond do
+          VoxelRegion.PropertyObservation.solid_point_in_window?(center, box) ->
+            [op]
+
+          match?(%SolidCollider{}, Map.get(prev_solids, {seq, n})) and
+              VoxelRegion.PropertyObservation.solid_in_window?(Map.fetch!(prev_solids, {seq, n}), box) ->
+            [%SolidOp{op: :remove, seq: seq, n: n}]
+
+          true ->
+            []
+        end
+
+      %SolidOp{op: :remove, seq: seq, n: n} = op ->
+        if match?(%SolidCollider{}, Map.get(prev_solids, {seq, n})) and
+             VoxelRegion.PropertyObservation.solid_in_window?(Map.fetch!(prev_solids, {seq, n}), box) do
+          [op]
+        else
+          []
+        end
+    end)
+  end
+
   def fanout_canonical(
-         %{canonical_subs: subs, replica_subs: replicas},
+         %{canonical_subs: subs, replica_subs: replicas} = state,
          _txn,
          _chunks,
          _keys,
          _before
        )
-       when map_size(subs) == 0 and map_size(replicas) == 0, do: :ok
+       when map_size(subs) == 0 and map_size(replicas) == 0 do
+    %{state | published_contact_solids: Structures.stationary_contact_solids_map(state)}
+  end
 
   def fanout_canonical(state, %{coord: _} = entry, chunks, keys, before) do
     fanout_canonical(
@@ -550,6 +612,9 @@ defmodule VoxelRegion.World.Observation do
 
   def fanout_canonical(state, transaction, chunks, keys, before) do
     transaction = property_transaction(before, state, transaction)
+    prev_solids = Map.get(state, :published_contact_solids, %{})
+    curr_solids = Structures.stationary_contact_solids_map(state)
+    all_solid_ops = diff_contact_solids(prev_solids, curr_solids)
 
     Enum.each(state.canonical_subs, fn {pid, box} ->
       # 只读验收证据：真实 canonical 订阅的投影前流动帧，保留排他上界。
@@ -563,7 +628,8 @@ defmodule VoxelRegion.World.Observation do
       delta = %CanonicalDelta{
         transaction_seq: state.seq,
         transaction: VoxelRegion.PropertyObservation.project(transaction, box),
-        chunks: Enum.filter(chunks, &CollisionSource.in_box?(&1.coord, box))
+        chunks: Enum.filter(chunks, &CollisionSource.in_box?(&1.coord, box)),
+        solid_ops: project_solid_ops(all_solid_ops, prev_solids, box)
       }
 
       send(Map.fetch!(state.canonical_feeds, pid), {:canonical_delta, delta})
@@ -610,7 +676,8 @@ defmodule VoxelRegion.World.Observation do
       delta = %CanonicalDelta{
         transaction_seq: state.seq,
         transaction: VoxelRegion.PropertyObservation.project(transaction, box),
-        chunks: Enum.filter(chunks, &CollisionSource.in_box?(&1.coord, box))
+        chunks: Enum.filter(chunks, &CollisionSource.in_box?(&1.coord, box)),
+        solid_ops: project_solid_ops(all_solid_ops, prev_solids, box)
       }
 
       send(
@@ -619,6 +686,8 @@ defmodule VoxelRegion.World.Observation do
          Enum.filter(regions, &MapSet.member?(wanted, elem(&1, 0)))}
       )
     end)
+
+    %{state | published_contact_solids: curr_solids}
   end
 
   def send_filtered(pid, entry, filter) do

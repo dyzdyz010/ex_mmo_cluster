@@ -56,6 +56,7 @@ defmodule VoxelRegion.MomentumSlice3bTest do
       {_prog, _group, q} = preset!(catalog, id)
       assert q.units > 0
       assert q.e_cap_mj >= q.e_min_mj
+      assert q.life_s >= 10.0
     end
   end
 
@@ -160,7 +161,7 @@ defmodule VoxelRegion.MomentumSlice3bTest do
     assert s4.status == {:terminated, :collapsed}
     assert s4.failed_segments == 4
     assert [{:terminated, :collapsed, %{released_mj: released}}] = out4.events
-    assert released == 80_000_000
+    assert released == shield.e_op_mj and released == 450_000_000
   end
 
   test "Structure 持久化记录往返校验保留 contact_layer 与 failed_segments，且兼容旧 v6 25 键记录", %{
@@ -379,5 +380,63 @@ defmodule VoxelRegion.MomentumSlice3bTest do
     assert next_entry.structure.kinetic_mj < boulder_s.kinetic_mj
     assert next_world.thermal.mech_dissipation_w[{300, 0}] > 0.0
     assert Map.has_key?(extra.structures, {301, 0})
+  end
+
+  test "Structures.land 石弹砸未受过伤的体素（raycast target 无 :hp 键）按 Canonical.property_state 派生满血并扣血",
+       %{catalog: catalog} do
+    {_p, boulder_group, boulder_q} = preset!(catalog, "kinetic_boulder")
+    boulder_s = Structure.new({401, 0}, boulder_group, boulder_q, 1)
+
+    boulder_body =
+      Structures.body(
+        boulder_group,
+        catalog,
+        %{cid: 11, controller: nil},
+        %{origin: {20.0, 5.0, 0.0}, velocity: {24.0, 0.0, 0.0}, flight_s: 1.0, rest: {26.0, 5.0, 0.0}, contact: nil},
+        1_000_000,
+        :open
+      )
+
+    # 射线返回的 target 不携带 :hp（此前错误地拿 target 当既有损伤行导致 KeyError :hp）
+    target = %{micro: {208, 40, 0}, material: 19, granularity: 0, incarnation: 1, owner: {0, 0}}
+
+    world = %{
+      seq: 405,
+      cv: 1,
+      magic: catalog,
+      server_clock: {MmoContracts.ServerTime, nil},
+      protection: VoxelRegion.Protection.new(),
+      properties: %{
+        digest: "test-props",
+        materials: %{
+          19 => %{"max_hp_per_macro" => 20.0, "defense" => 1.0}
+        }
+      },
+      damage: %{},
+      refined: %{{26, 5, 0} => VoxelRegion.RefinedSlots.empty()},
+      overlay: %{{26, 5, 0} => 19},
+      liquid_units: %{},
+      material_units_per_micro: 4096,
+      climate_zones: [],
+      thermal: %{
+        config: %{"ambient_kelvin" => 293.15},
+        climate_zones: [],
+        sources: %{},
+        commit_tick: 1,
+        structures: %{{401, 0} => Structures.entry(boulder_s, boulder_body, boulder_q)},
+        structure_releases: [],
+        active: false,
+        elapsed_s: 0.5,
+        supplied_j: 0.0,
+        environment_j: 0.0
+      }
+    }
+
+    {_next_world, extra} = Structures.land(world, {401, 0}, 0.25, {26.0, 5.0, 0.0}, target)
+    assert %{rows: [row], dead: []} = extra._voxel_damage
+    assert row.max_hp == 20.0
+    assert row.hp < 20.0
+    assert row.hp > 0.0
+    assert Map.has_key?(extra.bursts, {:mechanical_impact, {401, 0}})
   end
 end

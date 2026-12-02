@@ -63,6 +63,8 @@ defmodule VoxelRegion.Access do
     prepare_sort: :character_intent,
     commit_sort: :character_intent,
     body_contact: :character_intent,
+    # 动量切片 3c（C4）：角色对静止结构的单向接触载荷回报（累计到 pending_contact_loads 并唤醒热拍）
+    structure_contact_load: :character_intent,
     body_death: :character_intent,
     body_detach: :character_intent,
     body_coherence: :character_intent,

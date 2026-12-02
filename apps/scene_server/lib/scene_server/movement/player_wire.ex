@@ -73,7 +73,8 @@ defmodule SceneServer.Movement.PlayerWire do
       l0_max_exclusive: snapshot.l0_max_exclusive,
       travel_min_m: elem(travel, 0),
       travel_max_exclusive_m: elem(travel, 1),
-      regions: snapshot.regions
+      regions: snapshot.regions,
+      solids: Map.get(snapshot, :solids, [])
     }
   end
 
@@ -97,25 +98,35 @@ defmodule SceneServer.Movement.PlayerWire do
       l0_max_exclusive: snapshot.l0_max_exclusive,
       travel_min_m: elem(domain.travel, 0),
       travel_max_exclusive_m: elem(domain.travel, 1),
-      regions: snapshot.regions
+      regions: snapshot.regions,
+      solids: Map.get(snapshot, :solids, [])
     }
   end
 
-  @doc "构建碰撞 chunk 生效通知 `CollisionApplied` 消息。"
+  @doc "构建碰撞 chunk 与静止结构变更生效通知 `CollisionApplied` 消息。"
   @spec collision_applied(
           Session.Identity.t(),
           non_neg_integer(),
           non_neg_integer(),
           non_neg_integer(),
-          [%{coord: l0_coord()}]
+          [%{coord: l0_coord()}],
+          [Voxel.SolidOp.t()]
         ) :: Voxel.CollisionApplied.t()
-  def collision_applied(identity, apply_tick, transaction_seq, collision_revision, chunks) do
+  def collision_applied(
+        identity,
+        apply_tick,
+        transaction_seq,
+        collision_revision,
+        chunks,
+        solid_ops \\ []
+      ) do
     %Voxel.CollisionApplied{
       identity: identity,
       collision_revision: collision_revision,
       transaction_seq: transaction_seq,
       apply_tick: apply_tick,
-      changed_chunks: Enum.map(chunks, & &1.coord)
+      changed_chunks: Enum.map(chunks, & &1.coord),
+      solid_ops: solid_ops
     }
   end
 
