@@ -368,7 +368,8 @@ defmodule NpcServer.Registry do
       persona: card,
       tools: belt(tools),
       skills: skills,
-      spells: Map.new(Map.get(params, "spells", %{}), &spell/1),
+      # 法术带 %{名字 => 小写十六进制 IR v2}：与 "llm" 同口径，登记边界一次解码成字节（NpcServer.Spells）。
+      spells: NpcServer.Spells.decode!(Map.new(Map.get(params, "spells", %{}), &spell/1)),
       genesis: flag(Map.get(params, "genesis", false)),
       known: known,
       designs: designs,

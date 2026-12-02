@@ -106,6 +106,12 @@ defmodule NpcServer.NpcStrikeTest do
     assert Enum.any?(dirs.listed, &(&1.args == %{"direction" => [1, 0, 0]}))
   end
 
+  test "Registry.brain mind_core 对法术带执行 IR v2 十六进制解码（与 llm 入口同口径）" do
+    # 验证注册边界把十六进制字符串解成原始字节，不再把 ASCII 字节传给 World 报 {:version, 48}
+    assert %{"gather_50kj" => <<2, 0, 1, 0, 0x3D, 0x21, 0xF4>>} ==
+             NpcServer.Spells.decode!(%{"gather_50kj" => "020001003d21f4"})
+  end
+
   describe "Body strike 权威 yaw 对齐与执行" do
     setup do
       Process.register(self(), :npc_strike_test_owner)

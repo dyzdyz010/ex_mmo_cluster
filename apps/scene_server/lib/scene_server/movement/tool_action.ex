@@ -182,10 +182,12 @@ defmodule SceneServer.Movement.ToolAction do
 
   @doc """
   身体回执的公开投影（纯数据）：来源 / 目标身份、动作序号、部位（字符串）与目标的生命、可恢复生命，
-  不含完整身体报告。玩家下行的 ToolState 与 NPC 的 Outcome data 都用这一份。
+  不含完整身体报告或内部冲量结算元数据（`apply_tick`、`impulse_seq`、`impulse_ns`、`delta_k_j`）。
+  玩家下行的 ToolState 与 NPC 的 Outcome data 都用这一份。
   """
   def public_receipt(receipt) do
-    Map.drop(receipt, [:body])
+    receipt
+    |> Map.take([:source_id, :source_session, :source_life, :action_seq, :target_id, :target_life])
     |> Map.merge(%{
       part: to_string(receipt.part),
       life: receipt.body.life,
