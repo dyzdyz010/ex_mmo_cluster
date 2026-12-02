@@ -1037,6 +1037,16 @@ defmodule NpcServer.NpcSkillDesignTest do
     assert_receive {:model_request, r1}
     assert r1.thinking == %{type: "disabled"}
     refute Map.has_key?(r1, :reasoning_effort)
+
+    # 验证多轮 Chat Completions 请求不把 current_memory 二次复制到历史旧 tool 消息中
+    assert_receive {:model_request, _r2}
+    assert_receive {:model_request, r3}
+    tool_msgs = Enum.filter(r3.messages, &(&1["role"] == "tool"))
+    assert length(tool_msgs) == 2
+    first_tool = Jason.decode!(hd(tool_msgs)["content"])
+    last_tool = Jason.decode!(List.last(tool_msgs)["content"])
+    refute Map.has_key?(first_tool, "current_memory")
+    assert Map.has_key?(last_tool, "current_memory")
   end
 
   @tag :design_skill

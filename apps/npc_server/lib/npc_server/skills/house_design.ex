@@ -272,23 +272,7 @@ defmodule NpcServer.Skills.HouseDesign do
 
     {state, body} =
       if chat_api? do
-        state =
-          case state.history do
-            [%{"role" => "user", "content" => initial_json}] when state.metrics.rounds == 0 ->
-              turn_ctx = turn_context(context, args, state)
-
-              merged = %{
-                "role" => "user",
-                "content" => initial_json <> "\n" <> encode(turn_ctx)
-              }
-
-              %{state | history: [merged]}
-
-            _ ->
-              state
-          end
-
-        {state, chat_body(context, state)}
+        {state, chat_body(context, args, state)}
       else
         turn_user = %{"role" => "user", "content" => encode(turn_context(context, args, state))}
 
@@ -329,6 +313,7 @@ defmodule NpcServer.Skills.HouseDesign do
                     extra =
                       case result do
                         %{check: %{reasons: reasons}} -> " reasons=#{inspect(reasons)}"
+                        %{ok: false, error: err} -> " error=#{inspect(err)}"
                         _ -> ""
                       end
 
@@ -344,12 +329,11 @@ defmodule NpcServer.Skills.HouseDesign do
 
                     output =
                       if chat_api? do
-                        enriched = Map.merge(result, turn_context(context, args, next))
-
+                        # 只把纯工具结果存入历史；每轮最新记忆与自身状态由 chat_body/3 仅附加在当前末条消息上，避免历史按轮次二次膨胀。
                         %{
                           "role" => "tool",
                           "tool_call_id" => id,
-                          "content" => encode(enriched)
+                          "content" => encode(result)
                         }
                       else
                         %{
@@ -413,7 +397,7 @@ defmodule NpcServer.Skills.HouseDesign do
 
   defp chat_completions_endpoint?(_), do: false
 
-  defp chat_body(context, state) do
+  defp chat_body(context, args, state) do
     chat_tools =
       Enum.map(tools(), fn t ->
         %{
@@ -426,9 +410,12 @@ defmodule NpcServer.Skills.HouseDesign do
         }
       end)
 
+    turn_ctx = turn_context(context, args, state)
+    history = attach_chat_turn_context(state.history, turn_ctx)
+
     base = %{
       model: context.endpoint.model,
-      messages: [%{"role" => "system", "content" => instructions()} | state.history],
+      messages: [%{"role" => "system", "content" => instructions()} | history],
       tools: chat_tools,
       tool_choice: "auto",
       max_tokens:
@@ -448,6 +435,32 @@ defmodule NpcServer.Skills.HouseDesign do
         Map.put(base, :reasoning_effort, to_string(effort))
     end
   end
+
+  # 仅将本轮记忆与自身状态临时附着在最后一条消息上（首轮拼入初始 user，后续合并进最新 tool JSON），
+  # 保持 OpenAI Chat Completions 角色序列不变且杜绝历史 token 二次增长。
+  defp attach_chat_turn_context([%{"role" => "user", "content" => initial_json}], turn_ctx) do
+    [%{"role" => "user", "content" => initial_json <> "\n" <> encode(turn_ctx)}]
+  end
+
+  defp attach_chat_turn_context(history, turn_ctx) when history != [] do
+    {prefix, [last]} = Enum.split(history, -1)
+
+    updated =
+      case last do
+        %{"role" => "tool", "content" => raw} when is_binary(raw) ->
+          case Jason.decode(raw) do
+            {:ok, %{} = map} -> %{last | "content" => encode(Map.merge(map, turn_ctx))}
+            _ -> %{last | "content" => raw <> "\n" <> encode(turn_ctx)}
+          end
+
+        _ ->
+          last
+      end
+
+    prefix ++ [updated]
+  end
+
+  defp attach_chat_turn_context(history, _turn_ctx), do: history
 
   defp design_timeout_ms do
     case System.get_env("NPC_HOUSE_DESIGN_TIMEOUT_MS") do
@@ -613,7 +626,13 @@ defmodule NpcServer.Skills.HouseDesign do
          }, %{state | draft: draft, last_check: nil}}
 
       {:error, reason} ->
-        rejected(reason, state)
+        extra =
+          case failed_edit_op_index(state.draft, ops) do
+            {idx, op} -> %{failed_op_index: idx, failed_op: op}
+            nil -> %{}
+          end
+
+        {:continue, Map.merge(%{ok: false, error: reason}, extra), state}
     end
   end
 
@@ -672,7 +691,19 @@ defmodule NpcServer.Skills.HouseDesign do
             metrics: %{state.metrics | failed_checks: state.metrics.failed_checks + 1}
         }
 
-        rejected(reason, state)
+        if reason == :overlapping_definition do
+          overlaps =
+            with {:ok, bytes} <- draft_bytes(state.draft),
+                 {:ok, _, _, diagnostics} <- World.preview_prefab(context.world, bytes) do
+              preview_output(diagnostics).overlaps
+            else
+              _ -> nil
+            end
+
+          {:continue, %{ok: false, error: reason, overlaps: overlaps}, state}
+        else
+          rejected(reason, state)
+        end
     end
   end
 
@@ -715,6 +746,24 @@ defmodule NpcServer.Skills.HouseDesign do
   end
 
   defp rejected(reason, state), do: {:continue, %{ok: false, error: reason}, state}
+
+  # 仅在原子编辑失败路径上定位首个非法 op，避免模型面对整批 ops 盲猜。
+  defp failed_edit_op_index(draft, ops) when is_list(ops) do
+    ops
+    |> Enum.with_index()
+    |> Enum.reduce_while(draft, fn {op, idx}, acc ->
+      case Draft.edit(acc, [op]) do
+        {:ok, next} -> {:cont, next}
+        {:error, _} -> {:halt, {idx, op}}
+      end
+    end)
+    |> case do
+      {idx, op} -> {idx, op}
+      _ -> nil
+    end
+  end
+
+  defp failed_edit_op_index(_, _), do: nil
 
   defp compile(context, draft) do
     with {:ok, bytes} <- draft_bytes(draft),
