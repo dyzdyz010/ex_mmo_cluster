@@ -7,6 +7,7 @@ defmodule NpcServer.Skills.HouseDesign do
   token 预算按响应 usage 累计，超限响应不执行工具；这不是单次请求前的费用硬封顶。
   缺失 usage 时停止，metrics.usage_complete 为 false，已知累计值不会伪装成完整用量。
   """
+  require Logger
   alias VoxelRegion.{Prefab, World, Spatial}
   alias VoxelRegion.Prefab.Draft
   alias SceneServer.{PrefabDesigner, Movement.Scene}
@@ -26,34 +27,68 @@ defmodule NpcServer.Skills.HouseDesign do
   @behaviour NpcServer.Skill
   @impl true
   def definition(_profile) do
+    reach = Perception.reach()
+
     %{
       description:
         "多轮设计一栋住宅：在无界面工作台组合目录部件、修改宏格、查看并检查，成功返回已发布定义 id。不会放到地图上。" <>
-          "anchor_micro 所在宏格各轴离自己不超过 #{Perception.reach()} 米，否则以 too_far 结束。",
+          "anchor_micro 所在宏格各轴离自己不超过 #{reach} 米，否则以 too_far 结束。",
+      en_description:
+        "Design a house over multiple workbench rounds by combining catalog parts, editing macro cells, and running checks; returns the published definition id without placing it on the map. " <>
+          "The anchor_micro macro cell must be within #{reach} m of me on each axis, otherwise it ends with too_far. " <>
+          "Done: one final result when it ends (verb is the skill name, data the skill result).",
       parameters: %{
         type: "object",
         properties: Map.put(NpcServer.Skill.placement_properties(), :goal, %{type: "string"}),
         required: ["goal", "anchor_micro", "orientation"],
         additionalProperties: false
-      }
+      },
+      sem: %{goal: :open, anchor_micro: :site, orientation: :site},
+      result_schema: %{}
     }
   end
+
+  # 复杂多层建筑的单轮几何 edit 可能生成大量输出 token，耗时超过 Http 缺省 60s；
+  # 设计工作台运行在后台技能进程里，使用 :background 车道与 300s 单轮超时（可用 NPC_HOUSE_DESIGN_TIMEOUT_MS 覆写），
+  # 并支持可选 NPC_HOUSE_DESIGN_THINKING=disabled 关闭思考模式以加快多层建筑的 edit → check → repair 迭代。
+  @design_timeout_ms 300_000
 
   @impl true
   def run(context, %{"goal" => goal, "anchor_micro" => anchor, "orientation" => o}, config)
       when is_binary(goal) and byte_size(goal) > 0 do
-    case NpcServer.Skill.anchor(anchor, o) do
-      {:ok, anchor} ->
-        run(
-          Map.merge(context, %{
-            endpoint: context.profile.endpoint,
-            labels: Map.get(config, :labels, %{}),
-            budget: Map.fetch!(config, :budget)
-          }),
-          %{goal: goal, anchor: anchor, orientation: o}
+    raw_endpoint =
+      Map.get(context.profile, :endpoint) || Map.get(context.profile, :outer_endpoint)
+
+    endpoint =
+      if is_map(raw_endpoint) do
+        raw_endpoint
+        |> Map.put_new(:timeout_ms, design_timeout_ms())
+        |> Map.put(:lane, :background)
+        |> maybe_put_design_thinking()
+      else
+        nil
+      end
+
+    with %{} <- endpoint || {:error, :missing_endpoint},
+         {:ok, anchor} <- NpcServer.Skill.anchor(anchor, o) do
+      Logger.info(
+        "npc_house_design_start cid=#{inspect(context.actor.cid)} anchor=#{inspect(anchor)} ori=#{o} chat_api=#{chat_completions_endpoint?(endpoint)}"
+      )
+
+      run(
+        Map.merge(context, %{
+          endpoint: endpoint,
+          labels: Map.get(config, :labels, %{}),
+          budget: Map.fetch!(config, :budget)
+        }),
+        %{goal: goal, anchor: anchor, orientation: o}
+      )
+    else
+      {:error, reason} ->
+        Logger.warning(
+          "npc_house_design_rejected cid=#{inspect(context.actor.cid)} reason=#{inspect(reason)}"
         )
 
-      {:error, reason} ->
         {:error, reason, @metrics}
     end
   end
@@ -66,9 +101,15 @@ defmodule NpcServer.Skills.HouseDesign do
   （远处读世界会触发冷区域生成）。
   """
   def run(context, args) do
-    if within_reach?(context.actor.position, args.anchor),
-      do: design(context, args),
-      else: {:error, :too_far, @metrics}
+    if within_reach?(context.actor.position, args.anchor) do
+      design(context, args)
+    else
+      Logger.warning(
+        "npc_house_design_too_far cid=#{inspect(context.actor.cid)} pos=#{inspect(context.actor.position)} anchor_cell=#{inspect(anchor_cell(args.anchor))}"
+      )
+
+      {:error, :too_far, @metrics}
+    end
   end
 
   # 守卫与 site 读取共用同一个锚点宏格。
@@ -183,8 +224,20 @@ defmodule NpcServer.Skills.HouseDesign do
   end
 
   # 目录行的尺寸与材料单只在 Perception.prefab_row/3 计算；这里只加上设计会话用的十六进制 id 与调用方标签。
+  # 大世界目录（数百个未加标签预制件）时保留全部已标注条目并截断未标注条目至 30 条，避免首轮提示词膨胀。
+  @unlabeled_catalog_cap 30
+
   defp catalog_rows(catalog, properties, labels) do
-    for {id, descriptor} <- Enum.sort(catalog) do
+    {labeled, unlabeled} =
+      catalog
+      |> Enum.sort()
+      |> Enum.split_with(fn {id, _desc} ->
+        Map.has_key?(labels, Base.encode16(id, case: :lower))
+      end)
+
+    selected = labeled ++ Enum.take(unlabeled, @unlabeled_catalog_cap)
+
+    for {id, descriptor} <- selected do
       hex = Base.encode16(id, case: :lower)
       row = Perception.prefab_row(id, descriptor, properties)
 
@@ -215,39 +268,31 @@ defmodule NpcServer.Skills.HouseDesign do
   end
 
   defp request_current(context, args, state) do
-    query =
-      args.goal <>
-        " " <> inspect(check_summary(state.last_check), limit: 20, printable_limit: 300)
+    chat_api? = chat_completions_endpoint?(context.endpoint)
 
-    memory = Memory.context(context.memory, context.actor.cid, query)
+    {state, body} =
+      if chat_api? do
+        {state, chat_body(context, args, state)}
+      else
+        turn_user = %{"role" => "user", "content" => encode(turn_context(context, args, state))}
 
-    body = %{
-      model: context.endpoint.model,
-      instructions: instructions(),
-      input:
-        state.history ++
-          [
-            %{
-              "role" => "user",
-              "content" =>
-                encode(%{
-                  current_memory: memory,
-                  current_self: %{
-                    entity_id: context.actor.cid,
-                    position: context.actor.position,
-                    eye_m: context.actor.eye
-                  }
-                })
-            }
-          ],
-      tools: tools(),
-      tool_choice: "required",
-      parallel_tool_calls: false,
-      store: false,
-      reasoning: %{effort: Map.get(context.endpoint, :effort, "low")},
-      max_output_tokens:
-        min(context.budget.max_output_tokens, context.budget.tokens - state.metrics.total_tokens)
-    }
+        {state,
+         %{
+           model: context.endpoint.model,
+           instructions: instructions(),
+           input: state.history ++ [turn_user],
+           tools: tools(),
+           tool_choice: "required",
+           parallel_tool_calls: false,
+           store: false,
+           reasoning: %{effort: Map.get(context.endpoint, :effort, "low")},
+           max_output_tokens:
+             min(
+               context.budget.max_output_tokens,
+               context.budget.tokens - state.metrics.total_tokens
+             )
+         }}
+      end
 
     state = update_in(state.metrics.request_count, &(&1 + 1))
 
@@ -259,27 +304,58 @@ defmodule NpcServer.Skills.HouseDesign do
           {:ok, metrics} when metrics.total_tokens <= context.budget.tokens ->
             state = %{state | metrics: metrics}
 
-            case call(response) do
-              {:ok, id, name, params} ->
-                state = %{state | history: state.history ++ response["output"]}
+            case call(response, chat_api?) do
+              {:ok, id, name, params, assistant_items} ->
+                state = %{state | history: state.history ++ assistant_items}
 
                 case execute(name, params, context, args, state) do
                   {:continue, result, next} ->
+                    extra =
+                      case result do
+                        %{check: %{reasons: reasons}} -> " reasons=#{inspect(reasons)}"
+                        %{ok: false, error: err} -> " error=#{inspect(err)}"
+                        _ -> ""
+                      end
+
+                    Logger.info(
+                      "npc_house_design_step cid=#{inspect(context.actor.cid)} round=#{next.metrics.rounds} tool=#{name} ok=#{inspect(Map.get(result, :ok))} failed_checks=#{next.metrics.failed_checks} tokens=#{next.metrics.total_tokens}#{extra}"
+                    )
+
                     result =
                       Map.put(result, :remaining_budget, %{
                         rounds: context.budget.rounds - next.metrics.rounds,
                         tokens: context.budget.tokens - next.metrics.total_tokens
                       })
 
-                    output = %{
-                      "type" => "function_call_output",
-                      "call_id" => id,
-                      "output" => encode(result)
-                    }
+                    output =
+                      if chat_api? do
+                        # 只把纯工具结果存入历史；每轮最新记忆与自身状态由 chat_body/3 仅附加在当前末条消息上，避免历史按轮次二次膨胀。
+                        %{
+                          "role" => "tool",
+                          "tool_call_id" => id,
+                          "content" => encode(result)
+                        }
+                      else
+                        %{
+                          "type" => "function_call_output",
+                          "call_id" => id,
+                          "output" => encode(result)
+                        }
+                      end
 
                     loop(context, args, %{next | history: next.history ++ [output]})
 
                   {:done, result} ->
+                    def_hex =
+                      case result[:definition_id] do
+                        <<_::256>> = bin -> Base.encode16(bin, case: :lower)
+                        other -> inspect(other)
+                      end
+
+                    Logger.info(
+                      "npc_house_design_published cid=#{inspect(context.actor.cid)} definition_id=#{def_hex} rounds=#{state.metrics.rounds} tokens=#{state.metrics.total_tokens}"
+                    )
+
                     {:ok, Map.put(result, :metrics, state.metrics)}
                 end
 
@@ -296,6 +372,114 @@ defmodule NpcServer.Skills.HouseDesign do
 
       {:error, reason} ->
         failed({:request_failed, reason}, put_in(state.metrics.usage_complete, false))
+    end
+  end
+
+  defp turn_context(context, args, state) do
+    query =
+      args.goal <>
+        " " <> inspect(check_summary(state.last_check), limit: 20, printable_limit: 300)
+
+    %{
+      current_memory: Memory.context(context.memory, context.actor.cid, query),
+      current_self: %{
+        entity_id: context.actor.cid,
+        position: context.actor.position,
+        eye_m: context.actor.eye
+      }
+    }
+  end
+
+  defp chat_completions_endpoint?(%{api: :openai}), do: true
+
+  defp chat_completions_endpoint?(%{url: url}) when is_binary(url),
+    do: String.contains?(url, "/chat/completions")
+
+  defp chat_completions_endpoint?(_), do: false
+
+  defp chat_body(context, args, state) do
+    chat_tools =
+      Enum.map(tools(), fn t ->
+        %{
+          "type" => "function",
+          "function" => %{
+            "name" => t.name,
+            "description" => t.description,
+            "parameters" => t.parameters
+          }
+        }
+      end)
+
+    turn_ctx = turn_context(context, args, state)
+    history = attach_chat_turn_context(state.history, turn_ctx)
+
+    base = %{
+      model: context.endpoint.model,
+      messages: [%{"role" => "system", "content" => instructions()} | history],
+      tools: chat_tools,
+      tool_choice: "auto",
+      max_tokens:
+        min(context.budget.max_output_tokens, context.budget.tokens - state.metrics.total_tokens)
+    }
+
+    # 关思考（`endpoint.thinking == "disabled"`）时发 DeepSeek 的 `thinking` 开关、不发 `reasoning_effort`（与 NpcServer.Jev 同契约）。
+    case Map.get(context.endpoint, :thinking) do
+      "disabled" ->
+        Map.put(base, :thinking, %{type: "disabled"})
+
+      _ ->
+        effort =
+          Map.get(context.endpoint, :reasoning_effort) || Map.get(context.endpoint, :effort) ||
+            "low"
+
+        Map.put(base, :reasoning_effort, to_string(effort))
+    end
+  end
+
+  # 仅将本轮记忆与自身状态临时附着在最后一条消息上（首轮拼入初始 user，后续合并进最新 tool JSON），
+  # 保持 OpenAI Chat Completions 角色序列不变且杜绝历史 token 二次增长。
+  defp attach_chat_turn_context([%{"role" => "user", "content" => initial_json}], turn_ctx) do
+    [%{"role" => "user", "content" => initial_json <> "\n" <> encode(turn_ctx)}]
+  end
+
+  defp attach_chat_turn_context(history, turn_ctx) when history != [] do
+    {prefix, [last]} = Enum.split(history, -1)
+
+    updated =
+      case last do
+        %{"role" => "tool", "content" => raw} when is_binary(raw) ->
+          case Jason.decode(raw) do
+            {:ok, %{} = map} -> %{last | "content" => encode(Map.merge(map, turn_ctx))}
+            _ -> %{last | "content" => raw <> "\n" <> encode(turn_ctx)}
+          end
+
+        _ ->
+          last
+      end
+
+    prefix ++ [updated]
+  end
+
+  defp attach_chat_turn_context(history, _turn_ctx), do: history
+
+  defp design_timeout_ms do
+    case System.get_env("NPC_HOUSE_DESIGN_TIMEOUT_MS") do
+      val when is_binary(val) and val != "" ->
+        case Integer.parse(val) do
+          {n, ""} when n > 0 -> n
+          _ -> @design_timeout_ms
+        end
+
+      _ ->
+        @design_timeout_ms
+    end
+  end
+
+  defp maybe_put_design_thinking(endpoint) do
+    case System.get_env("NPC_HOUSE_DESIGN_THINKING") do
+      "disabled" -> Map.put(endpoint, :thinking, "disabled")
+      "enabled" -> Map.delete(endpoint, :thinking)
+      _ -> endpoint
     end
   end
 
@@ -320,6 +504,25 @@ defmodule NpcServer.Skills.HouseDesign do
      }}
   end
 
+  defp usage(
+         %{
+           "usage" => %{
+             "prompt_tokens" => input,
+             "completion_tokens" => output
+           }
+         },
+         metrics
+       )
+       when is_integer(input) and input >= 0 and is_integer(output) and output >= 0 do
+    {:ok,
+     %{
+       metrics
+       | input_tokens: metrics.input_tokens + input,
+         output_tokens: metrics.output_tokens + output,
+         total_tokens: metrics.total_tokens + input + output
+     }}
+  end
+
   defp usage(_, _), do: {:error, :usage_unavailable}
 
   # 与父脑共用的工具：定义（strict）与译码都取自 Abilities；它们只读世界或读写本角色的记忆。
@@ -328,12 +531,49 @@ defmodule NpcServer.Skills.HouseDesign do
   @shared_profile %{groups: [:sense, :memory]}
   @tools ~w(edit view slice check publish) ++ @shared
 
-  defp call(%{"output" => output} = response) when is_list(output) do
+  defp call(%{"choices" => [%{"finish_reason" => "length"} | _]}, true),
+    do: {:error, :truncated}
+
+  defp call(%{"choices" => [%{"message" => %{"tool_calls" => [tc | _]} = msg} | _]}, true) do
+    id = tc["id"]
+    name = get_in(tc, ["function", "name"])
+    raw_args = get_in(tc, ["function", "arguments"])
+
+    assistant_msg =
+      %{
+        "role" => "assistant",
+        "content" => msg["content"],
+        "tool_calls" => [tc]
+      }
+      |> then(fn m ->
+        if is_binary(msg["reasoning_content"]),
+          do: Map.put(m, "reasoning_content", msg["reasoning_content"]),
+          else: m
+      end)
+
+    cond do
+      not is_binary(id) ->
+        {:error, :expected_one_tool}
+
+      name not in @tools ->
+        {:error, {:unknown_tool, name}}
+
+      true ->
+        case Jason.decode(raw_args || "{}") do
+          {:ok, %{} = params} -> {:ok, id, name, params, [assistant_msg]}
+          _ -> {:error, :invalid_tool_arguments}
+        end
+    end
+  end
+
+  defp call(%{"choices" => _}, true), do: {:error, :expected_one_tool}
+
+  defp call(%{"output" => output} = response, false) when is_list(output) do
     case NpcServer.Responses.function_calls(response) do
       [%{call_id: id, name: name, arguments: arguments}] when is_binary(id) ->
         cond do
           name not in @tools -> {:error, {:unknown_tool, name}}
-          match?({:ok, _}, arguments) -> {:ok, id, name, elem(arguments, 1)}
+          match?({:ok, _}, arguments) -> {:ok, id, name, elem(arguments, 1), output}
           true -> arguments
         end
 
@@ -342,10 +582,15 @@ defmodule NpcServer.Skills.HouseDesign do
     end
   end
 
-  defp call(_), do: {:error, :invalid_model_response}
+  defp call(_, _), do: {:error, :invalid_model_response}
 
-  defp failed(reason, state),
-    do: {:error, reason, Map.put(state.metrics, :last_check, check_summary(state.last_check))}
+  defp failed(reason, state) do
+    Logger.warning(
+      "npc_house_design_failed reason=#{inspect(reason)} rounds=#{state.metrics.rounds} tokens=#{state.metrics.total_tokens} failed_checks=#{state.metrics.failed_checks}"
+    )
+
+    {:error, reason, Map.put(state.metrics, :last_check, check_summary(state.last_check))}
+  end
 
   defp check_summary(nil), do: nil
 
@@ -381,7 +626,13 @@ defmodule NpcServer.Skills.HouseDesign do
          }, %{state | draft: draft, last_check: nil}}
 
       {:error, reason} ->
-        rejected(reason, state)
+        extra =
+          case failed_edit_op_index(state.draft, ops) do
+            {idx, op} -> %{failed_op_index: idx, failed_op: op}
+            nil -> %{}
+          end
+
+        {:continue, Map.merge(%{ok: false, error: reason}, extra), state}
     end
   end
 
@@ -440,7 +691,19 @@ defmodule NpcServer.Skills.HouseDesign do
             metrics: %{state.metrics | failed_checks: state.metrics.failed_checks + 1}
         }
 
-        rejected(reason, state)
+        if reason == :overlapping_definition do
+          overlaps =
+            with {:ok, bytes} <- draft_bytes(state.draft),
+                 {:ok, _, _, diagnostics} <- World.preview_prefab(context.world, bytes) do
+              preview_output(diagnostics).overlaps
+            else
+              _ -> nil
+            end
+
+          {:continue, %{ok: false, error: reason, overlaps: overlaps}, state}
+        else
+          rejected(reason, state)
+        end
     end
   end
 
@@ -483,6 +746,24 @@ defmodule NpcServer.Skills.HouseDesign do
   end
 
   defp rejected(reason, state), do: {:continue, %{ok: false, error: reason}, state}
+
+  # 仅在原子编辑失败路径上定位首个非法 op，避免模型面对整批 ops 盲猜。
+  defp failed_edit_op_index(draft, ops) when is_list(ops) do
+    ops
+    |> Enum.with_index()
+    |> Enum.reduce_while(draft, fn {op, idx}, acc ->
+      case Draft.edit(acc, [op]) do
+        {:ok, next} -> {:cont, next}
+        {:error, _} -> {:halt, {idx, op}}
+      end
+    end)
+    |> case do
+      {idx, op} -> {idx, op}
+      _ -> nil
+    end
+  end
+
+  defp failed_edit_op_index(_, _), do: nil
 
   defp compile(context, draft) do
     with {:ok, bytes} <- draft_bytes(draft),
@@ -664,7 +945,8 @@ defmodule NpcServer.Skills.HouseDesign do
     "Design a habitable voxel house by editing, viewing, checking, repairing, and publishing. Start with the new empty draft shown in the input. Call exactly one tool per turn. " <>
       "Draft macro boxes use inclusive integer bounds; 1 macro = 1 metre, 8 micro = 1 metre, Y is up. " <>
       "walls fills only the XZ perimeter over its Y range, never the floor or roof; add those explicitly with fill. " <>
-      "clear deletes only macro cells; micro with material 0 deletes a micro cell. prefab replaces the child at the same slot; remove_prefab deletes that slot. " <>
+      "clear deletes only macro cells; micro / micro_fill / micro_walls edit local micro cells (8 micro = 1 m; material 0 deletes micro cells; up to 32768 micro cells). Use micro_fill and micro_walls in open macro cells (never overlapping an occupied macro cell) to sculpt fine architecture and interiors: walkable 4-micro (0.5 m) stair steps, upturned overhanging eaves, balcony balustrades, arched doorways, carved window mullions, thin room partitions, chandeliers, tables, chairs, beds, and bookshelves. " <>
+      "prefab replaces the child at the same slot; remove_prefab deletes that slot. " <>
       "Draft cells and prefab child anchors are local; check entry/inside feet and room rectangles are WORLD micro coordinates. " <>
       "orientations lists the transformed local axis directions; the anchor is the local origin, so cells along a negative axis extend below the anchor. " <>
       "Use supplied content IDs and labels for details. A view shows local geometry (+ means micro detail, not a filled macro). " <>
@@ -697,7 +979,16 @@ defmodule NpcServer.Skills.HouseDesign do
       properties: %{
         op: %{
           type: "string",
-          enum: ["fill", "walls", "clear", "micro", "prefab", "remove_prefab"]
+          enum: [
+            "fill",
+            "walls",
+            "clear",
+            "micro",
+            "micro_fill",
+            "micro_walls",
+            "prefab",
+            "remove_prefab"
+          ]
         },
         min: point,
         max: point,
@@ -722,7 +1013,7 @@ defmodule NpcServer.Skills.HouseDesign do
     [
       tool(
         "edit",
-        "Atomic ordered edits: fill/walls/clear use inclusive macro boxes. walls is only the XZ perimeter, no floor/roof. clear removes macros only. micro uses cell and material (0 deletes). prefab uses slot/id/anchor_micro/orientation and replaces that slot; remove_prefab uses slot. Child anchors are local micro.",
+        "Atomic ordered edits: fill/walls/clear use inclusive macro boxes; walls is only the XZ perimeter, no floor/roof; clear removes macros only. micro uses cell and material (0 deletes). micro_fill/micro_walls use inclusive local micro boxes [min, max] and material (0 deletes) for fine architectural details (eaves, railings, 4-micro walkable stairs, thin partitions, furniture) — keep micro cells outside occupied macro cells. prefab uses slot/id/anchor_micro/orientation; remove_prefab uses slot.",
         %{ops: %{type: "array", items: operation}},
         ["ops"]
       ),

@@ -45,6 +45,10 @@ defmodule NpcServer.Jev do
   # （见 `top1/1` 的 `:truncated` 分支）。`NPC_JEV_MAX_TOKENS` 可以覆盖。
   @openai_max_tokens 8192
 
+  # TypeSafe System One（`:answers`）请求体超过此字节数时附带长上下文请求头。
+  @long_context_bytes 50_000
+  @long_context_header {"TypeSafe-Danger-Zone-Long-Context", "true"}
+
   @doc """
   中断检查（`profile.interrupt_policy = {Jev, config}`）。config 为
   `%{scheduler: endpoint, activities: 活动 profile, continue_activity: 继续的选项, request: 可选发送函数}`。
@@ -273,16 +277,38 @@ defmodule NpcServer.Jev do
         planned_action \\ nil,
         request \\ &NpcServer.Http.request/2
       ) do
-    with {:ok, response} <-
-           request.(endpoint, body(endpoint, profile, situation, planned_action)),
+    payload = body(endpoint, profile, situation, planned_action)
+    endpoint = maybe_long_context(endpoint, payload)
+
+    with {:ok, response} <- request.(endpoint, payload),
          do: {:ok, verdict(response, profile), response}
   end
 
   @doc "发送选择器的封闭候选请求，记录供应商用量并把原应答交给选择器。"
   def request_selection(endpoint, body, scope, request) do
+    endpoint = maybe_long_context(endpoint, body)
+
     {result, _usage} =
       NpcServer.ModelUsage.request(endpoint, body, Map.put(scope, :api, api(endpoint)), request)
 
     result
+  end
+
+  # `:answers` 请求体超过 `@long_context_bytes` 时附加长上下文头，已存在时不重复追加。
+  defp maybe_long_context(endpoint, payload) do
+    if api(endpoint) == :answers and byte_size(Jason.encode!(payload)) > @long_context_bytes do
+      existing = Map.get(endpoint, :headers, [])
+
+      already? =
+        Enum.any?(existing, fn {name, _} ->
+          String.downcase(to_string(name)) == "typesafe-danger-zone-long-context"
+        end)
+
+      if already?,
+        do: endpoint,
+        else: Map.put(endpoint, :headers, existing ++ [@long_context_header])
+    else
+      endpoint
+    end
   end
 end

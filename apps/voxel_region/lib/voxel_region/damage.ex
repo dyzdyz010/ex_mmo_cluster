@@ -388,14 +388,18 @@ defmodule VoxelRegion.Damage do
   def max_hp(material, granularity), do: material["max_hp_per_macro"] * volume(granularity)
 
   def amount(material, tool, granularity) do
-    response =
-      material["responses"]
-      |> Enum.filter(fn r ->
-        tool["action"] == r["action"] or String.starts_with?(tool["action"], r["action"] <> ".")
-      end)
-      |> Enum.max_by(&String.length(&1["action"]))
+    # 非损伤类或该材料无响应的动作显式返回 0.0（由上层回 :ineffective_tool），不得因空列表崩溃世界进程。
+    case material["responses"]
+         |> Enum.filter(fn r ->
+           tool["action"] == r["action"] or String.starts_with?(tool["action"], r["action"] <> ".")
+         end)
+         |> Enum.max_by(&String.length(&1["action"]), fn -> nil end) do
+      nil ->
+        0.0
 
-    max(0.0, tool["power"] - material["defense"]) * response["multiplier"] * volume(granularity)
+      response ->
+        max(0.0, tool["power"] - material["defense"]) * response["multiplier"] * volume(granularity)
+    end
   end
 
   @doc """

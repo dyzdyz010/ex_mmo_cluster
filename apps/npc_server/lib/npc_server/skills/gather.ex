@@ -12,15 +12,17 @@ defmodule NpcServer.Skills.Gather do
   2. `query_balances` 取起始余额与该材料每格单位 `cost`；
   3. 站位 = `NpcServer.Blueprint.stands/2`（盒子四条边中点外），按离自己由近到远逐个 `move_to`，位置取 done data；
   4. 每到一个站位 `look` 整盒（被拒原样作为终态，不另做盒大小预检），`candidates/3` 取候选并排序；
-  5. 逐格：沿眼点 → 格心（`NpcServer.WorldRequest.aim/2` 的 g0 瞄准点）`probe_toward`，命中恰是这一格的天然宏格
-     （`granularity == 0`、`micro == 格 × 8`、`owner == {0, 0}`）才对这个句柄 `use_tool`，每击之后再探测，
+  5. 逐格（`mine/3`）：沿眼点 → 格心 `probe_toward`，格心那一枪没打到这一格时再依次瞄朝向眼点的面心（y → x → z，
+     最多 3 面）；哪一枪命中恰是这一格的天然宏格
+     （`granularity == 0`、`micro == 格 × 8`、`owner == {0, 0}`），就沿那个方向对这个句柄 `use_tool`，每击之后再探测，
      命中变了或 `no_target` 时 `look` 这一格：已是空气才算挖掉，否则留给下一个站位。命中别的东西、探测 `no_target`
      （射程外）、`out_of_reach` / `occluded` 也留给下一个站位；
      命中这一格但 owner 不是 `{0, 0}`（作者 prefab 宏格）永久跳过；`tool_cooldown` 等一个间隔再击，
      `stale_target` 重新探测；
   6. 按 `cost` 估算要挖的格数，估算挖够后 `query_balances` 核对，不足按差额继续。增量 ≥ units → done
-     `%{mined, gained, skipped}`（挖掉的格数、余额实际增量、没挖成的候选数）；候选用尽 → `:exhausted`；
-     一个站位都到不了 → `:unreachable`。其余拒绝（会话丢失、死亡、保护区等）原样作为终态。
+     `%{mined, gained, skipped}`（挖掉的格数、余额实际增量、没挖成的候选数）；候选用尽时，到过站位、从到过的站位都够不着的
+     格数能补上差额 → `:out_of_reach`（料还在），补不上 → `:exhausted`（盒里真的不够）；一个站位都到不了 → `:unreachable`。
+     其余拒绝（会话丢失、死亡、保护区等）原样作为终态。
 
   护栏（S6）：真正的护栏是作者给定的采石盒。`placed_by` 只能跳过有放置记录的格；作者 prefab 宏格只记
   macro_owners，由探测命中的 owner 核对挡住；被别的编辑改过的格与放置溯源升级前的格仍会被挖。原子 `use_tool`
@@ -28,10 +30,16 @@ defmodule NpcServer.Skills.Gather do
 
   挖一格的完整流程 `mine/3` 与挖掘顺序 `order/2` 是公开的：扩张技能平整地块时从站位逐格挖，用的是同一套（不复制）。
 
-  采石盒要求（作者保证）：地表以上的料堆或深度不超过 1 层（坑沿会挡射线、寻路不跳坑）；盒内材料属于
-  production_materials 且没有 drop_table（否则挖掉不入账）；盒子在 look 的上限内。
+  盒子低于四周站位时坑沿会挡射线、寻路也不跳坑，到过站位仍够不着就以 `:out_of_reach` 结束（盒子由调用方自己挑，
+  不按盒深预先拒绝）。采石盒要求（作者保证）：盒内材料属于 production_materials 且没有 drop_table（否则挖掉不入账）；
+  盒子在 look 的上限内。
+
+  步级日志（决策稿 docs/10-active/cross-cutting/2026-11-30-npc-gather-out-of-reach-decision.md D-1）：每个站位一行
+  `npc_gather_stand entity= call= stand= result=`（到达时带 `position=` `candidates=`）、每格一行 `npc_mine`（见 `mine/3`）、
+  结束一行 `npc_gather_end entity= call= result= reached= mined= gained= blocked= foreign= need=`。
   """
   @behaviour NpcServer.Skill
+  require Logger
   alias NpcServer.{Abilities, Actions, Blueprint, Skill, WorldRequest}
   alias SceneServer.Movement.Player
   alias VoxelRegion.{Phase, Spatial}
@@ -49,7 +57,15 @@ defmodule NpcServer.Skills.Gather do
         "从采石盒里挖天然格，直到自己 balances 里 material 的余额增加 units（单位与 balances 相同）。" <>
           "box 是整数格闭区间 [[x0,y0,z0],[x1,y1,z1]]（1 格 = 1 米），受 look 的格数上限约束；技能自己走到盒子四周的站位、" <>
           "逐格探测后再挖，只挖材质为 material、没有放置记录的天然格，别人放下的格与预制件不挖。" <>
-          "tool_id 用挖掘工具（见 read_catalog tools）。盒里不够时以 exhausted 结束，盒子四周都走不到时以 unreachable 结束。",
+          "tool_id 用挖掘工具（见 read_catalog tools）。盒里不够时以 exhausted 结束；走到了盒子四周的站位，盒里的格也够数，" <>
+          "却从站到的地方都够不着时（如盒子在坑底、被坑沿挡住）以 out_of_reach 结束；盒子四周都走不到时以 unreachable 结束。",
+      en_description:
+        "Dig natural cells from a quarry box until my balance of material has grown by units (same units as balances). " <>
+          "box is an inclusive integer cell range [[x0,y0,z0],[x1,y1,z1]] (1 cell = 1 m), limited to look's cell count; " <>
+          "the skill walks to stands around the box, probes each cell and digs only natural cells of that material with no placement record, never cells someone placed and never prefabs. " <>
+          "tool_id is a digging tool (see read_catalog tools). Ends with exhausted when the box does not hold enough; " <>
+          "out_of_reach when stands around the box were reached and the box holds enough cells, but none of them could be hit from where it stood (for example the box is at the bottom of a pit, behind its rim); " <>
+          "unreachable when no stand around the box can be reached. Done: one final result when it ends (verb is the skill name, data the skill result).",
       parameters: %{
         type: "object",
         properties: %{
@@ -65,7 +81,9 @@ defmodule NpcServer.Skills.Gather do
         },
         required: ["box", "material", "units", "tool_id"],
         additionalProperties: false
-      }
+      },
+      sem: %{box: :source, material: :source, units: :quantity, tool_id: :tool},
+      result_schema: %{}
     }
   end
 
@@ -85,6 +103,8 @@ defmodule NpcServer.Skills.Gather do
              units > 0 and is_integer(tool) do
     state = %{
       body: context.body,
+      # 只用于日志（npc_gather_stand / npc_gather_end），与 npc_expand 同一来源。
+      entity: context.observation.self.entity_id,
       call: context.call_id,
       step: 0,
       # 被别的技能组合时（expand）的步号命名空间，见 `Skill.call/2`；单独调用时为 nil。
@@ -110,7 +130,8 @@ defmodule NpcServer.Skills.Gather do
           gained: 0,
           # 没挖成的候选：:foreign = 命中这一格但不是天然宏格（永久跳过），:blocked = 从当时的站位够不着。
           skipped: %{},
-          reached: false
+          # 到过的站位数（move_to 到达即算）；0 = 一个都没到。
+          reached: 0
         })
 
       {px, _, pz} = context.observation.self.position
@@ -155,6 +176,7 @@ defmodule NpcServer.Skills.Gather do
     case Skill.call(state, %{verb: :move_to, position: stand, tolerance: Actions.tolerance()}) do
       {:ok, %{position: {px, _, pz} = position}, state} ->
         {lo, hi} = state.box
+        state = %{state | reached: state.reached + 1}
 
         with {:ok, %{probe_occupancy: rows}, state} <-
                Skill.call(state, %{verb: :look, min: lo, max: hi}) do
@@ -162,7 +184,13 @@ defmodule NpcServer.Skills.Gather do
             candidates(rows, state, {px, pz})
             |> Enum.reject(&(state.skipped[&1] == :foreign))
 
-          case dig(cells, Player.eye_position(position), %{state | reached: true}) do
+          log_stand(
+            state,
+            stand,
+            "reached position=#{coords(position)} candidates=#{length(cells)}"
+          )
+
+          case dig(cells, Player.eye_position(position), state) do
             {:done, state} ->
               done(state)
 
@@ -176,36 +204,91 @@ defmodule NpcServer.Skills.Gather do
               {:error, reason, @metrics}
           end
         else
-          {:error, reason, _state} -> {:error, reason, @metrics}
+          {:error, reason, _state} ->
+            log_stand(state, stand, "reached position=#{coords(position)} look=#{term(reason)}")
+            {:error, reason, @metrics}
         end
 
       {:error, reason, state} when reason in @unreachable ->
+        log_stand(state, stand, term(reason))
         visit(rest, state)
+
+      {:error, reason, state} ->
+        log_stand(state, stand, term(reason))
+        {:error, reason, @metrics}
+    end
+  end
+
+  defp finish(%{reached: 0} = state) do
+    log_end(state, :unreachable)
+    {:error, :unreachable, @metrics}
+  end
+
+  # 到过站位、增量仍不够：够不着的格数能补上差额（还差 need 格）→ :out_of_reach（料在，从站到的地方打不到）；
+  # 补不上 → :exhausted（就算都够得着也不够，盒里真的不够是更根本的一条）。
+  defp finish(state) do
+    case check(state) do
+      {:done, state} ->
+        done(state)
+
+      {:more, state} ->
+        reason = if blocked(state) >= state.need, do: :out_of_reach, else: :exhausted
+        log_end(state, reason)
+        {:error, reason, @metrics}
 
       {:error, reason, _state} ->
         {:error, reason, @metrics}
     end
   end
 
-  defp finish(%{reached: false}), do: {:error, :unreachable, @metrics}
+  defp done(state) do
+    log_end(state, :done)
 
-  defp finish(state) do
-    case check(state) do
-      {:done, state} -> done(state)
-      {:more, _state} -> {:error, :exhausted, @metrics}
-      {:error, reason, _state} -> {:error, reason, @metrics}
-    end
+    {:ok,
+     %{
+       mined: state.mined,
+       gained: state.gained,
+       skipped: map_size(state.skipped),
+       metrics: @metrics
+     }}
   end
 
-  defp done(state),
+  # —— 步级日志（决策稿 docs/10-active/cross-cutting/2026-11-30-npc-gather-out-of-reach-decision.md D-1）——
+
+  # 每个站位 move_to 有结局后一行：到没到、因为什么没到、站在了哪一层、look 出几个候选。
+  defp log_stand(state, stand, result),
     do:
-      {:ok,
-       %{
-         mined: state.mined,
-         gained: state.gained,
-         skipped: map_size(state.skipped),
-         metrics: @metrics
-       }}
+      Logger.info(
+        "npc_gather_stand entity=#{state.entity} call=#{term(state.call)} stand=#{coords(stand)} " <>
+          "result=#{result}"
+      )
+
+  # 结束时一行：判码的输入（到过的站位数、挖掉的格数、余额增量、两类没挖成的格数、还差几格）与结论放在一起。
+  defp log_end(state, result) do
+    foreign = Enum.count(state.skipped, fn {_, kind} -> kind == :foreign end)
+
+    Logger.info(
+      "npc_gather_end entity=#{state.entity} call=#{term(state.call)} result=#{result} " <>
+        "reached=#{state.reached} mined=#{state.mined} gained=#{state.gained} " <>
+        "blocked=#{blocked(state)} foreign=#{foreign} need=#{state.need}"
+    )
+  end
+
+  # 从到过的站位都够不着的候选格数。
+  defp blocked(state), do: Enum.count(state.skipped, fn {_, kind} -> kind == :blocked end)
+
+  # 调用号（整数，或 dig_cell 等的 {:step, n}）与拒绝原因写成不带空格的 inspect 文本，便于按键=值切分。
+  defp term(value), do: value |> inspect() |> String.replace(" ", "")
+
+  # 坐标写成 x,y,z（小数保留两位），日志里不带空格，便于按键=值切分。
+  defp coords(point),
+    do:
+      point
+      |> Tuple.to_list()
+      |> Enum.map_join(",", fn
+        value when is_float(value) -> Float.to_string(Float.round(value, 2))
+        value -> Integer.to_string(value)
+      end)
 
   # 余额核对：增量够了 → done；不够按差额重估还要挖的格数。
   defp check(state) do
@@ -251,36 +334,90 @@ defmodule NpcServer.Skills.Gather do
   end
 
   @doc """
-  从眼点 `eye` 挖掉一格天然宏格 `cell`：沿眼点 → 格心（`WorldRequest.aim/2` 的 g0 瞄准点）`probe_toward`，命中恰是这一格的
-  天然宏格（`granularity == 0`、`micro == 格 × 8`、`owner == {0, 0}`）才对这个句柄逐击 `use_tool`（两击至少隔工具间隔），每击之后
-  再探测，命中变了或 `no_target` 时 `look` 这一格判定。返回 `{:mined, state}`（这一格已是空气）、`{:blocked, state}`（这次没打到：
-  命中别的东西、射程外、`out_of_reach` / `occluded`）、`{:foreign, state}`（命中这一格但不是天然宏格，如作者 prefab 宏格）或
+  从眼点 `eye` 挖掉一格天然宏格 `cell`。瞄准点依次是格心、朝向眼点的面心（眼点在该轴偏离格心超过半格的那一侧，按 y、x、z
+  轴的顺序，最多 3 面；决策稿 docs/10-active/cross-cutting/2026-11-30-npc-gather-aim-face-centers-decision.md A-2）：沿眼点 → 该点
+  （`WorldRequest.toward/2`）`probe_toward`，第一枪命中恰是这一格的天然宏格（`granularity == 0`、`micro == 格 × 8`、`owner == {0, 0}`）
+  就沿那个方向对这个句柄逐击 `use_tool`（两击至少隔工具间隔，中途不换面），每击之后再探测，命中变了或 `no_target` 时 `look` 这一格判定；
+  命中别的东西或 `no_target` 才换下一点，命中这一格但不是天然宏格不换。
+  返回 `{:mined, state}`（这一格已是空气）、`{:blocked, state}`（这次没打到：每一点都命中别的东西或射程外，或击打时
+  `out_of_reach` / `occluded`）、`{:foreign, state}`（命中这一格但不是天然宏格，如作者 prefab 宏格）或
   `{:error, 原因, state}`（其余拒绝原样）。`state` 要有 `body`、`call`、`step`、`tool`、`interval_ms`、`last_hit`（可选 `space`，见
   `Skill.call/2`）。
+
+  每格判完打一行 `npc_mine call= cell= eye= face= aim= distance= tried= result= cause=`（gather、expand 平整、dig_cell 共用这一行）：
+  `face` 是决定这一格的那一枪（`center`，或 `+y` / `-y` / `+x` / `-x` / `+z` / `-z` 面心；每一点都没打到时是 `center`），`aim` 是那一点、
+  `distance` 是眼点到它的米数，`tried` 按顺序列出探测过的点（如 `center,+y`）；`cause` 只在 blocked / foreign 时有，取 `face` 那一枪——
+  `hit=g…,micro=…,owner=…,material=…`（命中了别的东西）、`no_target`（射程外）、`out_of_reach` / `occluded`（`use_tool` 被拒）、
+  `not_air`（击打后这一格仍不是空气）。
   """
   def mine(cell, eye, state) do
     micro =
       cell |> Tuple.to_list() |> Enum.map(&(&1 * Spatial.micro_resolution())) |> List.to_tuple()
 
-    direction = WorldRequest.aim(eye, %{granularity: 0, micro: micro})
+    case attempt(cell, micro, eye, aim_points(cell, eye), %{miss: nil, tried: []}, state) do
+      {{:mined, state}, shot, tried} ->
+        log_mine(state, cell, eye, shot, tried, "mined")
+        {:mined, state}
 
-    case probe(state, direction) do
-      {:ok, %{granularity: 0, micro: ^micro, owner: {0, 0}} = hit, state} ->
-        strike(cell, hit, direction, state)
+      {{kind, cause, state}, shot, tried} when kind in [:blocked, :foreign] ->
+        log_mine(state, cell, eye, shot, tried, "#{kind} cause=#{cause}")
+        {kind, state}
 
-      {:ok, %{granularity: 0, micro: ^micro}, state} ->
-        {:foreign, state}
-
-      {:ok, _other, state} ->
-        {:blocked, state}
-
-      {:error, :no_target, state} ->
-        {:blocked, state}
-
-      {:error, _, _} = error ->
+      {{:error, _, _} = error, _shot, _tried} ->
         error
     end
   end
+
+  # 瞄准点（决策稿 docs/10-active/cross-cutting/2026-11-30-npc-gather-aim-face-centers-decision.md A-2、A-3）：
+  # 先格心，再按 y、x、z 轴的顺序取朝向眼点的面心——眼点在该轴上偏离格心超过半格（在该面所在平面的外侧）才算，
+  # 每轴只取靠眼点那一面，所以最多 3 面。背向眼点的面不试：射向它的射线也得先从某个朝眼面进入这一格。
+  # 面心取面的正中、不往格内收（面心离四条棱各 0.5 米）。每一点写成 `{名字, 点}`，名字进 npc_mine 日志的 face / tried。
+  defp aim_points({x, y, z}, eye) do
+    centre = {x + 0.5, y + 0.5, z + 0.5}
+
+    faces =
+      for {axis, name} <- [{1, "y"}, {0, "x"}, {2, "z"}],
+          offset <- [elem(eye, axis) - elem(centre, axis)],
+          abs(offset) > 0.5 do
+        {sign, step} = if offset > 0, do: {"+", 0.5}, else: {"-", -0.5}
+        {sign <> name, put_elem(centre, axis, elem(centre, axis) + step)}
+      end
+
+    [{"center", centre} | faces]
+  end
+
+  # 依次试瞄准点，第一枪命中这一格的天然宏格就沿那个方向击打（之后不再换面）；命中这一格但不是天然宏格 → foreign，
+  # 不再试面心（目标格本身不能挖，换个面看到的还是它）；命中别的东西或 no_target（射程外）→ 试下一点。
+  # 全部没打到时以格心那一枪的原因作 blocked（`progress.miss`），与改前的日志可比。
+  # 返回 `{判定, 决定这一格的那一枪 {名字, 点}, 试过的点名（按顺序）}`；判定里没挖成时带原因（只用于 npc_mine 日志）。
+  defp attempt(_cell, _micro, _eye, [], %{miss: {shot, cause}, tried: tried}, state),
+    do: {{:blocked, cause, state}, shot, tried}
+
+  defp attempt(cell, micro, eye, [{name, point} = shot | rest], progress, state) do
+    direction = WorldRequest.toward(eye, point)
+    progress = %{progress | tried: progress.tried ++ [name]}
+
+    case probe(state, direction) do
+      {:ok, %{granularity: 0, micro: ^micro, owner: {0, 0}} = hit, state} ->
+        {strike(cell, hit, direction, state), shot, progress.tried}
+
+      {:ok, %{granularity: 0, micro: ^micro} = hit, state} ->
+        {{:foreign, hit_cause(hit), state}, shot, progress.tried}
+
+      {:ok, other, state} ->
+        attempt(cell, micro, eye, rest, missed(progress, shot, hit_cause(other)), state)
+
+      {:error, :no_target, state} ->
+        attempt(cell, micro, eye, rest, missed(progress, shot, :no_target), state)
+
+      {:error, _, _} = error ->
+        {error, shot, progress.tried}
+    end
+  end
+
+  # 只记第一枪（格心）没打到的原因。
+  defp missed(%{miss: nil} = progress, shot, cause), do: %{progress | miss: {shot, cause}}
+  defp missed(progress, _shot, _cause), do: progress
 
   defp strike(cell, hit, direction, state) do
     state = pace(state)
@@ -291,7 +428,7 @@ defmodule NpcServer.Skills.Gather do
       {:ok, _, state} -> again(cell, hit, direction, state)
       {:error, :tool_cooldown, state} -> strike(cell, hit, direction, state)
       {:error, :stale_target, state} -> again(cell, hit, direction, state)
-      {:error, reason, state} when reason in @blocked -> {:blocked, state}
+      {:error, reason, state} when reason in @blocked -> {:blocked, reason, state}
       {:error, _, _} = error -> error
     end
   end
@@ -317,10 +454,28 @@ defmodule NpcServer.Skills.Gather do
   defp settled(cell, state) do
     case Skill.call(state, %{verb: :look, min: cell, max: cell}) do
       {:ok, %{probe_occupancy: [%{material: 0, refined: false}]}, state} -> {:mined, state}
-      {:ok, _, state} -> {:blocked, state}
+      {:ok, _, state} -> {:blocked, :not_air, state}
       {:error, _, _} = error -> error
     end
   end
+
+  # 每格一行：从哪个眼点、经哪一点（格心或哪个面心）判定、多远、按顺序试过哪些点、结果与原因。
+  # 被别的技能组合时 call 就是外层技能的调用号。
+  defp log_mine(state, cell, {ex, ey, ez} = eye, {face, {ax, ay, az} = aim}, tried, result) do
+    distance = :math.sqrt((ax - ex) ** 2 + (ay - ey) ** 2 + (az - ez) ** 2)
+
+    Logger.info(
+      "npc_mine call=#{term(state.call)} cell=#{coords(cell)} eye=#{coords(eye)} face=#{face} " <>
+        "aim=#{coords(aim)} distance=#{Float.round(distance, 2)} tried=#{Enum.join(tried, ",")} " <>
+        "result=#{result}"
+    )
+  end
+
+  # 命中了别的东西：粒度、micro、owner、材质（micro / 8 就是被命中的那一格）。
+  defp hit_cause(hit),
+    do:
+      "hit=g#{hit.granularity},micro=#{coords(hit.micro)},owner=#{coords(hit.owner)}," <>
+        "material=#{hit.material}"
 
   defp probe(state, direction),
     do: Skill.call(state, %{verb: :probe_toward, tool_id: state.tool, direction: direction})

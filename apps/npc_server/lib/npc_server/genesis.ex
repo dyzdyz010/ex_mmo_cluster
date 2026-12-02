@@ -30,6 +30,11 @@ defmodule NpcServer.Genesis do
       "一次最多 #{@max_cells} 格（超出回 invalid_command），每格各轴离自己不超过 #{@reach} 米（超出回 too_far，要走过去再改），" <>
         "格须在部署的编辑盒内（否则 out_of_bounds）。material 0 = 挖成空气；不扣自己的 balances，也不留放置记录（look 里没有放置者）。"
 
+    en_limits =
+      "At most #{@max_cells} cells per call (invalid_command if exceeded), every cell within #{@reach} m of me on each axis (too_far if exceeded), " <>
+        "and inside the deployment's edit box (otherwise out_of_bounds). material 0 writes air; does not spend balances and leaves no placement record. " <>
+        "Done: committed by the World (data.seq)."
+
     [
       %{
         name: "fill_box",
@@ -37,8 +42,13 @@ defmodule NpcServer.Genesis do
         description:
           "创世：把整数格闭区间 min–max（1 格 = 1 米，格 (x,y,z) 占据 [x,x+1)×[y,y+1)×[z,z+1)）里的每一格都写成 material，" <>
             "用来整平、挖空、填实一大块地形。" <> limits,
+        en_description:
+          "Genesis edit: write material to every cell in the inclusive integer cell box min–max (1 cell = 1 m) to level, carve or fill terrain. " <>
+            en_limits,
         done: "World 已提交（data.seq），玩家随即看到地形变化。",
         params: [min: corner, max: corner, material: :integer],
+        sem: %{min: :region_cells, max: :region_cells, material: :material},
+        result_schema: %{},
         build: &fill_box/2
       },
       %{
@@ -47,8 +57,13 @@ defmodule NpcServer.Genesis do
         description:
           "创世：逐格写材料，cells 的每一项是 [x, y, z, material]（整数格坐标，1 格 = 1 米），用来修边、开洞、摆零散的格。" <>
             limits,
+        en_description:
+          "Genesis edit: write individual cells, where each item of cells is [x, y, z, material] (integer cell coordinates, 1 cell = 1 m). " <>
+            en_limits,
         done: "World 已提交（data.seq），玩家随即看到地形变化。",
         params: [cells: {:list, {:tuple, [:integer, :integer, :integer, :integer]}}],
+        sem: %{cells: :region_cells},
+        result_schema: %{},
         build: fn %{cells: cells}, _ ->
           %{verb: :genesis_edit, edits: for({x, y, z, m} <- cells, do: {{x, y, z}, m})}
         end

@@ -77,6 +77,8 @@ defmodule NpcServer.Skills.Expand do
 
   @impl true
   def definition(profile) do
+    micro = Spatial.micro_resolution()
+
     %{
       description:
         "持续扩张：在作者划定的水平区域 region（整数格闭区间 [[x0,z0],[x1,z1]]，1 格 = 1 米）里找一块地，把已发布的 definition " <>
@@ -87,7 +89,12 @@ defmodule NpcServer.Skills.Expand do
           "一块地走不到、够不着或附近采不到料就换下一块。结束原因：region_full = 区域里已经没有能建的地块" <>
           "（都被占、太挤或地形不行），可以停止扩张；no_reachable_site = 还有本可成立的地块，只是此刻走不到、够不着或附近采不到料" <>
           "（不是放满了），换个位置或过一会儿再试。done 给出新工地的锚点 anchor_micro（micro 坐标，1 米 = " <>
-          "#{Spatial.micro_resolution()} micro）、orientation、站位 stand [x, z]、锚点格 site_cell 与按原因计数的跳过地块 skipped。",
+          "#{micro} micro）、orientation、站位 stand [x, z]、锚点格 site_cell 与按原因计数的跳过地块 skipped。",
+      en_description:
+        "Expand settlement by finding an eligible plot inside the inclusive horizontal region [[x0,z0],[x1,z1]] (1 cell = 1 m) and placing the published definition at orientation 0. " <>
+          "Candidate plots are gridded from (x0, z0) by footprint width + spacing, nearest first; requires no placed or refined cells within spacing and at most #{@relief} cells of ground relief, levelling natural terrain to the median height and quarrying nearby natural cells with tool_id if short on material. " <>
+          "Never removes existing placements; walks in segments to distant plots. End reasons: region_full (no viable plots remain) or no_reachable_site (viable plots exist but cannot currently be reached or supplied). " <>
+          "Done: returns anchor_micro (1 m = #{micro} micro), orientation, stand [x, z], site_cell and skipped counts.",
       parameters: %{
         type: "object",
         properties: %{
@@ -103,7 +110,9 @@ defmodule NpcServer.Skills.Expand do
         },
         required: ["definition", "region", "tool_id", "spacing"],
         additionalProperties: false
-      }
+      },
+      sem: %{definition: :prefab, region: :region_columns, tool_id: :tool, spacing: :count},
+      result_schema: %{}
     }
   end
 
@@ -518,8 +527,9 @@ defmodule NpcServer.Skills.Expand do
     end
   end
 
-  # 逐格交给 gather（单格盒、缺额 units）：done / exhausted / unreachable 都重取余额（挖到一半也已入账），不缺了就结束，
-  # 还缺就下一格；候选用尽 → 这块地附近采不到够用的料，跳过（insufficient_material）。gather 的其余拒绝原样作为终态。
+  # 逐格交给 gather（单格盒、缺额 units）：done / exhausted / out_of_reach（这一格从它的站位都够不着）/ unreachable 都重取余额
+  # （挖到一半也已入账），不缺了就结束，还缺就下一格；候选用尽 → 这块地附近采不到够用的料，跳过（insufficient_material）。
+  # gather 的其余拒绝原样作为终态。
   defp gather([], _material, _need, _units, state), do: {:skip, :insufficient_material, state}
 
   defp gather([cell | rest], material, need, units, state) do
@@ -535,7 +545,7 @@ defmodule NpcServer.Skills.Expand do
     state = %{state | gathers: n}
 
     case Gather.run(context, args, %{}) do
-      {:error, reason, _} when reason not in [:exhausted, :unreachable] ->
+      {:error, reason, _} when reason not in [:exhausted, :out_of_reach, :unreachable] ->
         {:error, reason, state}
 
       _ ->

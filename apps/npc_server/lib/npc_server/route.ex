@@ -42,7 +42,7 @@ defmodule NpcServer.Route do
   （`protected`、`ineffective`、`placed_by_other`、`liquid`）。`calls` 里只走的连续几步合成一次 `move_to`，但每段都落在
   `move_to` 自己的取盒里（起终点外接盒外扩同一 margin、单程不超过 reach），执行时它按自己的盒也找得到这段路；
   改格前先 `move_to` 到规划的站位，再 `dig_cell`、`place`。同一步里的 `dig_cell` 按 `dig_order/3`（离站位眼睛由近到远）发出：
-  `dig_cell` 从眼睛向格心探测，第一下命中的不是目标就 `blocked`；`Path` 列的“目标列身体格自上而下”在平走时是对的，
+  `dig_cell` 从眼睛向格心探测、格心被挡再试朝向眼睛的面心，都没命中目标就 `blocked`；`Path` 列的“目标列身体格自上而下”在平走时是对的，
   上台阶时眼睛与下格同高、要先敲下格（2026-11-25 M-3c 冒烟实见，U-31 稿 §10）。
 
   已知限制：满血按目录估（快照不带已受的伤），敲的次数是上限；作者 prefab 宏格（只记 macro_owners）在快照里看不出，规划会当天然格，
@@ -75,8 +75,27 @@ defmodule NpcServer.Route do
             "要放几格、用哪种材料多少、余额够不够、总秒数与终点。某类与更简单的一类相同就不重复列；列不出的类别在 omitted 里写原因：" <>
             "no_path = 附近没有这类路线，no_material = 没有能放的材料。" <>
             "undiggable 数出附近敲不了的格：protected（别人的保护区）、ineffective（这把工具敲不动）、placed_by_other（别人放的）、liquid（挨着液体）。",
+        en_description:
+          "Query routes from my current position to any standable cell in the inclusive integer column range (x0,z0)–(x1,z1) (at most #{columns} columns per side, every side within #{reach} m of me), without changing the world. " <>
+            "Lists up to three cheapest routes by category: walk (walking only), dig (may break blocking natural cells with tool_id), and dig_place (may also place solid cells to bridge gaps). " <>
+            "Each route provides ordered atomic calls (move_to / dig_cell / place), move count, cells dug by material, estimated hits and seconds (estimates only, actual execution may differ), cells placed with material and balance sufficiency, and endpoint. " <>
+            "Categories identical to a simpler category are omitted with a reason in omitted (no_path, same_as_walk, same_as_dig, no_material); undiggable counts nearby solid cells that cannot be broken (protected, ineffective, placed_by_other, liquid). " <>
+            "Done: data holds the routes computed from the world at query time (seq is the version); each step is still judged by the authority when executed.",
         done: "data 是查询那一刻的世界（seq 为版本）算出的路线，不改世界；照做时每一步仍由权威裁决。",
         params: [x0: :integer, z0: :integer, x1: :integer, z1: :integer, tool_id: :belt],
+        sem: %{
+          x0: :region_columns,
+          z0: :region_columns,
+          x1: :region_columns,
+          z1: :region_columns,
+          tool_id: :tool
+        },
+        result_schema: %{
+          ["seq"] => %{type: "integer"},
+          ["routes"] => %{type: "array", items: %{type: "object"}},
+          ["omitted"] => %{type: "array", items: %{type: "object"}},
+          ["undiggable"] => %{type: "object"}
+        },
         build: fn p, _ ->
           %{verb: :find_route, min: {p.x0, p.z0}, max: {p.x1, p.z1}, tool_id: p.tool_id}
         end
@@ -143,8 +162,8 @@ defmodule NpcServer.Route do
   同一步里要敲的格按什么次序敲（纯函数）：按格心离站位眼睛的距离由近到远。`stand` 是站立格（脚所在的格），眼睛 =
   站在格心时胶囊中心（脚 + `half_height`）的 `SceneServer.Movement.Player.eye_position/1`，与执行时 `dig_cell` 用的是同一个眼点。
 
-  道理：`dig_cell`（`Skills.Gather.mine/3`）从眼睛向目标格心探测，第一下命中的不是目标就以 `blocked` 结束；视线只会被比目标
-  更近的格挡住，所以先敲近的，这一步要敲的格之间就不会互相挡视线。平走时眼睛与上面一格同高（先上后下），上台阶时与下面一格
+  道理：`dig_cell`（`Skills.Gather.mine/3`）从眼睛向目标格心探测，格心被挡时会再试朝向眼点的面心，都没命中目标就以 `blocked`
+  结束；视线只会被比目标更近的格挡住（对面心同样成立），所以先敲近的，这一步要敲的格之间就不会互相挡视线。平走时眼睛与上面一格同高（先上后下），上台阶时与下面一格
   同高（先下后上）。眼下都能瞄到的几格谁先谁后都行（距离相同时的先后不作保证）。视线斜穿这一步之外的实心格仍可能 `blocked`，
   由权威裁决、写成事实（U-31 稿 §8 风险 1）。
   """

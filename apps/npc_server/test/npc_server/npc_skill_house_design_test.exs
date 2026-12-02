@@ -887,4 +887,175 @@ defmodule NpcServer.NpcSkillDesignTest do
     assert Map.keys(World.prefab_catalog(c.world)) == [id]
     assert World.stats(c.world).instances == 0
   end
+
+  @tag :design_skill
+  @tag :real_ground
+  test "OpenAI Chat Completions (DeepSeek) mode completes edit -> check -> publish with strict message alternation",
+       c do
+    assert {:ok, _} = World.material_supply(c.world, 1001, "chat-house", %{11 => 40 * 512})
+
+    opened = [
+      %{op: "walls", min: [0, 0, 0], max: [2, 2, 2], material: 11},
+      %{op: "fill", min: [0, 3, 0], max: [2, 3, 2], material: 11},
+      %{op: "clear", min: [1, 0, 0], max: [1, 1, 0]},
+      # 屋顶女儿墙用 micro_walls，门楣装饰用 micro_fill（均在开放宏格内，不挡 inside 脚点）
+      %{op: "micro_fill", min: [8, 15, 0], max: [15, 15, 7], material: 11},
+      %{op: "micro_walls", min: [0, 32, 0], max: [7, 34, 7], material: 11}
+    ]
+
+    chat_answer = fn n, name, arguments ->
+      %{
+        "choices" => [
+          %{
+            "message" => %{
+              "role" => "assistant",
+              "content" => nil,
+              "reasoning_content" => "step #{n} reasoning",
+              "tool_calls" => [
+                %{
+                  "id" => "call_#{n}",
+                  "type" => "function",
+                  "function" => %{
+                    "name" => name,
+                    "arguments" => Jason.encode!(arguments)
+                  }
+                }
+              ]
+            },
+            "finish_reason" => "tool_calls"
+          }
+        ],
+        "usage" => %{"prompt_tokens" => 100, "completion_tokens" => 25, "total_tokens" => 125}
+      }
+    end
+
+    replies = [
+      chat_answer.(1, "edit", %{ops: opened}),
+      chat_answer.(2, "check", checks()),
+      chat_answer.(3, "publish", %{})
+    ]
+
+    endpoint = %{
+      api: :openai,
+      url: "https://api.deepseek.com/chat/completions",
+      model: "deepseek-flash",
+      reasoning_effort: "low"
+    }
+
+    context =
+      c
+      |> Map.put(:endpoint, endpoint)
+      |> script(replies)
+
+    assert {:ok, result} = Design.run(context, args())
+    assert <<_::256>> = result.definition_id
+    assert result.metrics.rounds == 3
+    assert result.metrics.input_tokens == 300
+    assert result.metrics.output_tokens == 75
+    assert result.metrics.total_tokens == 375
+
+    assert_receive {:model_request, r1}
+    assert Enum.map(r1.messages, & &1["role"]) == ["system", "user"]
+    assert r1.reasoning_effort == "low"
+
+    assert_receive {:model_request, r2}
+    assert Enum.map(r2.messages, & &1["role"]) == ["system", "user", "assistant", "tool"]
+    assert Enum.at(r2.messages, 2)["reasoning_content"] == "step 1 reasoning"
+
+    assert_receive {:model_request, r3}
+
+    assert Enum.map(r3.messages, & &1["role"]) == [
+             "system",
+             "user",
+             "assistant",
+             "tool",
+             "assistant",
+             "tool"
+           ]
+  end
+
+  @tag :design_skill
+  @tag :real_ground
+  test "Chat Completions mode sends thinking disabled without reasoning_effort when endpoint.thinking == disabled",
+       c do
+    assert {:ok, _} =
+             World.material_supply(c.world, 1001, "chat-house-nothink", %{11 => 40 * 512})
+
+    opened = [
+      %{op: "walls", min: [0, 0, 0], max: [2, 2, 2], material: 11},
+      %{op: "fill", min: [0, 3, 0], max: [2, 3, 2], material: 11},
+      %{op: "clear", min: [1, 0, 0], max: [1, 1, 0]},
+      %{op: "micro_fill", min: [8, 15, 0], max: [15, 15, 7], material: 11},
+      %{op: "micro_walls", min: [0, 32, 0], max: [7, 34, 7], material: 11}
+    ]
+
+    chat_answer = fn n, name, arguments ->
+      %{
+        "choices" => [
+          %{
+            "message" => %{
+              "role" => "assistant",
+              "content" => nil,
+              "tool_calls" => [
+                %{
+                  "id" => "call_#{n}",
+                  "type" => "function",
+                  "function" => %{
+                    "name" => name,
+                    "arguments" => Jason.encode!(arguments)
+                  }
+                }
+              ]
+            },
+            "finish_reason" => "tool_calls"
+          }
+        ],
+        "usage" => %{"prompt_tokens" => 100, "completion_tokens" => 20, "total_tokens" => 120}
+      }
+    end
+
+    endpoint = %{
+      api: :openai,
+      url: "https://api.deepseek.com/chat/completions",
+      model: "deepseek-flash",
+      thinking: "disabled",
+      reasoning_effort: "low"
+    }
+
+    context =
+      c
+      |> Map.put(:endpoint, endpoint)
+      |> script([
+        chat_answer.(1, "edit", %{ops: opened}),
+        chat_answer.(2, "check", checks()),
+        chat_answer.(3, "publish", %{})
+      ])
+
+    assert {:ok, result} = Design.run(context, args())
+    assert <<_::256>> = result.definition_id
+
+    assert_receive {:model_request, r1}
+    assert r1.thinking == %{type: "disabled"}
+    refute Map.has_key?(r1, :reasoning_effort)
+
+    # 验证多轮 Chat Completions 请求不把 current_memory 二次复制到历史旧 tool 消息中
+    assert_receive {:model_request, _r2}
+    assert_receive {:model_request, r3}
+    tool_msgs = Enum.filter(r3.messages, &(&1["role"] == "tool"))
+    assert length(tool_msgs) == 2
+    first_tool = Jason.decode!(hd(tool_msgs)["content"])
+    last_tool = Jason.decode!(List.last(tool_msgs)["content"])
+    refute Map.has_key?(first_tool, "current_memory")
+    assert Map.has_key?(last_tool, "current_memory")
+  end
+
+  @tag :design_skill
+  test "run/3 returns explicit :missing_endpoint when profile has neither endpoint nor outer_endpoint",
+       c do
+    ctx = Map.put(c, :profile, %{})
+    skill_args = %{"goal" => "house", "anchor_micro" => [80, 8, 80], "orientation" => 0}
+
+    assert {:error, :missing_endpoint, %{rounds: 0}} =
+             Design.run(ctx, skill_args, %{budget: c.budget})
+  end
 end

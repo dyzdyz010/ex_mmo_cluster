@@ -24,11 +24,20 @@ defmodule NpcServer.Dialogue do
             "同一会话没有玩家再次发言时最多 #{limits.npc_turn_limit} 句NPC发言，空闲 #{limits.idle_ms / 1000} 秒失效。" <>
             "台词由你自己决定；可以用 wait 或继续工作保持沉默。" <>
             "reason=delivery_unknown 表示未收到接纳结果，可能已经说出；先看 heard 与上下文，不得盲目重发。",
+        en_description:
+          "Speak publicly to those within #{limits.range_m} m in the same Scene; target_id says whom I address, null/0 means whoever is near. " <>
+            "When replying, copy the conversation_id from what I heard; null/0 starts a new topic. " <>
+            "text at most #{limits.max_chars} characters / #{limits.max_bytes} bytes; at least #{limits.interval_ms / 1000} s between lines. " <>
+            "Starting a new topic on my own: at least #{limits.npc_topic_interval_ms / 1000} s apart; in one conversation, at most #{limits.npc_turn_limit} NPC lines without a player speaking again; a conversation lapses after #{limits.idle_ms / 1000} s idle. " <>
+            "reason=delivery_unknown means no acceptance result came back and it may have been said: check what I heard before repeating anything. " <>
+            "Done: accepted by the Scene and queued to the listeners near at that moment; it does not mean they understood, agreed or will remember.",
         params: [
           text: :string,
           target_id: {:nullable, :integer},
           conversation_id: {:nullable, :integer}
         ],
+        sem: %{text: :open, target_id: :person, conversation_id: :conversation},
+        result_schema: %{},
         build: fn args, _ ->
           %{
             verb: :say,
