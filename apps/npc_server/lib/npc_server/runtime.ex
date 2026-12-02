@@ -155,7 +155,11 @@ defmodule NpcServer.Runtime do
 
         :observation_lost ->
           if state.life, do: NpcServer.Life.observation_lost(state.life)
-          lose_turn(state)
+          state = lose_turn(state)
+
+          if state.backend == NpcServer.Brain.MindCore,
+            do: deliver(state, :observation_lost),
+            else: state
 
         {:life_state, canonical, thanks} ->
           %{state | life_state: canonical, life_thanks: thanks}
@@ -170,42 +174,72 @@ defmodule NpcServer.Runtime do
         {:outcome, outcome} ->
           deliver(state, {:outcome, outcome})
 
+        {kind, _payload} = event when kind in [:hit, :projectile_hit, :body_changed] ->
+          deliver(state, event)
+
         {kind, message} when kind in [:heard, :said] ->
           if state.life, do: NpcServer.Life.speech(state.life, message)
           heard = Dialogue.append(state.heard, message)
           state = deliver(%{state | heard: heard}, {:dialogue, heard})
           cid = state.observation && state.observation.self.entity_id
 
-          if kind == :heard and Dialogue.direct?(message, cid) do
-            state
-            |> address(message)
-            |> deliver({:heard, message})
-          else
-            state
+          cond do
+            kind == :heard and Dialogue.direct?(message, cid) ->
+              state
+              |> address(message)
+              |> deliver({:heard, message})
+
+            kind == :heard and state.backend == NpcServer.Brain.MindCore and
+                message.speaker_id != cid ->
+              deliver(state, {:heard, message})
+
+            true ->
+              state
           end
 
         {:"$gen_call", from, :observe} ->
-          GenServer.reply(from, %{
+          snapshot = %{
             heard: state.heard,
             skill: state.skill && state.skill.command,
             dialogue_turn: observe_turn(state.dialogue_turn),
             select: state.select,
             select_wait: select_wait(state.selecting)
-          })
+          }
+
+          snapshot =
+            if state.backend == NpcServer.Brain.MindCore,
+              do: Map.put(snapshot, :mind_core, NpcServer.Brain.MindCore.observe(state.mind)),
+              else: snapshot
+
+          GenServer.reply(from, snapshot)
 
           state
 
         {:observe_body, from, snapshot} ->
-          GenServer.reply(
-            from,
+          snapshot =
             snapshot
             |> Map.put(:dialogue, state.heard)
             |> Map.put(:dialogue_turn, observe_turn(state.dialogue_turn))
             |> Map.put(:select, state.select)
             |> Map.put(:select_wait, select_wait(state.selecting))
-          )
+
+          snapshot =
+            if state.backend == NpcServer.Brain.MindCore,
+              do: Map.put(snapshot, :mind_core, NpcServer.Brain.MindCore.observe(state.mind)),
+              else: snapshot
+
+          GenServer.reply(from, snapshot)
 
           state
+
+        {:mind_core, _} = msg ->
+          deliver(state, msg)
+
+        {:mind_core, _, _} = msg ->
+          deliver(state, msg)
+
+        {:mind_core_timer, _} = msg ->
+          deliver(state, msg)
 
         {:"$gen_cast", {:command, command}} ->
           execute(state, command)
@@ -257,7 +291,7 @@ defmodule NpcServer.Runtime do
                ref == state.dialogue_turn.worker.ref ->
           finish_turn(state, worker, {:error, {:turn_worker_failed, exit_kind(reason)}})
 
-        {:DOWN, ref, :process, _pid, reason} ->
+        {:DOWN, ref, :process, pid, reason} ->
           case state.skill do
             %{ref: ^ref, cancelling: nil} ->
               finish_skill(state, {:error, {:skill_failed, exit_kind(reason)}, @unknown_metrics})
@@ -279,7 +313,11 @@ defmodule NpcServer.Runtime do
               })
 
             _ ->
-              state
+              if state.backend == NpcServer.Brain.MindCore do
+                deliver(state, {:DOWN, ref, :process, pid, reason})
+              else
+                state
+              end
           end
 
         {:EXIT, body, _} when body == state.body ->

@@ -1,0 +1,825 @@
+defmodule NpcServer.MindCore.Render do
+  @moduledoc """
+  四层心智（MindCore）世界感知渲染器（P-5 / P0-2）。
+
+  将不可变 `%Store{}` 与此刻 `observe` 投影为表思考（`mind/4`）、里思考（`inner_view/3`）与补槽上下文
+  （`slot_facts/2`）使用的确定性可读文本：
+  - 修 P0-2：`# Right now` 完整渲染生存状态（`status`、`life`/`recoverable`、`core_k`/`skin_k` 摄氏温、
+    `protein_g`、全部活跃 `injuries` 含 `nutrition.hunger`）、`caster` 能量与相干度、`recent_hits`、
+    含 `conversation_id` 的近期对话、附近人物与非零余额；
+  - 全部计划节点状态通过 `QueueView.compute/2` 现算（单一事实源）；
+  - 方式槽位标记由 `Abilities.forbidden_binding_sems/0` 与 `Formats.way_slots/3` 实时派生，
+    自动隐藏 `%{"region" => nil}` 内部哨兵值。
+  """
+
+  alias NpcServer.Abilities
+  alias NpcServer.MindCore.{Formats, QueueView, Store}
+
+  @max_facts 20
+  @max_diary 24
+  @kelvin_offset 273.15
+
+  @doc """
+  渲染表思考完整心智视图。
+
+  可选 `opts`：
+  - `persona`：角色身份简介文本；
+  - `profile`：当前角色能力白名单（供 `Formats.way_slots/3` 与 `with_atoms: true` 消费）；
+  - `recalled`：Hindsight 召回的长期记忆片段列表；
+  - `with_atoms`：布尔值，为 `true` 时追加 `# Basic actions the world provides`（读 `Abilities.atom_specs(profile)` 的 `en_description`）。
+  """
+  @spec mind(Store.t(), map(), map(), keyword()) :: String.t()
+  def mind(%Store{} = store, observe, now, opts \\ []) when is_map(observe) do
+    norm_now = Store.normalize_time(now)
+    profile = Keyword.get(opts, :profile, %{})
+    qv = QueueView.compute(store, norm_now)
+
+    sections =
+      [
+        render_who_i_am(store, observe, opts),
+        render_right_now(observe, norm_now),
+        render_known_place(store),
+        render_regions(store),
+        render_sources(store),
+        render_designs(store, opts),
+        render_recalled(Keyword.get(opts, :recalled)),
+        render_recent_facts(store.facts),
+        render_understanding(store.understanding),
+        render_journal(store.diary),
+        render_today_schedule(store, qv, norm_now),
+        render_plan_items(store, qv),
+        render_active_calls(store),
+        render_ways(store, profile),
+        if(Keyword.get(opts, :with_atoms, false), do: render_atoms(profile), else: nil)
+      ]
+      |> Enum.reject(&is_nil/1)
+
+    Enum.join(sections, "\n\n")
+  end
+
+  @doc "渲染里思考使用的 4 段紧凑心智视图（此刻状态、近期事实、方式与统计、认识与日记）。"
+  @spec inner_view(Store.t(), map(), map()) :: String.t()
+  def inner_view(%Store{} = store, observe, now) when is_map(observe) do
+    norm_now = Store.normalize_time(now)
+
+    recent_facts =
+      store.facts
+      |> Enum.filter(&(&1.id > store.inner_cursor))
+      |> case do
+        [] -> Enum.take(store.facts, -@max_facts)
+        list -> Enum.take(list, -@max_facts)
+      end
+
+    [
+      render_right_now(observe, norm_now),
+      render_recent_facts(recent_facts),
+      render_ways(store, %{}),
+      render_understanding_and_diary(store)
+    ]
+    |> Enum.join("\n\n")
+  end
+
+  @doc """
+  渲染等待表思考补槽的帧上下文（`pending_slot`），包括 `[v1..vN]` 候选、B-7 区域收窄目标与已试区域，
+  以及按 `Abilities.forbidden_binding_sems/0` 精确生成的 `fill_slot` 填写指引。
+  """
+  @spec slot_facts(Store.t(), String.t()) :: String.t()
+  def slot_facts(%Store{} = store, frame_id) when is_binary(frame_id) do
+    case Map.get(store.frame_binding, frame_id) do
+      nil ->
+        "No frame #{frame_id}."
+
+      frame ->
+        pending = frame.pending_slot || %{}
+        slot = Map.get(pending, "slot", "?")
+        sem_str = Map.get(pending, "sem", "open")
+        narrowed = Map.get(pending, "narrowed_slot") || get_in(pending, ["narrowed", "slot"])
+        listed = pending_listed(pending)
+        total = Map.get(pending, "total", length(listed))
+        note = Map.get(pending, "note")
+        forbidden_strs = Enum.map(Abilities.forbidden_binding_sems(), &Atom.to_string/1)
+        forbidden? = sem_str in forbidden_strs
+
+        header = [
+          "# Open slot to fill",
+          "- Plan item: #{frame.node} (frame #{frame.id}), way: #{frame.way}",
+          "- Open slot: \"#{slot}\" (sem: #{sem_str})"
+        ]
+
+        narrow_lines =
+          if is_binary(narrowed) do
+            tried = Map.get(frame.tried_regions, narrowed, [])
+
+            tried_str =
+              if tried == [] do
+                ""
+              else
+                desc =
+                  Enum.map_join(tried, "; ", fn t ->
+                    r = Map.get(t, "region", %{})
+                    name = Map.get(r, "name", "unnamed")
+                    "#{name} (shown #{Map.get(t, "shown", 0)}/#{Map.get(t, "total", 0)})"
+                  end)
+
+                "\n- Regions already tried for \"#{narrowed}\": #{desc}"
+              end
+
+            ["- Area slot narrowing target slot: \"#{narrowed}\"#{tried_str}"]
+          else
+            tried = Map.get(frame.tried_regions, slot, [])
+
+            if tried == [] do
+              []
+            else
+              desc =
+                Enum.map_join(tried, "; ", fn t ->
+                  r = Map.get(t, "region", %{})
+                  name = Map.get(r, "name", "unnamed")
+                  "#{name} (shown #{Map.get(t, "shown", 0)}/#{Map.get(t, "total", 0)})"
+                end)
+
+              ["- Regions already tried for \"#{slot}\": #{desc}"]
+            end
+          end
+
+        bound_pairs = visible_bound_entries(frame.bound)
+
+        bound_lines =
+          if bound_pairs == [] do
+            []
+          else
+            [
+              "- Already bound: " <>
+                Enum.map_join(bound_pairs, ", ", fn {k, v} -> "#{k}=#{format_val(v)}" end)
+            ]
+          end
+
+        option_lines =
+          if listed == [] do
+            ["- Candidates: (none listed; total=#{total})"]
+          else
+            ["- Candidates (#{length(listed)} of #{total}):"] ++
+              Enum.map(listed, fn item ->
+                "  [#{item["key"]}] #{item["text"]}"
+              end)
+          end
+
+        note_lines = if is_binary(note) and note != "", do: ["- Note: #{note}"], else: []
+
+        instruction =
+          cond do
+            forbidden? ->
+              "- How to answer: call fill_slot(item: \"#{frame.node}\", slot: \"#{slot}\", pick: \"vK\", values: null). " <>
+                "This slot holds a runtime handle (sem=#{sem_str}): pick only — you cannot supply direct values."
+
+            is_binary(narrowed) ->
+              "- How to answer: call fill_slot(item: \"#{frame.node}\", slot: \"#{slot}\", pick: \"vK\", values: null) " <>
+                "or values: [{\"param\": \"#{slot}\", \"value\": \"<region_name>\"}]; " <>
+                "or bypass the area slot directly by answering slot: \"#{narrowed}\" with values."
+
+            listed != [] ->
+              "- How to answer: call fill_slot(item: \"#{frame.node}\", slot: \"#{slot}\", pick: \"vK\", values: null) " <>
+                "OR supply direct values (pick: null, values: [...])."
+
+            true ->
+              "- How to answer: call fill_slot(item: \"#{frame.node}\", slot: \"#{slot}\", pick: null, values: [...])."
+          end
+
+        (header ++ narrow_lines ++ bound_lines ++ option_lines ++ note_lines ++ [instruction])
+        |> Enum.join("\n")
+    end
+  end
+
+  # ---------------------------------------------------------------- 各段渲染实现
+
+  defp render_who_i_am(store, observe, opts) do
+    persona = Keyword.get(opts, :persona)
+    cid = get_field(observe, :cid) || get_in(observe, [:self, :entity_id])
+    scene = store.boot && store.boot.scene_id
+
+    lines =
+      []
+      |> maybe_add(is_binary(persona) and persona != "", persona)
+      |> maybe_add(cid != nil, "Character ID: #{cid}")
+      |> maybe_add(scene != nil, "Scene: #{scene}")
+
+    body = if lines == [], do: "(resident)", else: Enum.join(lines, "\n")
+    "# Who I am\n" <> body
+  end
+
+  # P0-2 核心修复：完整渲染坐标、生存态、施法者状态、受击回执、近期对话、附近人物与非零余额。
+  defp render_right_now(observe, now) do
+    pos = get_field(observe, :position) || get_in(observe, [:self, :position])
+    body_state = get_field(observe, :body_state) || get_in(observe, [:self, :body_state])
+    caster = get_field(observe, :caster) || get_in(observe, [:self, :caster])
+    hits = get_field(observe, :recent_hits, []) || []
+    dialogue = get_field(observe, :dialogue) || get_field(observe, :heard) || []
+    people = normalize_people(observe)
+    balances = normalize_nonzero_balances(observe)
+
+    lines =
+      ["- Time: #{format_time(now)}"]
+      |> maybe_add(pos != nil, "- Position (x, z, y): #{format_position_xzy(pos)}")
+      |> Kernel.++(render_body_state_lines(body_state))
+      |> Kernel.++(render_caster_lines(caster))
+      |> Kernel.++(render_recent_hits_lines(hits))
+      |> Kernel.++(render_dialogue_lines(dialogue))
+      |> Kernel.++(render_people_lines(people, pos))
+      |> Kernel.++(render_balances_lines(balances))
+
+    "# Right now\n" <> Enum.join(lines, "\n")
+  end
+
+  defp render_body_state_lines(nil), do: []
+
+  defp render_body_state_lines(bs) when is_map(bs) do
+    status = get_field(bs, :status, :unknown)
+    life = get_field(bs, :life)
+    rec = get_field(bs, :recoverable)
+    core_k = get_field(bs, :core_k)
+    skin_k = get_field(bs, :skin_k)
+    protein = get_field(bs, :protein_g)
+    injuries = get_field(bs, :injuries, []) || []
+
+    vitals =
+      ["status=#{status}"]
+      |> maybe_add(is_number(life), "life=#{format_num(life)}/#{format_num(rec)}")
+      |> maybe_add(is_number(core_k), "core=#{kelvin_to_c(core_k)}°C")
+      |> maybe_add(is_number(skin_k), "skin=#{kelvin_to_c(skin_k)}°C")
+      |> maybe_add(is_number(protein), "protein=#{format_num(protein)}g")
+
+    injury_line =
+      if injuries == [] do
+        []
+      else
+        desc =
+          Enum.map_join(injuries, "; ", fn inj ->
+            kind = get_field(inj, :kind) || get_field(inj, :name) || inspect(inj)
+            sev = get_field(inj, :severity) || get_field(inj, :level)
+            part = get_field(inj, :part)
+
+            [
+              to_string(kind),
+              if(part != nil, do: "part=#{part}"),
+              if(sev != nil, do: "severity=#{format_num(sev)}")
+            ]
+            |> Enum.reject(&is_nil/1)
+            |> Enum.join(" ")
+          end)
+
+        ["- Active injuries / conditions: #{desc}"]
+      end
+
+    ["- Body: " <> Enum.join(vitals, ", ")] ++ injury_line
+  end
+
+  defp render_caster_lines(nil), do: []
+
+  defp render_caster_lines(caster) when is_map(caster) do
+    energy = get_field(caster, :energy_j)
+    cap = get_field(caster, :capacity_j)
+    coh = get_field(caster, :coherence)
+
+    parts =
+      []
+      |> maybe_add(is_number(energy), "energy_j=#{format_num(energy)}")
+      |> maybe_add(is_number(cap), "capacity_j=#{format_num(cap)}")
+      |> maybe_add(is_number(coh), "coherence=#{format_num(coh)}")
+
+    if parts == [], do: [], else: ["- Caster: " <> Enum.join(parts, ", ")]
+  end
+
+  defp render_recent_hits_lines([]), do: []
+
+  defp render_recent_hits_lines(hits) when is_list(hits) do
+    desc =
+      Enum.map_join(hits, "; ", fn h ->
+        src = get_field(h, :source_id, "?")
+        part = get_field(h, :part, "?")
+        dmg = get_field(h, :damage)
+        dmg_str = if is_number(dmg), do: " damage=#{format_num(dmg)}", else: ""
+        "from source_id=#{src} on part=#{part}#{dmg_str}"
+      end)
+
+    ["- Recent hits: #{desc}"]
+  end
+
+  defp render_dialogue_lines([]), do: []
+
+  defp render_dialogue_lines(msgs) when is_list(msgs) do
+    lines =
+      msgs
+      |> Enum.take(-8)
+      |> Enum.map(fn m ->
+        sname = get_field(m, :speaker_name) || "actor #{get_field(m, :speaker_id, "?")}"
+        sid = get_field(m, :speaker_id, "?")
+        conv = get_field(m, :conversation_id, 0)
+        text = get_field(m, :text, "")
+        "  * #{sname} (speaker_id=#{sid}, conversation_id=#{conv}): \"#{text}\""
+      end)
+
+    ["- Recent dialogue / heard:"] ++ lines
+  end
+
+  defp render_people_lines([], _self_pos), do: []
+
+  defp render_people_lines(people, self_pos) do
+    lines =
+      Enum.map(people, fn p ->
+        dist = distance_3d(p.position, normalize_pos(self_pos))
+        dist_str = if is_number(dist), do: ", #{Float.round(dist * 1.0, 1)}m", else: ""
+        name = if p.name in [nil, ""], do: "actor #{p.entity_id}", else: p.name
+
+        "  * #{name} (kind=#{p.kind}, entity_id=#{p.entity_id}, entity_epoch=#{p.entity_epoch}, relation=#{p.relation}#{dist_str})"
+      end)
+
+    ["- People nearby:"] ++ lines
+  end
+
+  defp render_balances_lines([]), do: ["- Balances: (empty)"]
+
+  defp render_balances_lines(balances) do
+    desc =
+      Enum.map_join(balances, ", ", fn {mat, bal, cost} ->
+        if is_integer(cost) and cost > 0,
+          do: "mat##{mat}=#{bal} (cost #{cost})",
+          else: "mat##{mat}=#{bal}"
+      end)
+
+    ["- Balances: #{desc}"]
+  end
+
+  defp render_known_place(%Store{boot: %{known: known}}) when is_binary(known) and known != "" do
+    "# What I know about this place\n" <> known
+  end
+
+  defp render_known_place(_), do: "# What I know about this place\n(nothing noted yet)"
+
+  defp render_regions(store) do
+    regions = store |> Store.named_regions() |> Map.values() |> Enum.sort_by(& &1.name)
+
+    body =
+      case regions do
+        [] ->
+          "(none)"
+
+        list ->
+          Enum.map_join(list, "\n", fn r ->
+            note = if r.note != "", do: " — #{r.note}", else: ""
+            "- #{r.name}: (#{Enum.join(r.min, ",")})-(#{Enum.join(r.max, ",")})#{note}"
+          end)
+      end
+
+    "# Regions I know\n" <> body
+  end
+
+  defp render_sources(store) do
+    sources = store |> Store.named_sources() |> Map.values() |> Enum.sort_by(& &1.name)
+
+    body =
+      case sources do
+        [] ->
+          "(none)"
+
+        list ->
+          Enum.map_join(list, "\n", fn s ->
+            note = if Map.get(s, :note, "") != "", do: " — #{s.note}", else: ""
+            "- #{s.name}: material=#{s.material} box=#{inspect(s.box)}#{note}"
+          end)
+      end
+
+    "# Sources I noted\n" <> body
+  end
+
+  defp render_designs(store, opts) do
+    boot_designs =
+      case store.boot do
+        %{designs: list} when is_list(list) -> list
+        _ -> []
+      end
+
+    extra = Keyword.get(opts, :prefabs, []) || []
+    all = boot_designs ++ extra
+
+    body =
+      case all do
+        [] ->
+          "(none)"
+
+        list ->
+          list
+          |> Enum.uniq_by(&design_id/1)
+          |> Enum.map_join("\n", fn d ->
+            id = design_id(d)
+            name = design_name(d)
+            if name != "", do: "- #{name}: #{id}", else: "- #{id}"
+          end)
+      end
+
+    "# Designs I know\n" <> body
+  end
+
+  defp render_recalled(nil), do: nil
+  defp render_recalled([]), do: nil
+
+  defp render_recalled(recalled) when is_list(recalled) do
+    lines =
+      Enum.map(recalled, fn
+        item when is_binary(item) -> "- #{item}"
+        %{text: text} -> "- #{text}"
+        %{"text" => text} -> "- #{text}"
+        other -> "- #{inspect(other)}"
+      end)
+
+    "# What I remember (recalled)\n" <> Enum.join(lines, "\n")
+  end
+
+  defp render_recalled(text) when is_binary(text) and text != "" do
+    "# What I remember (recalled)\n" <> text
+  end
+
+  defp render_recalled(_), do: nil
+
+  defp render_recent_facts(facts) do
+    bounded = Enum.take(facts, -@max_facts)
+
+    body =
+      case bounded do
+        [] ->
+          "(none)"
+
+        list ->
+          Enum.map_join(list, "\n", fn f ->
+            "- [##{f.id} #{format_time(f.at)} #{f.kind}] #{f.text}"
+          end)
+      end
+
+    "# What happened recently\n" <> body
+  end
+
+  defp render_understanding(""), do: "# What I have come to understand\n(nothing written yet)"
+  defp render_understanding(text), do: "# What I have come to understand\n" <> text
+
+  defp render_journal(diary) do
+    bounded = Enum.take(diary, -@max_diary)
+
+    body =
+      case bounded do
+        [] ->
+          "(empty)"
+
+        list ->
+          Enum.map_join(list, "\n", fn entry ->
+            "- [#{format_time(entry.at)}] #{entry.text}"
+          end)
+      end
+
+    "# My journal\n" <> body
+  end
+
+  defp render_understanding_and_diary(store) do
+    u = render_understanding(store.understanding)
+    j = render_journal(Enum.take(store.diary, -8))
+    u <> "\n\n" <> j
+  end
+
+  defp render_today_schedule(store, qv, now) do
+    today_items =
+      store.tree
+      |> Map.values()
+      |> Enum.filter(fn n ->
+        n.kind == :schedule and n.window != nil and n.window.day == now.day and
+          Store.closed_by(store, n.id) == nil
+      end)
+      |> Enum.sort_by(fn n -> {n.window.from, n.window.to, n.order} end)
+
+    body =
+      case today_items do
+        [] ->
+          "(nothing scheduled for today)"
+
+        list ->
+          Enum.map_join(list, "\n", fn n ->
+            st = Map.get(qv.statuses, n.id)
+            state_str = if st, do: Atom.to_string(st.state), else: "closed"
+            tier = Store.tier_of(store, n.id)
+            tier_str = if tier, do: "T#{tier}", else: "unrated"
+
+            "- #{n.id} [#{format_hhmm(n.window.from)}-#{format_hhmm(n.window.to)}] (#{state_str}, #{tier_str}) #{n.what}"
+          end)
+      end
+
+    "# My schedule for today\n" <> body
+  end
+
+  defp render_plan_items(store, qv) do
+    open_nodes =
+      store.tree
+      |> Map.values()
+      |> Enum.filter(&(Store.closed_by(store, &1.id) == nil))
+      |> Enum.sort_by(& &1.order)
+
+    body =
+      case open_nodes do
+        [] ->
+          "(no open plan items)"
+
+        list ->
+          Enum.map_join(list, "\n", fn n ->
+            st = Map.get(qv.statuses, n.id)
+            state_str = if st, do: Atom.to_string(st.state), else: "unknown"
+            tier = Store.tier_of(store, n.id)
+            tier_str = if tier, do: "T#{tier}", else: "unrated"
+            how_str = format_how(n)
+            visible_bindings = visible_bound_entries(n.bindings)
+
+            extras =
+              []
+              |> maybe_add(n.parent != nil, "parent=#{n.parent}")
+              |> maybe_add(how_str != nil, "how=#{how_str}")
+              |> maybe_add(
+                visible_bindings != [],
+                "bindings={" <>
+                  Enum.map_join(visible_bindings, ", ", fn {k, v} -> "#{k}: #{format_val(v)}" end) <>
+                  "}"
+              )
+              |> maybe_add(n.after != [], "after=#{Enum.join(n.after, ",")}")
+              |> maybe_add(
+                Map.has_key?(store.last_run, n.id),
+                format_last_run(Map.get(store.last_run, n.id))
+              )
+
+            extra_str = if extras == [], do: "", else: " | " <> Enum.join(extras, "; ")
+            "- #{n.id} (#{n.kind}, #{state_str}, #{tier_str}): #{n.what}#{extra_str}"
+          end)
+      end
+
+    "# Things I mean to do\n" <> body
+  end
+
+  defp render_active_calls(store) do
+    live_frames =
+      store.frame_binding
+      |> Map.values()
+      |> Enum.filter(fn f ->
+        Store.frame_state(store, f.id) not in [:completed, :failed, :interrupted, :voided]
+      end)
+      |> Enum.sort_by(& &1.id)
+
+    body =
+      case live_frames do
+        [] ->
+          "(none)"
+
+        list ->
+          Enum.map_join(list, "\n", fn f ->
+            state = Store.frame_state(store, f.id)
+            bound_entries = visible_bound_entries(f.bound)
+
+            bound_str =
+              if bound_entries == [],
+                do: "",
+                else:
+                  " bound={" <>
+                    Enum.map_join(bound_entries, ", ", fn {k, v} -> "#{k}: #{format_val(v)}" end) <>
+                    "}"
+
+            pending_str =
+              case f.pending_slot do
+                %{"slot" => s} -> " pending_slot=\"#{s}\""
+                _ -> ""
+              end
+
+            "- #{f.id} for #{f.node} (#{f.way}, #{state})#{bound_str}#{pending_str}"
+          end)
+      end
+
+    "# Calls I have started\n" <> body
+  end
+
+  defp render_ways(store, profile) do
+    forbidden = Abilities.forbidden_binding_sems()
+
+    active_exps =
+      store.experiences
+      |> Map.values()
+      |> Enum.reject(& &1.retired)
+      |> Enum.sort_by(& &1.name)
+
+    body =
+      case active_exps do
+        [] ->
+          "(none)"
+
+        list ->
+          Enum.map_join(list, "\n", fn exp ->
+            slots =
+              store
+              |> Formats.way_slots(exp.name, profile)
+              |> Enum.reject(& &1.synthetic?)
+
+            slot_desc =
+              Enum.map_join(slots, ", ", fn s ->
+                base = "#{s.slot} (#{s.sem})"
+                rt_note = if s.sem in forbidden, do: ", picked at run time", else: ""
+
+                area_note =
+                  if s.region_from != nil, do: " [area slot: \"#{s.region_from}\"]", else: ""
+
+                base <> rt_note <> area_note
+              end)
+
+            stat_str = format_exp_stat(Map.get(store.experience_stats, {exp.name, exp.version}))
+
+            "- #{exp.name} v#{exp.version} (#{exp.source}): #{exp.intent} | params: [#{slot_desc}]#{stat_str}"
+          end)
+      end
+
+    "# Ways of doing things\n" <> body
+  end
+
+  defp render_atoms(profile) do
+    specs = Abilities.atom_specs(profile)
+
+    body =
+      case specs do
+        [] ->
+          "(none)"
+
+        list ->
+          Enum.map_join(list, "\n", fn s ->
+            "- #{s.name} [#{s.group}]: #{s.en_description}"
+          end)
+      end
+
+    "# Basic actions the world provides\n" <> body
+  end
+
+  # ---------------------------------------------------------------- 内部：格式辅助
+
+  # 过滤 %{"region" => nil} 内部哨兵值，不向模型暴露无意义的空区域占位。
+  defp visible_bound_entries(map) when is_map(map) do
+    map
+    |> Enum.reject(fn {_k, v} -> v == %{"region" => nil} end)
+    |> Enum.sort_by(&elem(&1, 0))
+  end
+
+  defp visible_bound_entries(_), do: []
+
+  defp pending_listed(pending) do
+    case Map.get(pending, "listed") do
+      list when is_list(list) ->
+        list
+
+      _ ->
+        case Map.get(pending, "options") do
+          %{} = opts ->
+            opts
+            |> Enum.sort_by(&elem(&1, 0))
+            |> Enum.map(fn {k, v} -> %{"key" => k, "text" => format_val(v), "args" => v} end)
+
+          _ ->
+            []
+        end
+    end
+  end
+
+  defp normalize_people(observe) do
+    raw = get_field(observe, :people) || get_field(observe, :entities) || []
+
+    list =
+      cond do
+        is_list(raw) -> raw
+        is_map(raw) -> Enum.map(raw, fn {id, e} -> Map.put_new(e, :entity_id, id) end)
+        true -> []
+      end
+
+    list
+    |> Enum.flat_map(fn p ->
+      id = get_field(p, :entity_id)
+
+      if is_integer(id) do
+        [
+          %{
+            entity_id: id,
+            entity_epoch: get_field(p, :entity_epoch, 0),
+            name: get_field(p, :name),
+            kind: get_field(p, :kind, :unknown),
+            relation: get_field(p, :relation, :neutral),
+            position: normalize_pos(get_field(p, :position))
+          }
+        ]
+      else
+        []
+      end
+    end)
+    |> Enum.sort_by(& &1.entity_id)
+  end
+
+  defp normalize_nonzero_balances(observe) do
+    raw = get_field(observe, :balances, [])
+
+    cond do
+      is_list(raw) ->
+        raw
+        |> Enum.flat_map(fn row ->
+          id = get_field(row, :material)
+          bal = get_field(row, :balance, 0)
+          cost = get_field(row, :cost, 0)
+          if is_integer(id) and is_number(bal) and bal > 0, do: [{id, bal, cost}], else: []
+        end)
+        |> Enum.sort_by(&elem(&1, 0))
+
+      is_map(raw) ->
+        raw
+        |> Enum.flat_map(fn {id, bal} ->
+          if is_number(bal) and bal > 0, do: [{id, bal, 0}], else: []
+        end)
+        |> Enum.sort_by(&elem(&1, 0))
+
+      true ->
+        []
+    end
+  end
+
+  defp format_position_xzy({x, y, z}),
+    do: "(#{format_num(x)}, #{format_num(z)}, #{format_num(y)})"
+
+  defp format_position_xzy([x, y, z]),
+    do: "(#{format_num(x)}, #{format_num(z)}, #{format_num(y)})"
+
+  defp format_position_xzy(other), do: inspect(other)
+
+  defp format_how(%{kind: :command, calls: calls}) when is_list(calls),
+    do: "command(#{length(calls)} calls)"
+
+  defp format_how(%{how: %{way: w}}), do: w
+  defp format_how(%{how: %{sleep_until: t}}), do: "sleep_until(#{format_time(t)})"
+  defp format_how(_), do: nil
+
+  defp format_last_run(nil), do: ""
+
+  defp format_last_run(%{status: st, reason: reason, at: at}) do
+    r_str = if reason != nil, do: ":#{reason}", else: ""
+    "last_run=#{st}#{r_str} at #{format_time(at)}"
+  end
+
+  defp format_exp_stat(nil), do: ""
+
+  defp format_exp_stat(%{completed: c, failed: f, interrupted: i}) do
+    " [runs: ok=#{c}, fail=#{f}, int=#{i}]"
+  end
+
+  defp format_time(%{day: d, minute: m}), do: "Day #{d} #{format_hhmm(m)}"
+  defp format_time(other), do: inspect(other)
+
+  defp format_hhmm(min) when is_integer(min) do
+    h = div(min, 60)
+    m = rem(min, 60)
+    :io_lib.format("~2..0B:~2..0B", [h, m]) |> IO.iodata_to_binary()
+  end
+
+  defp kelvin_to_c(k) when is_number(k), do: Float.round((k - @kelvin_offset) * 1.0, 1)
+
+  defp format_num(nil), do: "?"
+  defp format_num(n) when is_integer(n), do: Integer.to_string(n)
+
+  defp format_num(n) when is_float(n) do
+    :erlang.float_to_binary(Float.round(n, 2), [:compact, decimals: 2])
+  end
+
+  defp format_num(other), do: inspect(other)
+
+  defp format_val(v) when is_binary(v), do: v
+  defp format_val(v), do: inspect(v)
+
+  defp design_id(id) when is_binary(id), do: id
+  defp design_id(m) when is_map(m), do: get_field(m, :definition_id) || get_field(m, :id, "?")
+  defp design_id(other), do: inspect(other)
+
+  defp design_name(m) when is_map(m), do: to_string(get_field(m, :name, "") || "")
+  defp design_name(_), do: ""
+
+  defp normalize_pos({x, y, z}) when is_number(x) and is_number(y) and is_number(z), do: {x, y, z}
+  defp normalize_pos([x, y, z]) when is_number(x) and is_number(y) and is_number(z), do: {x, y, z}
+  defp normalize_pos(_), do: nil
+
+  defp distance_3d({x, y, z}, {px, py, pz}),
+    do: :math.sqrt((x - px) * (x - px) + (y - py) * (y - py) + (z - pz) * (z - pz))
+
+  defp distance_3d(_, _), do: nil
+
+  defp get_field(map, key, default \\ nil)
+
+  defp get_field(map, key, default) when is_map(map) and is_atom(key) do
+    case Map.fetch(map, key) do
+      {:ok, v} -> v
+      :error -> Map.get(map, Atom.to_string(key), default)
+    end
+  end
+
+  defp get_field(_, _key, default), do: default
+
+  defp maybe_add(list, true, item), do: list ++ [item]
+  defp maybe_add(list, false, _item), do: list
+end
