@@ -1,5 +1,6 @@
 defmodule VoxelRegion.World do
   alias VoxelRegion.RefinedSlots
+
   @moduledoc """
   Voxim R6 的 region 真值：truth = 显式 baseline source ⊕ overlay 日志。
 
@@ -32,6 +33,7 @@ defmodule VoxelRegion.World do
   alias VoxelRegion.{Access, Phase, Protection}
   alias MmoContracts.Voxel.{Codec, Payload}
   alias VoxelRegion.World.{Admission, Cache, Clock, Residency, Thermal}
+
   alias VoxelRegion.World.{
     AttachmentOps,
     Canonical,
@@ -49,6 +51,7 @@ defmodule VoxelRegion.World do
     Production,
     Tools
   }
+
   use GenServer
 
   @micro VoxelRegion.Spatial.micro_resolution()
@@ -62,7 +65,9 @@ defmodule VoxelRegion.World do
   def start_link(opts),
     do: GenServer.start_link(__MODULE__, opts, name: Keyword.get(opts, :name, @name))
 
-  def content_version(server \\ @name), do: VoxelRegion.World.PageLoad.call(server, :content_version)
+  def content_version(server \\ @name),
+    do: VoxelRegion.World.PageLoad.call(server, :content_version)
+
   def seq(server \\ @name), do: VoxelRegion.World.PageLoad.call(server, :seq)
   @doc "读取最近 512 个已提交操作；nil 建立当前起点，过旧游标返回显式缺口。"
   def interactions_since(server, cursor),
@@ -74,27 +79,34 @@ defmodule VoxelRegion.World do
   身份不符返回 `:interaction_world_identity_mismatch`，非法游标返回 `:invalid_interaction_cursor`。
   """
   def interactions_since(server, cursor, world_id),
-    do: VoxelRegion.World.PageLoad.call(server, {:interactions_since, {:resume, cursor, world_id}})
+    do:
+      VoxelRegion.World.PageLoad.call(server, {:interactions_since, {:resume, cursor, world_id}})
 
   def liquid_activity(server), do: VoxelRegion.World.PageLoad.call(server, :liquid_activity)
 
   @doc "窗口来源与完整XYZ盒的只读CLI报告；仅观察元数据，不决定世界物理是否演化。"
-  def simulation_windows(server \\ @name), do: VoxelRegion.World.PageLoad.call(server, :simulation_windows)
+  def simulation_windows(server \\ @name),
+    do: VoxelRegion.World.PageLoad.call(server, :simulation_windows)
 
   @doc "只读ready输入与本轮固定切点；冷页准备和物理时间真值仍由各自owner持有。"
-  def admission_status(server \\ @name), do: VoxelRegion.World.PageLoad.call(server, :admission_status)
+  def admission_status(server \\ @name),
+    do: VoxelRegion.World.PageLoad.call(server, :admission_status)
 
   @doc "依赖被明确修复后启动一次模拟IO恢复；loading只表示attempt已发出，不代表恢复完成。"
-  def retry_simulation_io(server \\ @name), do: VoxelRegion.World.PageLoad.call(server, :retry_simulation_io)
+  def retry_simulation_io(server \\ @name),
+    do: VoxelRegion.World.PageLoad.call(server, :retry_simulation_io)
 
   @doc "只读驻留需求、持久阻塞和generation统计，不装页或扫描逐槽。"
-  def residency_status(server \\ @name), do: VoxelRegion.World.PageLoad.call(server, :residency_status)
+  def residency_status(server \\ @name),
+    do: VoxelRegion.World.PageLoad.call(server, :residency_status)
 
   @doc "在World合法回合执行同一驻留维护，供release CLI直接触发与观察。"
-  def maintain_residency(server \\ @name), do: VoxelRegion.World.PageLoad.call(server, :maintain_residency)
+  def maintain_residency(server \\ @name),
+    do: VoxelRegion.World.PageLoad.call(server, :maintain_residency)
 
   @doc "接纳调用进程的完整窗口集合；显式空集合释放来源，不改变世界事务号。"
-  def set_simulation_windows(server, boxes), do: VoxelRegion.World.PageLoad.call(server, {:simulation_windows, boxes})
+  def set_simulation_windows(server, boxes),
+    do: VoxelRegion.World.PageLoad.call(server, {:simulation_windows, boxes})
 
   @doc "流异步发布窗口集合；World 接纳后以 request 回执，流无需同步等待 World。"
   def request_simulation_windows(server, boxes, request) do
@@ -127,23 +139,35 @@ defmodule VoxelRegion.World do
       {:ok, client_version, items} ->
         if Enum.all?(items, &valid_request_item?/1) do
           prepare(server, Enum.map(items, &{&1.level, &1.region}), fn token ->
+            # 一个 region（含 ring）在 owner 内原子冻结；请求进程编码期间，交互可以继续提交。
+            # cv 在 World 生命周期内不变，每个 payload 自带其物化时的 seq/hash。
+            cv = VoxelRegion.World.PageLoad.call(server, :content_version, 60_000)
 
-          # 一个 region（含 ring）在 owner 内原子冻结；请求进程编码期间，交互可以继续提交。
-          # cv 在 World 生命周期内不变，每个 payload 自带其物化时的 seq/hash。
-          cv = VoxelRegion.World.PageLoad.call(server, :content_version, 60_000)
+            case Enum.reduce_while(items, {:ok, []}, fn item, {:ok, replies} ->
+                   case VoxelRegion.World.PageLoad.call(
+                          server,
+                          {:serve_item, token, client_version, item},
+                          60_000
+                        ) do
+                     {:ok, job} ->
+                       {reply, cache} = VoxelRegion.World.Payloads.encode_reply(job)
 
-          case Enum.reduce_while(items, {:ok, []}, fn item, {:ok, replies} ->
-                 case VoxelRegion.World.PageLoad.call(server, {:serve_item, token, client_version, item}, 60_000) do
-                   {:ok, job} ->
-                     {reply, cache} = VoxelRegion.World.Payloads.encode_reply(job)
-                     :ok = VoxelRegion.World.PageLoad.call(server, {:serve_result, token, job.cache_ref, item, cache, elem(reply, 0)}, 60_000)
-                     {:cont, {:ok, [reply | replies]}}
-                   {:error, _} = error -> {:halt, error}
-                 end
-               end) do
-            {:ok, replies} -> {:ok, Codec.encode_reply(cv, Enum.reverse(replies))}
-            error -> error
-          end
+                       :ok =
+                         VoxelRegion.World.PageLoad.call(
+                           server,
+                           {:serve_result, token, job.cache_ref, item, cache, elem(reply, 0)},
+                           60_000
+                         )
+
+                       {:cont, {:ok, [reply | replies]}}
+
+                     {:error, _} = error ->
+                       {:halt, error}
+                   end
+                 end) do
+              {:ok, replies} -> {:ok, Codec.encode_reply(cv, Enum.reverse(replies))}
+              error -> error
+            end
           end)
         else
           {:error, :invalid_request}
@@ -166,22 +190,28 @@ defmodule VoxelRegion.World do
   defp prepare(server, keys, operation) do
     # 多人加入的快照共用此 mailbox；前置查询沿用后续快照的等待时限，
     # 避免 20 人实验中正常排队被默认 5 秒超时截断。
-    with {token, source, source_state, missing} <- VoxelRegion.World.PageLoad.call(server, {:prepare, Enum.uniq(keys)}, 300_000) do
-    try do
+    with {token, source, source_state, missing} <-
+           VoxelRegion.World.PageLoad.call(server, {:prepare, Enum.uniq(keys)}, 300_000) do
+      try do
+        Logger.info(
+          "voxel_source_return caller=#{inspect(self())} at_us=#{System.system_time(:microsecond)} missing=#{length(missing)}"
+        )
 
-    Logger.info(
-      "voxel_source_return caller=#{inspect(self())} at_us=#{System.system_time(:microsecond)} missing=#{length(missing)}"
-    )
+        ensure_source(source, source_state, missing)
 
-    ensure_source(source, source_state, missing)
+        if missing != [],
+          do:
+            VoxelRegion.World.PageLoad.call(
+              server,
+              {:adopt_liquid, Enum.uniq(for {0, region} <- keys, do: region)},
+              300_000
+            ),
+          else: :ok
 
-    if missing != [],
-      do: VoxelRegion.World.PageLoad.call(server, {:adopt_liquid, Enum.uniq(for {0, region} <- keys, do: region)}, 300_000),
-      else: :ok
-    if is_function(operation, 1), do: operation.(token), else: operation.()
-    after
-      GenServer.cast(server, {:release_preparation, token, self()})
-    end
+        if is_function(operation, 1), do: operation.(token), else: operation.()
+      after
+        GenServer.cast(server, {:release_preparation, token, self()})
+      end
     end
   end
 
@@ -201,22 +231,30 @@ defmodule VoxelRegion.World do
       {:prepare, token, source, source_state, keys, missing, undecoded} ->
         try do
           ensure_source(source, source_state, missing)
-          VoxelRegion.World.PageLoad.call(server, {:prepared_intent, keys, message, decode_sources(source, source_state, undecoded)}, 300_000)
+
+          VoxelRegion.World.PageLoad.call(
+            server,
+            {:prepared_intent, keys, message, decode_sources(source, source_state, undecoded)},
+            300_000
+          )
         after
           GenServer.cast(server, {:release_preparation, token, self()})
         end
-      result -> result
+
+      result ->
+        result
     end
   end
 
   # 来源载荷按内容版本不可变：L1+ 归约要读的冷区域在调用方解码，World 只接纳结果；读不到的仍由 World 按原语义处理。
   defp decode_sources(source, source_state, keys) do
     keys
-    |> Task.async_stream(fn {level, region} = key ->
-      with {:ok, bytes, _header} <- source.read(source_state, level, region),
-           {:ok, payload} <- Payload.decode(bytes),
-           do: {:decoded, key, payload}
-    end, ordered: false, timeout: :infinity)
+    |> Task.async_stream(
+      fn {level, region} = key ->
+        with {:ok, bytes, _header} <- source.read(source_state, level, region),
+             {:ok, payload} <- Payload.decode(bytes),
+             do: {:decoded, key, payload}
+      end, ordered: false, timeout: :infinity)
     |> Enum.flat_map(fn
       {:ok, {:decoded, key, payload}} -> [{key, payload}]
       _ -> []
@@ -224,7 +262,8 @@ defmodule VoxelRegion.World do
   end
 
   @doc "运维的单格原始编辑（主体 `:operator`，不受保护区约束）：`{:ok, seq}`（no-op 时是当前 seq）/ `{:error, reason}`。"
-  def apply_edit(server \\ @name, coord, material), do: apply_edit(server, :operator, coord, material)
+  def apply_edit(server \\ @name, coord, material),
+    do: apply_edit(server, :operator, coord, material)
 
   @doc """
   以指定主体做单格原始编辑；谁能做、能改哪些格由 `VoxelRegion.Access` 判定（玩家角色一律拒绝）。
@@ -233,9 +272,20 @@ defmodule VoxelRegion.World do
   def apply_edit(server, principal, {_, _, _} = coord, material)
       when is_integer(material) and material >= 0 and material <= 255 do
     cond do
-      not Edits.valid_edit_coord?(coord) -> {:error, :invalid_coordinate}
-      (denied = Access.authorize(principal, :raw_edit)) != :ok -> denied
-      true -> prepare(server, Edits.edit_keys([coord]), fn -> VoxelRegion.World.PageLoad.call(server, {:apply_edit, principal, coord, material}, 60_000) end)
+      not Edits.valid_edit_coord?(coord) ->
+        {:error, :invalid_coordinate}
+
+      (denied = Access.authorize(principal, :raw_edit)) != :ok ->
+        denied
+
+      true ->
+        prepare(server, Edits.edit_keys([coord]), fn ->
+          VoxelRegion.World.PageLoad.call(
+            server,
+            {:apply_edit, principal, coord, material},
+            60_000
+          )
+        end)
     end
   end
 
@@ -245,7 +295,12 @@ defmodule VoxelRegion.World do
 
   @doc "全局系统作者入口：从明确的旧目录升级可玩参数，保留实例存量并记录热参考重标。"
   def publish_parameters(server, path, expected_digest),
-    do: VoxelRegion.World.PageLoad.call(server, {:publish_parameters, Damage.load(path), expected_digest}, 300_000)
+    do:
+      VoxelRegion.World.PageLoad.call(
+        server,
+        {:publish_parameters, Damage.load(path), expected_digest},
+        300_000
+      )
 
   @doc "只测试作者入口：从资产导出的实验参数启动有限供能热源；不开放给 Gate 玩家意图。"
   def thermal_experiment(server, path) do
@@ -365,11 +420,21 @@ defmodule VoxelRegion.World do
 
   @doc "全局系统功能：服务端授权供给材料，同角色/来源只记账一次；不经 Gate 暴露。"
   def material_supply(server, cid, supply_id, quantities),
-    do: VoxelRegion.World.PageLoad.call(server, {:material_supply, cid, supply_id, quantities}, 300_000)
+    do:
+      VoxelRegion.World.PageLoad.call(
+        server,
+        {:material_supply, cid, supply_id, quantities},
+        300_000
+      )
 
   @doc "全局系统功能：跨 World 交易结算的材料侧原子原语；同 settlement_id 幂等，已取消墓碑显式拒绝。"
   def settle_trade(server \\ @name, settlement_id, transfers, audit_meta \\ %{}),
-    do: VoxelRegion.World.PageLoad.call(server, {:settle_trade, settlement_id, transfers, audit_meta}, 300_000)
+    do:
+      VoxelRegion.World.PageLoad.call(
+        server,
+        {:settle_trade, settlement_id, transfers, audit_meta},
+        300_000
+      )
 
   @doc "全局系统功能：为超时恢复器持久化 :cancelled 墓碑；若已提交则返回 {:already_committed, seq}。"
   def cancel_trade_receipt(server \\ @name, settlement_id),
@@ -385,7 +450,11 @@ defmodule VoxelRegion.World do
   """
   def liquid_fill(server, cid, key, material, seed, level_y, opts \\ []) do
     prepare(server, Edits.edit_keys([seed]), fn ->
-      VoxelRegion.World.PageLoad.call(server, {:liquid_fill, cid, key, material, seed, level_y, Keyword.get(opts, :max_cells, 4096)}, Keyword.get(opts, :timeout, 300_000))
+      VoxelRegion.World.PageLoad.call(
+        server,
+        {:liquid_fill, cid, key, material, seed, level_y, Keyword.get(opts, :max_cells, 4096)},
+        Keyword.get(opts, :timeout, 300_000)
+      )
     end)
   end
 
@@ -396,26 +465,45 @@ defmodule VoxelRegion.World do
   每次一笔正常 World 提交；同 key 只执行一次，返回 `{:ok, 回执}`。
   """
   def gm(server \\ @name, key, op, args)
+
   def gm(server, key, :move_instance, args) do
     case VoxelRegion.World.PageLoad.call(server, {:gm_prepare, key, args}, 300_000) do
-      {:done, result} -> result
+      {:done, result} ->
+        result
+
       {:ready, id} ->
         with {:ok, geometry} <- prefab_geometry(server, id),
-          do: VoxelRegion.World.PageLoad.call(server, {:gm, key, :move_instance, args, geometry}, 300_000)
+             do:
+               VoxelRegion.World.PageLoad.call(
+                 server,
+                 {:gm, key, :move_instance, args, geometry},
+                 300_000
+               )
     end
   end
+
   def gm(server, key, op, args) do
-    keys = case op do
-      op when op in [:clear, :fill] -> Edits.edit_keys(VoxelRegion.World.Gm.macros(args))
-      :recolor ->
-        case VoxelRegion.World.Gm.recolor_cells(args) do
-          {:ok, cells} -> Edits.edit_keys(cells)
-          {:error, _} -> []
-        end
-      :liquid_fill -> Edits.edit_keys([args.seed])
-      _ -> []
-    end
-    prepare(server, keys, fn -> VoxelRegion.World.PageLoad.call(server, {:gm, key, op, args}, 300_000) end)
+    keys =
+      case op do
+        op when op in [:clear, :fill] ->
+          Edits.edit_keys(VoxelRegion.World.Gm.macros(args))
+
+        :recolor ->
+          case VoxelRegion.World.Gm.recolor_cells(args) do
+            {:ok, cells} -> Edits.edit_keys(cells)
+            {:error, _} -> []
+          end
+
+        :liquid_fill ->
+          Edits.edit_keys([args.seed])
+
+        _ ->
+          []
+      end
+
+    prepare(server, keys, fn ->
+      VoxelRegion.World.PageLoad.call(server, {:gm, key, op, args}, 300_000)
+    end)
   end
 
   @doc """
@@ -423,9 +511,15 @@ defmodule VoxelRegion.World do
   只经 release rpc 调用；返回 `{:ok, parcel}` 或拒绝原因。
   """
   def parcel_export(server \\ @name, box) do
-    with {:ok, parcel, ids} <- VoxelRegion.World.PageLoad.call(server, {:parcel_export, box}, :infinity),
-         {:ok, definitions} <- VoxelRegion.World.PageLoad.call(server, {:prefab_request, {:definitions, ids}}, 300_000),
-      do: {:ok, %{parcel | definitions: definitions}}
+    with {:ok, parcel, ids} <-
+           VoxelRegion.World.PageLoad.call(server, {:parcel_export, box}, :infinity),
+         {:ok, definitions} <-
+           VoxelRegion.World.PageLoad.call(
+             server,
+             {:prefab_request, {:definitions, ids}},
+             300_000
+           ),
+         do: {:ok, %{parcel | definitions: definitions}}
   end
 
   @doc """
@@ -434,10 +528,22 @@ defmodule VoxelRegion.World do
   """
   def parcel_install(server \\ @name, key, parcel, delta) do
     case VoxelRegion.World.PageLoad.call(server, {:parcel_prepare, key}) do
-      {:done, result} -> result
+      {:done, result} ->
+        result
+
       :ready ->
-        with {:ok, definitions} <- VoxelRegion.World.PageLoad.call(server, {:prefab_request, {:import, parcel.definitions}}, 300_000),
-          do: VoxelRegion.World.PageLoad.call(server, {:parcel_install, key, parcel, delta, definitions}, :infinity)
+        with {:ok, definitions} <-
+               VoxelRegion.World.PageLoad.call(
+                 server,
+                 {:prefab_request, {:import, parcel.definitions}},
+                 300_000
+               ),
+             do:
+               VoxelRegion.World.PageLoad.call(
+                 server,
+                 {:parcel_install, key, parcel, delta, definitions},
+                 :infinity
+               )
     end
   end
 
@@ -450,14 +556,19 @@ defmodule VoxelRegion.World do
     do: VoxelRegion.World.PageLoad.call(server, {:beacon_install, key, record}, 300_000)
 
   @doc "全局系统功能：角色的信标目录（全部信标，各带是否已调谐），供 Gate 下发 0x87。"
-  def beacon_directory(server \\ @name, cid), do: VoxelRegion.World.PageLoad.call(server, {:beacon_directory, cid}, 300_000)
+  def beacon_directory(server \\ @name, cid),
+    do: VoxelRegion.World.PageLoad.call(server, {:beacon_directory, cid}, 300_000)
 
   @doc "全局系统功能：同一事务位置下的指定角色余额与格占用投影；detail=:micro 增加细化格精确坐标，不读取热/液体模拟状态。"
-  def material_snapshot(server, characters, cells, detail \\ :summary) when detail in [:summary, :micro] do
+  def material_snapshot(server, characters, cells, detail \\ :summary)
+      when detail in [:summary, :micro] do
     prepare(server, Enum.uniq(Enum.map(cells, &{0, Canonical.region_of(&1)})), fn ->
-    message = if detail == :summary, do: {:material_snapshot, characters, cells},
-      else: {:material_snapshot, characters, cells, detail}
-    VoxelRegion.World.PageLoad.call(server, message, 300_000)
+      message =
+        if detail == :summary,
+          do: {:material_snapshot, characters, cells},
+          else: {:material_snapshot, characters, cells, detail}
+
+      VoxelRegion.World.PageLoad.call(server, message, 300_000)
     end)
   end
 
@@ -504,12 +615,17 @@ defmodule VoxelRegion.World do
   def tool_intent(server, actor, request) do
     started = System.monotonic_time(:microsecond)
     result = prepared_intent(server, {:tool_intent, actor, request})
-    Logger.info("voxel_tool_call request_id=#{request.request_id} node=#{node()} elapsed_us=#{System.monotonic_time(:microsecond) - started}")
+
+    Logger.info(
+      "voxel_tool_call request_id=#{request.request_id} node=#{node()} elapsed_us=#{System.monotonic_time(:microsecond) - started}"
+    )
+
     result
   end
 
   @doc "Global system：读取现有作者工具定义，人物作用不借用体素 HP 参数。"
-  def tool_definition(server, id), do: VoxelRegion.World.PageLoad.call(server, {:tool_definition, id})
+  def tool_definition(server, id),
+    do: VoxelRegion.World.PageLoad.call(server, {:tool_definition, id})
 
   @doc "异步停止旧 Player 的身体接触；同一 World 发出的既有 body_heat 先于 body_detached 到达。"
   def body_detach(server, cid, pid, ref), do: send(server, {:body_detach, cid, pid, ref})
@@ -539,11 +655,15 @@ defmodule VoxelRegion.World do
   """
   def spell_intent(server, actor, request) do
     # 冷区域生成留在调用方进程；报价与施放都要按射程求施法者射线（〈取〉〈附〉的目标与形成距离），在 owner 内对当时世界求交。
-    keys = case VoxelRegion.World.PageLoad.call(server, :magic_range, 300_000) do
-      range when is_number(range) -> Tools.tool_regions(actor, range)
-      nil -> []
-    end
-    prepare(server, keys, fn -> VoxelRegion.World.PageLoad.call(server, {:spell_intent, actor, request}, 300_000) end)
+    keys =
+      case VoxelRegion.World.PageLoad.call(server, :magic_range, 300_000) do
+        range when is_number(range) -> Tools.tool_regions(actor, range)
+        nil -> []
+      end
+
+    prepare(server, keys, fn ->
+      VoxelRegion.World.PageLoad.call(server, {:spell_intent, actor, request}, 300_000)
+    end)
   end
 
   @doc """
@@ -555,7 +675,8 @@ defmodule VoxelRegion.World do
     do: send(server, {:caster_presence, cid, self(), status})
 
   @doc "全局系统功能（魔法增量 1）：施法者状态（登录时下发一次）；世界未配置魔法目录时 `{:error, :magic_unavailable}`。"
-  def caster_state(server, cid), do: VoxelRegion.World.PageLoad.call(server, {:caster_state, cid}, 300_000)
+  def caster_state(server, cid),
+    do: VoxelRegion.World.PageLoad.call(server, {:caster_state, cid}, 300_000)
 
   @doc """
   全局系统功能：已加载魔法目录的 digest（目录文件字节的 sha256，0x82 请求的 catalog_digest 与它比对）；未配置魔法目录时
@@ -583,30 +704,67 @@ defmodule VoxelRegion.World do
   所以这是写入口；只读查询用 `caster_state/2`。
   """
   def send_caster_state(server, cid, request_id, recipient),
-    do: VoxelRegion.World.PageLoad.call(server, {:send_caster_state, cid, request_id, recipient}, 300_000)
+    do:
+      VoxelRegion.World.PageLoad.call(
+        server,
+        {:send_caster_state, cid, request_id, recipient},
+        300_000
+      )
 
   @doc "B6 玩家燃烧意图，复用 DamageInput 的目标、会话、射程与速率校验。"
   def combustion_intent(server, actor, request), do: tool_intent(server, actor, request)
 
   def place_prefab(server \\ @name, definition_id, anchor, orientation) do
     with {:ok, geometry} <- prefab_geometry(server, definition_id),
-         {:ok, cells, _} <- VoxelRegion.World.Prefabs.definition_cells(geometry, anchor, orientation) do
+         {:ok, cells, _} <-
+           VoxelRegion.World.Prefabs.definition_cells(geometry, anchor, orientation) do
       prepare(server, prefab_keys(cells), fn ->
-        VoxelRegion.World.PageLoad.call(server, {:place_prefab, definition_id, anchor, orientation, geometry}, 300_000)
+        VoxelRegion.World.PageLoad.call(
+          server,
+          {:place_prefab, definition_id, anchor, orientation, geometry},
+          300_000
+        )
       end)
     end
   end
 
   @doc "玩家Prefab操作只准备所需id几何，最终身份/权限/余额仍由World裁决。"
   def prefab_intent(server, actor, kind, request) do
-    with {:ok, geometry} <- if(kind == :voxel_prefab_remove_v1, do: {:ok, nil}, else: prefab_geometry(server, request.definition_id)) do
-      cells = case kind do
-        :voxel_prefab_place_v1 ->
-          with {:ok, _, macros} <- VoxelRegion.World.Prefabs.definition_cells(geometry, request.anchor, request.orientation), do: {:ok, macros}
-        :voxel_prefab_remove_v1 -> instance_cells(server, request.instance_id)
-        :voxel_prefab_replace_v1 -> VoxelRegion.World.PageLoad.call(server, {:replacement_cells, request.instance_id, geometry}, 300_000)
+    with {:ok, geometry} <-
+           if(kind == :voxel_prefab_remove_v1,
+             do: {:ok, nil},
+             else: prefab_geometry(server, request.definition_id)
+           ) do
+      cells =
+        case kind do
+          :voxel_prefab_place_v1 ->
+            with {:ok, _, macros} <-
+                   VoxelRegion.World.Prefabs.definition_cells(
+                     geometry,
+                     request.anchor,
+                     request.orientation
+                   ),
+                 do: {:ok, macros}
+
+          :voxel_prefab_remove_v1 ->
+            instance_cells(server, request.instance_id)
+
+          :voxel_prefab_replace_v1 ->
+            VoxelRegion.World.PageLoad.call(
+              server,
+              {:replacement_cells, request.instance_id, geometry},
+              300_000
+            )
+        end
+
+      commit = fn ->
+        VoxelRegion.World.PageLoad.call(
+          server,
+          {:prefab_intent, actor, kind, request, geometry},
+          300_000
+        )
       end
-      commit = fn -> VoxelRegion.World.PageLoad.call(server, {:prefab_intent, actor, kind, request, geometry}, 300_000) end
+
       case cells do
         {:ok, cells} -> prepare(server, Payloads.region_keys(Enum.map(cells, &{0, &1})), commit)
         # 预查格只决定要准备哪些页，不是裁决：实例已不存在时（如已成功拆除的同一请求重发）
@@ -628,19 +786,32 @@ defmodule VoxelRegion.World do
   def publish_prefab(server, actor, bytes, name \\ "") do
     with :ok <- Prefab.check_name(name),
          {:ok, id, geometry} <- compile_prefab(server, bytes),
-      do: VoxelRegion.World.PageLoad.call(server, {:publish_prefab, actor, {id, bytes, geometry}, name}, 300_000)
+         do:
+           VoxelRegion.World.PageLoad.call(
+             server,
+             {:publish_prefab, actor, {id, bytes, geometry}, name},
+             300_000
+           )
   end
 
-  def prefab_catalog(server \\ @name), do: VoxelRegion.World.PageLoad.call(server, :prefab_catalog)
+  def prefab_catalog(server \\ @name),
+    do: VoxelRegion.World.PageLoad.call(server, :prefab_catalog)
 
   @doc "按id读取原VXPD字节，保留旧版本与内容身份。"
-  def prefab_definition(server, id), do: VoxelRegion.World.PageLoad.call(server, {:prefab_request, {:definition, id}}, 300_000)
+  def prefab_definition(server, id),
+    do: VoxelRegion.World.PageLoad.call(server, {:prefab_request, {:definition, id}}, 300_000)
+
   @doc "按id准备本请求完整几何；目录不长期保存该结果。"
-  def prefab_geometry(server, id), do: VoxelRegion.World.PageLoad.call(server, {:prefab_request, {:geometry, id}}, 300_000)
+  def prefab_geometry(server, id),
+    do: VoxelRegion.World.PageLoad.call(server, {:prefab_request, {:geometry, id}}, 300_000)
+
   @doc "只装草稿实际子闭包并沿原发布预算编译。"
-  def compile_prefab(server, bytes), do: VoxelRegion.World.PageLoad.call(server, {:prefab_request, {:compile, bytes}}, 300_000)
+  def compile_prefab(server, bytes),
+    do: VoxelRegion.World.PageLoad.call(server, {:prefab_request, {:compile, bytes}}, 300_000)
+
   @doc "只装草稿实际子闭包并保留原预览诊断。"
-  def preview_prefab(server, bytes), do: VoxelRegion.World.PageLoad.call(server, {:prefab_request, {:preview, bytes}}, 300_000)
+  def preview_prefab(server, bytes),
+    do: VoxelRegion.World.PageLoad.call(server, {:prefab_request, {:preview, bytes}}, 300_000)
 
   @doc "全局系统功能（D3-2）：运行时发布的 {首个发布者 cid, 首次名称, 定义字节}，按发布序；不含作者目录。"
   def published_prefabs(server \\ @name) do
@@ -656,13 +827,22 @@ defmodule VoxelRegion.World do
       error -> error
     end
   end
+
   @doc "发布元信息的薄投影，保留原顺序；不读取任何定义正文。"
-  def published_prefab_metadata(server \\ @name), do: VoxelRegion.World.PageLoad.call(server, :published_prefab_metadata)
-  def material_catalog(server \\ @name), do: VoxelRegion.World.PageLoad.call(server, :material_catalog)
+  def published_prefab_metadata(server \\ @name),
+    do: VoxelRegion.World.PageLoad.call(server, :published_prefab_metadata)
+
+  def material_catalog(server \\ @name),
+    do: VoxelRegion.World.PageLoad.call(server, :material_catalog)
 
   def replace_prefab(server \\ @name, instance_id, definition_id) do
     with {:ok, geometry} <- prefab_geometry(server, definition_id),
-         {:ok, cells} <- VoxelRegion.World.PageLoad.call(server, {:replacement_cells, instance_id, geometry}, 300_000) do
+         {:ok, cells} <-
+           VoxelRegion.World.PageLoad.call(
+             server,
+             {:replacement_cells, instance_id, geometry},
+             300_000
+           ) do
       prepare(server, Payloads.region_keys(Enum.map(cells, &{0, &1})), fn ->
         VoxelRegion.World.PageLoad.call(server, {:replace_prefab, instance_id, geometry}, 300_000)
       end)
@@ -671,26 +851,39 @@ defmodule VoxelRegion.World do
 
   def replacement_cells(server, instance_id, definition_id) do
     with {:ok, geometry} <- prefab_geometry(server, definition_id),
-      do: VoxelRegion.World.PageLoad.call(server, {:replacement_cells, instance_id, geometry}, 300_000)
+         do:
+           VoxelRegion.World.PageLoad.call(
+             server,
+             {:replacement_cells, instance_id, geometry},
+             300_000
+           )
   end
 
   def prefab_cells(server, id, anchor, orientation) do
     with {:ok, geometry} <- prefab_geometry(server, id),
-         {:ok, cells, _} <- VoxelRegion.World.Prefabs.definition_cells(geometry, anchor, orientation), do: {:ok, cells}
+         {:ok, cells, _} <-
+           VoxelRegion.World.Prefabs.definition_cells(geometry, anchor, orientation),
+         do: {:ok, cells}
   end
 
   # 只带 id：内存里没有时经定位表装页（M2b），与其他装页入口同一等待时限。
-  def instance_cells(server, id), do: VoxelRegion.World.PageLoad.call(server, {:instance_cells, id}, 300_000)
+  def instance_cells(server, id),
+    do: VoxelRegion.World.PageLoad.call(server, {:instance_cells, id}, 300_000)
 
   defp prefab_keys(cells) do
-    cells |> Prefabs.footprint_macros() |> Enum.map(&{0, &1}) |> Payloads.region_keys() |> Enum.uniq()
+    cells
+    |> Prefabs.footprint_macros()
+    |> Enum.map(&{0, &1})
+    |> Payloads.region_keys()
+    |> Enum.uniq()
   end
 
   def subscribe(server \\ @name, pid, have_seq, {{_, _, _}, {_, _, _}} = box, coarse_min_level) do
     VoxelRegion.World.PageLoad.call(server, {:subscribe, pid, have_seq, box, coarse_min_level})
   end
 
-  def entries_after(server \\ @name, seq), do: VoxelRegion.World.PageLoad.call(server, {:entries_after, seq})
+  def entries_after(server \\ @name, seq),
+    do: VoxelRegion.World.PageLoad.call(server, {:entries_after, seq})
 
   @doc "预备 canonical L0 来源，在同一 World 回合冻结观察切点并订阅后续全部事务；快照由发送进程组装。"
   def canonical_snapshot_and_subscribe(
@@ -710,6 +903,7 @@ defmodule VoxelRegion.World do
       Logger.info(
         "voxel_window_stage stage=prepare_done request=#{inspect(request_ref)} pid=#{inspect(self())} at_us=#{System.system_time(:microsecond)} elapsed_us=#{System.monotonic_time(:microsecond) - started}"
       )
+
       VoxelRegion.World.PageLoad.call(
         world_ref,
         {:canonical_snapshot, l0_box, subscriber_pid, request_ref, include_chunks, token},
@@ -726,14 +920,19 @@ defmodule VoxelRegion.World do
   无权的主体在装页准备之前就拒绝（同 `apply_edit/4`）。
   """
   def apply_edits(server, principal, edits) do
-    valid = Enum.all?(edits, fn
-      {{_, _, _} = coord, _material} -> Edits.valid_edit_coord?(coord)
-      _ -> false
-    end)
+    valid =
+      Enum.all?(edits, fn
+        {{_, _, _} = coord, _material} -> Edits.valid_edit_coord?(coord)
+        _ -> false
+      end)
 
     cond do
-      not valid -> {:error, :invalid_coordinate}
-      (denied = Access.authorize(principal, :raw_edit)) != :ok -> denied
+      not valid ->
+        {:error, :invalid_coordinate}
+
+      (denied = Access.authorize(principal, :raw_edit)) != :ok ->
+        denied
+
       true ->
         prepare(server, Edits.edit_keys(Enum.map(edits, &elem(&1, 0))), fn ->
           VoxelRegion.World.PageLoad.call(server, {:apply_edits, principal, edits}, 300_000)
@@ -754,6 +953,7 @@ defmodule VoxelRegion.World do
   def rebuild_coarse(opts) do
     Task.async(fn ->
       {:ok, state} = restore(opts)
+
       # 离线重建读整个世界：有前缀时先装全部有行的页（同进程，装页入口与在线相同）。
       state = load_all(state)
       if state.checkpoint_timer, do: Process.cancel_timer(state.checkpoint_timer)
@@ -766,8 +966,13 @@ defmodule VoxelRegion.World do
 
   defp load_all(%{log: {backend, handle}} = state) do
     pages =
-      for {level, region, segment} <- backend.page_keys(handle), uniq: true,
-          do: if(segment in VoxelRegion.World.Pages.fragment_codes(), do: {0, region}, else: {level, region})
+      for {level, region, segment} <- backend.page_keys(handle),
+          uniq: true,
+          do:
+            if(segment in VoxelRegion.World.Pages.fragment_codes(),
+              do: {0, region},
+              else: {level, region}
+            )
 
     %{VoxelRegion.World.PageLoad.load_sync(state, [], pages, []) | resident: :all}
   end
@@ -782,13 +987,25 @@ defmodule VoxelRegion.World do
       {:ok, source_state} ->
         cv = source.content_version(source_state)
         world_dir = source.world_dir(source_state)
-        author_catalog = Keyword.get(opts, :prefab_catalog_path, Application.get_env(:voxel_region, :prefab_catalog_path))
+
+        author_catalog =
+          Keyword.get(
+            opts,
+            :prefab_catalog_path,
+            Application.get_env(:voxel_region, :prefab_catalog_path)
+          )
+
         runtime_catalog = Path.join(world_dir, "prefabs")
+
         # 启动准备进程只捕获两个路径；完整解析／展开在其堆内结束，World仅接纳轻描述。
-        {:ok, prefabs, published} = Task.async(fn ->
-          with {:ok, catalog} <- VoxelRegion.Prefab.Catalog.open(author_catalog, runtime_catalog),
-            do: {:ok, catalog, VoxelRegion.Prefab.Catalog.publications(runtime_catalog, catalog)}
-        end)
+        {:ok, prefabs, published} =
+          Task.async(fn ->
+            with {:ok, catalog} <-
+                   VoxelRegion.Prefab.Catalog.open(author_catalog, runtime_catalog),
+                 do:
+                   {:ok, catalog,
+                    VoxelRegion.Prefab.Catalog.publications(runtime_catalog, catalog)}
+          end)
           |> Task.await(:infinity)
 
         # 正式启动用 DataService 表（application.ex）；不起数据库的测试默认文件后端。
@@ -838,7 +1055,8 @@ defmodule VoxelRegion.World do
           # 下一未完成液体自然步的单调到期毫秒；等待装页/写回不清除。
           liquid_due: nil,
           # Test-only first-slice domain; the demo supplies its closed experimental bounds.
-          liquid_bounds: Keyword.get(opts, :liquid_bounds, Application.get_env(:voxel_region, :liquid_bounds)),
+          liquid_bounds:
+            Keyword.get(opts, :liquid_bounds, Application.get_env(:voxel_region, :liquid_bounds)),
           damage: %{},
           epochs: %{},
           tool_sessions: %{},
@@ -854,7 +1072,12 @@ defmodule VoxelRegion.World do
           thermal_run: nil,
           # 飞行中结构的墙钟飞行驱动（魔法 v2 切片 5，`World.Projectiles`）：人物采样后端（生产为
           # `WorldServer.Movement.Projectile`；nil 时只求地形、不采样人物）、50 ms 投射物拍的定时器与在途采样任务。
-          projectile_backend: Keyword.get(opts, :projectile_backend, Application.get_env(:voxel_region, :projectile_backend)),
+          projectile_backend:
+            Keyword.get(
+              opts,
+              :projectile_backend,
+              Application.get_env(:voxel_region, :projectile_backend)
+            ),
           projectile_timer: nil,
           projectile_task: nil,
           material_balances: %{},
@@ -911,7 +1134,8 @@ defmodule VoxelRegion.World do
           beacons: %{},
           beacon_attunements: %{},
           # 开发期部署开关：全员视为已调谐全部信标；不持久化。
-          beacons_all_attuned: Keyword.get(opts, :beacons_all_attuned, VoxelRegion.World.Beacons.all_attuned?()),
+          beacons_all_attuned:
+            Keyword.get(opts, :beacons_all_attuned, VoxelRegion.World.Beacons.all_attuned?()),
           # 认领工具的待定第一角（玩家适配）：按 Player 进程保存，断开即忘，不持久化。
           claim_corners: %{},
           phase_inventory: %{},
@@ -983,6 +1207,7 @@ defmodule VoxelRegion.World do
         state = Catalogs.environment_tolerance(state, Catalogs.load_thermal_environment(opts))
         # 施法的热只经有限热源进世界：有魔法目录的世界必须有热环境。
         true = state.magic == nil or state.thermal != nil
+
         # 持久化的结构记录一次校验换回运行值（魔法 v2 切片 4c，Q4-7）；须先于本回合任何写日志的事务。
         state = VoxelRegion.World.Structures.restore(state)
 
@@ -995,6 +1220,7 @@ defmodule VoxelRegion.World do
         true = state.material_units_per_micro == Damage.material_units(state.properties)
         Catalogs.validate_damage_catalog(state)
         state = HeatCommit.migrate_component_damage(state)
+
         # 未迁移 / 全新世界（尚无已发布前缀，内存即全部真值）：全量派生 structure 与树冠片段，全部非空单元都要写，首个切点即迁移（m2a §7）。
         # 索引在规范化（旧 g=1 行并成整件行等）之后从全量状态重建，规范化的结果随首个切点写出。
         # 有前缀（M2b）：structure / 树冠随页片段装入，不全量重算；整件几何汇总在窗口快照时按盒准备。
@@ -1003,11 +1229,21 @@ defmodule VoxelRegion.World do
             {state, _, _} = Payloads.refresh_structure(state, Map.keys(state.refined))
             state = VoxelRegion.World.Canopy.refresh_all(state)
             state = VoxelRegion.World.Pages.rebuild(state)
-            %{state | page_dirty: VoxelRegion.World.Pages.units(state), page_store: %{state.page_store | wanted: true}}
+
+            %{
+              state
+              | page_dirty: VoxelRegion.World.Pages.units(state),
+                page_store: %{state.page_store | wanted: true}
+            }
           else
             state
           end
-        state = state |> VoxelRegion.World.PageCut.start_writer() |> VoxelRegion.World.PageCut.maybe_open()
+
+        state =
+          state
+          |> VoxelRegion.World.PageCut.start_writer()
+          |> VoxelRegion.World.PageCut.maybe_open()
+
         # 重启时后缀可能已很长（上次写回卡住）：按恢复后的积压定级，接纳从第一条请求起生效。
         state = VoxelRegion.World.PageCut.assess(state)
         state = Thermal.rebuild_work(state)
@@ -1021,61 +1257,145 @@ defmodule VoxelRegion.World do
         state = Thermal.wake(state)
         # 旧存档拟态一次散解（决策稿 Q4-6）；之后运行时不再有拟态。
         state = VoxelRegion.World.SemblanceMigration.migrate(state)
+
         # 冷重启时仍在飞行的结构以 live 3 散解（决策稿 W5-5）；冻结的人物命中交付照常重投。
-        state = state |> VoxelRegion.World.Projectiles.settle_restored() |> VoxelRegion.World.Projectiles.wake()
+        state =
+          state
+          |> VoxelRegion.World.Projectiles.settle_restored()
+          |> VoxelRegion.World.Projectiles.wake()
+
         # 动量切片 3c（C4）：启动恢复完成后初始化已发布静止接触碰撞体表，避免首笔提交产生重复 :set。
-        state = %{state | published_contact_solids: VoxelRegion.World.Structures.stationary_contact_solids_map(state)}
+        state = %{
+          state
+          | published_contact_solids:
+              VoxelRegion.World.Structures.stationary_contact_solids_map(state)
+        }
+
         {:ok, state}
 
-      error -> error
+      error ->
+        error
     end
   end
 
   # 积压硬上限（m2a §5.3）：会产生新提交的调用在任何裁决、扣账、创建身份或消费意图状态之前拒绝，经各入口既有的
   # `{:error, reason}` 回执（客户端为 `ResultFrame.error`）。工具 / 施法的 action 0 只查询、不提交，照常服务。
   # 进行中的动作（已接纳的施法、信标读条、热 / 液体步进）走到自己的提交边界；回落由写回确认恢复（`PageCut.assess/1`）。
-  @commit_calls [:apply_edit, :apply_edits, :tool_intent, :production_intent, :attachment_intent, :prefab_intent,
-    :place_prefab, :remove_prefab, :replace_prefab, :spell_intent, :material_supply, :settle_trade, :cancel_trade_receipt,
-    :liquid_fill, :gm, :parcel_install,
-    :beacon_install, :author_regions, :liquid_experiment, :thermal_experiment, :publish_properties, :publish_parameters,
-    :prepare, :adopt_liquid, :prepare_intent, :prepared_intent]
+  @commit_calls [
+    :apply_edit,
+    :apply_edits,
+    :tool_intent,
+    :production_intent,
+    :attachment_intent,
+    :prefab_intent,
+    :place_prefab,
+    :remove_prefab,
+    :replace_prefab,
+    :spell_intent,
+    :material_supply,
+    :settle_trade,
+    :cancel_trade_receipt,
+    :liquid_fill,
+    :gm,
+    :parcel_install,
+    :beacon_install,
+    :author_regions,
+    :liquid_experiment,
+    :thermal_experiment,
+    :publish_properties,
+    :publish_parameters,
+    :prepare,
+    :adopt_liquid,
+    :prepare_intent,
+    :prepared_intent
+  ]
 
   defguardp backlog_rejects?(message, state)
-            when state.page_store.level == :hard and is_tuple(message) and elem(message, 0) in @commit_calls and
-                   not (elem(message, 0) in [:tool_intent, :spell_intent] and :erlang.map_get(:action, elem(message, 2)) == 0)
+            when state.page_store.level == :hard and is_tuple(message) and
+                   elem(message, 0) in @commit_calls and
+                   not (elem(message, 0) in [:tool_intent, :spell_intent] and
+                          :erlang.map_get(:action, elem(message, 2)) == 0)
 
   # 热提交进行中，原生热域可能有尚未写回的节点：调用先写回属性记录（唯一真值），读到的与逐步写回时相同。
   # 豁免的消息整条处理链都不读写属性记录（区域载荷、工具目录、版本号），不必写回；身体接触只读脚格温度，
   # 由 Thermal.body_contacts 直接读原生侧当前值。
-  @unflushed [:serve_item, :serve_result, :tool_definition, :content_version, :seq, :body_coherence, :caster_presence, :body_contact, :structure_contact_load, :interactions_since,
-    :window_input, :window_geometry, :window_finished, :simulation_windows]
+  @unflushed [
+    :serve_item,
+    :serve_result,
+    :tool_definition,
+    :content_version,
+    :seq,
+    :body_coherence,
+    :caster_presence,
+    :body_contact,
+    :structure_contact_load,
+    :interactions_since,
+    :window_input,
+    :window_geometry,
+    :window_finished,
+    :simulation_windows
+  ]
 
   # 装页任务与 World 的往来（M2b `World.PageLoad`）：不过闸、不写回热域。
-  @page_calls [:page_need, :page_adopt, :page_stage, :page_commit, :page_yield, :window_input, :window_geometry, :window_finished, :simulation_windows, :prefab_inputs, :prefab_loaded, :prefab_known]
+  @page_calls [
+    :page_need,
+    :page_adopt,
+    :page_stage,
+    :page_commit,
+    :page_yield,
+    :window_input,
+    :window_geometry,
+    :window_finished,
+    :simulation_windows,
+    :prefab_inputs,
+    :prefab_loaded,
+    :prefab_known
+  ]
 
   # 统一授权的执行点：每个请求先经 `VoxelRegion.Access.admit/1`（未登记的消息、无权的主体在这里拒绝），再进入接纳与装页。
   @impl true
   def handle_call({:page_request, request, message}, from, state) do
     case Access.admit(message) do
-      :ok -> gate_input(Admission.input({:call, message, from}, Clock.monotonic(state), request), state, 0) |> continue_callback()
-      error -> {:reply, error, state}
+      :ok ->
+        gate_input(
+          Admission.input({:call, message, from}, Clock.monotonic(state), request),
+          state,
+          0
+        )
+        |> continue_callback()
+
+      error ->
+        {:reply, error, state}
     end
   end
 
   def handle_call(message, from, state) do
     case Access.admit(message) do
-      :ok -> gate_input(Admission.input({:call, message, from}, Clock.monotonic(state)), state, 0) |> continue_callback()
-      error -> {:reply, error, state}
+      :ok ->
+        gate_input(Admission.input({:call, message, from}, Clock.monotonic(state)), state, 0)
+        |> continue_callback()
+
+      error ->
+        {:reply, error, state}
     end
   end
 
   @impl true
   def handle_cast({:page_cancel, request}, state) do
-    {:noreply, cancel_input(state, request) |> Residency.request() |> Residency.maintain() |> schedule_inputs()}
+    {:noreply,
+     cancel_input(state, request)
+     |> Residency.request()
+     |> Residency.maintain()
+     |> schedule_inputs()}
   end
 
   def handle_cast({:release_preparation, token, caller}, state) do
-    {:noreply, state |> VoxelRegion.World.PageLoad.release_preparation(token, caller) |> Residency.request() |> Residency.maintain() |> schedule_inputs()}
+    {:noreply,
+     state
+     |> VoxelRegion.World.PageLoad.release_preparation(token, caller)
+     |> Residency.request()
+     |> Residency.maintain()
+     |> schedule_inputs()}
   end
 
   # 冷准备不占ready队列；同action/body的held直到真正接纳、失败或取消才释放。
@@ -1087,26 +1407,45 @@ defmodule VoxelRegion.World do
 
     cond do
       physical_input?(message) and not confirmed_input?(message) and failure != nil ->
-        reject_simulation_input(input, state, failure.reason, not (attempt == 0 and PageLoad.held?(state, key)))
+        reject_simulation_input(
+          input,
+          state,
+          failure.reason,
+          not (attempt == 0 and PageLoad.held?(state, key))
+        )
+
       match?({:call, _, _}, entry) and backlog_rejects?(message, state) ->
         finish_input(input, {:reply, {:error, :persist_backlog}, state})
+
       match?({:call, _, _}, entry) and is_tuple(message) and elem(message, 0) in @page_calls ->
         {:call, _, from} = entry
         call(message, from, state)
+
       attempt == 0 and PageLoad.held?(state, key) ->
         {:noreply, PageLoad.enqueue(state, key, input)}
+
       true ->
         case PageLoad.gate(state, Admission.preparing(input), attempt) do
           {:ready, state} ->
-            if physical_input?(message), do: ready_input(input, state), else: run_input(input, state)
-          {:deferred, state} -> {:noreply, PageLoad.hold(state, key)}
+            if physical_input?(message),
+              do: ready_input(input, state),
+              else: run_input(input, state)
+
+          {:deferred, state} ->
+            {:noreply, PageLoad.hold(state, key)}
         end
     end
   end
 
   defp call(message, from, %{thermal_work: %{domain: %{pending: true}}} = state)
-      when not (is_tuple(message) and elem(message, 0) in @unflushed) and message not in @unflushed,
-      do: call(message, from, Thermal.flush(state, if(is_tuple(message), do: elem(message, 0), else: message)))
+       when not (is_tuple(message) and elem(message, 0) in @unflushed) and
+              message not in @unflushed,
+       do:
+         call(
+           message,
+           from,
+           Thermal.flush(state, if(is_tuple(message), do: elem(message, 0), else: message))
+         )
 
   defp call({:page_need, keys, exact, ids}, _from, state),
     do: {:reply, VoxelRegion.World.PageLoad.need(state, keys, exact, ids), state}
@@ -1120,25 +1459,40 @@ defmodule VoxelRegion.World do
   defp call({:page_stage, task, keys, units, ready}, _from, state) do
     started = System.monotonic_time(:microsecond)
     {state, loaded, ready} = VoxelRegion.World.PageLoad.stage(state, task, keys, units, ready)
-    Logger.info("voxel_page_stage pages=#{length(keys)} units=#{length(units)} ready=#{length(ready)} " <>
-      "us=#{System.monotonic_time(:microsecond) - started}")
+
+    Logger.info(
+      "voxel_page_stage pages=#{length(keys)} units=#{length(units)} ready=#{length(ready)} " <>
+        "us=#{System.monotonic_time(:microsecond) - started}"
+    )
+
     state = Thermal.touch(state, loaded)
-    {:reply, {:ok, length(loaded)}, if(ready == [], do: state, else: Liquids.schedule_liquid(state))}
+
+    {:reply, {:ok, length(loaded)},
+     if(ready == [], do: state, else: Liquids.schedule_liquid(state))}
   end
 
   defp call({:page_commit, task}, _from, state) do
     started = System.monotonic_time(:microsecond)
     {reply, state} = VoxelRegion.World.PageLoad.commit(state, task)
-    Logger.info("voxel_page_commit reply=#{if reply == :ok, do: :ok, else: :more} us=#{System.monotonic_time(:microsecond) - started}")
+
+    Logger.info(
+      "voxel_page_commit reply=#{if reply == :ok, do: :ok, else: :more} us=#{System.monotonic_time(:microsecond) - started}"
+    )
+
     {:reply, reply, Liquids.schedule_liquid(state)}
   end
 
-  defp call({:page_yield, task, other}, _from, state), do: {:reply, :ok, VoxelRegion.World.PageLoad.yield(state, task, other)}
+  defp call({:page_yield, task, other}, _from, state),
+    do: {:reply, :ok, VoxelRegion.World.PageLoad.yield(state, task, other)}
 
   defp call({:page_adopt, tokens, rows, located}, _from, state) do
     started = System.monotonic_time(:microsecond)
     {state, follow, loaded} = VoxelRegion.World.PageLoad.adopt(state, tokens, rows, located)
-    Logger.info("voxel_page_adopt pages=#{length(tokens)} rows=#{length(rows)} us=#{System.monotonic_time(:microsecond) - started}")
+
+    Logger.info(
+      "voxel_page_adopt pages=#{length(tokens)} rows=#{length(rows)} us=#{System.monotonic_time(:microsecond) - started}"
+    )
+
     {:reply, follow, state |> Thermal.touch(loaded) |> Liquids.schedule_liquid()}
   end
 
@@ -1147,26 +1501,43 @@ defmodule VoxelRegion.World do
   defp call(:content_version, _from, state), do: {:reply, state.cv, state}
   defp call(:seq, _from, state), do: {:reply, state.seq, state}
   defp call(:residency_status, _from, state), do: {:reply, Residency.observe(state), state}
+
   defp call(:maintain_residency, _from, state) do
     state = state |> Residency.request() |> Residency.maintain()
     {:reply, Residency.observe(state), state}
   end
+
   defp call(:simulation_windows, _from, state),
     do: {:reply, VoxelRegion.World.SimulationWindows.observe(state.simulation_windows), state}
+
   defp call(:admission_status, _from, state),
-    do: {:reply, Map.put(Admission.observe(state.input_ready), :held_sequences, map_size(state.page_load.held)), state}
+    do:
+      {:reply,
+       Map.put(
+         Admission.observe(state.input_ready),
+         :held_sequences,
+         map_size(state.page_load.held)
+       ), state}
+
   defp call(:retry_simulation_io, _from, state) do
     {reply, state} = VoxelRegion.World.PageLoad.retry(state)
     {:reply, reply, state}
   end
+
   defp call({:simulation_windows, boxes}, {source, _}, state) do
     {reply, state} = accept_simulation_windows(state, source, boxes)
     {:reply, reply, state}
   end
+
   defp call({:interactions_since, cursor}, _from, state),
     do: {:reply, VoxelRegion.World.Interactions.since(state, cursor), state}
-  defp call(:liquid_activity, _from, state), do:
-    {:reply, %{active_cells: MapSet.size(state.liquid_active), scheduled: state.liquid_timer != nil}, state}
+
+  defp call(:liquid_activity, _from, state),
+    do:
+      {:reply,
+       %{active_cells: MapSet.size(state.liquid_active), scheduled: state.liquid_timer != nil},
+       state}
+
   defp call(:source, _from, state), do: {:reply, {state.source, state.source_state}, state}
 
   defp call({:prepare, keys}, {caller, _}, state) do
@@ -1183,11 +1554,19 @@ defmodule VoxelRegion.World do
 
     # 已驻留时本次 owner 调用即可完成接纳，避免排到下一轮热提交之后。
     adopt_started = System.monotonic_time(:microsecond)
-    state = if missing == [],
-      do: Liquids.adopt_liquid_regions(state, Enum.uniq(for {0, region} <- keys, do: region)), else: state
+
+    state =
+      if missing == [],
+        do: Liquids.adopt_liquid_regions(state, Enum.uniq(for {0, region} <- keys, do: region)),
+        else: state
+
     finished = System.monotonic_time(:microsecond)
-    Logger.info("voxel_source_prepare_done caller=#{inspect(caller)} keys=#{length(keys)} missing=#{length(missing)} " <>
-      "lookup_us=#{adopt_started - started} adopt_us=#{finished - adopt_started} total_us=#{finished - started}")
+
+    Logger.info(
+      "voxel_source_prepare_done caller=#{inspect(caller)} keys=#{length(keys)} missing=#{length(missing)} " <>
+        "lookup_us=#{adopt_started - started} adopt_us=#{finished - adopt_started} total_us=#{finished - started}"
+    )
+
     token = make_ref()
     state = VoxelRegion.World.PageLoad.prepare(state, token, caller, keys)
     {:reply, {token, state.source, state.source_state, missing}, state}
@@ -1201,23 +1580,42 @@ defmodule VoxelRegion.World do
     case Tools.intent_keys(state, message) do
       {:ok, keys} ->
         keys = Enum.uniq(keys)
-        missing = Enum.filter(keys, &(Edits.needs_source?(state, &1) and not Payloads.cached?(state, &1)))
+
+        missing =
+          Enum.filter(keys, &(Edits.needs_source?(state, &1) and not Payloads.cached?(state, &1)))
+
         # 编辑链上的 L1+ 区域：载荷可能已缓存（供客户端），但归约读的是解码后的来源。
-        undecoded = for {level, _} = key <- keys, level > 0, Edits.needs_source?(state, key), do: key
+        undecoded =
+          for {level, _} = key <- keys, level > 0, Edits.needs_source?(state, key), do: key
+
         if missing == [] and undecoded == [] do
           call({:prepared_intent, keys, message, []}, from, state)
         else
           token = make_ref()
           state = VoxelRegion.World.PageLoad.prepare(state, token, elem(from, 0), keys)
-          {:reply, {:prepare, token, state.source, state.source_state, keys, missing, undecoded}, state}
+
+          {:reply, {:prepare, token, state.source, state.source_state, keys, missing, undecoded},
+           state}
         end
-      error -> {:reply, error, state}
+
+      error ->
+        {:reply, error, state}
     end
   end
 
   defp call({:prepared_intent, keys, message, decoded}, from, state) do
-    decoded = for {key, payload} <- decoded, Edits.needs_source?(state, key), into: state.decoded, do: {key, payload}
-    state = Liquids.adopt_liquid_regions(%{state | decoded: decoded}, Enum.uniq(for {0, region} <- keys, do: region))
+    decoded =
+      for {key, payload} <- decoded,
+          Edits.needs_source?(state, key),
+          into: state.decoded,
+          do: {key, payload}
+
+    state =
+      Liquids.adopt_liquid_regions(
+        %{state | decoded: decoded},
+        Enum.uniq(for {0, region} <- keys, do: region)
+      )
+
     call(message, from, state)
   end
 
@@ -1242,12 +1640,40 @@ defmodule VoxelRegion.World do
         {:reply, {:error, :property_version_in_use}, state}
 
       true ->
-        thermal = VoxelRegion.ParameterEvolution.thermal_reference(state.thermal, state.damage, state.properties, catalog,
-          &Canonical.finite_volume(state, &1))
-        {damage, thermal} = VoxelRegion.ParameterEvolution.combustion(state.damage, thermal, state.properties, catalog)
+        thermal =
+          VoxelRegion.ParameterEvolution.thermal_reference(
+            state.thermal,
+            state.damage,
+            state.properties,
+            catalog,
+            &Canonical.finite_volume(state, &1)
+          )
+
+        {damage, thermal} =
+          VoxelRegion.ParameterEvolution.combustion(
+            state.damage,
+            thermal,
+            state.properties,
+            catalog
+          )
+
         # R8-04 增量 2：目录撤下的设备工具在同一笔发布事务里迁移成材料面（D8）。
-        migration = VoxelRegion.ParameterEvolution.retire_devices(damage, state.attachments, thermal, state.properties, catalog)
-        Catalogs.publish_property_catalog(state, catalog, migration.thermal, migration.damage, migration)
+        migration =
+          VoxelRegion.ParameterEvolution.retire_devices(
+            damage,
+            state.attachments,
+            thermal,
+            state.properties,
+            catalog
+          )
+
+        Catalogs.publish_property_catalog(
+          state,
+          catalog,
+          migration.thermal,
+          migration.damage,
+          migration
+        )
     end
   end
 
@@ -1265,11 +1691,19 @@ defmodule VoxelRegion.World do
       {target, state} = Canonical.target_at(micro, state)
 
       if valid_thermal_target?(state, target) do
-        source = %{target: target, power_w: experiment["power_w"], remaining_j: experiment["energy_j"]}
+        source = %{
+          target: target,
+          power_w: experiment["power_w"],
+          remaining_j: experiment["energy_j"]
+        }
 
         sources =
           Map.update(base.sources, Damage.macro(target), source, fn old ->
-            %{source | power_w: old.power_w + source.power_w, remaining_j: old.remaining_j + source.remaining_j}
+            %{
+              source
+              | power_w: old.power_w + source.power_w,
+                remaining_j: old.remaining_j + source.remaining_j
+            }
           end)
 
         reference = ~w(ambient_kelvin climate_zones)
@@ -1306,7 +1740,11 @@ defmodule VoxelRegion.World do
             {nil, s}
 
           {:ok, target, distance, s} ->
-            {%{target: target, distance_m: distance, properties: Canonical.property_state(s, target)}, s}
+            {%{
+               target: target,
+               distance_m: distance,
+               properties: Canonical.property_state(s, target)
+             }, s}
         end
       end)
 
@@ -1318,30 +1756,63 @@ defmodule VoxelRegion.World do
     do: call({:material_snapshot, characters, cells, :summary}, from, state)
 
   defp call({:material_snapshot, characters, cells, detail}, _, state) do
-    {occupancy, state} = Enum.map_reduce(cells, state, fn cell, s ->
-      {:ok, {material, _}, s} = Canonical.cell_value(s, 0, cell)
-      refined = Map.get(s.refined, cell, RefinedSlots.empty())
-      slots = refined |> Enum.map(&elem(&1, 1)) |> Enum.group_by(fn {m, owner} -> {m, owner} end)
-        |> Enum.map(fn {{m, {birth, occurrence} = owner}, values} ->
-          # placed_by：放下这个实例的角色 cid（实例记录里的同一份溯源；作者放置或旧实例为 nil）。
-          %{material: m, instance: [birth, occurrence], count: length(values),
-            placed_by: Map.get(Map.get(s.instances, owner, %{}), :placed_by)}
-        end)
-      row = %{cell: Tuple.to_list(cell), material: material, refined: RefinedSlots.size(refined) > 0, slots: slots,
-         placed_by: Canonical.chunk_get(s.placed_by, cell)}
-      row = if detail == :micro and RefinedSlots.size(refined) > 0 do
-        Map.put(row, :micro_cells, for({slot,{m,owner}} <- Enum.sort(refined),
-          do: %{micro: Prefab.micro_coord(cell,slot),material: m,instance: owner}))
-      else
-        row
-      end
-      {row, s}
-    end)
+    {occupancy, state} =
+      Enum.map_reduce(cells, state, fn cell, s ->
+        {:ok, {material, _}, s} = Canonical.cell_value(s, 0, cell)
+        refined = Map.get(s.refined, cell, RefinedSlots.empty())
+
+        slots =
+          refined
+          |> Enum.map(&elem(&1, 1))
+          |> Enum.group_by(fn {m, owner} -> {m, owner} end)
+          |> Enum.map(fn {{m, {birth, occurrence} = owner}, values} ->
+            # placed_by：放下这个实例的角色 cid（实例记录里的同一份溯源；作者放置或旧实例为 nil）。
+            %{
+              material: m,
+              instance: [birth, occurrence],
+              count: length(values),
+              placed_by: Map.get(Map.get(s.instances, owner, %{}), :placed_by)
+            }
+          end)
+
+        row = %{
+          cell: Tuple.to_list(cell),
+          material: material,
+          refined: RefinedSlots.size(refined) > 0,
+          slots: slots,
+          placed_by: Canonical.chunk_get(s.placed_by, cell)
+        }
+
+        row =
+          if detail == :micro and RefinedSlots.size(refined) > 0 do
+            Map.put(
+              row,
+              :micro_cells,
+              for(
+                {slot, {m, owner}} <- Enum.sort(refined),
+                do: %{micro: Prefab.micro_coord(cell, slot), material: m, instance: owner}
+              )
+            )
+          else
+            row
+          end
+
+        {row, s}
+      end)
+
     balances = Observation.balance_projection(state.material_balances, characters)
-    snapshot = %{seq: state.seq,
-      catalog: if(state.properties, do: Base.encode16(state.properties.digest, case: :lower), else: nil),
-      capacity_units: Canonical.liquid_capacity(state), material_balances: balances, craft_ledger: state.craft_ledger,
-      food_ledger: state.food_ledger, probe_occupancy: occupancy}
+
+    snapshot = %{
+      seq: state.seq,
+      catalog:
+        if(state.properties, do: Base.encode16(state.properties.digest, case: :lower), else: nil),
+      capacity_units: Canonical.liquid_capacity(state),
+      material_balances: balances,
+      craft_ledger: state.craft_ledger,
+      food_ledger: state.food_ledger,
+      probe_occupancy: occupancy
+    }
+
     {:reply, snapshot, state}
   end
 
@@ -1349,14 +1820,18 @@ defmodule VoxelRegion.World do
     in_box = &VoxelRegion.PropertyObservation.contains?(&1, box)
     state = Observation.prepare_component_cache(state, box)
     properties = Observation.property_snapshot(state, box)
-    snapshot = Map.merge(properties, %{
-      seq: state.seq,
-      material_balances: Observation.balance_projection(state.material_balances, characters),
-      liquid_quantities: Map.filter(state.liquid_units, fn {cell, _} -> in_box.(cell) end),
-      phase_inventory: Map.filter(state.phase_inventory, fn {{cid, _}, _} -> cid in characters end),
-      thermal_accounting: Observation.thermal_accounting(state.thermal, in_box),
-      anima_accounting: Observation.anima_accounting(state, in_box)
-    })
+
+    snapshot =
+      Map.merge(properties, %{
+        seq: state.seq,
+        material_balances: Observation.balance_projection(state.material_balances, characters),
+        liquid_quantities: Map.filter(state.liquid_units, fn {cell, _} -> in_box.(cell) end),
+        phase_inventory:
+          Map.filter(state.phase_inventory, fn {{cid, _}, _} -> cid in characters end),
+        thermal_accounting: Observation.thermal_accounting(state.thermal, in_box),
+        anima_accounting: Observation.anima_accounting(state, in_box)
+      })
+
     {:reply, snapshot, state}
   end
 
@@ -1415,8 +1890,16 @@ defmodule VoxelRegion.World do
       regions
       |> Enum.with_index(1)
       |> Enum.map_reduce(state.protection, fn {r, n}, p ->
-        region = %{holder: r.holder, min: r.min, max: r.max, created_seq: state.seq + 1, created_by: nil}
-        {{{state.seq + 1, n}, if(Protection.overlaps?(p, r.min, r.max), do: :overlap, else: region)},
+        region = %{
+          holder: r.holder,
+          min: r.min,
+          max: r.max,
+          created_seq: state.seq + 1,
+          created_by: nil
+        }
+
+        {{{state.seq + 1, n},
+          if(Protection.overlaps?(p, r.min, r.max), do: :overlap, else: region)},
          Protection.apply(p, %{{state.seq + 1, n} => region})}
       end)
 
@@ -1425,7 +1908,9 @@ defmodule VoxelRegion.World do
       else: Claims.commit_protection(state, state, :operator, Map.new(delta))
   end
 
-  defp call(:magic_range, _, state), do: {:reply, state.magic && state.magic.limits.range_m, state}
+  defp call(:magic_range, _, state),
+    do: {:reply, state.magic && state.magic.limits.range_m, state}
+
   defp call(:magic_digest, _, state), do: {:reply, state.magic && state.magic.digest, state}
 
   defp call({:validate_spell_program, _catalog_digest, _program}, _, %{magic: nil} = state) do
@@ -1452,7 +1937,11 @@ defmodule VoxelRegion.World do
   end
 
   defp call({:caster_state, cid}, _, state) do
-    reply = if state.magic, do: {:ok, Casting.caster_status(state, cid)}, else: {:error, :magic_unavailable}
+    reply =
+      if state.magic,
+        do: {:ok, Casting.caster_status(state, cid)},
+        else: {:error, :magic_unavailable}
+
     {:reply, reply, state}
   end
 
@@ -1463,10 +1952,12 @@ defmodule VoxelRegion.World do
     case Casting.open_account(state, cid) do
       {:ok, state} ->
         {:reply, result, state} = call({:caster_state, cid}, from, state)
+
         case result do
           {:ok, caster} -> Casting.publish_caster_state(recipient, request_id, caster)
           {:error, _} -> :ok
         end
+
         {:reply, result, state}
 
       {:error, reason} ->
@@ -1476,8 +1967,16 @@ defmodule VoxelRegion.World do
 
   defp call({:spell_intent, actor, request}, from, state) do
     case Tools.current_actor(actor) do
-      {:ok, current} -> Casting.prepare_spell(state, from, Map.put(current, :action_key, {actor.identity, request.client_intent_seq}), request)
-      error -> {:reply, error, state}
+      {:ok, current} ->
+        Casting.prepare_spell(
+          state,
+          from,
+          Map.put(current, :action_key, {actor.identity, request.client_intent_seq}),
+          request
+        )
+
+      error ->
+        {:reply, error, state}
     end
   end
 
@@ -1492,14 +1991,27 @@ defmodule VoxelRegion.World do
     interval = ceil(tool["interval_seconds"] * 1_000_000)
     # 同一工具和地形攻击共用 GCRA，不能交替打人／挖地规避频率。
     with true <- distance <= tool["range_macro"],
-         {false, _} <- VoxelRegion.World.Tools.body_occluded?(state, actor.eye, request.direction, distance),
-         {:ok, session} <- if(request.action == 0,
-           do: {:ok, nil}, else: Damage.admit_attack(previous, request.client_intent_seq, actor.received_us, interval, actor.tick_us)) do
+         {false, _} <-
+           VoxelRegion.World.Tools.body_occluded?(state, actor.eye, request.direction, distance),
+         {:ok, session} <-
+           if(request.action == 0,
+             do: {:ok, nil},
+             else:
+               Damage.admit_attack(
+                 previous,
+                 request.client_intent_seq,
+                 actor.received_us,
+                 interval,
+                 actor.tick_us
+               )
+           ) do
       if session == nil do
         {:reply, :ok, state}
       else
         unless Map.has_key?(state.tool_sessions, actor.player), do: Process.monitor(actor.player)
-        {:reply, :ok, VoxelRegion.World.Tools.put_tool_session(state, actor.player, request.tool_id, session)}
+
+        {:reply, :ok,
+         VoxelRegion.World.Tools.put_tool_session(state, actor.player, request.tool_id, session)}
       end
     else
       false -> {:reply, {:error, :out_of_reach}, state}
@@ -1509,24 +2021,34 @@ defmodule VoxelRegion.World do
   end
 
   defp call({:material_balances, cid}, _, state),
-    do: {:reply, Enum.map(state.production_materials, &Production.balance_state(state, cid, &1)), state}
+    do:
+      {:reply, Enum.map(state.production_materials, &Production.balance_state(state, cid, &1)),
+       state}
 
-  defp call({:production_options, cid}, _, state), do: {:reply, Production.feasible(state, cid), state}
+  defp call({:production_options, cid}, _, state),
+    do: {:reply, Production.feasible(state, cid), state}
 
   defp call({:protected_cells, cid, cells}, _, state),
-    do: {:reply, Enum.reject(cells, &Access.writable?({:character, cid}, state.protection, [&1])), state}
+    do:
+      {:reply, Enum.reject(cells, &Access.writable?({:character, cid}, state.protection, [&1])),
+       state}
 
   defp call({:material_supply, cid, supply_id, quantities}, _, state) do
     key = {cid, supply_id}
+
     case Map.fetch(state.material_supplies, key) do
-      {:ok, receipt} -> {:reply, {:ok, receipt.seq}, state}
+      {:ok, receipt} ->
+        {:reply, {:ok, receipt.seq}, state}
+
       :error ->
-        valid = is_integer(cid) and cid > 0 and is_binary(supply_id) and byte_size(supply_id) > 0 and
-          is_map(quantities) and map_size(quantities) > 0 and
-          Enum.all?(quantities, fn {material, units} ->
-            material in state.production_materials and is_integer(units) and units > 0 and
-              (not Canonical.phase_material?(state, material) or state.thermal != nil)
-          end)
+        valid =
+          is_integer(cid) and cid > 0 and is_binary(supply_id) and byte_size(supply_id) > 0 and
+            is_map(quantities) and map_size(quantities) > 0 and
+            Enum.all?(quantities, fn {material, units} ->
+              material in state.production_materials and is_integer(units) and units > 0 and
+                (not Canonical.phase_material?(state, material) or state.thermal != nil)
+            end)
+
         if valid do
           Production.supply_materials(state, key, quantities)
         else
@@ -1541,10 +2063,13 @@ defmodule VoxelRegion.World do
   defp call({:cancel_trade_receipt, settlement_id}, _, state),
     do: Economy.cancel_trade_receipt(state, settlement_id)
 
-  defp call({:gm_prepare, key, args}, _from, state), do: {:reply, VoxelRegion.World.Gm.prepare_move(state, key, args), state}
+  defp call({:gm_prepare, key, args}, _from, state),
+    do: {:reply, VoxelRegion.World.Gm.prepare_move(state, key, args), state}
 
   defp call({:gm, key, :move_instance, args, geometry} = message, from, state),
-    do: VoxelRegion.World.Gm.run(state, key, :move_instance, args, geometry) |> missing_pages(message, from)
+    do:
+      VoxelRegion.World.Gm.run(state, key, :move_instance, args, geometry)
+      |> missing_pages(message, from)
 
   defp call({:gm, key, op, args} = message, from, state),
     do: VoxelRegion.World.Gm.run(state, key, op, args) |> missing_pages(message, from)
@@ -1554,7 +2079,8 @@ defmodule VoxelRegion.World do
     {:reply, result, state}
   end
 
-  defp call({:parcel_prepare, key}, _, state), do: {:reply, VoxelRegion.World.Parcel.preparation(state, key), state}
+  defp call({:parcel_prepare, key}, _, state),
+    do: {:reply, VoxelRegion.World.Parcel.preparation(state, key), state}
 
   defp call({:parcel_install, key, parcel, delta, definitions}, _, state),
     do: VoxelRegion.World.Parcel.install(state, key, parcel, delta, definitions)
@@ -1567,7 +2093,9 @@ defmodule VoxelRegion.World do
 
   defp call({:liquid_fill, cid, key, material, seed, level_y, max_cells} = message, from, state) do
     case Map.fetch(state.material_supplies, {cid, {:liquid_fill, key}}) do
-      {:ok, receipt} -> {:reply, {:ok, receipt}, state}
+      {:ok, receipt} ->
+        {:reply, {:ok, receipt}, state}
+
       :error ->
         case Liquids.liquid_fill_commit(state, cid, key, material, seed, level_y, max_cells) do
           {:ok, receipt, next} -> {:reply, {:ok, receipt}, next}
@@ -1577,7 +2105,8 @@ defmodule VoxelRegion.World do
   end
 
   defp call({:production_intent, actor, request} = message, from, state) do
-    with {:ok, current} <- Tools.current_actor(actor), true <- state.production_materials != [],
+    with {:ok, current} <- Tools.current_actor(actor),
+         true <- state.production_materials != [],
          :ready <- posed(state, message, from, {:production_intent, current, request}) do
       Production.build_target(state, current, request) |> missing_pages(message, from)
     else
@@ -1588,7 +2117,8 @@ defmodule VoxelRegion.World do
   end
 
   defp call({:attachment_intent, actor, request} = message, from, state) do
-    with {:ok, current} <- Tools.current_actor(actor), true <- state.properties != nil,
+    with {:ok, current} <- Tools.current_actor(actor),
+         true <- state.properties != nil,
          :ready <- posed(state, message, from, {:attachment_intent, current, request}) do
       AttachmentOps.attachment_target(state, current, request) |> missing_pages(message, from)
     else
@@ -1629,35 +2159,51 @@ defmodule VoxelRegion.World do
     {:reply, :ok, %{state | prefabs: Map.merge(state.prefabs, catalog)}}
   end
 
-  defp call(:prefab_catalog, _, state), do: {:reply, VoxelRegion.Prefab.Catalog.public(state.prefabs), state}
+  defp call(:prefab_catalog, _, state),
+    do: {:reply, VoxelRegion.Prefab.Catalog.public(state.prefabs), state}
 
   defp call({:prefab_request, operation}, from, state) do
     {:input, context, _} = state.input_current
     VoxelRegion.World.Definitions.start(state, from, context.request_ref, operation)
   end
+
   defp call({:prefab_inputs, token, roots}, {pid, _}, state) do
     {reply, state} = VoxelRegion.World.Definitions.inputs(state, token, pid, roots)
     {:reply, reply, state}
   end
+
   defp call({:prefab_loaded, token, id, bytes}, {pid, _}, state) do
     {reply, state} = VoxelRegion.World.Definitions.loaded(state, token, pid, id, bytes)
     {:reply, reply, state}
   end
+
   defp call({:prefab_known, token, ids}, {pid, _}, state),
     do: {:reply, VoxelRegion.World.Definitions.known(state, token, pid, ids), state}
 
   defp call(:published_prefab_metadata, _, state),
     do: {:reply, state.published, state}
+
   defp call(:material_catalog, _, state), do: {:reply, state.properties, state}
 
   defp call({:publish_prefab, actor, {id, bytes, geometry}, name}, _, state) do
     with {:ok, actor} <- Tools.current_actor(actor),
          {:ok, cache} <- Cache.put(state.cache, {:prefab, id}, bytes, id),
          {:ok, published} <- Prefabs.persist_prefab(state, actor.cid, name, id, bytes) do
-      descriptor = VoxelRegion.Prefab.Catalog.descriptor(id,
-        Path.join(state.prefab_dir, Base.encode16(id, case: :lower) <> ".vxpd"), byte_size(bytes), geometry)
+      descriptor =
+        VoxelRegion.Prefab.Catalog.descriptor(
+          id,
+          Path.join(state.prefab_dir, Base.encode16(id, case: :lower) <> ".vxpd"),
+          byte_size(bytes),
+          geometry
+        )
+
       {:reply, {:ok, id},
-       %{state | prefabs: Map.put(state.prefabs, id, descriptor), published: published, cache: cache}}
+       %{
+         state
+         | prefabs: Map.put(state.prefabs, id, descriptor),
+           published: published,
+           cache: cache
+       }}
     else
       {:error, reason, _cache} -> {:reply, {:error, {:definition_cache, reason}}, state}
       error -> {:reply, error, state}
@@ -1698,11 +2244,16 @@ defmodule VoxelRegion.World do
 
         true ->
           {:reply, reply, next} =
-            case Access.authorize_cells({:character, actor.cid}, state.protection,
-                   Prefabs.prefab_intent_cells(state, kind, request, geometry), :character_intent) do
+            case Access.authorize_cells(
+                   {:character, actor.cid},
+                   state.protection,
+                   Prefabs.prefab_intent_cells(state, kind, request, geometry),
+                   :character_intent
+                 ) do
               :ok -> Prefabs.player_prefab(state, actor, kind, request, geometry)
               error -> {:reply, error, state}
             end
+
           if match?({:error, {:pages_missing, _}}, reply) do
             missing_pages({:reply, reply, next}, message, from)
           else
@@ -1726,8 +2277,11 @@ defmodule VoxelRegion.World do
     ids = Prefabs.subtree_ids(state, id)
 
     case Prefabs.subtree_cells(state, ids) do
-      [] -> {:reply, {:error, :instance_not_found}, state}
-      cells -> Prefabs.prefab_reply(state, Prefabs.clear_subtree(state, ids, cells), :operator, cells)
+      [] ->
+        {:reply, {:error, :instance_not_found}, state}
+
+      cells ->
+        Prefabs.prefab_reply(state, Prefabs.clear_subtree(state, ids, cells), :operator, cells)
     end
   end
 
@@ -1757,20 +2311,33 @@ defmodule VoxelRegion.World do
       Cache.stats(state.cache)
       |> Map.merge(VoxelRegion.World.PageCut.backlog(state))
       |> Map.merge(%{
-        scope: %{canonical_data: if(state.resident == :all, do: "loaded_persistent_state", else: "resident_pages"),
-          cache: "process_local", runtime: "world", disk: "not_counted"},
+        scope: %{
+          canonical_data:
+            if(state.resident == :all, do: "loaded_persistent_state", else: "resident_pages"),
+          cache: "process_local",
+          runtime: "world",
+          disk: "not_counted"
+        },
         simulation_io: VoxelRegion.World.PageLoad.observe(state),
         residency: Residency.observe(state),
-        simulation_progress: %{thermal: Thermal.progress(state), liquid: VoxelRegion.World.Liquids.progress(state),
-          projectiles: VoxelRegion.World.Projectiles.progress(state)},
+        simulation_progress: %{
+          thermal: Thermal.progress(state),
+          liquid: VoxelRegion.World.Liquids.progress(state),
+          projectiles: VoxelRegion.World.Projectiles.progress(state)
+        },
         magic_admission: VoxelRegion.World.MagicAdmission.observe(state),
         entries: Cache.stats(state.cache).namespaces.payload.entries,
         shared_cache: Cache.stats(state.cache),
-        prefab_residency: %{definitions: map_size(state.prefabs), preparing: map_size(state.prefab_requests),
-          source_inflight_bytes: state.prefab_source_bytes, cache: Cache.stats(state.cache).namespaces.prefab},
+        prefab_residency: %{
+          definitions: map_size(state.prefabs),
+          preparing: map_size(state.prefab_requests),
+          source_inflight_bytes: state.prefab_source_bytes,
+          cache: Cache.stats(state.cache).namespaces.prefab
+        },
         retained_transactions: map_size(state.entries),
         circuit_component_limit: state.circuit_component_limit,
-        checkpoint_scheduled: state.page_store.timer != nil or state.page_store.cut != nil or state.page_store.wanted,
+        checkpoint_scheduled:
+          state.page_store.timer != nil or state.page_store.cut != nil or state.page_store.wanted,
         published_seq: state.page_store.published,
         dirty_units: MapSet.size(state.page_dirty),
         checkpoints: state.checkpoints,
@@ -1808,10 +2375,15 @@ defmodule VoxelRegion.World do
 
       # 浏览请求只保留最终载荷缓存，期间解码的源数据随本区域释放。
       {job, served} ->
-        {ref, served} = case job.input do
-          {:encode, _, _, _, _} -> VoxelRegion.World.PageLoad.capture_payload(served, token, {item.level, item.region})
-          _ -> {nil, served}
-        end
+        {ref, served} =
+          case job.input do
+            {:encode, _, _, _, _} ->
+              VoxelRegion.World.PageLoad.capture_payload(served, token, {item.level, item.region})
+
+            _ ->
+              {nil, served}
+          end
+
         Logger.info(
           "voxel_serve_prepare level=#{item.level} region=#{inspect(item.region)} " <>
             "hit=#{Payloads.cached?(state, {item.level, item.region})} us=#{System.monotonic_time(:microsecond) - started}"
@@ -1821,22 +2393,38 @@ defmodule VoxelRegion.World do
     end
   end
 
-  defp call({:serve_result, _token, _ref, _item, nil, :missing}, _from, state), do: {:reply, :ok, state}
+  defp call({:serve_result, _token, _ref, _item, nil, :missing}, _from, state),
+    do: {:reply, :ok, state}
+
   defp call({:serve_result, token, ref, item, {bytes, header}, kind}, _from, state) do
     key = {item.level, item.region}
+
     # 凭证只随该区域（含 ring／细节）的既有内容失效撤销；无关热属性提交不废弃合法字节。
     {current, state} = VoxelRegion.World.PageLoad.finish_payload(state, token, key, ref)
-    state = if current and not Payloads.cached?(state, key), do: Payloads.cache_put(state, key, bytes, header), else: state
+
+    state =
+      if current and not Payloads.cached?(state, key),
+        do: Payloads.cache_put(state, key, bytes, header),
+        else: state
+
     # entries 沿用原来已知的客户端基底；完整响应才发布新的可核对头。
-    state = if kind == :entries, do: state, else: %{state |
-      served_headers: Map.put(state.served_headers, key, {header.seq, header.hash})}
+    state =
+      if kind == :entries,
+        do: state,
+        else: %{
+          state
+          | served_headers: Map.put(state.served_headers, key, {header.seq, header.hash})
+        }
+
     {:reply, :ok, state}
   end
 
   # 原始编辑：主体是否可写这些格由提交入口的写集检查判定（`Log.append_journal/3`），这里不另算格。
   defp call({:apply_edit, principal, coord, material}, from, state) do
-    result = with {:ok, state} <- Liquids.raw_liquid_edit(state, [{coord, material}]),
-      do: Edits.do_apply_edit(state, principal, coord, material)
+    result =
+      with {:ok, state} <- Liquids.raw_liquid_edit(state, [{coord, material}]),
+           do: Edits.do_apply_edit(state, principal, coord, material)
+
     case result do
       {:ok, :noop, state} ->
         Log.acknowledge_noop(state, from)
@@ -1851,8 +2439,9 @@ defmodule VoxelRegion.World do
   end
 
   # 游标早于已发布前缀：其后的历史已退休，显式拒绝，调用方改走 `canonical_snapshot_and_subscribe`（m2a §6.3，评审 R6）。
-  defp call({:subscribe, _pid, have_seq, _box, _min_level}, _from, state) when state.page_store.published != nil and have_seq < state.page_store.published,
-    do: {:reply, {:error, :cursor_expired}, state}
+  defp call({:subscribe, _pid, have_seq, _box, _min_level}, _from, state)
+       when state.page_store.published != nil and have_seq < state.page_store.published,
+       do: {:reply, {:error, :cursor_expired}, state}
 
   defp call({:subscribe, pid, have_seq, box, min_level}, _from, state) do
     unless Map.has_key?(state.subs, pid), do: Process.monitor(pid)
@@ -1867,18 +2456,25 @@ defmodule VoxelRegion.World do
   end
 
   # 供测试与诊断读历史：纯属性事务与检查点在内存只留投影字段，正文从持久日志补回。
-  defp call({:entries_after, seq}, _from, state) when state.page_store.published != nil and seq < state.page_store.published,
-    do: {:reply, {:error, :cursor_expired}, state}
+  defp call({:entries_after, seq}, _from, state)
+       when state.page_store.published != nil and seq < state.page_store.published,
+       do: {:reply, {:error, :cursor_expired}, state}
 
   defp call({:entries_after, seq}, _from, %{log: {backend, handle}} = state) do
-    retained = state.entries |> Enum.filter(fn {s, _} -> s > seq end) |> Enum.sort_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1))
+    retained =
+      state.entries
+      |> Enum.filter(fn {s, _} -> s > seq end)
+      |> Enum.sort_by(&elem(&1, 0))
+      |> Enum.map(&elem(&1, 1))
 
     bodies =
       if Enum.any?(retained, &Log.projection?/1),
         do: Map.new(for(txn <- backend.replay(handle), txn.seq > seq, do: {txn.seq, txn})),
         else: %{}
 
-    {:reply, Enum.map(retained, &if(Log.projection?(&1), do: Map.fetch!(bodies, &1.seq), else: &1)), state}
+    {:reply,
+     Enum.map(retained, &if(Log.projection?(&1), do: Map.fetch!(bodies, &1.seq), else: &1)),
+     state}
   end
 
   # 同回合冻结输入并登记订阅；编码与属性汇总均由同一个发送进程完成，后续增量排在快照标记之后。
@@ -1895,29 +2491,50 @@ defmodule VoxelRegion.World do
     )
 
     unless Map.has_key?(state.canonical_subs, pid), do: Process.monitor(pid)
-    feed = Map.get_lazy(state.canonical_feeds, pid, fn -> VoxelRegion.CanonicalFeed.start(pid, self()) end)
+
+    feed =
+      Map.get_lazy(state.canonical_feeds, pid, fn ->
+        VoxelRegion.CanonicalFeed.start(pid, self())
+      end)
+
     token = make_ref()
-    job = %{subscriber: pid, feed: feed, from: from, seq: state.seq, properties: state.properties, page_generation: state.page_generation,
-      cursor: VoxelRegion.World.WindowSnapshot.freeze(state, box)}
+
+    job = %{
+      subscriber: pid,
+      feed: feed,
+      from: from,
+      seq: state.seq,
+      properties: state.properties,
+      page_generation: state.page_generation,
+      cursor: VoxelRegion.World.WindowSnapshot.freeze(state, box)
+    }
+
     send(feed, {:snapshot, token, request, box, include_chunks, Canonical.liquid_capacity(state)})
 
     Logger.info(
       "voxel_window_stage stage=world_send request=#{inspect(request)} pid=#{inspect(self())} at_us=#{System.system_time(:microsecond)} elapsed_us=#{System.monotonic_time(:microsecond) - started}"
     )
 
-    {:noreply, %{state | canonical_subs: Map.put(state.canonical_subs, pid, box),
-      canonical_feeds: Map.put(state.canonical_feeds, pid, feed),
-      canonical_snapshots: Map.put(state.canonical_snapshots, token, job)}}
+    {:noreply,
+     %{
+       state
+       | canonical_subs: Map.put(state.canonical_subs, pid, box),
+         canonical_feeds: Map.put(state.canonical_feeds, pid, feed),
+         canonical_snapshots: Map.put(state.canonical_snapshots, token, job)
+     }}
   end
 
   defp call({:window_input, token}, {feed, _}, state) do
     # 订阅者的 DOWN 可以先于发送进程已经排入的拉取消息；取消后不能再解引用已释放的输入。
     case Map.fetch(state.canonical_snapshots, token) do
-      :error -> {:reply, {:error, :canonical_cancelled}, state}
+      :error ->
+        {:reply, {:error, :canonical_cancelled}, state}
+
       {:ok, %{feed: ^feed, cursor: cursor} = job} ->
         case VoxelRegion.World.WindowSnapshot.next(cursor) do
           :done ->
             {:reply, :done, put_in(state.canonical_snapshots[token], %{job | cursor: nil})}
+
           {items, cursor} ->
             {:reply, items, put_in(state.canonical_snapshots[token], %{job | cursor: cursor})}
         end
@@ -1926,32 +2543,48 @@ defmodule VoxelRegion.World do
 
   defp call({:window_finished, token, result, payloads}, {feed, _}, state) do
     case Map.pop(state.canonical_snapshots, token) do
-      {nil, _} -> {:reply, :ok, state}
+      {nil, _} ->
+        {:reply, :ok, state}
+
       {%{feed: ^feed} = job, jobs} ->
         # 旧观察切点只用于发送，不能把缓存写回后来已变化的世界。
-        state = if result == :ok and state.seq == job.seq do
-          Enum.reduce(payloads, state, fn {key, {bytes, header}}, acc ->
-            if Map.get(job.page_generation, key, 0) == Map.get(acc.page_generation, key, 0),
-              do: Payloads.cache_put(acc, key, bytes, header), else: acc
-          end)
-        else
-          state
-        end
-        state = if result == :ok, do: state, else: %{state |
-          canonical_subs: Map.delete(state.canonical_subs, job.subscriber),
-          canonical_feeds: Map.delete(state.canonical_feeds, job.subscriber)}
+        state =
+          if result == :ok and state.seq == job.seq do
+            Enum.reduce(payloads, state, fn {key, {bytes, header}}, acc ->
+              if Map.get(job.page_generation, key, 0) == Map.get(acc.page_generation, key, 0),
+                do: Payloads.cache_put(acc, key, bytes, header),
+                else: acc
+            end)
+          else
+            state
+          end
+
+        state =
+          if result == :ok,
+            do: state,
+            else: %{
+              state
+              | canonical_subs: Map.delete(state.canonical_subs, job.subscriber),
+                canonical_feeds: Map.delete(state.canonical_feeds, job.subscriber)
+            }
+
         GenServer.reply(job.from, result)
         {:reply, :ok, %{state | canonical_snapshots: jobs}}
     end
   end
 
   defp call({:window_geometry, token, rows}, {feed, _}, state) do
-    state = case Map.get(state.canonical_snapshots, token) do
-      %{feed: ^feed, seq: seq, properties: properties, page_generation: generations}
-          when seq == state.seq and properties == state.properties and generations == state.page_generation ->
-        VoxelRegion.World.Observation.remember_component_geometry(state, rows)
-      _ -> state
-    end
+    state =
+      case Map.get(state.canonical_snapshots, token) do
+        %{feed: ^feed, seq: seq, properties: properties, page_generation: generations}
+        when seq == state.seq and properties == state.properties and
+               generations == state.page_generation ->
+          VoxelRegion.World.Observation.remember_component_geometry(state, rows)
+
+        _ ->
+          state
+      end
+
     {:reply, :ok, state}
   end
 
@@ -1959,7 +2592,13 @@ defmodule VoxelRegion.World do
     case Observation.capture_canonical_snapshot(state, box) do
       {:ok, snapshot, state} ->
         unless Map.has_key?(state.replica_subs, pid), do: Process.monitor(pid)
-        snapshot = %{snapshot | chunks: CollisionSource.snapshot_chunks(snapshot.regions, Canonical.liquid_capacity(state))}
+
+        snapshot = %{
+          snapshot
+          | chunks:
+              CollisionSource.snapshot_chunks(snapshot.regions, Canonical.liquid_capacity(state))
+        }
+
         {:reply, {:ok, snapshot}, %{state | replica_subs: Map.put(state.replica_subs, pid, box)}}
 
       {:error, reason} ->
@@ -1968,7 +2607,10 @@ defmodule VoxelRegion.World do
   end
 
   defp call({:apply_edits, principal, edits}, from, state) do
-    result = with {:ok, read} <- Liquids.raw_liquid_edit(state, edits), do: Edits.apply_batch(read, principal, edits)
+    result =
+      with {:ok, read} <- Liquids.raw_liquid_edit(state, edits),
+           do: Edits.apply_batch(read, principal, edits)
+
     case result do
       {:ok, next_state} ->
         if next_state.seq == state.seq, do: Log.acknowledge_noop(next_state, from)
@@ -1991,14 +2633,24 @@ defmodule VoxelRegion.World do
         else: {:error, :stale_life}
     end
   end
+
   defp tool_actor(actor, _request), do: Tools.current_actor(actor)
 
   defp tool_owner(before, state, actor, %{granularity: 6} = request, tool, _started, _refreshed),
     do: VoxelRegion.World.AreaTool.run(before, state, actor, request, tool)
 
   # 战斗招式只走 g=6 判定区，不经精确射线落到地形／构件／附件（设计 §6.4）。
-  defp tool_owner(before, _state, _actor, _request, %{"target_mode" => mode}, _started, _refreshed) when mode != "precise",
-    do: {:reply, {:error, :invalid_tool}, before}
+  defp tool_owner(
+         before,
+         _state,
+         _actor,
+         _request,
+         %{"target_mode" => mode},
+         _started,
+         _refreshed
+       )
+       when mode != "precise",
+       do: {:reply, {:error, :invalid_tool}, before}
 
   defp tool_owner(before, state, actor, request, tool, started, refreshed) do
     Logger.info(
@@ -2030,7 +2682,9 @@ defmodule VoxelRegion.World do
 
         cond do
           request.action == 0 ->
-            {:reply, {:ok, Observation.public_property(%{target | request_id: request.request_id})}, state}
+            {:reply,
+             {:ok, Observation.public_property(%{target | request_id: request.request_id})},
+             state}
 
           Phase.liquid?(target.material) and tool["action"] not in ["phase.cool", "phase.heat"] ->
             {:reply, {:error, :use_liquid_tool}, before}
@@ -2041,12 +2695,18 @@ defmodule VoxelRegion.World do
 
           # 叶损伤按owner，开关却按微格存状态：B的声明不能因同leaf而授权射线实际命中的A。
           not Tools.same_tool_target?(target, request) or
-              (tool["action"] == "circuit.toggle" and target.granularity == 2 and target.micro != request.micro) ->
+              (tool["action"] == "circuit.toggle" and target.granularity == 2 and
+                 target.micro != request.micro) ->
             {:reply, {:error, :stale_target}, state}
 
           # 受保护区域许可（先于玩法原因报出）：认领工具自身的规则在其适配里裁决；信标调谐不改世界，不受区域限制。
           tool["action"] not in ["protection.claim", "beacon.use"] and
-              Access.authorize_cells({:character, actor.cid}, state.protection, Claims.target_cells(state, target), :character_intent) != :ok ->
+              Access.authorize_cells(
+                {:character, actor.cid},
+                state.protection,
+                Claims.target_cells(state, target),
+                :character_intent
+              ) != :ok ->
             {:reply, {:error, :protected_region}, state}
 
           true ->
@@ -2059,7 +2719,10 @@ defmodule VoxelRegion.World do
   defp posed(%{resident: :all}, _message, _from, _final), do: :ready
 
   defp posed(state, message, from, final) do
-    case VoxelRegion.World.PageLoad.missing_keys(state, VoxelRegion.World.Closure.needs(state, final)) do
+    case VoxelRegion.World.PageLoad.missing_keys(
+           state,
+           VoxelRegion.World.Closure.needs(state, final)
+         ) do
       [] -> :ready
       keys -> defer_input(state, {:call, message, from}, keys)
     end
@@ -2067,13 +2730,24 @@ defmodule VoxelRegion.World do
 
   # 裁决中途发现缺页（动态洪泛伸进冷页）：挂起原消息装页、装齐后从头重新裁决，不当空气继续（父稿 P4）。
   defp missing_pages({:reply, {:error, {:pages_missing, keys}}, state}, message, from),
-    do: defer_input(state, {:call, message, from}, Enum.uniq(VoxelRegion.World.Pages.expand(keys)))
+    do:
+      defer_input(state, {:call, message, from}, Enum.uniq(VoxelRegion.World.Pages.expand(keys)))
 
   defp missing_pages(reply, _message, _from), do: reply
 
   # Player / Scene 发来、要读页的异步消息（M2b）：过读取闭包的闸，缺页即挂起、装完重放。
   # 施法授权带最终姿态，结算重新求射线：同样过闸（评审 A2）。
-  @paged_infos [:prepare_cast, :quote_cast, :authorize_cast, :check_cast, :prepare_beacon, :commit_beacon, :body_contact, :body_death]
+  @paged_infos [
+    :prepare_cast,
+    :quote_cast,
+    :authorize_cast,
+    :check_cast,
+    :prepare_beacon,
+    :commit_beacon,
+    :body_contact,
+    :body_death,
+    :burst_shockwave_candidates
+  ]
 
   @impl true
   def handle_info({:player_spell_request, request, from, message}, state) do
@@ -2082,36 +2756,53 @@ defmodule VoxelRegion.World do
   end
 
   def handle_info({:DOWN, ref, :process, _pid, reason} = message, state) do
-    result = if VoxelRegion.World.PageLoad.caller?(state, ref) do
-      {:noreply, cancel_input(state, ref)}
-    else
-      case VoxelRegion.World.PageLoad.finish(state, ref, reason) do
-        :unknown -> case VoxelRegion.World.Definitions.down(state, ref, reason) do
-          {:handled, next} -> {:noreply, next}
-          :unknown -> info(message, state)
+    result =
+      if VoxelRegion.World.PageLoad.caller?(state, ref) do
+        {:noreply, cancel_input(state, ref)}
+      else
+        case VoxelRegion.World.PageLoad.finish(state, ref, reason) do
+          :unknown ->
+            case VoxelRegion.World.Definitions.down(state, ref, reason) do
+              {:handled, next} -> {:noreply, next}
+              :unknown -> info(message, state)
+            end
+
+          {entries, attempt, state} ->
+            {:noreply, Enum.reduce(entries, state, &redo(&1, attempt, reason, &2))}
         end
-        {entries, attempt, state} -> {:noreply, Enum.reduce(entries, state, &redo(&1, attempt, reason, &2))}
       end
-    end
-    result = case result do
-      {:reply, reply, state} -> {:reply, reply, Residency.request(state)}
-      {:noreply, state} -> {:noreply, Residency.request(state)}
-    end
+
+    result =
+      case result do
+        {:reply, reply, state} -> {:reply, reply, Residency.request(state)}
+        {:noreply, state} -> {:noreply, Residency.request(state)}
+      end
+
     continue_callback(result)
   end
 
   def handle_info(message, state) do
     tag = if is_tuple(message), do: elem(message, 0), else: message
-    state = if tag in [:thermal_tick, :thermal_step, :thermal_commit, :liquid_tick, :liquid_commit, :projectile_tick] or
-      projectile_result?(message, state), do: Residency.request(state), else: state
+
+    state =
+      if tag in [
+           :thermal_tick,
+           :thermal_step,
+           :thermal_commit,
+           :liquid_tick,
+           :liquid_commit,
+           :projectile_tick
+         ] or
+           projectile_result?(message, state), do: Residency.request(state), else: state
+
     gated_info(message, state, 0) |> continue_callback()
   end
 
   defp gated_info(message, state, attempt) do
     if physical_input?(message) or VoxelRegion.World.PageLoad.order_key(message) != nil or
          (is_tuple(message) and elem(message, 0) in @paged_infos),
-      do: gate_input(Admission.input({:info, message}, Clock.monotonic(state)), state, attempt),
-      else: info(message, state)
+       do: gate_input(Admission.input({:info, message}, Clock.monotonic(state)), state, attempt),
+       else: info(message, state)
   end
 
   defp info({:prefab_ready, token, result}, state),
@@ -2120,12 +2811,19 @@ defmodule VoxelRegion.World do
   # 同上：热提交自己的节拍与步消息之外，其他消息都先写回原生热域的变化。
   defp info(message, %{page_load: %{sim: %{status: :failed}}} = state)
        when message in [:thermal_tick, :thermal_commit, :liquid_commit, :projectile_tick] or
-         (is_tuple(message) and elem(message, 0) in [:thermal_tick, :thermal_step, :liquid_tick]),
+              (is_tuple(message) and
+                 elem(message, 0) in [:thermal_tick, :thermal_step, :liquid_tick]),
        do: {:noreply, halt_simulation_io(state)}
 
   defp info(message, %{thermal_work: %{domain: %{pending: true}}} = state)
-      when message != :thermal_tick and not (is_tuple(message) and elem(message, 0) in [:thermal_step, :thermal_tick | @unflushed]),
-      do: info(message, Thermal.flush(state, if(is_tuple(message), do: elem(message, 0), else: message)))
+       when message != :thermal_tick and
+              not (is_tuple(message) and
+                     elem(message, 0) in [:thermal_step, :thermal_tick | @unflushed]),
+       do:
+         info(
+           message,
+           Thermal.flush(state, if(is_tuple(message), do: elem(message, 0), else: message))
+         )
 
   defp info({:timeout, ref, :page_cut}, %{page_store: %{timer: ref}} = state),
     do: {:noreply, VoxelRegion.World.PageCut.want(put_in(state.page_store.timer, nil))}
@@ -2133,24 +2831,29 @@ defmodule VoxelRegion.World do
   defp info({:timeout, _stale, :page_cut}, state), do: {:noreply, state}
 
   defp info({:timeout, ref, :replica_retire}, %{page_store: %{replica_timer: ref}} = state),
-    do: {:noreply, VoxelRegion.World.PageCut.retire_replicas(put_in(state.page_store.replica_timer, nil))}
+    do:
+      {:noreply,
+       VoxelRegion.World.PageCut.retire_replicas(put_in(state.page_store.replica_timer, nil))}
 
   # 积压中上限（m2a §5.3）：不开始新的投射物 / 液体 / 热步进（进行中的已走到提交边界）；`PageCut.assess/1` 回落时恢复调度。
   defp info(:projectile_tick, state) when state.page_store.level in [:mid, :hard],
     do: {:noreply, VoxelRegion.World.PageCut.pause(%{state | projectile_timer: nil})}
 
-  defp info(:thermal_tick, %{thermal_run: nil} = state) when state.page_store.level in [:mid, :hard],
-    do: {:noreply, state |> Thermal.fired() |> VoxelRegion.World.PageCut.pause()}
+  defp info(:thermal_tick, %{thermal_run: nil} = state)
+       when state.page_store.level in [:mid, :hard],
+       do: {:noreply, state |> Thermal.fired() |> VoxelRegion.World.PageCut.pause()}
 
   # 积压硬上限：新施法、新信标读条都会产生新提交，在裁决前拒绝（同 `@commit_calls`）。死亡掉落不在此列：它是已确认死亡的后果、
   # 不是新的玩家意图，频率有限，被拒即没有重试通道（物品永久丢失），硬上限下照常提交（m2a §5.3）。
-  defp info({:prepare_cast, key, actor, _request, from}, state) when state.page_store.level == :hard do
+  defp info({:prepare_cast, key, actor, _request, from}, state)
+       when state.page_store.level == :hard do
     send(actor.player, {:cast_failed, key})
     GenServer.reply(from, {:error, :persist_backlog})
     {:noreply, state}
   end
 
-  defp info({:prepare_beacon, key, actor, _request}, state) when state.page_store.level == :hard do
+  defp info({:prepare_beacon, key, actor, _request}, state)
+       when state.page_store.level == :hard do
     send(actor.player, {:beacon_prepared, key, {:error, :persist_backlog}})
     {:noreply, state}
   end
@@ -2161,9 +2864,10 @@ defmodule VoxelRegion.World do
   end
 
   defp info(message, state)
-      when message == :page_pump or (is_tuple(message) and elem(message, 0) in [:page_begun, :page_ack, :page_published, :page_failed]),
-      do: {:noreply, VoxelRegion.World.PageCut.handle(state, message)}
-
+       when message == :page_pump or
+              (is_tuple(message) and
+                 elem(message, 0) in [:page_begun, :page_ack, :page_published, :page_failed]),
+       do: {:noreply, VoxelRegion.World.PageCut.handle(state, message)}
 
   # 投射物拍（魔法 v2 切片 5）：先把进行中的热提交走完（结构值不被两处同时改），再开始一轮采样。
   defp info(:projectile_tick, state) do
@@ -2190,13 +2894,26 @@ defmodule VoxelRegion.World do
       if contacts == [] and abs(body.tissue_k - body.skin_k) <= thermal.config["tolerance_kelvin"] do
         Thermal.detach_body(state.bodies, cid)
       else
-        {bodies, monitor} = case Map.get(state.bodies, cid) do
-          %{pid: ^pid, monitor: monitor} -> {state.bodies, monitor}
-          _ -> {Thermal.detach_body(state.bodies, cid), Process.monitor(pid)}
-        end
+        {bodies, monitor} =
+          case Map.get(state.bodies, cid) do
+            %{pid: ^pid, monitor: monitor} -> {state.bodies, monitor}
+            _ -> {Thermal.detach_body(state.bodies, cid), Process.monitor(pid)}
+          end
+
         {:input, context, _} = state.input_current
-        Map.put(bodies, cid, Map.merge(body, %{pid: pid, monitor: monitor, contacts: contacts,
-          immersed: immersed, sole: sole, at: context.arrival_ms}))
+
+        Map.put(
+          bodies,
+          cid,
+          Map.merge(body, %{
+            pid: pid,
+            monitor: monitor,
+            contacts: contacts,
+            immersed: immersed,
+            sole: sole,
+            at: context.arrival_ms
+          })
+        )
       end
 
     state =
@@ -2224,12 +2941,16 @@ defmodule VoxelRegion.World do
   # 全局系统功能：Scene seal/退出等待此 fence，先吸收旧 owner 已收到的热量，再交接身体。
   # 热内核每步同步回传；后续步从当前 bodies 取节点。迟到的旧 PID 不得摘掉新 Scene 的接触。
   defp info({:body_detach, cid, pid, ref}, state) do
-    bodies = case Map.get(state.bodies, cid) do
-      %{pid: ^pid} -> Thermal.detach_body(state.bodies, cid)
-      _ -> state.bodies
-    end
+    bodies =
+      case Map.get(state.bodies, cid) do
+        %{pid: ^pid} -> Thermal.detach_body(state.bodies, cid)
+        _ -> state.bodies
+      end
+
     send(pid, {:body_detached, ref})
-    {:noreply, %{state | bodies: bodies, passive_anima_at: Map.delete(state.passive_anima_at, cid)}}
+
+    {:noreply,
+     %{state | bodies: bodies, passive_anima_at: Map.delete(state.passive_anima_at, cid)}}
   end
 
   # 身体系数变化沿既有 0x83 推送本人；request 0 只刷新状态，报价与支出仍属于各自请求。
@@ -2258,7 +2979,12 @@ defmodule VoxelRegion.World do
   # 身体闭环 H2：角色死亡（Scene 送来脚位），按 `death_drop/3` 裁决掉落并记账。
   defp info({:body_death, cid, feet}, state) do
     {result, state} = Production.death_drop(state, cid, feet)
-    Logger.info("voxel_death_drop " <> Enum.map_join(Map.put(result, :cid, cid), " ", fn {k, v} -> "#{k}=#{inspect(v)}" end))
+
+    Logger.info(
+      "voxel_death_drop " <>
+        Enum.map_join(Map.put(result, :cid, cid), " ", fn {k, v} -> "#{k}=#{inspect(v)}" end)
+    )
+
     {:noreply, Liquids.schedule_liquid(state)}
   end
 
@@ -2269,6 +2995,7 @@ defmodule VoxelRegion.World do
     GenServer.reply(from, result)
     {:noreply, next}
   end
+
   defp info({:burst_shockwave_candidates, id, burst, caster_cid, _scope, candidates}, state) do
     backend = state.projectile_backend
 
@@ -2329,22 +3056,33 @@ defmodule VoxelRegion.World do
 
   defp info({:prepare_cast, key, actor, request, from}, state) do
     case Casting.prepare_spell(state, from, Map.put(actor, :action_key, key), request) do
-      {:noreply, next} -> {:noreply, next}
+      {:noreply, next} ->
+        {:noreply, next}
+
       {:reply, result, next} ->
         send(actor.player, {:cast_failed, key})
         GenServer.reply(from, result)
         {:noreply, next}
     end
   end
+
   defp info({:authorize_cast, key, actor, request}, state) do
     case Casting.authorized_pending(state, key, actor) do
-      nil -> {:noreply, state}
+      nil ->
+        {:noreply, state}
+
       pending ->
         # 授权快照来自角色 owner，同一消息携带姿态与 Body；不再同步回调 Player。
         Process.demonitor(pending.monitor, [:flush])
         pending = Casting.refresh_pending(pending, actor, request)
-        next = %{state | pending_casts: Map.delete(state.pending_casts, actor.cid),
-          caster_coherence: Map.put(state.caster_coherence, actor.cid, {actor.identity, actor.coherence_factor})}
+
+        next = %{
+          state
+          | pending_casts: Map.delete(state.pending_casts, actor.cid),
+            caster_coherence:
+              Map.put(state.caster_coherence, actor.cid, {actor.identity, actor.coherence_factor})
+        }
+
         {reply, next} = Casting.settle_cast(next, pending, nil)
         Casting.publish_cast_reply(pending.actor, pending.request, reply)
         GenServer.reply(pending.from, reply)
@@ -2363,12 +3101,23 @@ defmodule VoxelRegion.World do
 
       pending ->
         pending = Casting.refresh_pending(pending, actor, request)
-        state = %{state | caster_coherence: Map.put(state.caster_coherence, actor.cid, {actor.identity, actor.coherence_factor})}
+
+        state = %{
+          state
+          | caster_coherence:
+              Map.put(state.caster_coherence, actor.cid, {actor.identity, actor.coherence_factor})
+        }
 
         case Casting.settle_cast(state, pending, pending.checkpoint) do
           {:continue, next} ->
             send(actor.player, {:cast_checked, key, :continue})
-            {:noreply, %{next | pending_casts: Map.put(next.pending_casts, actor.cid, %{pending | checkpoint: nil})}}
+
+            {:noreply,
+             %{
+               next
+               | pending_casts:
+                   Map.put(next.pending_casts, actor.cid, %{pending | checkpoint: nil})
+             }}
 
           {reply, next} ->
             Process.demonitor(pending.monitor, [:flush])
@@ -2380,8 +3129,10 @@ defmodule VoxelRegion.World do
         end
     end
   end
+
   # 前摇取消与打断（切片 6，决策稿 §6.1）：Player 给出原因与进行中的步号 k（k = 0 免费，k ≥ 1 按第 k 步中断结账）。
-  defp info({:cancel_cast, key, reason, k}, state), do: {:noreply, Casting.cancel_pending_cast(state, key, reason, k)}
+  defp info({:cancel_cast, key, reason, k}, state),
+    do: {:noreply, Casting.cancel_pending_cast(state, key, reason, k)}
 
   # 传送信标：Player 是读条 owner；World 只在开始与结束各校验一次，结果异步回给 Player（不回调 Player，避免互等）。
   defp info({:prepare_beacon, key, actor, request}, state) do
@@ -2398,7 +3149,11 @@ defmodule VoxelRegion.World do
 
   # 徒手分选（Items 增量 1）：同信标，Player 是读条 owner；开始只校验并回读条秒数，结束重新校验、整笔提交并回事务 seq。
   defp info({:prepare_sort, key, actor, request}, state) do
-    send(actor.player, {:sort_prepared, key, VoxelRegion.World.Production.sort_windup(state, actor, request)})
+    send(
+      actor.player,
+      {:sort_prepared, key, VoxelRegion.World.Production.sort_windup(state, actor, request)}
+    )
+
     {:noreply, state}
   end
 
@@ -2417,6 +3172,7 @@ defmodule VoxelRegion.World do
   # 无可推进的状态时休眠：不再排下一拍，直到事务或身体接触唤醒（R8-05）。
   defp info({:thermal_tick, due}, %{thermal_due: due} = state),
     do: {:noreply, drive_inputs(Thermal.fired(state))}
+
   defp info({:thermal_tick, _stale}, state), do: {:noreply, state}
 
   defp info(:thermal_tick, %{thermal_run: nil} = state) do
@@ -2428,6 +3184,7 @@ defmodule VoxelRegion.World do
 
       {:loading, state} ->
         {:noreply, Thermal.fired(state)}
+
       {:failed, _failure, state} ->
         {:noreply, halt_simulation_io(state)}
     end
@@ -2444,6 +3201,7 @@ defmodule VoxelRegion.World do
       {:failed, _failure, state} -> {:noreply, halt_simulation_io(state)}
     end
   end
+
   defp info({:thermal_step, _ref}, state), do: {:noreply, state}
 
   # 显式强制热步与 `:liquid_commit` 同为经 PageLoad／Admission 挂闸的物理输入：步前读取集缺页时原输入挂起、装齐后重放，
@@ -2455,11 +3213,17 @@ defmodule VoxelRegion.World do
 
     cond do
       VoxelRegion.World.PageCut.at_least?(state, :mid) ->
-        {:noreply, state |> VoxelRegion.World.PageCut.pause() |> VoxelRegion.World.PageCut.maybe_open() |> Thermal.wake()}
+        {:noreply,
+         state
+         |> VoxelRegion.World.PageCut.pause()
+         |> VoxelRegion.World.PageCut.maybe_open()
+         |> Thermal.wake()}
+
       state.thermal_run != nil and match?(%{status: :loading}, state.page_load.sim) ->
         {:input, _context, entry} = state.input_current
         {keys, exact, _ids} = state.page_load.sim.request
         defer_input(state, entry, Enum.uniq(VoxelRegion.World.Pages.expand(keys) ++ exact))
+
       true ->
         state = if state.thermal_run, do: state, else: state |> Thermal.begin() |> drain_thermal()
         {:noreply, state |> VoxelRegion.World.PageCut.maybe_open() |> Thermal.wake()}
@@ -2470,37 +3234,68 @@ defmodule VoxelRegion.World do
     state = state |> VoxelRegion.World.PageLoad.release_preparations(pid) |> Residency.request()
     state = VoxelRegion.World.MagicAdmission.down(state, pid)
     {windows, changed} = VoxelRegion.World.SimulationWindows.remove(state.simulation_windows, pid)
-    if changed, do: Logger.info("voxel_simulation_windows source=#{inspect(pid)} reason=down sources=#{map_size(windows)} windows=0")
-    state = if changed,
-      do: %{state | simulation_windows: windows},
-      else: state
+
+    if changed,
+      do:
+        Logger.info(
+          "voxel_simulation_windows source=#{inspect(pid)} reason=down sources=#{map_size(windows)} windows=0"
+        )
+
+    state =
+      if changed,
+        do: %{state | simulation_windows: windows},
+        else: state
+
     # 发送进程与订阅者都由 World 监视：退出即释放冻结引用，并让尚未完成的调用显式失败。
-    {abandoned, jobs} = Enum.split_with(state.canonical_snapshots, fn {_, job} -> job.subscriber == pid or job.feed == pid end)
+    {abandoned, jobs} =
+      Enum.split_with(state.canonical_snapshots, fn {_, job} ->
+        job.subscriber == pid or job.feed == pid
+      end)
+
     for {_, job} <- abandoned, do: GenServer.reply(job.from, {:error, :canonical_feed_down})
     if feed = Map.get(state.canonical_feeds, pid), do: Process.exit(feed, :shutdown)
     failed = for {subscriber, feed} <- state.canonical_feeds, feed == pid, do: subscriber
-    for subscriber <- failed, do: send(subscriber, {:canonical_source_error, :canonical_feed_down})
-    state = %{state | canonical_snapshots: Map.new(jobs),
-      canonical_subs: Map.drop(state.canonical_subs, failed), canonical_feeds: Map.drop(state.canonical_feeds, failed)}
-    state = Enum.reduce(state.pending_casts, state, fn {_, pending}, acc ->
-      if pending.actor.player == pid, do: Casting.cancel_pending_cast(acc, pending.actor.action_key, :invalid_session), else: acc
-    end)
-    detached = for {cid, body} <- state.bodies, body.pid == pid, do: cid
+
+    for subscriber <- failed,
+        do: send(subscriber, {:canonical_source_error, :canonical_feed_down})
+
     state = %{
-         state
-         | subs: Map.delete(state.subs, pid),
-           canonical_subs: Map.delete(state.canonical_subs, pid),
-           canonical_feeds: Map.delete(state.canonical_feeds, pid),
-           replica_subs: Map.delete(state.replica_subs, pid),
-           tool_sessions: Map.delete(state.tool_sessions, pid),
-           spell_sessions: Map.delete(state.spell_sessions, pid),
-           claim_corners: Map.delete(state.claim_corners, pid),
-           build_sessions: Map.delete(state.build_sessions, pid)
-       }
+      state
+      | canonical_snapshots: Map.new(jobs),
+        canonical_subs: Map.drop(state.canonical_subs, failed),
+        canonical_feeds: Map.drop(state.canonical_feeds, failed)
+    }
+
+    state =
+      Enum.reduce(state.pending_casts, state, fn {_, pending}, acc ->
+        if pending.actor.player == pid,
+          do: Casting.cancel_pending_cast(acc, pending.actor.action_key, :invalid_session),
+          else: acc
+      end)
+
+    detached = for {cid, body} <- state.bodies, body.pid == pid, do: cid
+
+    state = %{
+      state
+      | subs: Map.delete(state.subs, pid),
+        canonical_subs: Map.delete(state.canonical_subs, pid),
+        canonical_feeds: Map.delete(state.canonical_feeds, pid),
+        replica_subs: Map.delete(state.replica_subs, pid),
+        tool_sessions: Map.delete(state.tool_sessions, pid),
+        spell_sessions: Map.delete(state.spell_sessions, pid),
+        claim_corners: Map.delete(state.claim_corners, pid),
+        build_sessions: Map.delete(state.build_sessions, pid)
+    }
+
     # 会话/订阅立即失效；已成立身体接触的物理摘离仍按同body的ready边界生效。
-    state = Enum.reduce(detached, state, fn cid, state ->
-      replay(Admission.input({:info, {:body_detach, cid, pid, make_ref()}}, Clock.monotonic(state)), state)
-    end)
+    state =
+      Enum.reduce(detached, state, fn cid, state ->
+        replay(
+          Admission.input({:info, {:body_detach, cid, pid, make_ref()}}, Clock.monotonic(state)),
+          state
+        )
+      end)
+
     {:noreply, state}
   end
 
@@ -2510,7 +3305,9 @@ defmodule VoxelRegion.World do
     {:noreply, state}
   end
 
-  defp info(:input_continue, state), do: {:noreply, drive_inputs(%{state | input_scheduled: false})}
+  defp info(:input_continue, state),
+    do: {:noreply, drive_inputs(%{state | input_scheduled: false})}
+
   defp info({:retry_death_drop, input}, state), do: {:noreply, replay(input, state, 1)}
 
   defp info(_msg, state), do: {:noreply, state}
@@ -2531,21 +3328,36 @@ defmodule VoxelRegion.World do
     end
   end
 
-  defp redo({:input, _context, _entry} = input, attempt, :normal, state), do: replay(input, state, attempt + 1)
-  defp redo({:input, _context, {:info, {:body_death, cid, feet}}} = input, _attempt, reason, state) do
+  defp redo({:input, _context, _entry} = input, attempt, :normal, state),
+    do: replay(input, state, attempt + 1)
+
+  defp redo(
+         {:input, _context, {:info, {:body_death, cid, feet}}} = input,
+         _attempt,
+         reason,
+         state
+       ) do
     # 死亡掉落是已确认后果；原重试继续同一输入身份，同body后继不能越过尚未落地的前驱。
-    Logger.error("voxel_death_drop_retry cid=#{cid} feet=#{inspect(feet)} error=#{inspect(reason)} retry_ms=1000")
+    Logger.error(
+      "voxel_death_drop_retry cid=#{cid} feet=#{inspect(feet)} error=#{inspect(reason)} retry_ms=1000"
+    )
+
     Process.send_after(self(), {:retry_death_drop, Admission.preparing(input)}, 1_000)
     state
   end
+
   defp redo({:input, _context, entry} = input, _attempt, reason, state) do
-    result = case entry do
-      {:call, _message, _from} -> {:reply, {:error, {:page_load_failed, reason}}, state}
-      {:info, message} -> {:noreply, page_failed(message, {:page_load_failed, reason}, state)}
-    end
+    result =
+      case entry do
+        {:call, _message, _from} -> {:reply, {:error, {:page_load_failed, reason}}, state}
+        {:info, message} -> {:noreply, page_failed(message, {:page_load_failed, reason}, state)}
+      end
+
     deliver_result(input, finish_input(input, result))
   end
-  defp redo(entry, attempt, reason, state), do: redo(Admission.input(entry, Clock.monotonic(state)), attempt, reason, state)
+
+  defp redo(entry, attempt, reason, state),
+    do: redo(Admission.input(entry, Clock.monotonic(state)), attempt, reason, state)
 
   defp page_failed({:prepare_cast, key, actor, _request, from}, error, state) do
     send(actor.player, {:cast_failed, key})
@@ -2559,7 +3371,8 @@ defmodule VoxelRegion.World do
   end
 
   # 授权时待施放已建立：按取消收尾（不扣能，调用方收到错误）。
-  defp page_failed({:authorize_cast, key, _actor, _request}, error, state), do: Casting.cancel_pending_cast(state, key, error)
+  defp page_failed({:authorize_cast, key, _actor, _request}, error, state),
+    do: Casting.cancel_pending_cast(state, key, error)
 
   # 第 k 步检查同理按取消收尾，并告知 Player 这次施放已结束（它正等检查结果）。
   defp page_failed({:check_cast, key, actor, _request}, error, state) do
@@ -2598,20 +3411,43 @@ defmodule VoxelRegion.World do
   defp page_failed(_message, _error, state), do: state
 
   defp replay(entry, state, attempt \\ 0)
+
   defp replay({:input, _context, _entry} = input, state, attempt),
     do: deliver_result(input, gate_input(input, state, attempt))
-  defp replay(entry, state, attempt), do: replay(Admission.input(entry, Clock.monotonic(state)), state, attempt)
+
+  defp replay(entry, state, attempt),
+    do: replay(Admission.input(entry, Clock.monotonic(state)), state, attempt)
 
   # 输入分类以实际副作用为准：prepare可能接纳来源液体；余额供给不改变当前物理输入。
   # 显式液体／热步也是到达的输入；缺页时运输原输入，不能只唤醒尚未到期的自然due。
   defp physical_input?(message) when message in [:liquid_commit, :thermal_commit], do: true
-  defp physical_input?({tag, _, %{action: 0}}) when tag in [:tool_intent, :spell_intent], do: false
+
+  defp physical_input?({tag, _, %{action: 0}}) when tag in [:tool_intent, :spell_intent],
+    do: false
+
   defp physical_input?(message) when is_tuple(message) do
     tag = elem(message, 0)
-    tag in (@commit_calls -- [:material_supply]) ++ [:prepare, :adopt_liquid, :prepare_intent, :prepared_intent,
-      :body_tool, :body_contact, :body_detach, :body_death, :prepare_cast, :authorize_cast, :check_cast,
-      :prepare_beacon, :commit_beacon, :prepare_sort, :commit_sort] or is_reference(tag)
+
+    tag in ((@commit_calls -- [:material_supply]) ++
+              [
+                :prepare,
+                :adopt_liquid,
+                :prepare_intent,
+                :prepared_intent,
+                :body_tool,
+                :body_contact,
+                :body_detach,
+                :body_death,
+                :prepare_cast,
+                :authorize_cast,
+                :check_cast,
+                :prepare_beacon,
+                :commit_beacon,
+                :prepare_sort,
+                :commit_sort
+              ]) or is_reference(tag)
   end
+
   defp physical_input?(_), do: false
 
   # 上游已确认死亡后果不能因当前IO故障丢弃；保留原唯一context，不能泛化给普通新请求。
@@ -2622,48 +3458,71 @@ defmodule VoxelRegion.World do
     message = Admission.message(input)
     error = {:simulation_input_failed, reason}
     Logger.error("voxel_input_failed kind=#{Admission.kind(message)} reason=#{inspect(error)}")
-    result = case Admission.from(input) do
-      nil -> {:noreply, page_failed(message, error, state)}
-      _from -> {:reply, {:error, error}, state}
-    end
+
+    result =
+      case Admission.from(input) do
+        nil -> {:noreply, page_failed(message, error, state)}
+        _from -> {:reply, {:error, error}, state}
+      end
+
     # 失败闸拒绝未排到同key头的新输入时，不能释放其前驱（尤其已确认死亡后果）的held。
     if release_order?, do: finish_input(input, result, :rejected), else: result
   end
 
   defp reject_waiting_simulation_inputs(state, reason) do
-    {kept, rejected} = Enum.split_with(:queue.to_list(state.input_ready), &confirmed_input?(Admission.message(&1)))
+    {kept, rejected} =
+      Enum.split_with(:queue.to_list(state.input_ready), &confirmed_input?(Admission.message(&1)))
+
     state = %{state | input_ready: :queue.from_list(kept)}
+
     Enum.reduce(rejected, state, fn input, state ->
       deliver_result(input, reject_simulation_input(input, state, reason))
     end)
   end
 
   defp halt_simulation_io(state) do
-    for timer <- [state.thermal_timer, state.liquid_timer, state.projectile_timer], timer != nil,
-      do: Clock.cancel_timer(state, timer)
+    for timer <- [state.thermal_timer, state.liquid_timer, state.projectile_timer],
+        timer != nil,
+        do: Clock.cancel_timer(state, timer)
+
     %{state | thermal_timer: nil, liquid_timer: nil, projectile_timer: nil}
   end
 
-  defp continue_callback({:reply, reply, state}), do: {:reply, reply, state |> Residency.maintain() |> schedule_inputs()}
-  defp continue_callback({:noreply, state}), do: {:noreply, state |> Residency.maintain() |> schedule_inputs()}
+  defp continue_callback({:reply, reply, state}),
+    do: {:reply, reply, state |> Residency.maintain() |> schedule_inputs()}
+
+  defp continue_callback({:noreply, state}),
+    do: {:noreply, state |> Residency.maintain() |> schedule_inputs()}
 
   defp ready_input(input, state) do
     {:input, previous, _} = input
-    duplicate = confirmed_input?(Admission.message(input)) and
-      Enum.any?(:queue.to_list(state.input_ready), fn {:input, existing, _} -> existing.id == previous.id end)
+
+    duplicate =
+      confirmed_input?(Admission.message(input)) and
+        Enum.any?(:queue.to_list(state.input_ready), fn {:input, existing, _} ->
+          existing.id == previous.id
+        end)
+
     if duplicate, do: {:noreply, state}, else: queue_ready_input(input, state)
   end
 
   defp queue_ready_input(input, state) do
     {:input, context, _} = input = Admission.ready(input, Clock.monotonic(state))
-    Logger.info("voxel_input_ready id=#{inspect(context.id)} kind=#{Admission.kind(Admission.message(input))} round=#{context.ready_round} cutoff_ms=#{context.ready_cutoff_ms}")
-    if :queue.is_empty(state.input_ready) and Admission.next_step(state, context.ready_cutoff_ms) == nil do
+
+    Logger.info(
+      "voxel_input_ready id=#{inspect(context.id)} kind=#{Admission.kind(Admission.message(input))} round=#{context.ready_round} cutoff_ms=#{context.ready_cutoff_ms}"
+    )
+
+    if :queue.is_empty(state.input_ready) and
+         Admission.next_step(state, context.ready_cutoff_ms) == nil do
       run_input(input, state)
     else
-      state = case Admission.from(input) do
-        nil -> state
-        from -> VoxelRegion.World.PageLoad.track(state, from, context.request_ref)
-      end
+      state =
+        case Admission.from(input) do
+          nil -> state
+          from -> VoxelRegion.World.PageLoad.track(state, from, context.request_ref)
+        end
+
       state = VoxelRegion.World.PageLoad.hold(state, VoxelRegion.World.PageLoad.order_key(input))
       {:noreply, %{state | input_ready: :queue.in(input, state.input_ready)} |> schedule_inputs()}
     end
@@ -2671,12 +3530,18 @@ defmodule VoxelRegion.World do
 
   defp run_input({:input, _, entry} = input, state) do
     state = %{state | input_current: input}
-    result = case entry do
-      {:call, message, from} ->
-        if backlog_rejects?(message, state), do: {:reply, {:error, :persist_backlog}, state},
-          else: call(message, from, state)
-      {:info, message} -> info(message, state)
-    end
+
+    result =
+      case entry do
+        {:call, message, from} ->
+          if backlog_rejects?(message, state),
+            do: {:reply, {:error, :persist_backlog}, state},
+            else: call(message, from, state)
+
+        {:info, message} ->
+          info(message, state)
+      end
+
     case result do
       {:deferred, next} -> {:noreply, %{next | input_current: nil}}
       result -> finish_input(input, result)
@@ -2684,19 +3549,40 @@ defmodule VoxelRegion.World do
   end
 
   defp finish_input(input, result, outcome \\ :accepted)
+
   defp finish_input(input, {:reply, reply, state}, outcome),
-    do: {:reply, reply, complete_input(input, state, if(match?({:error, _}, reply), do: :rejected, else: outcome))}
-  defp finish_input(input, {:noreply, state}, outcome), do: {:noreply, complete_input(input, state, outcome)}
+    do:
+      {:reply, reply,
+       complete_input(input, state, if(match?({:error, _}, reply), do: :rejected, else: outcome))}
+
+  defp finish_input(input, {:noreply, state}, outcome),
+    do: {:noreply, complete_input(input, state, outcome)}
+
   defp complete_input({:input, context, _} = input, state, outcome) do
     if context.ready_cutoff_ms != nil do
-      Logger.info("voxel_input_#{outcome} id=#{inspect(context.id)} kind=#{Admission.kind(Admission.message(input))} round=#{context.ready_round} cutoff_ms=#{context.ready_cutoff_ms} seq=#{state.seq}")
+      Logger.info(
+        "voxel_input_#{outcome} id=#{inspect(context.id)} kind=#{Admission.kind(Admission.message(input))} round=#{context.ready_round} cutoff_ms=#{context.ready_cutoff_ms} seq=#{state.seq}"
+      )
     end
+
     state = %{state | input_current: nil}
     message = Admission.message(input)
-    state = if VoxelRegion.World.PageLoad.input_dependencies(state, input) != :none or physical_input?(message) or
-      VoxelRegion.World.PageLoad.order_key(message) != nil, do: Residency.request(state), else: state
-    state = if from = Admission.from(input), do: VoxelRegion.World.PageLoad.accepted(state, from), else: state
-    {queued, state} = VoxelRegion.World.PageLoad.release(state, VoxelRegion.World.PageLoad.order_key(input))
+
+    state =
+      if VoxelRegion.World.PageLoad.input_dependencies(state, input) != :none or
+           physical_input?(message) or
+           VoxelRegion.World.PageLoad.order_key(message) != nil,
+         do: Residency.request(state),
+         else: state
+
+    state =
+      if from = Admission.from(input),
+        do: VoxelRegion.World.PageLoad.accepted(state, from),
+        else: state
+
+    {queued, state} =
+      VoxelRegion.World.PageLoad.release(state, VoxelRegion.World.PageLoad.order_key(input))
+
     Enum.reduce(queued, state, &replay/2)
   end
 
@@ -2704,6 +3590,7 @@ defmodule VoxelRegion.World do
     GenServer.reply(Admission.from(input), reply)
     state
   end
+
   defp deliver_result(_input, {:noreply, state}), do: state
 
   defp defer_input(%{input_current: {:input, context, _}} = state, entry, keys) do
@@ -2714,12 +3601,23 @@ defmodule VoxelRegion.World do
   defp cancel_input(state, identity) do
     {from, queued, state} = VoxelRegion.World.PageLoad.cancel(state, identity)
     state = VoxelRegion.World.Definitions.cancel(state, from)
-    {removed, kept} = Enum.split_with(:queue.to_list(state.input_ready), &(from != nil and Admission.from(&1) == from))
+
+    {removed, kept} =
+      Enum.split_with(
+        :queue.to_list(state.input_ready),
+        &(from != nil and Admission.from(&1) == from)
+      )
+
     state = %{state | input_ready: :queue.from_list(kept)}
-    {ready_queued, state} = Enum.reduce(removed, {[], state}, fn input, {all, state} ->
-      {next, state} = VoxelRegion.World.PageLoad.release(state, VoxelRegion.World.PageLoad.order_key(input))
-      {all ++ next, state}
-    end)
+
+    {ready_queued, state} =
+      Enum.reduce(removed, {[], state}, fn input, {all, state} ->
+        {next, state} =
+          VoxelRegion.World.PageLoad.release(state, VoxelRegion.World.PageLoad.order_key(input))
+
+        {all ++ next, state}
+      end)
+
     Enum.reduce(ready_queued ++ queued, state, &replay/2)
   end
 
@@ -2732,9 +3630,13 @@ defmodule VoxelRegion.World do
 
   defp schedule_inputs(%{input_scheduled: true} = state), do: state
   defp schedule_inputs(%{thermal_run: run} = state) when run != nil, do: state
+
   defp schedule_inputs(state) do
     step = Admission.next_step(state, input_cutoff(state))
-    waiting = state.page_load.sim != nil or (step != nil and state.page_store.level in [:mid, :hard])
+
+    waiting =
+      state.page_load.sim != nil or (step != nil and state.page_store.level in [:mid, :hard])
+
     if not waiting and (step != nil or not :queue.is_empty(state.input_ready)) do
       send(self(), :input_continue)
       %{state | input_scheduled: true}
@@ -2751,17 +3653,27 @@ defmodule VoxelRegion.World do
 
   defp drive_ready_inputs(state) do
     case Admission.next_step(state, input_cutoff(state)) do
-      :thermal -> advance_thermal_input(state)
+      :thermal ->
+        advance_thermal_input(state)
+
       :liquid ->
         {:noreply, state} = liquid_tick(state, state.liquid_due)
         state
+
       nil ->
         case :queue.out(state.input_ready) do
-          {:empty, _} -> state
+          {:empty, _} ->
+            state
+
           {{:value, {:input, context, _} = input}, queue} ->
             state = %{state | input_ready: queue}
+
             # 追旧步可能改变闭包；只在实际接纳边界复核，重新缺页退出本轮ready。
-            case VoxelRegion.World.PageLoad.gate(state, Admission.preparing(input), context.ready_round) do
+            case VoxelRegion.World.PageLoad.gate(
+                   state,
+                   Admission.preparing(input),
+                   context.ready_round
+                 ) do
               {:ready, state} -> deliver_result(input, run_input(input, state))
               {:deferred, state} -> state
             end
@@ -2769,19 +3681,32 @@ defmodule VoxelRegion.World do
     end
   end
 
-  defp advance_thermal_input(state) when state.page_store.level in [:mid, :hard] and state.thermal_run == nil,
-    do: state |> Thermal.fired() |> VoxelRegion.World.PageCut.pause()
+  defp advance_thermal_input(state)
+       when state.page_store.level in [:mid, :hard] and state.thermal_run == nil,
+       do: state |> Thermal.fired() |> VoxelRegion.World.PageCut.pause()
+
   defp advance_thermal_input(state) do
     case VoxelRegion.World.PageLoad.request(state, &Thermal.seed_keys/1) do
-      {:failed, _failure, state} -> halt_simulation_io(state)
+      {:failed, _failure, state} ->
+        halt_simulation_io(state)
+
       {:loading, state} ->
         state = Thermal.fired(state)
-        if state.thermal_run, do: put_in(state.page_load.paused, state.thermal_run.ref), else: state
+
+        if state.thermal_run,
+          do: put_in(state.page_load.paused, state.thermal_run.ref),
+          else: state
+
       {:ready, state} ->
         if state.thermal_run == nil do
           Logger.info("voxel_physics_step owner=thermal due_ms=#{inspect(state.thermal_due)}")
         end
-        state = if state.thermal_run, do: state, else: state |> Thermal.fired() |> Thermal.begin(state.thermal_due)
+
+        state =
+          if state.thermal_run,
+            do: state,
+            else: state |> Thermal.fired() |> Thermal.begin(state.thermal_due)
+
         if state.thermal_run, do: step_thermal(state), else: Thermal.rest(state)
     end
   end
@@ -2799,11 +3724,16 @@ defmodule VoxelRegion.World do
     case VoxelRegion.World.PageLoad.request(state, &VoxelRegion.World.Liquids.seed_keys/1) do
       {:ready, state} ->
         if due != nil, do: Logger.info("voxel_physics_step owner=liquid due_ms=#{due}")
-        state = Liquids.advance_liquid(%{state | liquid_active: MapSet.new()}, active) |> Liquids.commit_active()
+
+        state =
+          Liquids.advance_liquid(%{state | liquid_active: MapSet.new()}, active)
+          |> Liquids.commit_active()
+
         {:noreply, VoxelRegion.World.Liquids.completed(state, due)}
 
       {:loading, state} ->
         {:noreply, %{state | liquid_timer: nil}}
+
       {:failed, _failure, state} ->
         {:noreply, halt_simulation_io(state)}
     end
@@ -2812,12 +3742,22 @@ defmodule VoxelRegion.World do
   defp accept_simulation_windows(state, source, boxes) do
     case VoxelRegion.World.SimulationWindows.normalize(boxes) do
       {:ok, boxes} ->
-        {windows, changed} = VoxelRegion.World.SimulationWindows.put(state.simulation_windows, source, boxes)
-        if changed, do: Logger.info("voxel_simulation_windows source=#{inspect(source)} reason=update sources=#{map_size(windows)} windows=#{length(boxes)}")
-        next = if changed,
-          do: Residency.request(%{state | simulation_windows: windows}),
-          else: state
+        {windows, changed} =
+          VoxelRegion.World.SimulationWindows.put(state.simulation_windows, source, boxes)
+
+        if changed,
+          do:
+            Logger.info(
+              "voxel_simulation_windows source=#{inspect(source)} reason=update sources=#{map_size(windows)} windows=#{length(boxes)}"
+            )
+
+        next =
+          if changed,
+            do: Residency.request(%{state | simulation_windows: windows}),
+            else: state
+
         {:ok, next}
+
       {:error, reason} = error ->
         Logger.warning("voxel_simulation_windows source=#{inspect(source)} reason=#{reason}")
         {error, state}
@@ -2826,18 +3766,33 @@ defmodule VoxelRegion.World do
 
   defp step_thermal(state) do
     case Thermal.tick(state) do
-      {:more, state} -> send(self(), {:thermal_step, state.thermal_run.ref}); state
-      {:done, state, commit} -> state |> HeatCommit.commit_thermal(commit) |> VoxelRegion.World.PageCut.maybe_open() |> Thermal.wake()
-      {:needs_pages, keys, state} -> wait_thermal_pages(state, keys)
+      {:more, state} ->
+        send(self(), {:thermal_step, state.thermal_run.ref})
+        state
+
+      {:done, state, commit} ->
+        state
+        |> HeatCommit.commit_thermal(commit)
+        |> VoxelRegion.World.PageCut.maybe_open()
+        |> Thermal.wake()
+
+      {:needs_pages, keys, state} ->
+        wait_thermal_pages(state, keys)
     end
   end
 
   # 图准备只交接同一自然段所需页，装页owner不推进模型时间。
   defp wait_thermal_pages(state, keys) do
     case VoxelRegion.World.PageLoad.request(state, keys) do
-      {:loading, state} -> put_in(state.page_load.paused, state.thermal_run.ref)
-      {:failed, _failure, state} -> halt_simulation_io(state)
-      {:ready, state} -> send(self(), {:thermal_step, state.thermal_run.ref}); state
+      {:loading, state} ->
+        put_in(state.page_load.paused, state.thermal_run.ref)
+
+      {:failed, _failure, state} ->
+        halt_simulation_io(state)
+
+      {:ready, state} ->
+        send(self(), {:thermal_step, state.thermal_run.ref})
+        state
     end
   end
 
@@ -2847,8 +3802,12 @@ defmodule VoxelRegion.World do
   # 缺页即停在这一步之前，提交不结束、不写任何部分通量；装页任务结束后由 `:wake` 续步。
   defp drain_thermal(state) do
     case VoxelRegion.World.PageLoad.request(state, &Thermal.seed_keys/1) do
-      {:failed, _failure, state} -> halt_simulation_io(state)
-      {:loading, state} -> put_in(state.page_load.paused, state.thermal_run.ref)
+      {:failed, _failure, state} ->
+        halt_simulation_io(state)
+
+      {:loading, state} ->
+        put_in(state.page_load.paused, state.thermal_run.ref)
+
       {:ready, state} ->
         case Thermal.tick(state) do
           {:more, state} -> drain_thermal(state)
@@ -2879,18 +3838,33 @@ defmodule VoxelRegion.World do
       head ->
         started = System.monotonic_time(:microsecond)
         state = %{Pages.install_globals(state, head.globals) | resident: MapSet.new()}
-        active = for %{region: region, payload: payload} <- head.activity, Pages.decode(payload), do: {0, region}
-        {keys, ids} = Enum.reduce(head.txns, {[], []}, fn txn, {k, i} -> {k2, i2} = Pages.txn_needs(txn); {k2 ++ k, i2 ++ i} end)
+
+        active =
+          for %{region: region, payload: payload} <- head.activity,
+              Pages.decode(payload),
+              do: {0, region}
+
+        {keys, ids} =
+          Enum.reduce(head.txns, {[], []}, fn txn, {k, i} ->
+            {k2, i2} = Pages.txn_needs(txn)
+            {k2 ++ k, i2 ++ i}
+          end)
+
         # 后缀写到的 L0 页重放后要重算树冠片段（片段不进日志）：连同粗层祖页扩 26 邻页装入（与编辑闭包相同）；活动页同样扩邻页（模拟读邻格）。
         touched = for {0, page} <- Enum.uniq(keys), do: page
+
         # 活动页同样带粗层祖页：恢复后第一步模拟提交就会逐级归约（评审 A2 / F1）。
         seeds = Pages.with_ancestors(active ++ for(page <- touched, do: {0, page}))
         state = PageLoad.load_sync(state, Enum.uniq(seeds), Enum.uniq(keys), Enum.uniq(ids))
         loaded = System.monotonic_time(:microsecond)
-        state = state |> Log.replay_txns(head.txns) |> VoxelRegion.World.Canopy.refresh_pages(touched)
 
-        Logger.info("voxel_page_restore prefix=#{head.prefix} suffix=#{length(head.txns)} active=#{length(active)} " <>
-          "resident=#{resident_count(state)} load_us=#{loaded - started} replay_us=#{System.monotonic_time(:microsecond) - loaded}")
+        state =
+          state |> Log.replay_txns(head.txns) |> VoxelRegion.World.Canopy.refresh_pages(touched)
+
+        Logger.info(
+          "voxel_page_restore prefix=#{head.prefix} suffix=#{length(head.txns)} active=#{length(active)} " <>
+            "resident=#{resident_count(state)} load_us=#{loaded - started} replay_us=#{System.monotonic_time(:microsecond) - loaded}"
+        )
 
         put_in(state.page_store.published, head.prefix)
     end

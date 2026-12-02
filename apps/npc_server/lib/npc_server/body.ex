@@ -846,12 +846,15 @@ defmodule NpcServer.Body do
             &(distance(&1, target) > 0.05)
           )
 
-        # 每个路点都是拐点、换层点或终点：离它还有多远就允许多快（v² = 2·braking·d），不低于拐弯速度。
-        limit =
-          max(
-            @corner_speed,
-            :math.sqrt(2 * state.profile.braking * distance(state.position, target))
-          )
+        # 每个路点都是拐点、换层点或终点：扣除在途提前量位移后，按真实动量地面制动（braking + μ_k·g）反推限速，不低于拐弯速度。
+        v_h = :math.sqrt(vx * vx + vz * vz)
+
+        decel =
+          state.profile.braking + state.profile.ground_slide_friction * state.profile.gravity
+
+        d_rem = max(0.0, distance(state.position, target) - v_h * ahead)
+
+        limit = max(@corner_speed, :math.sqrt(2 * decel * d_rem))
 
         {%{state | move: move}, if(aim, do: steer(aim, target), else: {0, 0, state.yaw}), limit}
     end
@@ -875,22 +878,17 @@ defmodule NpcServer.Body do
 
   defp flat({x, _, z}), do: {x, z}
 
-  # 逐帧限速：按已送未处理的帧推算生效时的水平速度（带方向帧 +acceleration/hz，零输入帧按 braking 与摩擦减速），
+  # 逐帧限速：按已送未处理的帧推算生效时的水平速度（带方向帧 +acceleration/hz，零输入帧按动量内核地面制动 braking + μ_k·g 减速），
   # 超过 limit 的帧改成零输入。模型只用来决定夹不夹帧；位置真值始终是权威的 ACK。
   defp govern(state, frames, limit) do
     profile = state.profile
     {vx, _, vz} = state.velocity
+    decel = profile.braking + profile.ground_slide_friction * profile.gravity
 
     advance = fn speed, on ->
       if on,
         do: min(profile.speed, speed + profile.acceleration / profile.fixed_hz),
-        else:
-          max(
-            0.0,
-            speed -
-              (profile.braking + profile.friction * profile.braking_friction_factor * speed) /
-                profile.fixed_hz
-          )
+        else: max(0.0, speed - decel / profile.fixed_hz)
     end
 
     speed =
