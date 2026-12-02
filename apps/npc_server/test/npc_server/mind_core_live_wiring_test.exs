@@ -33,7 +33,7 @@ defmodule NpcServer.MindCoreLiveWiringTest do
   defp base_profile(extra) do
     Map.merge(
       %{
-        cid: 9501,
+        cid: 950_000 + System.unique_integer([:positive]),
         who: "Lin, a calm resident",
         groups: [:move, :sense, :act, :build, :inventory, :dialogue, :skill],
         tools: %{1 => "Pickaxe"},
@@ -133,6 +133,7 @@ defmodule NpcServer.MindCoreLiveWiringTest do
   describe "2. Brain.MindCore 真实 Jev 路径（无 jev_fn/tier_fn 替身）" do
     test "TypeSafe :answers 在 confidence=0.60 (< 0.85) 时对 fact_stop / tier / slot 均正确生效" do
       owner = self()
+      cid = 950_000 + System.unique_integer([:positive])
 
       request_stub = fn ep, payload ->
         send(owner, {:jev_answers_req, ep.url, payload})
@@ -160,6 +161,7 @@ defmodule NpcServer.MindCoreLiveWiringTest do
 
       profile =
         base_profile(%{
+          cid: cid,
           jev: %{
             url: "http://127.0.0.1:9999/answers",
             key: Secret.wrap("jev-key"),
@@ -209,7 +211,7 @@ defmodule NpcServer.MindCoreLiveWiringTest do
       state = Brain.MindCore.init(profile)
 
       obs = %{
-        self: %{entity_id: 9501, position: {0.0, 65.0, 0.0}},
+        self: %{entity_id: cid, position: {0.0, 65.0, 0.0}},
         entities: [],
         balances: [%{material: 34, balance: @serving, cost: @serving}],
         world_time: %{day: 1, minute_of_day: 480}
@@ -241,7 +243,7 @@ defmodule NpcServer.MindCoreLiveWiringTest do
              speaker_id: 500,
              speaker_name: "Alice",
              conversation_id: 12,
-             target_id: 9501,
+             target_id: cid,
              turn: 1,
              text: "Wait a second!"
            }},
@@ -258,6 +260,8 @@ defmodule NpcServer.MindCoreLiveWiringTest do
     end
 
     test "OpenAI 兼容 :openai 形状对 fact_stop / tier / slot 同样正确生效" do
+      cid = 950_000 + System.unique_integer([:positive])
+
       request_stub = fn _ep, payload ->
         sys = payload.messages |> hd() |> Map.fetch!(:content)
 
@@ -289,6 +293,7 @@ defmodule NpcServer.MindCoreLiveWiringTest do
 
       profile =
         base_profile(%{
+          cid: cid,
           jev: %{
             api: :openai,
             url: "http://127.0.0.1:9999/chat/completions",
@@ -336,7 +341,7 @@ defmodule NpcServer.MindCoreLiveWiringTest do
       state = Brain.MindCore.init(profile)
 
       obs = %{
-        self: %{entity_id: 9501, position: {0.0, 65.0, 0.0}},
+        self: %{entity_id: cid, position: {0.0, 65.0, 0.0}},
         entities: [],
         balances: [%{material: 34, balance: @serving, cost: @serving}],
         world_time: %{day: 1, minute_of_day: 480}
@@ -361,7 +366,7 @@ defmodule NpcServer.MindCoreLiveWiringTest do
              speaker_id: 500,
              speaker_name: "Alice",
              conversation_id: 13,
-             target_id: 9501,
+             target_id: cid,
              turn: 1,
              text: "Hello!"
            }},

@@ -2634,7 +2634,9 @@ defmodule NpcServer.NpcBodyWorldTest do
       # 传送回出生点：本例出生后没走开，读条 10 s 后原地落回出生柱。
       "teleport_to_spawn" => %{},
       "probe_toward" => %{"direction" => [1, 0, 0], "tool_id" => 1},
+      "probe_cell" => %{"x" => 6, "y" => 64, "z" => 12, "tool_id" => 1},
       "use_tool" => %{"tool_id" => 1, "target" => pillar},
+      "strike" => %{"tool_id" => 1, "target_id" => nil, "direction" => [1, 0, 0]},
       "dismantle" => %{"tool_id" => 1, "target" => pillar},
       "place" => cell,
       "scoop" => %{"tool_id" => 1, "target" => pillar},
