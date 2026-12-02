@@ -1591,6 +1591,7 @@ defmodule SceneServer.Movement.Player do
     dz = tz - az
     horiz = :math.sqrt(dx * dx + dz * dz)
     {hx, hz} = if horiz > 1.0e-6, do: {dx / horiz, dz / horiz}, else: {1.0, 0.0}
+
     # 轻微抬升分量（0.25）使强重击能脱开地面抓地；归一化保持总冲量幅值等于 mag。
     lift = 0.25
     norm = :math.sqrt(1.0 + lift * lift)
@@ -1744,7 +1745,10 @@ defmodule SceneServer.Movement.Player do
     attr = state.push_attribution
     {vx, _vy, vz} = state.state.velocity
     h_speed = :math.sqrt(vx * vx + vz * vz)
-    voluntary_jump? = prev_grounded == 1 and band(action_flags, Movement.Codec.action_jump()) != 0 and state.state.grounded == 0
+
+    voluntary_jump? =
+      prev_grounded == 1 and band(action_flags, Movement.Codec.action_jump()) != 0 and
+        state.state.grounded == 0
 
     cond do
       voluntary_jump? or tick >= attr.expires_tick ->
@@ -2760,6 +2764,7 @@ defmodule SceneServer.Movement.Player do
   defp apply_movement_contacts(state, tick, revision, action_flags, result, contacts, energy) do
     {v_pre, _impulse_dk, _fric_j, safety_cap_removed_j, _dropped, _support_seq, _support_n} =
       energy
+
     {_pos, v_post, _grounded} = result
     pt = state.config.profile_tuple
     mass_kg = elem(pt, 15)
@@ -2792,7 +2797,8 @@ defmodule SceneServer.Movement.Player do
       grouped = Enum.group_by(new_impacts, fn c -> impact_part(elem(c, 1), elem(c, 2), pt) end)
 
       {body, brace_triggered?} =
-        Enum.reduce([:head, :torso, :legs], {state.body, false}, fn part, {acc_body, triggered?} ->
+        Enum.reduce([:head, :torso, :legs], {state.body, false}, fn part,
+                                                                    {acc_body, triggered?} ->
           case Map.fetch(grouped, part) do
             :error ->
               {acc_body, triggered?}
@@ -2803,6 +2809,7 @@ defmodule SceneServer.Movement.Player do
 
               {point, normal, _local_y, u_n, _u_t, impulse_n_ns, _dj, _kind, _walkable,
                _struct_seq, _struct_n} = rep
+
               life_before = Body.life(acc_body)
 
               {next_body, wound_depth} =
@@ -2820,8 +2827,11 @@ defmodule SceneServer.Movement.Player do
                       {acc_body, 0.0}
 
                     wound ->
-                      {Body.trauma(acc_body, part, Map.take(wound, [:depth, :protein_g, :heal_s])),
-                       wound.depth}
+                      {Body.trauma(
+                         acc_body,
+                         part,
+                         Map.take(wound, [:depth, :protein_g, :heal_s])
+                       ), wound.depth}
                   end
                 end
 
@@ -2904,8 +2914,7 @@ defmodule SceneServer.Movement.Player do
 
     {loads, fresh_impact?} =
       Enum.reduce(contacts, {state.pending_structure_loads, false}, fn
-        {_p, _n, _ly, approach_mps, _t, impulse_n_ns, _dj, _kind, _walkable, seq, n},
-        {acc, hit?}
+        {_p, _n, _ly, approach_mps, _t, impulse_n_ns, _dj, _kind, _walkable, seq, n}, {acc, hit?}
         when seq > 0 ->
           key = {seq, n}
           imp = max(impulse_n_ns * 1.0, 0.0)
@@ -3303,6 +3312,7 @@ defmodule SceneServer.Movement.Player do
         pod(value),
         impulse_dv_bound
       )
+
     domain = domain || domain_at(state, state.simulation_tick + 1)
     {min, max} = domain.bounds
 

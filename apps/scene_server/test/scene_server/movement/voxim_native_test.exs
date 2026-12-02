@@ -14,7 +14,10 @@ defmodule SceneServer.Movement.VoximNativeTest do
   defp floor_op(x), do: {:set, {x, 0, 0}, 2, 1.0, {x * 2.0, 0.0, 0.0}, <<1, 1, 0, 0, 1, 1, 0, 0>>}
 
   defp step(world, p, state),
-    do: Native.step_characters(world, p, [{1, state, {0.0, 0.0, 0}, 1.0, 1.0, []}]) |> hd() |> elem(1)
+    do:
+      Native.step_characters(world, p, [{1, state, {0.0, 0.0, 0}, 1.0, 1.0, []}])
+      |> hd()
+      |> elem(1)
 
   test "actual NIF shares world, restores states, and removes all-air/BVH support" do
     p = profile()
@@ -72,14 +75,18 @@ defmodule SceneServer.Movement.VoximNativeTest do
     assert a < d and b < e and c < f
 
     # action_flags = 2 (brace) 与 3 (jump|brace) 合法；保留位 4 非法。
-    assert [{1, _, _, _}] = Native.step_characters(world, p, [{1, s, {0.0, 0.0, 2}, 1.0, 1.0, []}])
+    assert [{1, _, _, _}] =
+             Native.step_characters(world, p, [{1, s, {0.0, 0.0, 2}, 1.0, 1.0, []}])
 
     assert_raise ArgumentError, fn ->
       Native.step_characters(world, p, [{1, s, {0.0, 0.0, 4}, 1.0, 1.0, []}])
     end
 
     assert_raise ArgumentError, fn ->
-      Native.step_characters(world, p, [{2, s, {0.0, 0.0, 0}, 1.0, 1.0, []}, {1, s, {0.0, 0.0, 0}, 1.0, 1.0, []}])
+      Native.step_characters(world, p, [
+        {2, s, {0.0, 0.0, 0}, 1.0, 1.0, []},
+        {1, s, {0.0, 0.0, 0}, 1.0, 1.0, []}
+      ])
     end
 
     assert_raise ArgumentError, fn ->

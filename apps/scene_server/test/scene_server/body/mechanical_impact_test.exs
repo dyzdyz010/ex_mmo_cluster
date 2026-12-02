@@ -97,10 +97,17 @@ defmodule SceneServer.Body.MechanicalImpactTest do
     # 以躯干 depth = 0.2 反推：s = 0.2/0.98 = 0.2040816，E_eff = 4000 * (s/(1-s))^(2/3) ≈ 1614.43 J。
     energy_j = 1614.43
 
-    torso = Body.mechanical_impact(Body.new(), %{part: :torso, energy_j: energy_j, contact_kind: :blunt})
-    head = Body.mechanical_impact(Body.new(), %{part: :head, energy_j: energy_j, contact_kind: :blunt})
-    legs = Body.mechanical_impact(Body.new(), %{part: :legs, energy_j: energy_j, contact_kind: :blunt})
-    sharp = Body.mechanical_impact(Body.new(), %{part: :torso, energy_j: energy_j, contact_kind: :sharp})
+    torso =
+      Body.mechanical_impact(Body.new(), %{part: :torso, energy_j: energy_j, contact_kind: :blunt})
+
+    head =
+      Body.mechanical_impact(Body.new(), %{part: :head, energy_j: energy_j, contact_kind: :blunt})
+
+    legs =
+      Body.mechanical_impact(Body.new(), %{part: :legs, energy_j: energy_j, contact_kind: :blunt})
+
+    sharp =
+      Body.mechanical_impact(Body.new(), %{part: :torso, energy_j: energy_j, contact_kind: :sharp})
 
     assert_in_delta torso.traumas[:torso].depth, 0.2, 0.002
     assert_in_delta torso.traumas[:torso].protein_g, 5.9, 0.05
@@ -139,7 +146,11 @@ defmodule SceneServer.Body.MechanicalImpactTest do
     {healed, account} = Body.Repair.heal(body, 60.0, 1.0)
     assert account.repair_protein_g > 0.0
     assert_in_delta body.protein_g - healed.protein_g, account.repair_protein_g, 1.0e-9
-    assert_in_delta account.synth_j, account.repair_protein_g * Body.params().synthesis_j_per_g, 1.0e-6
+
+    assert_in_delta account.synth_j,
+                    account.repair_protein_g * Body.params().synthesis_j_per_g,
+                    1.0e-6
+
     assert Body.movement_factor(healed) > factor
   end
 end

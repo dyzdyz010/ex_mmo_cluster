@@ -138,13 +138,17 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
       send(observer, {:native_stepped, Enum.map(characters, &elem(&1, 0))})
 
       case Application.get_env(:scene_server, :s1_native_candidate) do
-        nil -> states
-        candidate -> Enum.map(states, fn {id, _, contacts, energy} -> {id, candidate, contacts, energy} end)
+        nil ->
+          states
+
+        candidate ->
+          Enum.map(states, fn {id, _, contacts, energy} -> {id, candidate, contacts, energy} end)
       end
     end
 
     def query_bounds(profile, state, impulse_dv_bound),
       do: Native.query_bounds(profile, state, impulse_dv_bound)
+
     defdelegate constrain_travel(previous, next, bounds), to: Native
 
     def find_spawn({world, observer}, profile, probe, min_y) do
@@ -786,6 +790,7 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
   test "spawn query is authorized against B before entering the kernel", ctx do
     Application.put_env(:scene_server, :s1_native_observer, self())
     on_exit(fn -> Application.delete_env(:scene_server, :s1_native_observer) end)
+
     # 新核 query_bounds 静置时按 acceleration*dt + gravity*dt + jump_speed 扩幅（不按 profile.speed 瞬跳），
     # 调大 jump_speed 使合法 Profile 的出生查询框越出 bounds。
     bad = put_in(config(), ["profile", "jump_speed"], 10_000.0)

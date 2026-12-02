@@ -565,7 +565,8 @@ defmodule SceneServer.Body do
           initial = Enum.at(@params.frost_movement_initial, severity - 1)
 
           1.0 -
-            (1.0 - initial) * max(0.0, 1.0 - body.frost_heal / @params.frost_movement_recovered_at)
+            (1.0 - initial) *
+              max(0.0, 1.0 - body.frost_heal / @params.frost_movement_recovered_at)
       end
 
     f_legs =

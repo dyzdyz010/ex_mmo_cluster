@@ -236,7 +236,9 @@ defmodule SceneServer.Movement.FallContactTest do
     assert low_fall.state.grounded == 1
     assert low_fall.body.traumas == %{}
     assert Body.life(low_fall.body) == 100
-    assert [] == for({:reliable, _, :voxel, %Movement.SpeedScale{} = s} <- drain_messages(), do: s)
+
+    assert [] ==
+             for({:reliable, _, :voxel, %Movement.SpeedScale{} = s} <- drain_messages(), do: s)
 
     jump_flag = Movement.Codec.action_jump()
 
@@ -247,6 +249,8 @@ defmodule SceneServer.Movement.FallContactTest do
     assert jumped.state.grounded == 1
     assert jumped.body.traumas == %{}
     assert Body.life(jumped.body) == 100
-    assert [] == for({:reliable, _, :voxel, %Movement.SpeedScale{} = s} <- drain_messages(), do: s)
+
+    assert [] ==
+             for({:reliable, _, :voxel, %Movement.SpeedScale{} = s} <- drain_messages(), do: s)
   end
 end

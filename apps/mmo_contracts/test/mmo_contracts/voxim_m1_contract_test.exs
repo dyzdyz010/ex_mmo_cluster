@@ -198,12 +198,20 @@ defmodule MmoContracts.VoximM1ContractTest do
 
     # 非法 op=2 与 NaN 浮点均拒绝。
     bad_op_offset = byte_size(applied_bytes) - 61 - 13
+
     assert {:error, :invalid_m1_message} =
              Voxel.Codec.decode_m1(replace(applied_bytes, bad_op_offset, <<2>>))
 
     nan_offset = byte_size(applied_bytes) - 8
+
     assert {:error, :invalid_m1_message} =
-             Voxel.Codec.decode_m1(replace(applied_bytes, nan_offset, <<0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x7F>>))
+             Voxel.Codec.decode_m1(
+               replace(
+                 applied_bytes,
+                 nan_offset,
+                 <<0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x7F>>
+               )
+             )
 
     # CanonicalBootstrap 与 CollisionWindow 的 solids 往返及异常拒收。
     boot = VoximM1Vectors.bootstrap()

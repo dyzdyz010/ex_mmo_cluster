@@ -149,7 +149,11 @@ defmodule SceneServer.Movement.ToolAction do
 
   # 动量切片 1c（D4）：运行时只接纳新物理口径 {energy_j, impulse_ns, contact_kind}；
   # 旧目录手写表格式显式拒绝，不保留第二套机械伤路径。
-  defp parse_body_impact(%{"energy_j" => energy_j, "impulse_ns" => impulse_ns, "contact_kind" => kind})
+  defp parse_body_impact(%{
+         "energy_j" => energy_j,
+         "impulse_ns" => impulse_ns,
+         "contact_kind" => kind
+       })
        when is_number(energy_j) and energy_j > 0 and is_number(impulse_ns) and impulse_ns >= 0 and
               kind in ["blunt", "sharp"] do
     contact_kind = if kind == "sharp", do: :sharp, else: :blunt

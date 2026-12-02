@@ -40,7 +40,9 @@ defmodule SceneServer.Movement.ImpulseTest do
 
   defp build_player(body_store, cid, opts) do
     wall_x = Keyword.get(opts, :wall_x, 12)
-    combat_scope = Keyword.get(opts, :combat_scope, {{-100.0, -100.0, -100.0}, {100.0, 100.0, 100.0}})
+
+    combat_scope =
+      Keyword.get(opts, :combat_scope, {{-100.0, -100.0, -100.0}, {100.0, 100.0, 100.0}})
 
     cells =
       for _z <- 0..15, y <- 0..15, x <- 0..15, into: <<>> do
@@ -161,7 +163,10 @@ defmodule SceneServer.Movement.ImpulseTest do
       capture_log(fn ->
         # 1. 接纳时立即通过可靠 :voxel 流下发 Movement.Impulse，返回 :noreply（D5 不阻塞）
         assert {:noreply, state} = Player.handle_call({:receive_effect, effect}, from, state)
-        assert_received {:reliable, _, :voxel, %Movement.Impulse{apply_tick: 1, impulse_seq: 1, source_kind: 0}}
+
+        assert_received {:reliable, _, :voxel,
+                         %Movement.Impulse{apply_tick: 1, impulse_seq: 1, source_kind: 0}}
+
         refute_received {^ref, _}
 
         # 2. 推进至 apply_tick=1：结算冲量并单次回复 {:ok, receipt}
@@ -174,7 +179,9 @@ defmodule SceneServer.Movement.ImpulseTest do
         assert vx > 13.0
 
         # 3. 同 key 重投立即幂等返回原收据，不再下发新冲量
-        assert {:reply, {:ok, ^receipt}, state} = Player.handle_call({:receive_effect, effect}, {self(), make_ref()}, state)
+        assert {:reply, {:ok, ^receipt}, state} =
+                 Player.handle_call({:receive_effect, effect}, {self(), make_ref()}, state)
+
         refute_received {:reliable, _, :voxel, %Movement.Impulse{}}
 
         # 4. 续推 30 拍撞上 x=12 石墙：产生 :torso 创伤且生命下降
@@ -267,7 +274,9 @@ defmodule SceneServer.Movement.ImpulseTest do
       source_kind: 3
     }
 
-    assert {:noreply, _} = Player.handle_call({:receive_effect, recoil}, {self(), make_ref()}, state)
+    assert {:noreply, _} =
+             Player.handle_call({:receive_effect, recoil}, {self(), make_ref()}, state)
+
     assert_received {:reliable, _, :voxel, %Movement.Impulse{source_kind: 3}}
   end
 end

@@ -12,7 +12,15 @@ defmodule SceneServer.Movement.StructureCollisionTest do
   @moduletag :t0
 
   alias MmoContracts.{Movement, Session, Voxel}
-  alias MmoContracts.Voxel.{CanonicalDelta, CanonicalSnapshot, ChunkOccupancy, SolidCollider, SolidOp}
+
+  alias MmoContracts.Voxel.{
+    CanonicalDelta,
+    CanonicalSnapshot,
+    ChunkOccupancy,
+    SolidCollider,
+    SolidOp
+  }
+
   alias SceneServer.Movement.{CollisionUpdates, InputSlots, Player}
   alias SceneServer.Native.VoximMovement, as: Physics
 
@@ -214,7 +222,10 @@ defmodule SceneServer.Movement.StructureCollisionTest do
     bridge1 = %SolidCollider{seq: 10, n: 0, center_m: {8.0, 5.0, 8.0}, half_m: {2.0, 0.15, 0.8}}
     bridge2 = %SolidCollider{seq: 20, n: 0, center_m: {14.0, 5.0, 8.0}, half_m: {2.0, 0.15, 0.8}}
 
-    baseline = CollisionUpdates.new(Physics) |> CollisionUpdates.initialize(make_snapshot(0, [], [bridge1]))
+    baseline =
+      CollisionUpdates.new(Physics)
+      |> CollisionUpdates.initialize(make_snapshot(0, [], [bridge1]))
+
     assert supported_at?(baseline, 1, {8.0, 7.0, 8.0}, 3.0)
     refute supported_at?(baseline, 1, {14.0, 7.0, 8.0}, 3.0)
 

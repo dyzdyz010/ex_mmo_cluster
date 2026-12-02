@@ -450,7 +450,9 @@ defmodule SceneServer.Movement.VoximPlayerTest do
           {x, z} = Movement.Codec.axes(f)
 
           [{20, next, _, _}] =
-            native.step_characters(world, profile, [{20, state, {x, z, f.action_flags}, 1.0, 1.0, []}])
+            native.step_characters(world, profile, [
+              {20, state, {x, z, f.action_flags}, 1.0, 1.0, []}
+            ])
 
           next
         end
