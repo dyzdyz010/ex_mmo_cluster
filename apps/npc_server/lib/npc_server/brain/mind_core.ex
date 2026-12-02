@@ -37,7 +37,8 @@ defmodule NpcServer.Brain.MindCore do
     G0,
     QueueView,
     Render,
-    Store
+    Store,
+    WorldQuery
   }
 
   @default_timer_scale_ms 2_500
@@ -909,6 +910,7 @@ defmodule NpcServer.Brain.MindCore do
     store = state.store
     obs = render_observe_snapshot(state)
     now = state.now
+    cid = state.cid
 
     {pid, ref} =
       spawn_monitor(fn ->
@@ -924,7 +926,7 @@ defmodule NpcServer.Brain.MindCore do
               })
 
             _ ->
-              ask_real_jev_fact_stop(profile, fact, store, obs, now)
+              ask_real_jev_fact_stop(profile, cid, fact, store, obs, now)
           end
 
         send(owner, {:mind_core, tag, {:jev, :fact_stop, fact.id, verdict}})
@@ -940,6 +942,7 @@ defmodule NpcServer.Brain.MindCore do
     store = state.store
     obs = render_observe_snapshot(state)
     now = state.now
+    cid = state.cid
 
     {pid, ref} =
       spawn_monitor(fn ->
@@ -957,7 +960,7 @@ defmodule NpcServer.Brain.MindCore do
               })
 
             _ ->
-              ask_real_jev_slot(profile, fid, spec, listing, store, obs, now)
+              ask_real_jev_slot(profile, cid, fid, spec, listing, store, obs, now)
           end
 
         send(owner, {:mind_core, tag, {:jev, :slot, fid, spec, listing, choice}})
@@ -981,6 +984,7 @@ defmodule NpcServer.Brain.MindCore do
     store = state.store
     obs = render_observe_snapshot(state)
     now = state.now
+    cid = state.cid
 
     {pid, ref} =
       spawn_monitor(fn ->
@@ -996,7 +1000,7 @@ defmodule NpcServer.Brain.MindCore do
               })
 
             _ ->
-              ask_real_jev_tier(profile, root_id, store, obs, now)
+              ask_real_jev_tier(profile, cid, root_id, store, obs, now)
           end
 
         send(owner, {:mind_core, tag, {:tier, root_id, tier}})
@@ -1015,7 +1019,7 @@ defmodule NpcServer.Brain.MindCore do
     cid = state.cid
 
     say_fn = fn payload -> send(owner, {:mind_core, tag, {:say_action, payload}}) end
-    query_fn = Map.get(profile, :query_fn)
+    query_fn = default_query_fn(profile, snapshot, obs, cid)
 
     {pid, ref} =
       spawn_monitor(fn ->
@@ -1079,44 +1083,41 @@ defmodule NpcServer.Brain.MindCore do
 
   # ---------------------------------------------------------------- 生产默认 Jev / DeepSeek 调用
 
-  defp ask_real_jev_fact_stop(profile, fact, store, obs, now) do
-    case Map.get(profile, :jev) do
-      nil ->
-        :carry_on
+  defp ask_real_jev_fact_stop(profile, cid, fact, store, obs, now) do
+    jev_profile = %{
+      instructions:
+        "A new event occurred for this character. Choose stop_and_think if it requires immediate reconsideration or reply; otherwise choose carry_on.",
+      activities: %{
+        "carry_on" => "Ignore or defer this event and continue the current plan.",
+        "stop_and_think" =>
+          "Interrupt or pause to think right now (e.g., direct speech, threat, injury, or major change)."
+      }
+    }
 
-      endpoint ->
-        jev_profile = %{
-          instructions:
-            "A new event occurred for this character. Choose stop_and_think if it requires immediate reconsideration or reply; otherwise choose carry_on.",
-          activities: %{
-            "carry_on" => "Ignore or defer this event and continue the current plan.",
-            "stop_and_think" =>
-              "Interrupt or pause to think right now (e.g., direct speech, threat, injury, or major change)."
-          }
-        }
+    situation =
+      "New fact [##{fact.id} #{fact.kind}]: #{fact.text}\n\n" <>
+        Render.mind(store, obs, now, persona: persona_text(profile), profile: profile)
 
-        situation =
-          "New fact [##{fact.id} #{fact.kind}]: #{fact.text}\n\n" <>
-            Render.mind(store, obs, now, persona: persona_text(profile), profile: profile)
-
-        req_fn = Map.get(profile, :request, &NpcServer.Http.request/2)
-
-        case Jev.ask(endpoint, jev_profile, situation, nil, req_fn) do
-          {:ok, {:act, "stop_and_think"}, _} -> :stop_and_think
-          _ -> :carry_on
-        end
+    case ask_real_jev_choice(
+           profile,
+           cid,
+           :mind_core_fact_stop,
+           jev_profile,
+           situation,
+           :carry_on
+         ) do
+      {:ok, "stop_and_think"} -> :stop_and_think
+      {:ok, "carry_on"} -> :carry_on
+      {:fallback, default} -> default
     end
   end
 
-  defp ask_real_jev_slot(profile, fid, spec, listing, store, obs, now) do
-    case {Map.get(profile, :jev), Map.get(listing, :listed, [])} do
-      {nil, _} ->
+  defp ask_real_jev_slot(profile, cid, fid, spec, listing, store, obs, now) do
+    case Map.get(listing, :listed, []) do
+      [] ->
         "none_fits"
 
-      {_, []} ->
-        "none_fits"
-
-      {endpoint, listed} ->
+      listed ->
         activities =
           listed
           |> Enum.map(fn item -> {item.key, item.text} end)
@@ -1130,43 +1131,85 @@ defmodule NpcServer.Brain.MindCore do
         }
 
         situation = Render.mind(store, obs, now, persona: persona_text(profile), profile: profile)
-        req_fn = Map.get(profile, :request, &NpcServer.Http.request/2)
 
-        case Jev.ask(endpoint, jev_profile, situation, nil, req_fn) do
-          {:ok, {:act, choice}, _} -> choice
-          _ -> "none_fits"
+        case ask_real_jev_choice(
+               profile,
+               cid,
+               :mind_core_slot,
+               jev_profile,
+               situation,
+               "none_fits"
+             ) do
+          {:ok, choice} -> choice
+          {:fallback, default} -> default
         end
     end
   end
 
-  defp ask_real_jev_tier(profile, root_id, store, obs, now) do
+  defp ask_real_jev_tier(profile, cid, root_id, store, obs, now) do
+    node = Map.get(store.tree, root_id)
+
+    jev_profile = %{
+      instructions:
+        "Rate the urgency/importance tier of this plan item from 1 (low leisure) to 4 (critical survival/urgent).",
+      activities: %{
+        "1" => "Low priority leisure or optional idle activity.",
+        "2" => "Normal routine work or everyday task.",
+        "3" => "Important commitment, scheduled responsibility, or needed upkeep.",
+        "4" => "Critical survival, urgent safety, or immediate social duty."
+      }
+    }
+
+    situation =
+      "Plan item #{root_id}: #{node && node.what} (why: #{node && node.why})\n\n" <>
+        Render.mind(store, obs, now, persona: persona_text(profile), profile: profile)
+
+    case ask_real_jev_choice(profile, cid, :mind_core_tier, jev_profile, situation, 2) do
+      {:ok, choice} -> String.to_integer(choice)
+      {:fallback, default} -> default
+    end
+  end
+
+  # 统一走 `Jev.request_selection/4` + `Jev.top1/1`：同时支持 TypeSafe `:answers` 与 `:openai`，
+  # 全量记录 `ModelUsage` 且不套 `verdict/3` 的 0.85 置信度硬门槛；异常或未知选项记告警并回退缺省值。
+  defp ask_real_jev_choice(profile, cid, operation, jev_profile, situation, fallback) do
     case Map.get(profile, :jev) do
       nil ->
-        2
+        {:fallback, fallback}
 
       endpoint ->
-        node = Map.get(store.tree, root_id)
-
-        jev_profile = %{
-          instructions:
-            "Rate the urgency/importance tier of this plan item from 1 (low leisure) to 4 (critical survival/urgent).",
-          activities: %{
-            "1" => "Low priority leisure or optional idle activity.",
-            "2" => "Normal routine work or everyday task.",
-            "3" => "Important commitment, scheduled responsibility, or needed upkeep.",
-            "4" => "Critical survival, urgent safety, or immediate social duty."
-          }
-        }
-
-        situation =
-          "Plan item #{root_id}: #{node && node.what} (why: #{node && node.why})\n\n" <>
-            Render.mind(store, obs, now, persona: persona_text(profile), profile: profile)
-
         req_fn = Map.get(profile, :request, &NpcServer.Http.request/2)
+        payload = Jev.body(endpoint, jev_profile, situation)
+        scope = %{cid: cid, operation: operation}
 
-        case Jev.ask(endpoint, jev_profile, situation, nil, req_fn) do
-          {:ok, {:act, choice}, _} -> String.to_integer(choice)
-          _ -> 2
+        case Jev.request_selection(endpoint, payload, scope, req_fn) do
+          {:ok, response} ->
+            case Jev.top1(response) do
+              {:ok, choice, _confidence} ->
+                if Map.has_key?(jev_profile.activities, choice) do
+                  {:ok, choice}
+                else
+                  Logger.warning(
+                    "npc_mind_core_jev_unknown_choice cid=#{inspect(cid)} op=#{operation} choice=#{inspect(choice)}"
+                  )
+
+                  {:fallback, fallback}
+                end
+
+              {:error, reason} ->
+                Logger.warning(
+                  "npc_mind_core_jev_malformed cid=#{inspect(cid)} op=#{operation} reason=#{inspect(reason)}"
+                )
+
+                {:fallback, fallback}
+            end
+
+          {:error, reason} ->
+            Logger.warning(
+              "npc_mind_core_jev_failed cid=#{inspect(cid)} op=#{operation} reason=#{inspect(reason)}"
+            )
+
+            {:fallback, fallback}
         end
     end
   end
@@ -1177,7 +1220,12 @@ defmodule NpcServer.Brain.MindCore do
         {:error, :missing_outer_endpoint, store, %{}}
 
       endpoint ->
-        mind_text = Render.mind(store, obs, now, persona: persona_text(profile), profile: profile)
+        mind_text =
+          Render.mind(store, obs, now,
+            persona: persona_text(profile),
+            profile: profile,
+            with_atoms: true
+          )
 
         user_prompt =
           if reason == :slot_open and is_binary(meta[:frame_id]) do
@@ -1186,9 +1234,7 @@ defmodule NpcServer.Brain.MindCore do
             mind_text <> "\n\nTrigger: #{reason}"
           end
 
-        system_prompt =
-          "You are the outer mind of an NPC resident in a voxel world. " <>
-            "Use the provided tools to manage plans, journals, ways, regions, sources, or speak aloud."
+        system_prompt = outer_system_prompt()
 
         DeepSeek.run_session(
           store,
@@ -1206,6 +1252,31 @@ defmodule NpcServer.Brain.MindCore do
           request: Map.get(profile, :request, &NpcServer.Http.request/2)
         )
     end
+  end
+
+  # 表思考中性英文系统提示词（P-plain）：阐明心智分节、工具契约及“思考期仅规划不直接改世界”边界。
+  defp outer_system_prompt do
+    """
+    You are the outer thinking mind of a resident in a voxel world.
+    Your message contains your current mind snapshot:
+    - # Who I am, # Right now (time, position, vitals, injuries, nearby people, dialogue, balances)
+    - # Regions, # Sources, # Designs, # Recent facts, # Understanding, # Journal
+    - # Today's schedule, # Plan items, # Active calls, # Ways I know, and # Basic actions the world provides
+    - When triggered by an open slot, # Open slot to fill lists the waiting item, slot, and candidates.
+
+    Rules for acting:
+    - During thinking, do NOT execute world-changing actions directly; plan them instead. Only read-only world queries (look, survey, inspect, query_balances, read_catalog, find_route, find_places) and say run immediately during thinking.
+    - add_plan_item: create a todo (window: null), a schedule item (use window only for time-bound activities; use after for ordering dependencies), or a subgoal (parent). Pass bindings: [] to let the runtime bind parameters, or [{"param": ..., "value": ...}] to pre-bind non-handle slots.
+    - close_plan_item: close an item as done or given_up with a short note.
+    - fill_slot: answer an open slot on a waiting plan item using pick ("v1".."vN") or direct values (never both). Runtime handle slots (target_handle, instance) are pick-only.
+    - write_experience / retire_experience: author or retire reusable ways built from basic world actions, using {"$param": name} for parameters and {"$result": ref, "path": [...]} to pass step outputs.
+    - add_command: queue a one-time ordered list of literal atomic calls without saving a way.
+    - say: speak one line aloud right now. When replying to someone in an existing conversation, reuse their conversation_id and set target_id.
+    - note_region, note_source, write_journal: record named column regions, 3D material sources, and journal notes for later thinking.
+
+    Make the minimal updates needed, then stop calling tools and give a brief summary.
+    """
+    |> String.trim()
   end
 
   defp run_real_inner(store, obs, now, profile, cid) do
@@ -1507,14 +1578,81 @@ defmodule NpcServer.Brain.MindCore do
   end
 
   defp build_decide_ctx(state) do
+    obs = render_observe_snapshot(state)
+    profile = state.profile
+    world = WorldQuery.resolve_world(profile, obs, state.store)
+    position = extract_position(obs)
+    cid = state.cid
+
+    candidates_fn =
+      case Map.get(profile, :candidates_fn) do
+        fun when is_function(fun, 2) ->
+          fun
+
+        nil ->
+          fn spec, cand_ctx ->
+            enriched =
+              WorldQuery.enrich_candidates_ctx(spec, cand_ctx, world, cid, position, profile)
+
+            Candidates.list(spec, enriched)
+          end
+      end
+
     %{
-      profile: state.profile,
-      observe: render_observe_snapshot(state),
+      profile: profile,
+      observe: obs,
       running_frame_id: state.executor && state.executor.frame_id,
       at_step_boundary?: state.executor == nil or state.executor.step_done,
-      candidates_fn: Map.get(state.profile, :candidates_fn, &Candidates.list/2)
+      candidates_fn: candidates_fn
     }
   end
+
+  # 表思考缺省只读查询入口：优先使用显式注入的 `profile[:query_fn]`，否则路由到真实 `WorldQuery.run/6`。
+  defp default_query_fn(profile, snapshot, obs, cid) do
+    case Map.get(profile, :query_fn) do
+      fun when is_function(fun, 2) ->
+        fun
+
+      nil ->
+        case WorldQuery.resolve_world(profile, obs, snapshot) do
+          nil ->
+            nil
+
+          world ->
+            position = extract_position(obs)
+            q_profile = query_profile(profile, obs)
+
+            fn tool_name, args ->
+              WorldQuery.run(world, cid, position, q_profile, tool_name, args)
+            end
+        end
+    end
+  end
+
+  defp query_profile(profile, obs) do
+    if Map.has_key?(profile, :movement_profile) do
+      profile
+    else
+      body = get_in(obs || %{}, [:self, :body]) || get_in(obs || %{}, ["self", "body"])
+
+      if is_map(body) do
+        Map.put(profile, :movement_profile, %{
+          half_height: Map.get(body, :half_height_m) || Map.get(body, "half_height_m") || 0.9,
+          step_height: Map.get(body, :step_height_m) || Map.get(body, "step_height_m") || 1.0,
+          speed: Map.get(body, :walk_speed_m_s) || Map.get(body, "walk_speed_m_s") || 5.0
+        })
+      else
+        profile
+      end
+    end
+  end
+
+  defp extract_position(obs) when is_map(obs) do
+    Map.get(obs, :position) || get_in(obs, [:self, :position]) ||
+      get_in(obs, ["self", "position"])
+  end
+
+  defp extract_position(_), do: nil
 
   defp render_observe_snapshot(state) do
     base = state.observation || %{}

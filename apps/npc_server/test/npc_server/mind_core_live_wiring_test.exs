@@ -1,0 +1,688 @@
+Code.require_file("../support/npc_world.exs", __DIR__)
+
+defmodule NpcServer.MindCoreLiveWiringTest do
+  @moduledoc """
+  MindCore P3-A 实跑接线测试（红先于绿）：
+  1. `DeepSeek.chat_once/4` 对 DeepSeek 官方入口自动归一化 `/beta` 路径，且不改写本地/自定义地址；
+     `DeepSeek.run_session/7` 为 `:outer` / `:inner` 缺省设置 `reasoning_effort`（`"low"` / `"high"`）；
+  2. `Brain.MindCore` 真实 Jev 路径（无 `jev_fn`/`tier_fn` 替身）改走 `Jev.request_selection/4` + `Jev.top1/1`，
+     兼容 TypeSafe `:answers`（含置信度 0.60 < 0.85）与 `:openai` 两种应答形状；
+  3. `MindCore.WorldQuery.run/6` 对真实 `NpcWorld`（`VoxelRegion.World` + `Scene`）执行只读查询
+     （`query_balances` / `read_catalog` / `inspect` / `look` / `survey` / `find_route`），返回值可安全 `Jason.encode!`；
+  4. `MindCore.WorldQuery.enrich_candidates_ctx/6` + `Candidates.list/2` 对真实 `NpcWorld` 自动拉取材料目录，
+     为 `eat` 的 `:held_material` 槽仅列出可食蕨类（34），排除石料（11）；
+  5. `Brain.MindCore` 真实表思考路径（无 `outer_fn`/`query_fn` 替身）开启 `with_atoms: true`、发送升级后的英文提示词，
+     并在多轮会话里通过缺省 `WorldQuery` 成功调用 `query_balances` 与 `read_catalog`。
+  """
+  use ExUnit.Case, async: false
+
+  alias NpcServer.{Brain, NpcWorld, Secret}
+  alias NpcServer.MindCore.{Accept, Candidates, DeepSeek, Formats, G0, Store, WorldQuery}
+  alias VoxelRegion.World
+
+  @moduletag :t0
+  @moduletag :capture_log
+
+  @serving 262_144
+  @fern %{
+    display_name: "Fern",
+    food: %{protein_g: 1.38, energy_j: 42_705.36},
+    place_units: @serving
+  }
+
+  defp base_profile(extra) do
+    Map.merge(
+      %{
+        cid: 9501,
+        who: "Lin, a calm resident",
+        groups: [:move, :sense, :act, :build, :inventory, :dialogue, :skill],
+        tools: %{1 => "Pickaxe"},
+        skills: %{build: %{}, gather: %{}, travel: %{}, dig_cell: %{}}
+      },
+      extra
+    )
+  end
+
+  defp ok_chat_response(content \\ "ok") do
+    {:ok,
+     %{
+       "model" => "deepseek-chat",
+       "usage" => %{"prompt_tokens" => 100, "completion_tokens" => 20},
+       "choices" => [
+         %{
+           "finish_reason" => "stop",
+           "message" => %{"role" => "assistant", "content" => content}
+         }
+       ]
+     }}
+  end
+
+  # ---------------------------------------------------------------- 1. DeepSeek /beta URL 归一化与缺省 reasoning_effort
+
+  describe "1. DeepSeek /beta URL 归一化与缺省 reasoning_effort" do
+    test "api.deepseek.com /v1/chat 与 /chat 自动归一化到 /beta/chat，自定义/回环地址保持不变" do
+      owner = self()
+
+      request_stub = fn ep, body ->
+        send(owner, {:captured_req, ep.url, body})
+        ok_chat_response()
+      end
+
+      cases = [
+        {"https://api.deepseek.com/v1/chat/completions",
+         "https://api.deepseek.com/beta/chat/completions"},
+        {"https://api.deepseek.com/chat/completions",
+         "https://api.deepseek.com/beta/chat/completions"},
+        {"https://api.deepseek.com/beta/chat/completions",
+         "https://api.deepseek.com/beta/chat/completions"},
+        {"http://127.0.0.1:9999/chat", "http://127.0.0.1:9999/chat"}
+      ]
+
+      for {input_url, expected_url} <- cases do
+        ep = %{url: input_url, key: Secret.wrap("sk-test"), model: "deepseek-chat"}
+
+        assert {:ok, _} =
+                 DeepSeek.chat_once(ep, [%{"role" => "user", "content" => "hi"}], [],
+                   request: request_stub
+                 )
+
+        assert_receive {:captured_req, ^expected_url, _body}, 1_000
+      end
+    end
+
+    test "run_session 未显式配置 reasoning_effort 时 :outer 缺省 low、:inner 缺省 high，显式配置优先" do
+      owner = self()
+
+      request_stub = fn _ep, body ->
+        send(owner, {:captured_effort, Map.get(body, :reasoning_effort)})
+        ok_chat_response()
+      end
+
+      store = Store.new(experiences: G0.experiences())
+
+      ep = %{
+        url: "http://127.0.0.1:9999/beta/chat/completions",
+        key: Secret.wrap("k"),
+        model: "deepseek-chat"
+      }
+
+      assert {:ok, ^store, _} =
+               DeepSeek.run_session(store, :outer, ep, "sys", "user", [], request: request_stub)
+
+      assert_receive {:captured_effort, "low"}, 1_000
+
+      assert {:ok, ^store, _} =
+               DeepSeek.run_session(store, :inner, ep, "sys", "user", [], request: request_stub)
+
+      assert_receive {:captured_effort, "high"}, 1_000
+
+      # 显式指定优先
+      ep_medium = Map.put(ep, :reasoning_effort, "medium")
+
+      assert {:ok, ^store, _} =
+               DeepSeek.run_session(store, :outer, ep_medium, "sys", "user", [],
+                 request: request_stub
+               )
+
+      assert_receive {:captured_effort, "medium"}, 1_000
+    end
+  end
+
+  # ---------------------------------------------------------------- 2. Brain.MindCore 真实 Jev 路径
+
+  describe "2. Brain.MindCore 真实 Jev 路径（无 jev_fn/tier_fn 替身）" do
+    test "TypeSafe :answers 在 confidence=0.60 (< 0.85) 时对 fact_stop / tier / slot 均正确生效" do
+      owner = self()
+
+      request_stub = fn ep, payload ->
+        send(owner, {:jev_answers_req, ep.url, payload})
+        criteria = get_in(payload, [:questions, :activity, :criteria]) || %{}
+
+        choice =
+          cond do
+            Map.has_key?(criteria, "stop_and_think") -> "stop_and_think"
+            Map.has_key?(criteria, "3") -> "3"
+            Map.has_key?(criteria, "v1") -> "v1"
+            true -> "none_fits"
+          end
+
+        {:ok,
+         %{
+           "answers" => %{
+             "activity" => %{
+               "type" => "choice",
+               "choice" => choice,
+               "confidence" => 0.60
+             }
+           }
+         }}
+      end
+
+      profile =
+        base_profile(%{
+          jev: %{
+            url: "http://127.0.0.1:9999/answers",
+            key: Secret.wrap("jev-key"),
+            model: "jev-test",
+            lane: :interactive
+          },
+          request: request_stub,
+          # 仅替身 outer_fn，验证 fact_stop -> tier -> slot 全部走真实 Jev 路径
+          outer_fn: fn store, reason, _meta, ctx ->
+            send(owner, {:outer_triggered, reason})
+
+            if map_size(store.tree) == 0 do
+              {:ok, next_store, _} =
+                Accept.accept(
+                  store,
+                  :outer,
+                  "add_plan_item",
+                  %{
+                    "what" => "eat fern",
+                    "why" => "hungry",
+                    "how" => %{"way" => "eat"},
+                    "bindings" => [],
+                    "window" => nil,
+                    "not_before" => nil,
+                    "parent" => nil,
+                    "after" => []
+                  },
+                  ctx.now,
+                  ctx.profile
+                )
+
+              {:ok, next_store}
+            else
+              {:ok, store}
+            end
+          end,
+          candidates_fn: fn spec, _ctx ->
+            %{
+              listed: [%{key: "v1", text: "Fern (id=34)", args: %{hd(spec.params) => 34}}],
+              total: 1,
+              note: nil,
+              none_because: nil
+            }
+          end
+        })
+
+      state = Brain.MindCore.init(profile)
+
+      obs = %{
+        self: %{entity_id: 9501, position: {0.0, 65.0, 0.0}},
+        entities: [],
+        balances: [%{material: 34, balance: @serving, cost: @serving}],
+        world_time: %{day: 1, minute_of_day: 480}
+      }
+
+      # 1) 写入一条未判 :heard 事实，应触发真实 Jev fact_stop 并以 confidence=0.60 判 :stop_and_think
+      {_cmds, state} = Brain.MindCore.handle_event({:observation, obs}, state)
+      assert_receive {:outer_triggered, :plan_empty}, 2_000
+      assert_receive {:mind_core, _, {:outer_done, _}} = outer_msg, 2_000
+      {_cmds, state} = Brain.MindCore.handle_event(outer_msg, state)
+
+      # 2) 新计划项触发真实 Jev tier（confidence=0.60），评档结果应为 3（而非旧逻辑退回的 2）
+      assert_receive {:jev_answers_req, _, _}, 2_000
+      assert_receive {:mind_core, _, {:tier, root_id, 3}} = tier_msg, 2_000
+      {_cmds, state} = Brain.MindCore.handle_event(tier_msg, state)
+      assert state.store.tier[root_id] == 3
+
+      # 3) 未绑槽触发真实 Jev slot（confidence=0.60），应选中 "v1" 并发出 eat(34) 命令
+      assert_receive {:jev_answers_req, _, _}, 2_000
+      assert_receive {:mind_core, _, {:jev, :slot, _fid, _spec, _listing, "v1"}} = slot_msg, 2_000
+      {cmds, state} = Brain.MindCore.handle_event(slot_msg, state)
+      assert Enum.any?(cmds, &(&1.verb == :eat and &1.material == 34))
+
+      # 4) 投递来话验证 fact_stop 在 confidence=0.60 时返回 :stop_and_think
+      {_cmds, state} =
+        Brain.MindCore.handle_event(
+          {:heard,
+           %{
+             speaker_id: 500,
+             speaker_name: "Alice",
+             conversation_id: 12,
+             target_id: 9501,
+             turn: 1,
+             text: "Wait a second!"
+           }},
+          state
+        )
+
+      assert_receive {:jev_answers_req, _, _}, 2_000
+
+      assert_receive {:mind_core, _, {:jev, :fact_stop, _fact_id, :stop_and_think}} = fs_msg,
+                     2_000
+
+      {_cmds, _state} = Brain.MindCore.handle_event(fs_msg, state)
+      assert_receive {:outer_triggered, :stop_and_think}, 2_000
+    end
+
+    test "OpenAI 兼容 :openai 形状对 fact_stop / tier / slot 同样正确生效" do
+      request_stub = fn _ep, payload ->
+        sys = payload.messages |> hd() |> Map.fetch!(:content)
+
+        choice =
+          cond do
+            String.contains?(sys, "- stop_and_think:") -> "stop_and_think"
+            String.contains?(sys, "- 4:") -> "4"
+            String.contains?(sys, "- v1:") -> "v1"
+            true -> "none_fits"
+          end
+
+        {:ok,
+         %{
+           "choices" => [
+             %{
+               "finish_reason" => "stop",
+               "message" => %{
+                 "content" =>
+                   Jason.encode!(%{
+                     "choice" => choice,
+                     "confidence" => 0.62,
+                     "reason" => "best fit"
+                   })
+               }
+             }
+           ]
+         }}
+      end
+
+      profile =
+        base_profile(%{
+          jev: %{
+            api: :openai,
+            url: "http://127.0.0.1:9999/chat/completions",
+            key: Secret.wrap("jev-key"),
+            model: "deepseek-flash",
+            lane: :interactive
+          },
+          request: request_stub,
+          outer_fn: fn store, _reason, _meta, ctx ->
+            if map_size(store.tree) == 0 do
+              {:ok, next_store, _} =
+                Accept.accept(
+                  store,
+                  :outer,
+                  "add_plan_item",
+                  %{
+                    "what" => "eat fern",
+                    "why" => "urgent",
+                    "how" => %{"way" => "eat"},
+                    "bindings" => [],
+                    "window" => nil,
+                    "not_before" => nil,
+                    "parent" => nil,
+                    "after" => []
+                  },
+                  ctx.now,
+                  ctx.profile
+                )
+
+              {:ok, next_store}
+            else
+              {:ok, store}
+            end
+          end,
+          candidates_fn: fn spec, _ctx ->
+            %{
+              listed: [%{key: "v1", text: "Fern (id=34)", args: %{hd(spec.params) => 34}}],
+              total: 1,
+              note: nil,
+              none_because: nil
+            }
+          end
+        })
+
+      state = Brain.MindCore.init(profile)
+
+      obs = %{
+        self: %{entity_id: 9501, position: {0.0, 65.0, 0.0}},
+        entities: [],
+        balances: [%{material: 34, balance: @serving, cost: @serving}],
+        world_time: %{day: 1, minute_of_day: 480}
+      }
+
+      {_cmds, state} = Brain.MindCore.handle_event({:observation, obs}, state)
+      assert_receive {:mind_core, _, {:outer_done, _}} = outer_msg, 2_000
+      {_cmds, state} = Brain.MindCore.handle_event(outer_msg, state)
+
+      assert_receive {:mind_core, _, {:tier, root_id, 4}} = tier_msg, 2_000
+      {_cmds, state} = Brain.MindCore.handle_event(tier_msg, state)
+      assert state.store.tier[root_id] == 4
+
+      assert_receive {:mind_core, _, {:jev, :slot, _fid, _spec, _listing, "v1"}} = slot_msg, 2_000
+      {cmds, state} = Brain.MindCore.handle_event(slot_msg, state)
+      assert Enum.any?(cmds, &(&1.verb == :eat and &1.material == 34))
+
+      {_cmds, _state} =
+        Brain.MindCore.handle_event(
+          {:heard,
+           %{
+             speaker_id: 500,
+             speaker_name: "Alice",
+             conversation_id: 13,
+             target_id: 9501,
+             turn: 1,
+             text: "Hello!"
+           }},
+          state
+        )
+
+      assert_receive {:mind_core, _, {:jev, :fact_stop, _fact_id, :stop_and_think}}, 2_000
+    end
+  end
+
+  # ---------------------------------------------------------------- 3. WorldQuery.run 真实 World 只读查询
+
+  describe "3. WorldQuery.run 真实 World 只读查询与 JSON 编码安全" do
+    test "对真实 NpcWorld 执行 query_balances / read_catalog / inspect / look / survey / find_route 全部返回可 Jason.encode! 的 map" do
+      fixture = NpcWorld.start(material_rows: %{34 => @fern}, production_materials: [11, 34])
+      cid = 9502
+      pos = {4.0, 65.0, 10.0}
+      profile = base_profile(%{cid: cid, world_ref: fixture.world})
+
+      {:ok, _} =
+        World.material_supply(fixture.world, cid, "wq-supply", %{11 => 512, 34 => @serving})
+
+      # query_balances
+      assert {:ok, bal_data} =
+               WorldQuery.run(fixture.world, cid, pos, profile, "query_balances", %{
+                 "atom" => "query_balances"
+               })
+
+      assert is_binary(Jason.encode!(bal_data))
+      assert Enum.any?(bal_data.balances, &(&1.material == 34 and &1.balance == @serving))
+      assert Enum.all?(bal_data.balances, &(&1.balance > 0))
+
+      # read_catalog: materials / tools / prefabs
+      assert {:ok, mats_data} =
+               WorldQuery.run(fixture.world, cid, pos, profile, "read_catalog", %{
+                 "what" => "materials",
+                 "definition" => nil
+               })
+
+      assert is_binary(Jason.encode!(mats_data))
+      fern_row = Enum.find(mats_data.materials, &(&1.material == 34))
+      assert fern_row != nil and fern_row.edible != nil
+
+      assert {:ok, tools_data} =
+               WorldQuery.run(fixture.world, cid, pos, profile, "read_catalog", %{
+                 "what" => "tools",
+                 "definition" => nil
+               })
+
+      assert is_binary(Jason.encode!(tools_data))
+      assert Enum.any?(tools_data.tools, &(&1.tool_id == 1))
+
+      assert {:ok, prefabs_data} =
+               WorldQuery.run(fixture.world, cid, pos, profile, "read_catalog", %{
+                 "what" => "prefabs",
+                 "definition" => nil
+               })
+
+      assert is_binary(Jason.encode!(prefabs_data))
+      assert is_list(prefabs_data.prefabs)
+
+      # inspect
+      assert {:ok, inspect_data} =
+               WorldQuery.run(fixture.world, cid, pos, profile, "inspect", %{"atom" => "inspect"})
+
+      assert is_binary(Jason.encode!(inspect_data))
+      assert is_integer(inspect_data.seq)
+      assert is_list(inspect_data.attachments)
+      assert is_list(inspect_data.components)
+      assert is_list(inspect_data.cells)
+
+      # look
+      assert {:ok, look_data} =
+               WorldQuery.run(fixture.world, cid, pos, profile, "look", %{
+                 "x0" => 3,
+                 "y0" => 63,
+                 "z0" => 9,
+                 "x1" => 5,
+                 "y1" => 65,
+                 "z1" => 11
+               })
+
+      assert is_binary(Jason.encode!(look_data))
+      assert is_integer(look_data.seq)
+      assert is_map(look_data.solid)
+
+      # survey
+      assert {:ok, survey_data} =
+               WorldQuery.run(fixture.world, cid, pos, profile, "survey", %{
+                 "x0" => 2,
+                 "z0" => 8,
+                 "x1" => 6,
+                 "z1" => 12
+               })
+
+      assert is_binary(Jason.encode!(survey_data))
+      assert is_list(survey_data.rows)
+
+      # find_route
+      assert {:ok, route_data} =
+               WorldQuery.run(fixture.world, cid, pos, profile, "find_route", %{
+                 "x0" => 6,
+                 "z0" => 10,
+                 "x1" => 8,
+                 "z1" => 12,
+                 "tool_id" => 1
+               })
+
+      assert is_binary(Jason.encode!(route_data))
+      assert is_list(route_data.routes)
+    end
+  end
+
+  # ---------------------------------------------------------------- 4. WorldQuery.enrich_candidates_ctx 真实 World 进食过滤
+
+  describe "4. WorldQuery.enrich_candidates_ctx 自动补齐材料目录并过滤进食候选" do
+    test "持石料(11)与可食蕨类(34)时，eat 的 :held_material 槽仅列出蕨类(34)" do
+      fixture = NpcWorld.start(material_rows: %{34 => @fern}, production_materials: [11, 34])
+      cid = 9503
+      pos = {4.0, 65.0, 10.0}
+      profile = base_profile(%{cid: cid, world_ref: fixture.world})
+
+      {:ok, _} =
+        World.material_supply(fixture.world, cid, "eat-enrich", %{11 => 1024, 34 => @serving})
+
+      store = Store.new(experiences: G0.experiences())
+      [spec] = Formats.way_slots(store, "eat", profile)
+      assert spec.sem == :held_material
+
+      raw_ctx = %{
+        store: store,
+        way: "eat",
+        profile: profile,
+        observe: %{
+          cid: cid,
+          self: %{entity_id: cid, position: pos},
+          balances: [
+            %{material: 11, balance: 1024, cost: 512},
+            %{material: 34, balance: @serving, cost: @serving}
+          ]
+        }
+      }
+
+      enriched = WorldQuery.enrich_candidates_ctx(spec, raw_ctx, fixture.world, cid, pos, profile)
+      assert is_list(enriched[:materials])
+
+      listing = Candidates.list(spec, enriched)
+      assert length(listing.listed) == 1
+      assert hd(listing.listed).args == %{"material" => 34}
+    end
+  end
+
+  # ---------------------------------------------------------------- 5. Brain.MindCore 真实 run_real_outer 多轮查询闭环
+
+  describe "5. Brain.MindCore 真实 run_real_outer（无 outer_fn/query_fn 替身）" do
+    test "发送 with_atoms: true 与升级提示词，并在多轮 DeepSeek 会话里通过缺省 WorldQuery 调用 query_balances 与 read_catalog" do
+      fixture = NpcWorld.start(material_rows: %{34 => @fern}, production_materials: [11, 34])
+      cid = 9504
+      pos = {4.0, 65.0, 10.0}
+      owner = self()
+      round = start_supervised!({Agent, fn -> 0 end})
+
+      {:ok, _} =
+        World.material_supply(fixture.world, cid, "outer-live", %{11 => 512, 34 => @serving})
+
+      request_stub = fn ep, payload ->
+        n = Agent.get_and_update(round, fn c -> {c + 1, c + 1} end)
+        send(owner, {:real_outer_round, n, ep.url, payload})
+
+        case n do
+          1 ->
+            {:ok,
+             %{
+               "model" => "deepseek-chat",
+               "usage" => %{"prompt_tokens" => 500, "completion_tokens" => 60},
+               "choices" => [
+                 %{
+                   "finish_reason" => "tool_calls",
+                   "message" => %{
+                     "role" => "assistant",
+                     "content" => nil,
+                     "tool_calls" => [
+                       %{
+                         "id" => "q_bal",
+                         "type" => "function",
+                         "function" => %{
+                           "name" => "query_balances",
+                           "arguments" => Jason.encode!(%{"atom" => "query_balances"})
+                         }
+                       },
+                       %{
+                         "id" => "q_cat",
+                         "type" => "function",
+                         "function" => %{
+                           "name" => "read_catalog",
+                           "arguments" =>
+                             Jason.encode!(%{"what" => "materials", "definition" => nil})
+                         }
+                       }
+                     ]
+                   }
+                 }
+               ]
+             }}
+
+          2 ->
+            {:ok,
+             %{
+               "model" => "deepseek-chat",
+               "usage" => %{"prompt_tokens" => 620, "completion_tokens" => 70},
+               "choices" => [
+                 %{
+                   "finish_reason" => "tool_calls",
+                   "message" => %{
+                     "role" => "assistant",
+                     "content" => nil,
+                     "tool_calls" => [
+                       %{
+                         "id" => "plan_eat",
+                         "type" => "function",
+                         "function" => %{
+                           "name" => "add_plan_item",
+                           "arguments" =>
+                             Jason.encode!(%{
+                               "what" => "eat fern",
+                               "why" => "stay fed",
+                               "how" => %{"way" => "eat_servings"},
+                               "bindings" => [
+                                 %{"param" => "material", "value" => 34},
+                                 %{"param" => "servings", "value" => 1}
+                               ],
+                               "window" => nil,
+                               "not_before" => nil,
+                               "parent" => nil,
+                               "after" => []
+                             })
+                         }
+                       }
+                     ]
+                   }
+                 }
+               ]
+             }}
+
+          3 ->
+            ok_chat_response("Checked balances and material catalog, planned eating fern.")
+        end
+      end
+
+      profile =
+        base_profile(%{
+          cid: cid,
+          world_ref: fixture.world,
+          outer_endpoint: %{
+            url: "https://api.deepseek.com/v1/chat/completions",
+            key: Secret.wrap("sk-test"),
+            model: "deepseek-chat"
+          },
+          request: request_stub
+        })
+
+      state = Brain.MindCore.init(profile)
+
+      obs = %{
+        self: %{entity_id: cid, scene_id: 1, position: pos},
+        entities: [],
+        balances: [],
+        world_time: %{day: 1, minute_of_day: 480}
+      }
+
+      {_cmds, state} = Brain.MindCore.handle_event({:observation, obs}, state)
+
+      assert_receive {:real_outer_round, 1, url1, req1}, 3_000
+      assert url1 == "https://api.deepseek.com/beta/chat/completions"
+      assert req1.reasoning_effort == "low"
+
+      [sys_msg, user_msg] = req1.messages
+      assert sys_msg["role"] == "system"
+      assert String.contains?(sys_msg["content"], "add_plan_item")
+      assert String.contains?(sys_msg["content"], "fill_slot")
+      assert String.contains?(sys_msg["content"], "conversation_id")
+
+      assert user_msg["role"] == "user"
+      assert String.contains?(user_msg["content"], "# Basic actions the world provides")
+
+      assert_receive {:real_outer_round, 2, _url2, req2}, 3_000
+      tool_msgs = Enum.filter(req2.messages, &(&1["role"] == "tool"))
+      assert length(tool_msgs) == 2
+
+      bal_reply =
+        tool_msgs
+        |> Enum.find(&(&1["tool_call_id"] == "q_bal"))
+        |> Map.fetch!("content")
+        |> Jason.decode!()
+
+      assert bal_reply["ok"] == true
+      assert Enum.any?(bal_reply["data"]["balances"], &(&1["material"] == 34))
+
+      cat_reply =
+        tool_msgs
+        |> Enum.find(&(&1["tool_call_id"] == "q_cat"))
+        |> Map.fetch!("content")
+        |> Jason.decode!()
+
+      assert cat_reply["ok"] == true
+
+      assert Enum.any?(
+               cat_reply["data"]["materials"],
+               &(&1["material"] == 34 and &1["edible"] != nil)
+             )
+
+      assert_receive {:real_outer_round, 3, _url3, _req3}, 3_000
+
+      assert_receive {:mind_core, _, {:outer_done, {:ok, _store, stats}}} = done_msg, 3_000
+      assert stats.queries == 2
+      assert stats.accepted == 1
+      assert stats.rejected == 0
+
+      {_cmds, state} = Brain.MindCore.handle_event(done_msg, state)
+      assert map_size(state.store.tree) == 1
+      assert state.store.awaiting_thought == nil
+    end
+  end
+end

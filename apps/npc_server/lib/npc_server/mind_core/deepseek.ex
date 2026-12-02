@@ -16,6 +16,7 @@ defmodule NpcServer.MindCore.DeepSeek do
   @default_max_tokens 8192
   @default_max_rounds %{outer: 6, inner: 3}
   @default_lane %{outer: :interactive, inner: :background}
+  @default_reasoning_effort %{outer: "low", inner: "high"}
 
   @mind_op_names MapSet.new([
                    "write_journal",
@@ -62,7 +63,7 @@ defmodule NpcServer.MindCore.DeepSeek do
       when is_map(endpoint) and is_list(messages) and is_list(tools) and is_list(opts) do
     request_fn = Keyword.get(opts, :request, &Http.request/2)
     lane = Keyword.get(opts, :lane, Map.get(endpoint, :lane, :background))
-    ep = Map.put(endpoint, :lane, lane)
+    ep = endpoint |> Map.put(:lane, lane) |> normalize_endpoint_url()
     payload = build_payload(ep, messages, tools, opts)
 
     scope = %{
@@ -132,6 +133,7 @@ defmodule NpcServer.MindCore.DeepSeek do
           opts
           |> Keyword.put(:lane, lane)
           |> Keyword.put_new(:operation, :"mind_core_#{origin}")
+          |> maybe_put_default_effort(endpoint, origin)
 
         messages = [
           %{"role" => "system", "content" => system_prompt},
@@ -158,6 +160,43 @@ defmodule NpcServer.MindCore.DeepSeek do
   end
 
   # ---------------------------------------------------------------- 内部：请求构造与响应解码
+
+  # DeepSeek 严格工具模式须经 `/beta` 入口；仅对官方域名改写 `/chat` 与 `/v1/chat`，本地回环与自定义代理原样保留。
+  defp normalize_endpoint_url(%{url: url} = endpoint) when is_binary(url),
+    do: %{endpoint | url: normalize_beta_url(url)}
+
+  defp normalize_endpoint_url(endpoint), do: endpoint
+
+  defp normalize_beta_url(url) do
+    uri = URI.parse(url)
+
+    if uri.host == "api.deepseek.com" and is_binary(uri.path) do
+      new_path =
+        cond do
+          uri.path == "/chat" or String.starts_with?(uri.path, "/chat/") ->
+            "/beta" <> uri.path
+
+          uri.path == "/v1/chat" or String.starts_with?(uri.path, "/v1/chat/") ->
+            "/beta" <> String.replace_prefix(uri.path, "/v1", "")
+
+          true ->
+            uri.path
+        end
+
+      if new_path == uri.path, do: url, else: URI.to_string(%{uri | path: new_path})
+    else
+      url
+    end
+  end
+
+  # 未在 endpoint 或 opts 显式指定思考档位时，表思考缺省 "low"、里思考缺省 "high"（M-3e D-10）。
+  defp maybe_put_default_effort(opts, endpoint, origin) do
+    if Keyword.has_key?(opts, :reasoning_effort) or Map.get(endpoint, :reasoning_effort) != nil do
+      opts
+    else
+      Keyword.put(opts, :reasoning_effort, Map.fetch!(@default_reasoning_effort, origin))
+    end
+  end
 
   defp build_payload(endpoint, messages, tools, opts) do
     base = %{

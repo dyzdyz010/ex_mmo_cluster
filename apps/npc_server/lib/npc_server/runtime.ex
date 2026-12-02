@@ -66,11 +66,24 @@ defmodule NpcServer.Runtime do
           life
         end
 
+      # MindCore 通过权威路由解析 `world_ref` 做只读查询与槽位补齐，启动时继承 Body 上下文的 cid / scene_id / router。
+      init_profile =
+        if backend == NpcServer.Brain.MindCore and is_map(context) do
+          Enum.reduce([:cid, :scene_id, :router], profile, fn key, acc ->
+            case {Map.get(acc, key), Map.get(context, key)} do
+              {nil, val} when val != nil -> Map.put(acc, key, val)
+              _ -> acc
+            end
+          end)
+        else
+          profile
+        end
+
       loop(%{
         body: body,
         context: context,
         backend: backend,
-        mind: backend.init(profile),
+        mind: backend.init(init_profile),
         life: life,
         life_state: nil,
         life_thanks: 0,
