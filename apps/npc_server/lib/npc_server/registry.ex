@@ -67,7 +67,8 @@ defmodule NpcServer.Registry do
     "travel" => :travel,
     "design_house" => :design_house
   }
-  @design_budget %{rounds: 12, tokens: 240_000, max_output_tokens: 4096}
+  # 缺省 24 轮 / 1_000_000 总 token / 单轮最大输出 32_768，支持四层以上复杂建筑的多轮 edit → check → repair → publish。
+  @design_budget %{rounds: 24, tokens: 1_000_000, max_output_tokens: 32_768}
   # 统一形态的候选活动可用的技能：都不需要模型接口（design_house 要 LLM，不在其中）。
   @activity_skills %{
     "build" => :build,

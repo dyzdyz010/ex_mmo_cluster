@@ -458,10 +458,10 @@ defmodule NpcServer.NpcRegistryTest do
         assert {Brain.Llm, %{skills: %{build: %{}, design_house: %{budget: budget}}} = profile} =
                  NpcRegistry.brain("llm", Map.put(params, "design_budget", %{"rounds" => 3}))
 
-        assert budget == %{rounds: 3, tokens: 240_000, max_output_tokens: 4096}
+        assert budget == %{rounds: 3, tokens: 1_000_000, max_output_tokens: 32_768}
         assert "design_house" in Enum.map(NpcServer.Abilities.tools(profile), & &1.name)
 
-        assert {Brain.Llm, %{skills: %{design_house: %{budget: %{rounds: 12}}}}} =
+        assert {Brain.Llm, %{skills: %{design_house: %{budget: %{rounds: 24}}}}} =
                  NpcRegistry.brain("llm", params)
 
         for bad <- [%{"rounds" => 0}, %{"tokens" => "many"}] do

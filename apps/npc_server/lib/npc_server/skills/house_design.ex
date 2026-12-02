@@ -48,9 +48,10 @@ defmodule NpcServer.Skills.HouseDesign do
     }
   end
 
-  # 复杂多层建筑的单轮几何 edit 可能生成数千输出 token，耗时超过 Http 缺省 60s；
-  # 设计工作台本身运行在后台技能进程里，使用 :background 车道与 180s 单轮超时，避免误杀长几何编辑或挤占交互车道。
-  @design_timeout_ms 180_000
+  # 复杂多层建筑的单轮几何 edit 可能生成大量输出 token，耗时超过 Http 缺省 60s；
+  # 设计工作台运行在后台技能进程里，使用 :background 车道与 300s 单轮超时（可用 NPC_HOUSE_DESIGN_TIMEOUT_MS 覆写），
+  # 并支持可选 NPC_HOUSE_DESIGN_THINKING=disabled 关闭思考模式以加快多层建筑的 edit → check → repair 迭代。
+  @design_timeout_ms 300_000
 
   @impl true
   def run(context, %{"goal" => goal, "anchor_micro" => anchor, "orientation" => o}, config)
@@ -61,8 +62,9 @@ defmodule NpcServer.Skills.HouseDesign do
     endpoint =
       if is_map(raw_endpoint) do
         raw_endpoint
-        |> Map.put_new(:timeout_ms, @design_timeout_ms)
+        |> Map.put_new(:timeout_ms, design_timeout_ms())
         |> Map.put(:lane, :background)
+        |> maybe_put_design_thinking()
       else
         nil
       end
@@ -324,8 +326,14 @@ defmodule NpcServer.Skills.HouseDesign do
 
                 case execute(name, params, context, args, state) do
                   {:continue, result, next} ->
+                    extra =
+                      case result do
+                        %{check: %{reasons: reasons}} -> " reasons=#{inspect(reasons)}"
+                        _ -> ""
+                      end
+
                     Logger.info(
-                      "npc_house_design_step cid=#{inspect(context.actor.cid)} round=#{next.metrics.rounds} tool=#{name} ok=#{inspect(Map.get(result, :ok))} failed_checks=#{next.metrics.failed_checks} tokens=#{next.metrics.total_tokens}"
+                      "npc_house_design_step cid=#{inspect(context.actor.cid)} round=#{next.metrics.rounds} tool=#{name} ok=#{inspect(Map.get(result, :ok))} failed_checks=#{next.metrics.failed_checks} tokens=#{next.metrics.total_tokens}#{extra}"
                     )
 
                     result =
@@ -418,18 +426,48 @@ defmodule NpcServer.Skills.HouseDesign do
         }
       end)
 
-    effort =
-      Map.get(context.endpoint, :reasoning_effort) || Map.get(context.endpoint, :effort) || "low"
-
-    %{
+    base = %{
       model: context.endpoint.model,
       messages: [%{"role" => "system", "content" => instructions()} | state.history],
       tools: chat_tools,
       tool_choice: "auto",
-      reasoning_effort: to_string(effort),
       max_tokens:
         min(context.budget.max_output_tokens, context.budget.tokens - state.metrics.total_tokens)
     }
+
+    # 关思考（`endpoint.thinking == "disabled"`）时发 DeepSeek 的 `thinking` 开关、不发 `reasoning_effort`（与 NpcServer.Jev 同契约）。
+    case Map.get(context.endpoint, :thinking) do
+      "disabled" ->
+        Map.put(base, :thinking, %{type: "disabled"})
+
+      _ ->
+        effort =
+          Map.get(context.endpoint, :reasoning_effort) || Map.get(context.endpoint, :effort) ||
+            "low"
+
+        Map.put(base, :reasoning_effort, to_string(effort))
+    end
+  end
+
+  defp design_timeout_ms do
+    case System.get_env("NPC_HOUSE_DESIGN_TIMEOUT_MS") do
+      val when is_binary(val) and val != "" ->
+        case Integer.parse(val) do
+          {n, ""} when n > 0 -> n
+          _ -> @design_timeout_ms
+        end
+
+      _ ->
+        @design_timeout_ms
+    end
+  end
+
+  defp maybe_put_design_thinking(endpoint) do
+    case System.get_env("NPC_HOUSE_DESIGN_THINKING") do
+      "disabled" -> Map.put(endpoint, :thinking, "disabled")
+      "enabled" -> Map.delete(endpoint, :thinking)
+      _ -> endpoint
+    end
   end
 
   defp usage(

@@ -972,6 +972,69 @@ defmodule NpcServer.NpcSkillDesignTest do
   end
 
   @tag :design_skill
+  @tag :real_ground
+  test "Chat Completions mode sends thinking disabled without reasoning_effort when endpoint.thinking == disabled",
+       c do
+    assert {:ok, _} =
+             World.material_supply(c.world, 1001, "chat-house-nothink", %{11 => 33 * 512})
+
+    opened = [
+      %{op: "walls", min: [0, 0, 0], max: [2, 2, 2], material: 11},
+      %{op: "fill", min: [0, 3, 0], max: [2, 3, 2], material: 11},
+      %{op: "clear", min: [1, 0, 0], max: [1, 1, 0]}
+    ]
+
+    chat_answer = fn n, name, arguments ->
+      %{
+        "choices" => [
+          %{
+            "message" => %{
+              "role" => "assistant",
+              "content" => nil,
+              "tool_calls" => [
+                %{
+                  "id" => "call_#{n}",
+                  "type" => "function",
+                  "function" => %{
+                    "name" => name,
+                    "arguments" => Jason.encode!(arguments)
+                  }
+                }
+              ]
+            },
+            "finish_reason" => "tool_calls"
+          }
+        ],
+        "usage" => %{"prompt_tokens" => 100, "completion_tokens" => 20, "total_tokens" => 120}
+      }
+    end
+
+    endpoint = %{
+      api: :openai,
+      url: "https://api.deepseek.com/chat/completions",
+      model: "deepseek-flash",
+      thinking: "disabled",
+      reasoning_effort: "low"
+    }
+
+    context =
+      c
+      |> Map.put(:endpoint, endpoint)
+      |> script([
+        chat_answer.(1, "edit", %{ops: opened}),
+        chat_answer.(2, "check", checks()),
+        chat_answer.(3, "publish", %{})
+      ])
+
+    assert {:ok, result} = Design.run(context, args())
+    assert <<_::256>> = result.definition_id
+
+    assert_receive {:model_request, r1}
+    assert r1.thinking == %{type: "disabled"}
+    refute Map.has_key?(r1, :reasoning_effort)
+  end
+
+  @tag :design_skill
   test "run/3 returns explicit :missing_endpoint when profile has neither endpoint nor outer_endpoint",
        c do
     ctx = Map.put(c, :profile, %{})
