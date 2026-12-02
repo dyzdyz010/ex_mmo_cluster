@@ -42,6 +42,7 @@ defmodule NpcServer.MindCore.Decide do
   def step(%Store{} = store, now, ctx \\ %{}) when is_map(ctx) do
     norm_now = Store.normalize_time(now)
     qv = QueueView.compute(store, norm_now)
+    outer_blocked? = Map.get(ctx, :outer_blocked?, false)
 
     cond do
       # 优先级 1：未判事实（:said / :stuck 恒 judged: true，已自动跳过）
@@ -52,8 +53,8 @@ defmodule NpcServer.MindCore.Decide do
       (unrated = first_unrated_root(store, qv)) != nil ->
         {store, [{:request_tier, unrated}]}
 
-      # 优先级 3：F-8 卡住根（仅在未占用 awaiting_thought 时发起，且 root != nil 不阻塞他根）
-      qv.stuck_roots != [] and store.awaiting_thought == nil ->
+      # 优先级 3：F-8 卡住根（仅在未占用 awaiting_thought 且未处于外思考退避期时发起，且 root != nil 不阻塞他根）
+      qv.stuck_roots != [] and store.awaiting_thought == nil and not outer_blocked? ->
         handle_stuck_root(store, hd(qv.stuck_roots), norm_now)
 
       # 优先级 4：抢占与就绪计划项（受全局 awaiting_thought 门禁保护）
@@ -321,8 +322,8 @@ defmodule NpcServer.MindCore.Decide do
       qv.ready_items != [] ->
         start_or_resume_item(store, hd(qv.ready_items), norm_now, ctx)
 
-      # 优先级 5：计划表空（M-3f D-4）
-      qv.plan_empty? ->
+      # 优先级 5：计划表空（M-3f D-4；处于表思考失败/无进展退避期时暂停触发，防止重试风暴）
+      qv.plan_empty? and not Map.get(ctx, :outer_blocked?, false) ->
         store1 =
           Store.commit!(store, :decide, :set_awaiting_thought, %{
             reason: :stop_and_think,

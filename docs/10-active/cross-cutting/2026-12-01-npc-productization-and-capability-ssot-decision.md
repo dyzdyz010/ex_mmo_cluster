@@ -148,4 +148,19 @@ flowchart LR
   - P2-B：`MindCore.{Formats, Accept}`（直接消费 `Abilities.atom_specs/1` 零手抄表、解放原 8 禁用原子并守 U-13/U-25、`BINDING_VALUE` 支持 `POINT`+`null`、DeepSeek `/beta` `strict_problems == []`、白名单改 `profile.groups` 自动生效）。30/30 绿。
   - P2-C：`MindCore.{Candidates, Render, Decide, Executor}`（`eat` 过滤 `edible`、`site` 过滤保护区与 `EditBounds`、完整生存/受击/对话渲染、漏洞 1 紧急 `{:cancel_outer, _}`、睡眠发 `step_done`、`GoIdle(frame_id)` 隔离、`$result` 数据树管道）。45/45 绿。
   - P2-D：`MindCore.DeepSeek`（`Http`+`ModelUsage`+`SpendBudget`）、`Jev` 50KB 长上下文头、`NpcServer.Brain.MindCore` OTP 运行时（冷重启持久化、空闲感知、异步取消、出错必交回不死锁）、`Registry.brain("mind_core", _)` 与真实 `Body`+`Scene`+`World` 端到端集成测试 `npc_mind_core_integration_test.exs`。107 项全绿，0 编译警告，全量 `mix format --check-formatted` 通过。
-  - 后续：Stage D 真实多 NPC + `voxim_server` release + 真实 Voxim UE 客户端短场景（需实跑授权与真实 DeepSeek/Jev 密钥及对齐 `VOXIM_PRODUCTION_MATERIALS`），以及验证通过后按 G-14 原地替换旧 `"npc"` 内部并退役 `Offers`/`DayPlan`/`Tasks`。
+- 2026-12-02：**Phase 3 实跑前接线补齐 + Stage D 真实世界/真实模型实跑全部通过（G0–G5 全绿）**：
+  - 实跑前接线与缺陷拦截（提交 `5f54b2f7` + 本次退避补丁）：
+    - 新增 `NpcServer.MindCore.WorldQuery`（`run/6` + `enrich_candidates_ctx/6`），把表思考 7 个只读查询与槽位候选上下文全部经权威 `WorldServer.Movement.route/1 → VoxelRegion.World` 接通并统一经 `Context.plain/1` 保 JSON 安全；
+    - `Brain.MindCore` 的 3 路 Jev 调用统一改走 `Jev.body/3` + `Jev.request_selection/4` + `Jev.top1/1`（免于 `verdict/3` 的 0.85 置信度硬拒绝并全量计入 `ModelUsage`；实跑中真实 `jev-1.14.0` 返回了 `0.31`、`0.82`、`0.96` 置信度，验证该改造为关键防线）；
+    - `MindCore.DeepSeek` 自动规范化官方 `api.deepseek.com` 路径至 `/beta/chat/completions` 并补默认 `reasoning_effort`（表 `"low"` / 里 `"high"`）；
+    - `--dry-run` 预演暴露并顺手修复 **表思考失败/无进展 60Hz 重试风暴缺陷**：`Brain.MindCore` 现对 `{:error, _}` 显式打 `npc_mind_core_outer_failed` 告警并进入指数退避（默认 2s 起步、上限 30s），`Decide.step/3` 尊重 `outer_blocked?` 仅阻断 `plan_empty`/`stuck` 重复触发而不阻断紧急来话/受击中断（`mind_core_live_wiring_test.exs` 8/8 红→绿）。
+  - Stage D 实跑证据（驱动与产物位于 `.demo/observe/npc-mindcore-live-20261202/`，含 `plan.md`、`run_live_smoke.exs`、`dry_run-result.json`、`live-result.json`）：
+    - **环境**：真实发布材料/工具目录（`79b3c5d7...fc1.json`，25 种对齐生产材料 + 真实热环境 + 保护区 + 石池水格 `(2,63,0)`）+ 真实 `VoxelRegion.World` + 真实 `SceneServer.Movement.Scene` + 真实 `NpcServer.Body`/`Runtime`/`Brain.MindCore` + 真实 `deepseek-flash`（`/beta` strict）+ 真实 `jev-1.14.0`（TypeSafe `/v1/systemone`）。
+    - **`--dry-run`**：G0–G5 全绿（4.48s，0 报错）。
+    - **`--live`**：G0–G5 一次全绿（49.37s，DeepSeek 11 次全 200 OK、Jev 3 次全 200 OK，0 报错、0 重试）：
+      - **G0/G2**：Body 入场就绪 `[0.5, 64.91, 0.5]`；`read_catalog` 含 Fern(34) `edible` 与 Water(21) `liquid: true`；`inspect` 含保护区且可 JSON 编码；`eat` 候选过滤仅列 `[34]` 不列石头；工具 11（`liquid.scoop`）射线探测水池格 `(2,63,0)` 命中 `material=21, g=0`。
+      - **G1**：真实 `deepseek-flash` 6 轮自主调 `query_balances` / `read_catalog` / `survey` / `note_region` / `note_source` / `inspect` / `look` / `add_plan_item` / `add_command` / `close_plan_item` / `write_journal`，经真实 `jev-1.14.0` 评档（`tier=2, conf=0.31`）后在真实 `VoxelRegion.World` 上实际落块围砌水池石沿（消耗 8,388,608 石料）并产出 `:outcome` 事实。
+      - **G3（含漏洞 1 现网触发）**：注入 Alice 来话 `conversation_id=77` → `jev-1.14.0` 判 `stop_and_think (0.96)` → 立即触发 `npc_mind_core_cancel_outer reason=:heard` 强杀在途 `plan_empty` 表思考 worker → 新表思考携带 `conversation_id=77` 回复 Alice 并准确报出施工后的真实权威库存（8,388,608 石料/煤/蕨草与已建好的水池石沿）。
+      - **G4/G5**：注入受击（`source=600`）与饥饿（`nutrition.hunger`）均写入事实、渲染可见并由 Jev 判停（`0.82`）；Body 停机冷重启后无损恢复 Store（`nodes=3, facts=5, decide_cursor=2`）。
+    - **主机健康基线**：Windows UDP 端口 `115 → 117`（无泄漏），`Tcpip 4266` 最新 `RecordId=130995` 未增长，无残留临时 BEAM 进程。
+  - 后续：多 NPC + `voxim_server` release + 真实 Voxim UE 客户端联机短场景（接 PG/Hindsight 长期记忆），以及验证通过后按 G-14 原地替换旧 `"npc"` 内部并退役 `Offers`/`DayPlan`/`Tasks`。

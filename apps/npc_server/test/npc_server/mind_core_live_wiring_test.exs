@@ -685,4 +685,87 @@ defmodule NpcServer.MindCoreLiveWiringTest do
       assert state.store.awaiting_thought == nil
     end
   end
+
+  # ---------------------------------------------------------------- 6. 表思考失败/无进展指数退避（防重试风暴）
+
+  describe "6. 表思考失败或无进展时的退避保护" do
+    test "outer 返回错误后进入退避期，期间持续观测不重发请求；定时器到期后才重试；新来话仍可即时中断" do
+      test_pid = self()
+      calls = :counters.new(1, [:atomics])
+
+      profile =
+        base_profile(%{
+          cid: 9599,
+          outer_retry_base_ms: 120,
+          outer_fn: fn store, reason, _meta, _ctx ->
+            :counters.add(calls, 1, 1)
+            n = :counters.get(calls, 1)
+            send(test_pid, {:outer_attempt, n, reason})
+            {:error, :malformed_response, store, %{}}
+          end,
+          jev_fn: fn :fact_stop, _ctx -> :stop_and_think end
+        })
+
+      state = Brain.MindCore.init(profile)
+
+      obs = %{
+        self: %{entity_id: 9599, scene_id: 1, position: {0.0, 65.0, 0.0}},
+        entities: [],
+        balances: [],
+        world_time: %{day: 1, minute_of_day: 480}
+      }
+
+      # 1. 首次 plan_empty 触发 outer #1 并返回错误
+      {_cmds, state} = Brain.MindCore.handle_event({:observation, obs}, state)
+      assert_receive {:outer_attempt, 1, :plan_empty}, 1_000
+
+      assert_receive {:mind_core, _, {:outer_done, {:error, :malformed_response, _, _}}} = err1,
+                     1_000
+
+      {_cmds, state} = Brain.MindCore.handle_event(err1, state)
+      assert state.store.awaiting_thought == nil
+      assert Brain.MindCore.observe(state).outer_failures == 1
+      assert is_integer(Brain.MindCore.observe(state).outer_backoff_ms)
+
+      # 2. 退避期内连续收到 5 次 60Hz observation，不得立即触发 outer #2
+      state =
+        Enum.reduce(1..5, state, fn _, acc ->
+          {_c, next} = Brain.MindCore.handle_event({:observation, obs}, acc)
+          next
+        end)
+
+      refute_receive {:outer_attempt, 2, _}, 40
+      assert :counters.get(calls, 1) == 1
+
+      # 3. 退避定时器到期后才发起第 2 次重试
+      assert_receive {:mind_core_timer, {:outer_retry, _}} = retry_msg, 500
+      {_cmds, state} = Brain.MindCore.handle_event(retry_msg, state)
+      assert_receive {:outer_attempt, 2, :plan_empty}, 1_000
+
+      assert_receive {:mind_core, _, {:outer_done, {:error, :malformed_response, _, _}}} = err2,
+                     1_000
+
+      {_cmds, state} = Brain.MindCore.handle_event(err2, state)
+      assert Brain.MindCore.observe(state).outer_failures == 2
+
+      # 4. 即使在退避期内，新玩家来话经 Jev 判停仍立即触发 :stop_and_think（不耽误紧急社交）
+      {_cmds, state} =
+        Brain.MindCore.handle_event(
+          {:heard,
+           %{
+             speaker_id: 500,
+             speaker_name: "Alice",
+             conversation_id: 99,
+             target_id: 9599,
+             turn: 1,
+             text: "Are you okay?"
+           }},
+          state
+        )
+
+      assert_receive {:mind_core, _, {:jev, :fact_stop, _, :stop_and_think}} = jev_msg, 1_000
+      {_cmds, _state} = Brain.MindCore.handle_event(jev_msg, state)
+      assert_receive {:outer_attempt, 3, :stop_and_think}, 1_000
+    end
+  end
 end

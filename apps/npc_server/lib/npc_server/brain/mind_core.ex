@@ -42,6 +42,8 @@ defmodule NpcServer.Brain.MindCore do
   }
 
   @default_timer_scale_ms 2_500
+  @default_outer_retry_base_ms 2_000
+  @max_outer_retry_ms 30_000
   @max_pump_steps 8
   @max_recent_hits 16
   @memory_kind "mind_core"
@@ -68,6 +70,10 @@ defmodule NpcServer.Brain.MindCore do
     timer_target: nil,
     wait_timer_ref: nil,
     wait_timer_token: 0,
+    outer_failures: 0,
+    outer_backoff_until_ms: nil,
+    outer_retry_ref: nil,
+    outer_retry_token: 0,
     paused_observation_lost: false,
     cmd_seq: 1,
     persisted_version: -1
@@ -140,7 +146,9 @@ defmodule NpcServer.Brain.MindCore do
       recent_facts: Enum.take(state.store.facts, -10),
       plan_empty?: qv.plan_empty?,
       paused_observation_lost: state.paused_observation_lost,
-      next_timer: state.timer_target
+      next_timer: state.timer_target,
+      outer_failures: state.outer_failures,
+      outer_backoff_ms: remaining_outer_backoff_ms(state)
     }
   end
 
@@ -358,20 +366,43 @@ defmodule NpcServer.Brain.MindCore do
 
   def handle_event({:mind_core, tag, {:outer_done, result}}, %__MODULE__{} = state) do
     case state.workers.outer do
-      %{tag: ^tag, ref: ref, snapshot: snapshot} ->
+      %{tag: ^tag, ref: ref, snapshot: snapshot, reason: trigger_reason} ->
         Process.demonitor(ref, [:flush])
         state = put_worker(state, :outer, nil)
 
-        merged_store =
+        {merged_store, state} =
           case result do
             {:ok, %Store{} = updated, _stats} ->
-              merge_outer_store(state.store, snapshot, updated)
+              next_state =
+                if updated.version == snapshot.version and trigger_reason in [:plan_empty, :stuck] do
+                  enter_outer_backoff(state, :no_progress)
+                else
+                  clear_outer_backoff(state)
+                end
 
-            {:error, _reason, %Store{} = partial, _stats} ->
-              merge_outer_store(state.store, snapshot, partial)
+              {merge_outer_store(state.store, snapshot, updated), next_state}
 
-            _ ->
-              state.store
+            {:error, reason, %Store{} = partial, _stats} ->
+              Logger.warning(
+                "npc_mind_core_outer_failed cid=#{inspect(state.cid)} trigger=#{inspect(trigger_reason)} reason=#{inspect(reason)}"
+              )
+
+              {merge_outer_store(state.store, snapshot, partial),
+               enter_outer_backoff(state, reason)}
+
+            {:error, reason} ->
+              Logger.warning(
+                "npc_mind_core_outer_failed cid=#{inspect(state.cid)} trigger=#{inspect(trigger_reason)} reason=#{inspect(reason)}"
+              )
+
+              {state.store, enter_outer_backoff(state, reason)}
+
+            other ->
+              Logger.warning(
+                "npc_mind_core_outer_failed cid=#{inspect(state.cid)} trigger=#{inspect(trigger_reason)} reason=#{inspect(other)}"
+              )
+
+              {state.store, enter_outer_backoff(state, other)}
           end
 
         {final_store, actions} = Decide.apply_outer_finished(merged_store, result, state.now)
@@ -433,6 +464,14 @@ defmodule NpcServer.Brain.MindCore do
     handle_executor_outcome(state, fid, :wait_done)
   end
 
+  def handle_event(
+        {:mind_core_timer, {:outer_retry, token}},
+        %__MODULE__{outer_retry_token: token} = state
+      ) do
+    state = %{state | outer_retry_ref: nil, outer_backoff_until_ms: nil}
+    pump(state)
+  end
+
   def handle_event({:mind_core_timer, _stale}, %__MODULE__{} = state), do: {[], state}
 
   def handle_event({:DOWN, ref, :process, _pid, reason}, %__MODULE__{} = state) do
@@ -442,7 +481,10 @@ defmodule NpcServer.Brain.MindCore do
           "npc_mind_core_outer_crashed cid=#{inspect(state.cid)} reason=#{inspect(reason)}"
         )
 
-        state = put_worker(state, :outer, nil)
+        state =
+          state
+          |> put_worker(:outer, nil)
+          |> enter_outer_backoff({:crashed, reason})
 
         {store1, actions} =
           Decide.apply_outer_finished(state.store, {:error, reason}, state.now)
@@ -1577,6 +1619,49 @@ defmodule NpcServer.Brain.MindCore do
     %{state | wait_timer_ref: nil}
   end
 
+  # 表思考出错、崩溃或无进展时的指数退避（防 60Hz 观测循环引发 API 重试风暴）。
+  defp enter_outer_backoff(state, reason) do
+    if state.outer_retry_ref, do: Process.cancel_timer(state.outer_retry_ref)
+    failures = state.outer_failures + 1
+    base_ms = Map.get(state.profile, :outer_retry_base_ms, @default_outer_retry_base_ms)
+    delay_ms = min(@max_outer_retry_ms, base_ms * Integer.pow(2, min(failures - 1, 10)))
+    until_ms = System.monotonic_time(:millisecond) + delay_ms
+    token = state.outer_retry_token + 1
+    ref = Process.send_after(state.owner, {:mind_core_timer, {:outer_retry, token}}, delay_ms)
+
+    Logger.info(
+      "npc_mind_core_outer_backoff cid=#{inspect(state.cid)} failures=#{failures} backoff_ms=#{delay_ms} reason=#{inspect(reason)}"
+    )
+
+    %{
+      state
+      | outer_failures: failures,
+        outer_backoff_until_ms: until_ms,
+        outer_retry_ref: ref,
+        outer_retry_token: token
+    }
+  end
+
+  defp clear_outer_backoff(state) do
+    if state.outer_retry_ref, do: Process.cancel_timer(state.outer_retry_ref)
+
+    %{
+      state
+      | outer_failures: 0,
+        outer_backoff_until_ms: nil,
+        outer_retry_ref: nil
+    }
+  end
+
+  defp remaining_outer_backoff_ms(%{outer_backoff_until_ms: nil}), do: nil
+
+  defp remaining_outer_backoff_ms(%{outer_backoff_until_ms: until_ms}) do
+    rem_ms = until_ms - System.monotonic_time(:millisecond)
+    if rem_ms > 0, do: rem_ms, else: nil
+  end
+
+  defp in_outer_backoff?(state), do: remaining_outer_backoff_ms(state) != nil
+
   defp build_decide_ctx(state) do
     obs = render_observe_snapshot(state)
     profile = state.profile
@@ -1603,6 +1688,7 @@ defmodule NpcServer.Brain.MindCore do
       observe: obs,
       running_frame_id: state.executor && state.executor.frame_id,
       at_step_boundary?: state.executor == nil or state.executor.step_done,
+      outer_blocked?: in_outer_backoff?(state),
       candidates_fn: candidates_fn
     }
   end

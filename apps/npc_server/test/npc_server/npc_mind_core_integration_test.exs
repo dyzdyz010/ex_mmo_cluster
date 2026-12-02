@@ -722,6 +722,7 @@ defmodule NpcServer.NpcMindCoreIntegrationTest do
 
       profile = %{
         cid: 9401,
+        outer_retry_base_ms: 50,
         groups: [:move, :sense, :act, :build, :inventory, :dialogue, :skill],
         tools: %{1 => "镐"},
         skills: %{build: %{}, gather: %{}, travel: %{}, dig_cell: %{}},
@@ -774,16 +775,22 @@ defmodule NpcServer.NpcMindCoreIntegrationTest do
       assert state.store.awaiting_thought != nil
       assert_receive {:crash_test_outer, 1, :plan_empty}, 2_000
 
-      # 收到 worker DOWN 后必须立刻清除 awaiting_thought 并重新触发下一次表思考（无死锁）
+      # 收到 worker DOWN 后必须立刻清除 awaiting_thought 并进入有界退避，到期后再触发下一次表思考（无死锁、无风暴）
       assert_receive {:DOWN, _ref, :process, _pid, :simulated_outer_crash} = down_msg, 2_000
       {_cmds, state} = Brain.MindCore.handle_event(down_msg, state)
+      assert state.store.awaiting_thought == nil
+      assert Brain.MindCore.observe(state).outer_failures == 1
 
-      # 第 2 次表思考立即成功启动并回传结果
+      assert_receive {:mind_core_timer, {:outer_retry, _}} = retry_msg, 1_000
+      {_cmds, state} = Brain.MindCore.handle_event(retry_msg, state)
+
+      # 第 2 次表思考成功启动并回传结果，成功后清零退避计数
       assert_receive {:crash_test_outer, 2, :plan_empty}, 2_000
       assert_receive {:mind_core, _tag, _res} = outer_ok, 2_000
       {_cmds, state} = Brain.MindCore.handle_event(outer_ok, state)
 
       assert state.store.awaiting_thought == nil
+      assert Brain.MindCore.observe(state).outer_failures == 0
       assert map_size(state.store.tree) == 1
 
       # 评档完成后自动开帧并发出 eat 命令
