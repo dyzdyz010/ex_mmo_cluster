@@ -48,7 +48,7 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
     alias SceneServer.Native.VoximMovement, as: P1
     defdelegate new_world(), to: P1
     defdelegate world_stats(world), to: P1
-    defdelegate query_bounds(profile, state), to: P1
+    defdelegate query_bounds(profile, state, impulse_dv_bound), to: P1
     defdelegate constrain_travel(previous, next, bounds), to: P1
     defdelegate find_spawn(world, profile, probe, min_y), to: P1
 
@@ -319,7 +319,10 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
         ] do
       info = advance(ctx, tick)
 
-      assert [{:p1_install, operations}, {:p1_step, [{10, _, _}], [{10, _}], probes}] =
+      assert [
+               {:p1_install, operations},
+               {:p1_step, [{10, _, _, _, _, _}], [{10, _, _, _}], probes}
+             ] =
                native_events()
 
       assert operations == CollisionUpdates.operations(d.chunks)
@@ -506,7 +509,7 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
       assert {:mmo_reliable, ^who, 1, %Session.BodyState{status: 0, life: 100, protein_g: 100.0}} =
                next_output()
 
-      assert [{:p1_step, [{20, _, _}], _, [{:ok, _}, :not_found]}] = native_events()
+      assert [{:p1_step, [{20, _, _, _, _, _}], _, [{:ok, _}, :not_found]}] = native_events()
       advance(ctx, 3)
       events = outputs()
 
@@ -525,7 +528,9 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
       assert [{:p1_install, ops3} | steps] = native_events()
       assert length(steps) == 2
 
-      assert Enum.map(steps, fn {:p1_step, [{cid, _, _}], _, [:not_found, :not_found]} -> cid end)
+      assert Enum.map(steps, fn {:p1_step, [{cid, _, _, _, _, _}], _, [:not_found, :not_found]} ->
+               cid
+             end)
              |> Enum.sort() == [10, 20]
 
       assert ops3 == CollisionUpdates.operations(d3.chunks)
@@ -604,7 +609,7 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
     # ACK1 必须来自真实输入，不能依赖旧版缺帧替代行为。
     Player.input(player(ctx.scene, start.identity), start.identity, %Movement.InputBatch{
       identity: start.identity,
-      frames: [%Movement.InputFrame{input_seq: 1, axis_x: 0, axis_z: 0, yaw: 0, jump_pressed: 0}]
+      frames: [%Movement.InputFrame{input_seq: 1, axis_x: 0, axis_z: 0, yaw: 0, action_flags: 0}]
     })
 
     advance(ctx, 33)
@@ -687,7 +692,7 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
     assert info.collision_revision == 2
 
     assert [{:p1_install, operations} | steps] = native_events()
-    assert Enum.sort(for {:p1_step, [{id, _, _}], _, _} <- steps, do: id) == [10, 20]
+    assert Enum.sort(for {:p1_step, [{id, _, _, _, _, _}], _, _} <- steps, do: id) == [10, 20]
     assert length(steps) == 2
 
     assert operations == CollisionUpdates.operations(d1.chunks)
@@ -813,7 +818,7 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
       info = advance(ctx, tick)
       assert info.character_count == 1
       assert hd(info.characters).processed_input_seq == tick - origin + 1
-      assert [{:p1_step, [{10, _, _}], _, _}] = native_events()
+      assert [{:p1_step, [{10, _, _, _, _, _}], _, _}] = native_events()
       events = outputs()
 
       if rem(tick, 3) == 0 do
@@ -835,7 +840,7 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
       axis_x: 0,
       axis_z: 32767,
       yaw: 0,
-      jump_pressed: 0
+      action_flags: 0
     }
 
     Player.input(player(ctx.scene, identity(1)), identity(1), %Movement.InputBatch{

@@ -11,7 +11,7 @@
 
 > 体素主线阶段总览见 [`cross-cutting/voxel-server-authority-phase-overview.md`](cross-cutting/voxel-server-authority-phase-overview.md)。
 
-> 上层文档地图见 [`../README.md`](../README.md)。本层共 **53** 篇（不含本索引，按子系统分组）。
+> 上层文档地图见 [`../README.md`](../README.md)。下方按子系统分组索引。
 
 ## 索引
 
@@ -44,6 +44,7 @@
 - [`2026-09-21-prefab-macro-cells-design.md`](cross-cutting/2026-09-21-prefab-macro-cells-design.md) — Prefab 里的宏格（VXPD v3，宏格 = 隐式叶子、归属表、对齐、造价与溯源）与 Prefab Designer 内核；已定方向，未实施
 - [`2026-10-07-character-capability-library.md`](cross-cutting/2026-10-07-character-capability-library.md) — 角色能力函数库（统一执行入口 Intent、能力库 Abilities 与 LLM / 行为树投影、NPC 补齐、gather + Settler 行为树、NPC 施法）；2026-10-08 设计定稿，I1 实施中
 - [`2026-10-29-npc-motion-hast-sec-evaluation.md`](cross-cutting/2026-10-29-npc-motion-hast-sec-evaluation.md) — NPC 动作表现调研：HAST-SEC 实为动捕片段检索、不引入；会商业化、先走跑后交互；Motion Matching 走跑进入隔离 probe，Control Rig IK 交互与离线生成未批准
+- [`2026-11-10-player-telemetry.md`](cross-cutting/2026-11-10-player-telemetry.md) — 玩家使用遥测：Gate 把 `session_start` / `session_end` / `first_edit` 追加进 `auth_audit`，供 D1/D7 留存、时长与注册漏斗统计；已实现，未部署
 
 ### field-emergence
 
@@ -66,6 +67,8 @@
 - [`2026-04-20-移动同步-路线C-实施计划.md`](movement-sync/2026-04-20-移动同步-路线C-实施计划.md)
 - [`2026-04-20-移动同步扩展设计.md`](movement-sync/2026-04-20-移动同步扩展设计.md)
 - [`2026-05-24-server-authoritative-voxel-collision-plan.md`](movement-sync/2026-05-24-server-authoritative-voxel-collision-plan.md)
+- [`2026-11-04-momentum-contact-design.md`](movement-sync/2026-11-04-momentum-contact-design.md) — 动量、接触与角色操作的唯一当前设计入口；切片 1–3 架构与功能口径已定稿（2026-11-25），暂不实施（已同步登记于 Voxim `Docs/R8/plan.md` §6）
+- [`2026-11-04-momentum-contact-research.md`](movement-sync/2026-11-04-momentum-contact-research.md) — 研究证据与候选方案保留稿；方向已确认，当前设计与待定边界转由正式设计维护，未实施
 
 ### voxel-authority
 

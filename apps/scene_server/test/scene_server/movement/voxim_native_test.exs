@@ -6,7 +6,7 @@ defmodule SceneServer.Movement.VoximNativeTest do
     path = Path.expand("../../../../../../Voxim/Docs/M0/fixtures/suite.json", __DIR__)
     p = path |> File.read!() |> Jason.decode!() |> Map.fetch!("profile")
 
-    ~w(radius half_height speed acceleration braking air_braking friction braking_friction_factor air_control gravity jump_speed step_height snap_distance skin slope_radians)
+    ~w(radius half_height speed acceleration braking air_braking friction braking_friction_factor air_control gravity jump_speed step_height snap_distance skin slope_radians mass_kg ground_slide_friction air_drag_coeff max_speed_mps)
     |> Enum.map(&(Map.fetch!(p, &1) / 1))
     |> List.to_tuple()
   end
@@ -14,7 +14,10 @@ defmodule SceneServer.Movement.VoximNativeTest do
   defp floor_op(x), do: {:set, {x, 0, 0}, 2, 1.0, {x * 2.0, 0.0, 0.0}, <<1, 1, 0, 0, 1, 1, 0, 0>>}
 
   defp step(world, p, state),
-    do: Native.step_characters(world, p, [{1, state, {0.0, 0.0, 0}}]) |> hd() |> elem(1)
+    do:
+      Native.step_characters(world, p, [{1, state, {0.0, 0.0, 0}, 1.0, 1.0, []}])
+      |> hd()
+      |> elem(1)
 
   test "actual NIF shares world, restores states, and removes all-air/BVH support" do
     p = profile()
@@ -24,9 +27,9 @@ defmodule SceneServer.Movement.VoximNativeTest do
     assert {2, 2, 2} = Native.world_stats(world)
     assert {:ok, a} = Native.find_spawn(world, p, {0.5, 8.0, 0.5}, -2.0)
     assert {:ok, b} = Native.find_spawn(world, p, {2.5, 8.0, 0.5}, -2.0)
-    chars = [{1, a, {0.0, 0.0, 1}}, {2, b, {0.0, 0.0, 0}}]
+    chars = [{1, a, {0.0, 0.0, 1}, 1.0, 1.0, []}, {2, b, {0.0, 0.0, 0}, 1.0, 1.0, []}]
 
-    assert [{1, {_, {_, vy, _}, _}}, {2, {_, _, 1}}] =
+    assert [{1, {_, {_, vy, _}, _}, _, _}, {2, {_, _, 1}, _, _}] =
              result = Native.step_characters(world, p, chars)
 
     assert vy > 0
@@ -68,18 +71,30 @@ defmodule SceneServer.Movement.VoximNativeTest do
     end
 
     s = {{-0.0, -2.0, 0.0}, {0.0, -0.0, -1.0}, 0}
-    assert {{a, b, c}, {d, e, f}} = Native.query_bounds(p, s)
+    assert {{a, b, c}, {d, e, f}} = Native.query_bounds(p, s, 0.0)
     assert a < d and b < e and c < f
 
+    # action_flags = 2 (brace) 与 3 (jump|brace) 合法；保留位 4 非法。
+    assert [{1, _, _, _}] =
+             Native.step_characters(world, p, [{1, s, {0.0, 0.0, 2}, 1.0, 1.0, []}])
+
     assert_raise ArgumentError, fn ->
-      Native.step_characters(world, p, [{1, s, {0.0, 0.0, 2}}])
+      Native.step_characters(world, p, [{1, s, {0.0, 0.0, 4}, 1.0, 1.0, []}])
     end
 
     assert_raise ArgumentError, fn ->
-      Native.step_characters(world, p, [{2, s, {0.0, 0.0, 0}}, {1, s, {0.0, 0.0, 0}}])
+      Native.step_characters(world, p, [
+        {2, s, {0.0, 0.0, 0}, 1.0, 1.0, []},
+        {1, s, {0.0, 0.0, 0}, 1.0, 1.0, []}
+      ])
     end
 
-    assert_raise ArgumentError, fn -> Native.query_bounds(p, put_elem(s, 2, 2)) end
+    assert_raise ArgumentError, fn ->
+      Native.step_characters(world, p, [{1, s, {0.0, 0.0, 0}, 1.0, 1.0, [{{1.0, 0.0, 0.0}, 4}]}])
+    end
+
+    assert_raise ArgumentError, fn -> Native.query_bounds(p, put_elem(s, 2, 2), 0.0) end
+    assert_raise ArgumentError, fn -> Native.query_bounds(p, s, -1.0) end
   end
 
   test "two-character dirty CPU call cost is measured online" do
@@ -104,8 +119,9 @@ defmodule SceneServer.Movement.VoximNativeTest do
           Native.step_characters(
             world,
             p,
-            Enum.map(states, fn {id, s} -> {id, s, {0.0, 0.0, 0}} end)
+            Enum.map(states, fn {id, s} -> {id, s, {0.0, 0.0, 0}, 1.0, 1.0, []} end)
           )
+          |> Enum.map(fn {id, s, _, _} -> {id, s} end)
         end)
       end)
 
@@ -136,15 +152,16 @@ defmodule SceneServer.Movement.VoximNativeTest do
         characters =
           Enum.map(states, fn {id, state} ->
             axis = if tick < 35, do: if(id == 1, do: -0.25, else: 0.25), else: 0.0
-            {id, state, {axis, 0.0, if(tick == 20, do: 1, else: 0)}}
+            {id, state, {axis, 0.0, if(tick == 20, do: 1, else: 0)}, 1.0, 1.0, []}
           end)
 
         next = Native.step_characters(world, p, characters)
         assert next == Native.step_characters(world, p, characters)
+        next_states = Enum.map(next, fn {id, s, _, _} -> {id, s} end)
 
-        {world, next,
+        {world, next_states,
          [
-           Enum.map(next, fn {id, {{x, y, z}, {vx, vy, vz}, grounded}} ->
+           Enum.map(next_states, fn {id, {{x, y, z}, {vx, vy, vz}, grounded}} ->
              <<tick::32, id::64, x::float-64, y::float-64, z::float-64, vx::float-64,
                vy::float-64, vz::float-64, grounded::32>>
            end)
@@ -160,5 +177,77 @@ defmodule SceneServer.Movement.VoximNativeTest do
     )
 
     assert byte_size(bytes) == 240 * 2 * 64
+  end
+
+  test "静止结构碰撞体 NIF 支持 set/remove 与批量 apply_updates，并透传 Contact/Support 结构身份" do
+    p = profile()
+    world = Native.new_world()
+    # 水平桥中心 (4, 5, 4)，半尺寸 (2.0, 0.15, 0.8)，顶面 y = 5.15 m。
+    bridge_world = Native.set_structure(world, 9001, 7, {4.0, 5.0, 4.0}, {2.0, 0.15, 0.8})
+    assert {0, 0, 0} == Native.world_stats(world)
+    assert {1, 0, 0} == Native.world_stats(bridge_world)
+
+    stand = {{4.0, 5.15 + 0.9 + 0.01, 4.0}, {0.0, 0.0, 0.0}, 1}
+
+    assert [{1, {_, _, 1}, _contacts, {_v_pre, _, _, _, _, 9001, 7}}] =
+             Native.step_characters(bridge_world, p, [{1, stand, {0.0, 0.0, 0}, 1.0, 1.0, []}])
+
+    # 在桥上再加一堵竖直薄盾，角色朝 +X 撞上后 ContactTuple 必须带出 (9002, 1)。
+    shield_world =
+      Native.set_structures(bridge_world, [
+        {:set, 9002, 1, {5.0, 6.2, 4.0}, {0.2, 1.2, 1.2}}
+      ])
+
+    assert {2, 0, 0} == Native.world_stats(shield_world)
+
+    {_, hit_shield?} =
+      Enum.reduce(1..30, {stand, false}, fn _, {s, hit?} ->
+        [{1, next_s, contacts, _energy}] =
+          Native.step_characters(shield_world, p, [{1, s, {1.0, 0.0, 0}, 1.0, 1.0, []}])
+
+        hit_now? =
+          Enum.any?(contacts, fn c -> elem(c, 9) == 9002 and elem(c, 10) == 1 end)
+
+        {next_s, hit? or hit_now?}
+      end)
+
+    assert hit_shield?
+
+    # 移除桥体后第 1 拍解除贴地且支撑归零，第 2 拍起在重力下加速下落。
+    removed_world = Native.remove_structure(bridge_world, 9001, 7)
+    assert {0, 0, 0} == Native.world_stats(removed_world)
+
+    assert [{1, {_, _, 0} = ungrounded, _, {_, _, _, _, _, 0, 0}}] =
+             Native.step_characters(removed_world, p, [{1, stand, {0.0, 0.0, 0}, 1.0, 1.0, []}])
+
+    assert [{1, {_, {_, vy, _}, 0}, _, {_, _, _, _, _, 0, 0}}] =
+             Native.step_characters(removed_world, p, [
+               {1, ungrounded, {0.0, 0.0, 0}, 1.0, 1.0, []}
+             ])
+
+    assert vy < 0.0
+
+    # 边界校验：seq=0、非正 half_m、乱序 solid_ops 必须拒绝。
+    assert_raise ArgumentError, fn ->
+      Native.set_structure(world, 0, 0, {0.0, 0.0, 0.0}, {1.0, 1.0, 1.0})
+    end
+
+    assert_raise ArgumentError, fn ->
+      Native.set_structure(world, 1, 0, {0.0, 0.0, 0.0}, {0.0, 1.0, 1.0})
+    end
+
+    assert_raise ArgumentError, fn ->
+      Native.set_structures(world, [{:remove, 10, 1}, {:remove, 10, 0}])
+    end
+
+    # apply_updates 单次原子应用 chunk + solid 变更。
+    combined =
+      Native.apply_updates(
+        world,
+        [floor_op(0)],
+        [{:set, 100, 0, {4.0, 5.0, 4.0}, {2.0, 0.15, 0.8}}]
+      )
+
+    assert {2, 1, 1} == Native.world_stats(combined)
   end
 end

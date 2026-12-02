@@ -385,8 +385,12 @@ defmodule NpcServer.Actions do
 
   @doc """
   施法条目（组 `:magic`：`cast_spell`、`cancel_cast`），授予条件 = `profile.spells` 非空。`profile.spells` 是作者给的
-  法术带 `%{名字 => 程序字节}`（0x82 的程序字段，UTF-8 JSON；D-10：LLM 只选名字）：schema 只列名字，译码时由名字取出
-  程序字节。目标句柄只取 0x82 能表达的 granularity 0..2（附件 g3 与人物 g5 都不行）。
+  法术带 `%{名字 => IR v2 字节}`（0x82 v2 的程序字段；注册表里以小写十六进制登记，`NpcServer.Spells.decode!/1` 解码；
+  D-10：LLM 只选名字）：schema 只列名字，译码时由名字取出程序字节。目标句柄只取 0x82 能表达的 granularity 0..2
+  （附件 g3 与人物 g5 都不行）。结算语义（设计 v2.11 §5.5、§11.4.6）：能量或施法分辨率不足时建构在第 k 步中断，
+  扣第 1..k 步的累计支出；World 的回复带中断原因（`interrupted_energy` / `interrupted_omega`）与 `fail_step`（= k，魔法 v2
+  切片 6）。前摇中取消或被打断（移动、伤口、干预剂量）：第一笔注能前免费（原施法以打断原因被拒），之后同样按进行中的第 k 步
+  结账（outcome 为 `interrupted_cancelled` / `interrupted_moved` / `interrupted_wounded` / `interrupted_disrupted`）。
   """
   def spells(profile) do
     case Map.get(profile, :spells, %{}) do
@@ -400,38 +404,39 @@ defmodule NpcServer.Actions do
             group: :magic,
             description:
               "对 target 施放作者配置的法术 spell（只选名字，程序已定）。target 原样抄 probe_toward 结果或 inspect 行里的 target，" <>
-                "target.direction 为 null 时从眼睛瞄准目标中心；驱散拟态（act.dispel）时把 inspect.semblances 里的 id [seq, n] 填进 semblance，" <>
-                "其余法术写 null。施放先有前摇，前摇期间工具、建造等世界动作回 casting，" <>
-                "可用 cancel_cast 取消；能量或相干度不足会走火（扣掉的能量落在脚下，同样是已提交事务）。",
+                "target.direction 为 null 时从眼睛瞄准目标中心。施放先有前摇（逐步构造），前摇期间工具、建造等世界动作回 casting，" <>
+                "可用 cancel_cast 取消；能量或施法分辨率不足时，建构在第 k 步中断，已做的第 1..k 步的能量照扣，" <>
+                "落在形成处（同样是已提交事务）。进入场景时报价就被拒的法术回 spell_rejected。",
             en_description:
-              "Cast an authored spell by name on target (the spell program is fixed by the author). Copy target unchanged from a probe_toward result or an inspect row; " <>
-                "if target.direction is null, aim from my eyes at the target's centre. When dispelling a semblance (act.dispel), pass its id [seq, n] from inspect.semblances in semblance; " <>
-                "otherwise null. Casting has a windup during which tool and build actions are refused with casting and cancel_cast can abort it; " <>
-                "insufficient energy or coherence causes a misfire (energy spent drops at my feet, still committed). " <>
-                "Done: windup finished and World settled (data.seq): data.outcome is null on normal cast, or misfire_energy / misfire_coherence; data.caster is the updated caster state.",
+              "Cast an authored spell by name on target (the IR v2 spell program is fixed by the author). Copy target unchanged from a probe_toward result or an inspect row; " <>
+                "if target.direction is null, aim from my eyes at the target's centre. Casting has a windup during which tool and build actions are refused with casting and cancel_cast can abort it; " <>
+                "insufficient energy or casting resolution interrupts construction at step k (charging energy for steps 1..k). " <>
+                "Done: windup finished and World settled (data.seq): data.outcome is null on normal cast, or interrupted_energy / interrupted_omega / interrupted_cancelled / interrupted_moved / interrupted_wounded / interrupted_disrupted with data.fail_step = k; data.caster is the updated caster state (energy_j, capacity_j, resolution_eff, spent_j).",
             done:
-              "前摇结束且 World 已结算（data.seq）：data.outcome 为 null 是正常施放，misfire_energy / misfire_coherence 是走火；" <>
-                "data.caster 是结算后的施法者状态（能量、容量、相干度、本次支出），同 self.caster。",
-            params: [
-              spell: {:enum, spells},
-              target: handle([0, 1, 2]),
-              semblance: {:nullable, {:tuple, [:integer, :integer]}}
-            ],
-            sem: %{spell: :spell, target: :target_handle, semblance: :instance},
+              "前摇结束且 World 已结算（data.seq）：data.outcome 为 null 是正常施放，interrupted_energy（能量不足）/ " <>
+                "interrupted_omega（施法分辨率不足）是建构在第 k 步中断，interrupted_cancelled / interrupted_moved / " <>
+                "interrupted_wounded / interrupted_disrupted 是前摇进行到第 k 步时被取消或打断（移动、受伤、驱散），" <>
+                "同样扣第 1..k 步；data.fail_step 是 k（正常施放为 0）；data.caster 是结算后的施法者状态" <>
+                "（energy_j 能量、capacity_j 容量、resolution_eff 施法分辨率、spent_j 本次支出），同 self.caster。",
+            params: [spell: {:enum, spells}, target: handle([0, 1, 2])],
+            sem: %{spell: :spell, target: :target_handle},
             result_schema: %{},
-            build: fn %{spell: program, target: target, semblance: semblance}, _ ->
-              command = Map.merge(aimed(target), %{verb: :cast_spell, program: program})
-              if semblance == nil, do: command, else: Map.put(command, :semblance, semblance)
+            build: fn %{spell: program, target: target}, _ ->
+              Map.merge(aimed(target), %{verb: :cast_spell, program: program})
             end
           },
           %{
             name: "cancel_cast",
             group: :magic,
-            description: "取消自己正在前摇的施法，不扣能量。没有在前摇的施法时回 no_active_cast。",
+            description:
+              "取消自己正在前摇的施法：第一笔注能前取消不扣能量，之后按进行中的第 k 步结账（扣第 1..k 步）。" <>
+                "没有在前摇的施法时回 no_active_cast。",
             en_description:
-              "Cancel my spell currently in windup without spending energy. Refused with no_active_cast if no cast is in progress. " <>
-                "Done: the authority cancelled the windup (data is empty); the original cast_spell then ends with cast_cancelled.",
-            done: "角色 owner 已撤销前摇（data 为空）；原 cast_spell 随后以 cast_cancelled 被拒。",
+              "Cancel my spell currently in windup: free before the first energy charge, otherwise settles steps 1..k. Refused with no_active_cast if no cast is in progress. " <>
+                "Done: the authority cancelled the windup (data is empty); the original cast_spell then ends with interrupted_cancelled.",
+            done:
+              "角色 owner 已撤销前摇（data 为空）；原 cast_spell 随后以 interrupted_cancelled 结束" <>
+                "（第一笔注能前为拒绝、不扣能量；之后为结算，data.fail_step = k）。",
             params: [],
             sem: %{},
             result_schema: %{},

@@ -31,5 +31,37 @@ defmodule VoxelRegion.CatalogHoldablesTest do
       if id = row["combat_tool_id"], do: assert(new.tools[id]["target_mode"] in ["object", "direction"])
       assert Enum.all?(row["skill_tool_ids"], &Map.has_key?(new.tools, &1))
     end
+
+    # 没有 basic_windup_s 的目录：服务端没有固定前摇表。
+    assert new.basic_windups == []
+  end
+
+  # 法杖普攻固定前摇（Voxim 交互设计"2026-11-20 修订"，用户 2026-11-20 定；魔法 v2 切片 3 迁至 IR v2）：
+  # `fixtures/items/c9aa29e6…` 为 Voxim `author_actions.py holdables` 真实发布物（magic-v2-online 7affe19e，原样复制、按 sha256 核对），basic_spell 为小写十六进制 IR v2 字节
+  # （〈握〉〈形 球 0.05 m，无质量〉〈辉 100 W〉〈蓄 1742 J〉〈投 30 m/s〉｜当〈遇〉则〈散〉），
+  # basic_windup_s 仍为 0.3；剑没有普攻法术。旧 v1 JSON 对象在加载边界直接拒绝。
+  @staff "c9aa29e60c2cafd8b3d64de718ca90f79b8131992187140740463a11d28458f5"
+  @bolt_hex "020101000700010002000032000000000000010010006401001b06ce01001e7530010001002201002c00"
+  test "the staff publication carries the bolt's IR v2 bytes and authored basic wind-up 0.3 s" do
+    path = Path.expand("fixtures/items/#{@staff}.json", __DIR__)
+    catalog = Damage.load(path)
+    assert Base.encode16(catalog.digest, case: :lower) == @staff
+    bolt = Base.decode16!(@bolt_hex, case: :lower)
+    assert catalog.basic_windups == [{bolt, 0.3}]
+
+    # 不保留 v1 兼容分支：basic_spell 为旧 JSON map 或非法十六进制在加载边界显式失败。
+    data = Jason.decode!(File.read!(path))
+    tmp = Path.join(System.tmp_dir!(), "holdable_v1_#{System.unique_integer([:positive])}.json")
+    on_exit(fn -> File.rm(tmp) end)
+
+    for {bad, exc} <- [
+          {%{"v" => 1, "steps" => []}, MatchError},
+          {"NOT_HEX", ArgumentError},
+          {"0201GG", ArgumentError}
+        ] do
+      bad_holdables = [%{"id" => "staff", "basic_spell" => bad, "basic_windup_s" => 0.3}]
+      File.write!(tmp, Jason.encode!(Map.put(data, "holdables", bad_holdables)))
+      assert_raise exc, fn -> Damage.load(tmp) end
+    end
   end
 end

@@ -9,7 +9,8 @@ defmodule MmoContracts.Voxel.Codec do
          collision_revision: :u64,
          transaction_seq: :u64,
          apply_tick: :u64,
-         changed_chunks: {:array, :u32, :coord}
+         changed_chunks: {:array, :u32, :coord},
+         solid_ops: {:array, :u32, :solid_op}
        ]},
     2 =>
       {Voxel.CanonicalBootstrap,
@@ -22,7 +23,8 @@ defmodule MmoContracts.Voxel.Codec do
          l0_max_exclusive: :coord,
          travel_min_m: :vec3,
          travel_max_exclusive_m: :vec3,
-         regions: {:array, :u32, :region}
+         regions: {:array, :u32, :region},
+         solids: {:array, :u32, :solid}
        ]},
     3 =>
       {Voxel.TimelineFence,
@@ -39,7 +41,8 @@ defmodule MmoContracts.Voxel.Codec do
          l0_max_exclusive: :coord,
          travel_min_m: :vec3,
          travel_max_exclusive_m: :vec3,
-         regions: {:array, :u32, :region}
+         regions: {:array, :u32, :region},
+         solids: {:array, :u32, :solid}
        ]},
     5 =>
       {Voxel.PropertyBatch,
@@ -56,12 +59,14 @@ defmodule MmoContracts.Voxel.Codec do
          epochs: :bytes,
          states: {:array, :u32, :bytes},
          protection: :bytes,
-         semblances: :bytes,
-         casts: :bytes
+         structures: :bytes,
+         casts: :bytes,
+         structure_states: :bytes,
+         # Hello 49：能量爆发记录（`encode_bursts/1`，每条 69 B），只在增量批次出现。
+         bursts: :bytes
        ]},
-    # 身体闭环 H2（Hello 31）：复活瞬移。本人在 apply_tick − 1 的移动状态换成 state（会话出生点），apply_tick 起从它推进。
-    # 与 CollisionWindow、TimelineFence 同一可靠流：流送时紧接在覆盖出生点的新窗口之前发出（同一 apply_tick）。
-    6 => {Voxel.Relocate, [identity: :identity, apply_tick: :u64, state: :state]}
+    # 身体闭环 H2（Hello 31）/ 动量切片 2（Hello 51）：重定位，末尾 flags:u8（bit 0 清待应用冲量默认 1，bit 1 保留现有速度默认 0）。
+    6 => {Voxel.Relocate, [identity: :identity, apply_tick: :u64, state: :state, flags: :u8]}
   }
 
   @doc "新增 M1 Voxel envelope；既有 R6 入口和内嵌字节不变。"
@@ -169,15 +174,73 @@ defmodule MmoContracts.Voxel.Codec do
   def intent?({:voxel_spell_intent, request}), do: spell_intent?(request)
 
   @doc """
-  魔法施法意图 0x82（Hello 25），大端，与 0x7D 工具意图同一目标表示：
-  rid u64、client_intent_seq u32、scene u64、action u8（0 报价 / 1 施放）、魔法目录 digest 32B、
-  眼睛方向 f64×3（单位向量）、目标微格 i64×3、incarnation u64、owner {birth u64, occurrence u32}、material u16、
-  granularity u8（0..2）、目标拟态 id {seq u64, n u32}（增量 2，驱散用；其余程序填 0）、程序 u16 长度 + UTF-8 JSON。
-  程序内容由 `VoxelRegion.Magic.Program` 在 World 裁决。
+  魔法施法意图 0x82 v2（Hello 46，设计 §11.4.6，决策稿 slice3-protocol §3.1）的取值约束，线解码与进程内调用方
+  （`NpcServer.WorldRequest`，经 `intent?/1`）共用。帧 127 + n B，大端，与 0x7D 工具意图同一目标表示：
+
+  | 偏移 | 字段 | 类型 |
+  |---|---|---|
+  | 0 | opcode | u8 = 0x82 |
+  | 1 | `request_id` | u64 |
+  | 9 | `client_intent_seq` | u32 |
+  | 13 | `logical_scene_id` | u64 |
+  | 21 | `action` | u8：0 报价、1 施放、2 取消、3 改向 |
+  | 22 | `catalog_digest` | 32 B（目录 v5 文件字节的 sha256） |
+  | 54 | `direction` | f64 × 3，单位向量（范数 ∈ (0.99, 1.01)） |
+  | 78 | `micro` | i64 × 3，准星目标微格 |
+  | 102 | `incarnation` | u64 |
+  | 110 | `owner` | birth u64、occurrence u32 |
+  | 122 | `material` | u16 |
+  | 124 | `granularity` | u8（0..2） |
+  | 125 | `program_len` | u16 |
+  | 127 | `program` | n B，IR v2 字节 |
+
+  v1 偏移 125–136 的 12 B 拟态 id 已删除（驱散改为区域，〈调〉的目标走程序内的 `sid96`）。
+  这里只判帧形与上表的取值；n 的上下限与程序内容归 World 的 `VoxelRegion.Magic.Program`（唯一信任边界）。
   """
   def spell_intent?(%{action: action, direction: {dx, dy, dz}, granularity: granularity}) do
     norm = dx * dx + dy * dy + dz * dz
     action in [0, 1, 2, 3] and granularity in [0, 1, 2] and norm > 0.99 and norm < 1.01
+  end
+
+  # 计价层数值检查（设计 §3.3）的线上位序：0x83 `rejects` 位掩码的第 0–4 位与 0x68 "rejects:<名,…>" 的排列
+  # 同用这一张表，客户端用同一张“检查名 → 提示文案”表处理两种来源（决策稿 §3.5）。
+  @spell_reject_checks [:capacity, :domain, :first_tick, :ambient_floor, :thermal_step]
+
+  @doc """
+  计价层数值检查名的线上位序：T5 `capacity`、T6 `domain`、T13 `first_tick`、T14 `ambient_floor`、
+  T15 `thermal_step`，下标即 0x83 `rejects` 的位号。
+  """
+  def spell_reject_checks, do: @spell_reject_checks
+
+  @doc """
+  检查名列表 → 0x83 `rejects` 位掩码（整数；编码端以 f64 承载）。空表为 0；表外的名字显式失败（`ArgumentError`）。
+  """
+  def spell_rejects_mask(checks) do
+    checks
+    |> Enum.map(&Bitwise.bsl(1, spell_reject_bit(&1)))
+    |> Enum.reduce(0, &Bitwise.bor/2)
+  end
+
+  @doc """
+  检查名列表 → 0x68 拒绝原因串 `"rejects:<检查名,…>"`（按 `spell_reject_checks/0` 的位序、去重，以逗号连接；
+  决策稿 §3.4–3.5）。不带冒号前缀，与 `inspect` 形式的其他拒绝（如 `":no_target"`）有意区分。
+  空表与表外名字显式失败（`ArgumentError`）：没有违规就不该有这条拒绝。
+  """
+  def spell_rejects_reason([_ | _] = checks) do
+    Enum.each(checks, &spell_reject_bit/1)
+
+    "rejects:" <>
+      Enum.map_join(Enum.filter(@spell_reject_checks, &(&1 in checks)), ",", &Atom.to_string/1)
+  end
+
+  def spell_rejects_reason(checks),
+    do: raise(ArgumentError, "rejects 原因串至少要有一个检查名，收到 #{inspect(checks)}")
+
+  defp spell_reject_bit(check) do
+    case Enum.find_index(@spell_reject_checks, &(&1 == check)) do
+      nil -> raise ArgumentError, "未知的计价数值检查名 #{inspect(check)}"
+      bit -> bit
+    end
   end
 
   @doc "现行帧字节（不含传输长度前缀）解码。"
@@ -209,8 +272,8 @@ defmodule MmoContracts.Voxel.Codec do
   def decode(
         <<0x82, rid::64, seq::32, scene::64, action::8, digest::binary-size(32), dx::float-64,
           dy::float-64, dz::float-64, x::signed-64, y::signed-64, z::signed-64, incarnation::64,
-          birth::64, occurrence::32, material::16, granularity::8, semblance_seq::64,
-          semblance_n::32, n::16, program::binary-size(n)>>
+          birth::64, occurrence::32, material::16, granularity::8, n::16,
+          program::binary-size(n)>>
       ) do
     request = %{
       request_id: rid,
@@ -224,7 +287,6 @@ defmodule MmoContracts.Voxel.Codec do
       owner: {birth, occurrence},
       material: material,
       granularity: granularity,
-      semblance: {semblance_seq, semblance_n},
       program: program
     }
 
@@ -235,11 +297,24 @@ defmodule MmoContracts.Voxel.Codec do
 
   def decode(<<0x82, _::binary>>), do: {:error, :invalid_message}
 
-  # 施法者状态 0x83（下行，大端，与 encode({:voxel_caster_state, _}) 互逆；供无头 NPC Body 等消费）。
+  # 施法者状态 0x83 v2（下行，大端，161 B，与 encode({:voxel_caster_state, _}) 互逆；供无头 NPC Body 等消费）。
   def decode(
-        <<0x83, rid::64, seq::64, energy_j::float-64, capacity_j::float-64, coherence::float-64,
-          quote_j::float-64, quote_s::float-64, spent_j::float-64, quote_windup_s::float-64>>
+        <<0x83, rid::64, seq::64, energy_j::float-64, capacity_j::float-64,
+          resolution_eff::float-64, quote_j::float-64, quote_s::float-64, spent_j::float-64,
+          quote_windup_s::float-64, x0::float-64, x_star::float-64, e_min_j::float-64,
+          p_maint_w::float-64, life_s::float-64, detect_w::float-64, fail_step::float-64,
+          rejects_mask::float-64, entries_charge::float-64, entries_spoof::float-64,
+          first_tick_min_j::float-64>>
       ) do
+    mask = trunc(rejects_mask)
+
+    rejects =
+      @spell_reject_checks
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {name, bit} ->
+        if Bitwise.band(mask, Bitwise.bsl(1, bit)) != 0, do: [name], else: []
+      end)
+
     {:ok,
      {:voxel_caster_state,
       %{
@@ -247,11 +322,22 @@ defmodule MmoContracts.Voxel.Codec do
         seq: seq,
         energy_j: energy_j,
         capacity_j: capacity_j,
-        coherence: coherence,
+        resolution_eff: resolution_eff,
         quote_j: quote_j,
         quote_s: quote_s,
         spent_j: spent_j,
-        quote_windup_s: quote_windup_s
+        quote_windup_s: quote_windup_s,
+        x0: x0,
+        x_star: x_star,
+        e_min_j: e_min_j,
+        p_maint_w: p_maint_w,
+        life_s: life_s,
+        detect_w: detect_w,
+        fail_step: trunc(fail_step),
+        rejects: rejects,
+        entries_charge: trunc(entries_charge),
+        entries_spoof: trunc(entries_spoof),
+        first_tick_min_j: first_tick_min_j
       }}}
   end
 
@@ -489,14 +575,26 @@ defmodule MmoContracts.Voxel.Codec do
     {:ok, <<0x81, t.request_id::64, t.seq::64, t.material::16, t.balance::64, t.cost::32>>}
   end
 
-  # 魔法增量 1（Hello 24）施法者状态 0x83，大端：request_id u64（登录下发为 0）、world seq u64、
-  # 能量 J、容量 J、相干度、最近一次报价总支出 J、报价结构权重 S、本次实际支出 J（报价与登录为 0），
-  # Hello 28 末尾追加本次报价的前摇 s（非报价推送为 0），均为 f64。
+  # 施法者状态 0x83 v2（Hello 46，设计 §11.4.6，决策稿 slice3-protocol §3.2），161 B，大端：
+  #
+  #   0 opcode u8 = 0x83 | 1 request_id u64（登录与身体推送为 0）| 9 seq u64（World 事务号）
+  #   17 energy_j | 25 capacity_j | 33 resolution_eff（Ω_eff，原 coherence）| 41 quote_j
+  #   49 quote_s（S·P，原 S）| 57 spent_j（本次实际扣除，只发施法者本人）| 65 quote_windup_s
+  #   报价扩展（v2 追加 11 × f64）：73 x0 | 81 x_star | 89 e_min_j | 97 p_maint_w | 105 life_s | 113 detect_w
+  #   121 fail_step | 129 rejects（位掩码，见 `spell_rejects_mask/1`）| 137 entries_charge | 145 entries_spoof
+  #   153 first_tick_min_j
+  #
+  # 17 起全部是 f64；fail_step、rejects、entries_* 是整数值，以 f64 承载。前 73 B 位置与 v1 相同。
+  # 扩展段只在报价回复（action 0）中非零——这是 World 的填写规则，编码端只承载，不替调用方补 0：
+  # 缺字段即显式失败（KeyError）。`rejects` 传检查名列表，按 `spell_reject_checks/0` 的位序编码。
   def encode({:voxel_caster_state, t}) do
     {:ok,
      <<0x83, t.request_id::64, t.seq::64, t.energy_j::float-64, t.capacity_j::float-64,
-       t.coherence::float-64, t.quote_j::float-64, t.quote_s::float-64, t.spent_j::float-64,
-       t.quote_windup_s::float-64>>}
+       t.resolution_eff::float-64, t.quote_j::float-64, t.quote_s::float-64, t.spent_j::float-64,
+       t.quote_windup_s::float-64, t.x0::float-64, t.x_star::float-64, t.e_min_j::float-64,
+       t.p_maint_w::float-64, t.life_s::float-64, t.detect_w::float-64, t.fail_step::float-64,
+       spell_rejects_mask(t.rejects)::float-64, t.entries_charge::float-64,
+       t.entries_spoof::float-64, t.first_tick_min_j::float-64>>}
   end
 
   def encode({:voxel_property_state, t}) do
@@ -538,12 +636,23 @@ defmodule MmoContracts.Voxel.Codec do
              Map.get(t, :source_current_a, 0.0)::float-64>>, 8},
         else: {<<>>, 0}
 
+    # Hello 47：灵炁场后缀 24 字节（地标灵炁量 a0_j f64、地标时刻 at_us u64、静息量 rest_j f64），flags 位 4（16），
+    # 在电源后缀之后。不含 :anima_j 时不编码、位 4 为 0。
+    {anima, anima_flag} =
+      case Map.fetch(t, :anima_j) do
+        {:ok, a_j} ->
+          {<<a_j::float-64, Map.get(t, :anima_at_us, 0)::64, t.anima_rest_j::float-64>>, 16}
+
+        :error ->
+          {<<>>, 0}
+      end
+
     {:ok,
      <<0x7E, t.request_id::64, t.seq::64, x::signed-64, y::signed-64, z::signed-64,
        t.granularity::8, t.incarnation::64, birth::64, occurrence::32, t.material::16,
        t.hp::float-64, t.max_hp::float-64, t.defense::float-64, t.digest::binary-size(32),
-       t.flags + present + closed + supply::8, temperature::binary, combustion::binary,
-       electric::binary, source::binary>>}
+       t.flags + present + closed + supply + anima_flag::8, temperature::binary,
+       combustion::binary, electric::binary, source::binary, anima::binary>>}
   end
 
   def encode({:voxel_log_entry_payload, payload}) when is_binary(payload) do
@@ -1189,8 +1298,10 @@ defmodule MmoContracts.Voxel.Codec do
 
   defp decode_coarse(_, _, _), do: {:error, :invalid_entry}
 
-  defp accept_m1(%Voxel.CollisionApplied{changed_chunks: chunks}),
-    do: MmoContracts.Session.Wire.ordered!(chunks)
+  defp accept_m1(%Voxel.CollisionApplied{changed_chunks: chunks, solid_ops: solid_ops}) do
+    MmoContracts.Session.Wire.ordered!(chunks)
+    MmoContracts.Session.Wire.ordered!(Enum.map(solid_ops, &{&1.seq, &1.n}))
+  end
 
   defp accept_m1(%module{} = value)
        when module in [Voxel.CanonicalBootstrap, Voxel.CollisionWindow] do
@@ -1214,23 +1325,44 @@ defmodule MmoContracts.Voxel.Codec do
 
       {:ok, _} = Voxel.Payload.decode_body(raw, header.version)
     end)
+
+    MmoContracts.Session.Wire.ordered!(Enum.map(value.solids, &{&1.seq, &1.n}))
   end
 
   defp accept_m1(%Voxel.PropertyBatch{
          protection: bytes,
-         semblances: semblances,
+         structures: structures,
          casts: casts,
+         structure_states: states,
+         bursts: bursts,
          complete: complete
        }) do
     {:ok, delta} = decode_protection(bytes)
     true = complete == 0 or Enum.all?(delta, fn {_, region} -> region != nil end)
-    {:ok, delta} = decode_semblances(semblances)
 
-    true =
-      complete == 0 or Enum.all?(delta, fn {_, s} -> s != nil and Map.get(s, :live, 1) == 1 end)
+    # 完整快照只列存在中的结构（live 1）；删除（0）与终止事件（2–6）只在增量批里出现。
+    {:ok, records} = decode_structures(structures)
+    true = complete == 0 or Enum.all?(records, fn {_, s} -> s != nil and s.live == 1 end)
 
     {:ok, delta} = decode_casts(casts)
     true = complete == 0 or Enum.all?(delta, fn {_, c} -> c.live == 1 end)
+
+    # 状态增量只在增量批里出现；同一批已有结构记录（含删除与终止快照）的 id 不再发增量——
+    # 完整记录本身带同样的状态字段，重复出现时两者的先后没有定义。
+    {:ok, states} = decode_structure_states(states)
+
+    true =
+      states == %{} or
+        (complete == 0 and not Enum.any?(Map.keys(states), &Map.has_key?(records, &1)))
+
+    # 爆发是瞬时事件、不是存续状态：完整快照（新订阅、换窗口）从不重放已发生的爆发（Hello 49）。
+    {:ok, bursts} = decode_bursts(bursts)
+    true = complete == 0 or bursts == %{}
+  end
+
+  defp accept_m1(%Voxel.Relocate{flags: flags}) do
+    true = flags in 0..3
+    :ok
   end
 
   defp accept_m1(_), do: :ok
@@ -1292,157 +1424,476 @@ defmodule MmoContracts.Voxel.Codec do
 
   defp decode_protection(_, _, _), do: {:error, :invalid_protection}
 
+  # ── 结构记录 v2 与状态增量（Hello 46，魔法 v2 切片 4a；决策稿 `2026-11-26-p1-closure-slices4-8.md` §3）──
+  #
+  # 位表与事件编号只在这里定义（SSOT）；World 用名字（原子）构造记录，编码端换算成位，解码端换回名字。
+
+  # 记录 `flags` 字节：第 0 位 ends_on_contact（程序有〈遇〉→〈散〉规则），第 1 位 massless（无质量即不受重力，
+  # 用户 Q4-2）；其余位必须为 0。
+  @structure_flags [:ends_on_contact, :massless]
+  # `coupling_mask` u16：第 0–5 位依次为〈热〉〈辉〉〈容〉〈乱〉〈层〉〈速〉（Hello 52 开放位 4–5）；其余位保留为 0。
+  @structure_couplings [:thermal, :glow, :capacity, :disrupt, :contact, :rate]
+  # `status` u8：第 0–5 位；第 6–7 位保留为 0。
+  @structure_status [:overline, :folded, :feeding, :vent_damaged, :flying, :asleep]
+  # 终止事件（live 2–6，用户 Q4-W3）：接触触发的〈散〉为 2；非接触读数（〈时〉〈满〉）触发的〈散〉为 6；
+  # 3–5 对应 `VoxelRegion.Magic.Structure` 的终止类型。live 0 只表示无事件删除，live 1 表示存在。
+  @structure_ends [contact: 2, exhausted: 3, collapsed: 4, dispelled: 5, released: 6]
+
+  @doc "结构记录 `coupling_mask` 的位序：第 i 位 = 第 i 个名字（〈热〉〈辉〉〈容〉〈乱〉〈层〉〈速〉）。"
+  def structure_couplings, do: @structure_couplings
+
+  @doc "结构 `status` 字节的位序：第 i 位 = 第 i 个名字（越线、折叠、供能中、泄放口已损、飞行、热节点休眠）。"
+  def structure_status_bits, do: @structure_status
+
   @doc """
-  拟态增量（协议 36）：`%{{seq, n} => 拟态 | nil}` 的线字节，放在 PropertyBatch 末尾（受保护区域之后）。
-  每条 135 B、大端、按 id 升序且唯一；坐标为 canonical 米（Y-up），客户端不逐 tick 接收位置而自行插值：
-
-      id_seq:u64, id_n:u32, live:u8 (0 普通删除 / 1 存在 / 2 碰撞结束快照), caster:u64, shape:u8 (0 球 / 1 立方),
-      break_on_hit:u8 (0 驻留 / 1 命中散解), radius_m:f64, temperature_k:f64, glow_w:f64,
-      origin_x/y/z:f64, velocity_x/y/z:f64, t0_us:u64, flight_s:f64, rest_x/y/z:f64
-
-  位置 p(τ) = origin + velocity·τ − ½·9.81·τ²·ŷ，τ = min((服务端时钟 µs − t0_us)/1e6, flight_s)；τ ≥ flight_s 后停在 rest。
-  静止拟态 velocity 为 0、flight_s 为 0、rest = origin。t0_us 是服务端墙钟（与 SessionStart.server_time_us 同源）。
-  碰撞结束（live = 2）携带最终完整记录且 break_on_hit 必须为 1，只能用于增量；客户端以此事件结束飞行并播放碰撞，
-  不由本地时钟或普通删除推测碰撞。热模拟按固定步推进，确认可早于墙钟轨迹终点。旧存档无 break_on_hit 时编码为 0。
-  普通删除（live = 0）除 id 外全为 0；过期与驱散不冒充碰撞。
+  终止事件 → 记录 `live`（2–6）：`:contact` 接触触发的〈散〉（含〈遇〉→〈散〉）、`:exhausted` 断供衰竭、
+  `:collapsed` 过载崩解、`:dispelled` 驱散、`:released` 非接触读数触发的〈散〉。表外名字显式失败。
   """
-  def encode_semblances(delta) do
-    for {{seq, n}, s} <- Enum.sort(delta), into: <<>> do
-      case s do
+  def structure_end_live(event), do: Keyword.fetch!(@structure_ends, event)
+
+  @doc """
+  结构增量 `%{{seq, n} => 记录 | nil}` 的线字节（PropertyBatch `structures` 字段）。每条 160 B、大端、按 id 升序且唯一；
+  坐标为 canonical 米（Y-up）：
+
+      偏移  0 id_seq:u64 | 8 id_n:u32 | 12 live:u8 | 13 caster:u64 | 21 shape:u8 (0 球 / 1 块 / 2 板)
+          22 flags:u8 (位 0 ends_on_contact / 位 1 massless) | 23 size1_m:f64 | 31 temperature_k:f64 (T_port，无〈热〉为 0)
+          39 glow_w:f64 (本拍实际光功率) | 47 origin:f64×3 | 71 velocity:f64×3 | 95 t0_us:u64 | 103 flight_s:f64
+          111 rest:f64×3 | 135 size2_mm:u16 | 137 size3_mm:u16 | 139 proto_id:u16 | 141 coupling_mask:u16
+          143 load:u8 | 144 coherence:u8 | 145 status:u8 | 146 failed_segments:u8 | 147 anchor_type:u8 (0 手边 / 1 格面)
+          148 anchor_ref:12 B
+
+  记录（`live` 1–6）的键：`live caster shape ends_on_contact massless size1_m temperature_k glow_w origin velocity t0_us
+  flight_s rest size2_mm size3_mm proto_id coupling load coherence status failed_segments anchor_type anchor_ref`。
+  `coupling`、`status` 是名字列表（`structure_couplings/0`、`structure_status_bits/0`），`load`、`coherence` 是已量化的
+  u8（round(x·255)、round(clamp(C, 0, 1)·255)），`anchor_ref` 是 12 B 二进制（P1 全 0）。
+
+  - `nil` 是无事件删除：id + `live = 0` + 147 B 全 0。
+  - `live` 1 存在；2–6 是终止事件（`structure_end_live/1`），一律带终态完整快照，客户端无需先有存在记录。
+    live 2 要求 `ends_on_contact`。完整快照批只能含 live 1（`decode_m1/1` 拒绝）。
+  - 位置 p(τ) = origin + velocity·τ − ½·g·τ²·ŷ，`massless` 时 g = 0；τ = (服务端时钟 µs − t0_us)/1e6，t0_us 是服务器
+    时间线 `MmoContracts.ServerTime`。`status` 含 `flying` 时 `flight_s`/`rest` 只是施放时的预测（投掷结构没有射程终点），
+    不按它截断，飞行结束由下一条记录给出；不含 `flying` 时 τ 截到 `flight_s`，之后停在 rest。
+  - 球的 size2_mm、size3_mm 为 0；块与板二者为正。
+
+  不满足上述约束的记录编码时显式失败（`ArgumentError`），不产生客户端会拒收的字节。
+  """
+  def encode_structures(delta) do
+    for {{seq, n} = id, record} <- Enum.sort(delta), into: <<>> do
+      case record do
         nil ->
-          <<seq::64, n::32, 0::8, 0::size(122)-unit(8)>>
+          <<seq::64, n::32, 0::8, 0::size(147)-unit(8)>>
 
-        s ->
-          {ox, oy, oz} = s.origin
-          {vx, vy, vz} = s.velocity
-          {rx, ry, rz} = s.rest
+        record ->
+          f = structure_wire_fields(record)
 
-          break_on_hit = if Map.get(s, :break_on_hit, false), do: 1, else: 0
-          live = Map.get(s, :live, 1)
+          structure_fields_valid?(f) ||
+            raise ArgumentError, "结构记录 #{inspect(id)} 不满足 Hello 46 约束：#{inspect(record)}"
 
-          <<seq::64, n::32, live::8, s.caster::64, s.shape::8, break_on_hit::8,
-            s.radius_m::float-64, s.temperature_k::float-64, s.glow_w::float-64, ox::float-64,
-            oy::float-64, oz::float-64, vx::float-64, vy::float-64, vz::float-64, s.t0_us::64,
-            s.flight_s::float-64, rx::float-64, ry::float-64, rz::float-64>>
+          {ox, oy, oz} = f.origin
+          {vx, vy, vz} = f.velocity
+          {rx, ry, rz} = f.rest
+
+          <<seq::64, n::32, f.live::8, f.caster::64, f.shape::8, f.flags::8, f.size1_m::float-64,
+            f.temperature_k::float-64, f.glow_w::float-64, ox::float-64, oy::float-64,
+            oz::float-64, vx::float-64, vy::float-64, vz::float-64, f.t0_us::64,
+            f.flight_s::float-64, rx::float-64, ry::float-64, rz::float-64, f.size2_mm::16,
+            f.size3_mm::16, f.proto_id::16, f.coupling_mask::16, f.load::8, f.coherence::8,
+            f.status::8, f.failed_segments::8, f.anchor_type::8, f.anchor_ref::binary-size(12)>>
       end
     end
   end
 
-  @doc "`encode_semblances/1` 的逆；拟态只含线上字段。"
-  def decode_semblances(bytes), do: decode_semblances(bytes, nil, %{})
+  @doc "`encode_structures/1` 的逆，返回 `{:ok, %{{seq, n} => 记录 | nil}}` 或 `{:error, :invalid_structure}`。"
+  def decode_structures(bytes), do: decode_structures(bytes, nil, %{})
 
-  defp decode_semblances(<<>>, _, acc), do: {:ok, acc}
+  defp decode_structures(<<>>, _, acc), do: {:ok, acc}
 
-  defp decode_semblances(
-         <<seq::64, n::32, 0::8, zero::binary-size(122), rest::binary>>,
+  defp decode_structures(
+         <<seq::64, n::32, 0::8, zero::binary-size(147), rest::binary>>,
          previous,
          acc
        )
        when previous == nil or {seq, n} > previous do
-    if zero == <<0::size(122)-unit(8)>>,
-      do: decode_semblances(rest, {seq, n}, Map.put(acc, {seq, n}, nil)),
-      else: {:error, :invalid_semblance}
+    if zero == <<0::size(147)-unit(8)>>,
+      do: decode_structures(rest, {seq, n}, Map.put(acc, {seq, n}, nil)),
+      else: {:error, :invalid_structure}
   end
 
-  defp decode_semblances(
-         <<seq::64, n::32, live::8, caster::64, shape::8, break_on_hit::8, radius::float-64,
+  defp decode_structures(
+         <<seq::64, n::32, live::8, caster::64, shape::8, flags::8, size1::float-64,
            temperature::float-64, glow::float-64, ox::float-64, oy::float-64, oz::float-64,
            vx::float-64, vy::float-64, vz::float-64, t0::64, flight::float-64, rx::float-64,
-           ry::float-64, rz::float-64, rest::binary>>,
+           ry::float-64, rz::float-64, size2::16, size3::16, proto::16, coupling::16, load::8,
+           coherence::8, status::8, failed::8, anchor_type::8, anchor_ref::binary-size(12),
+           rest::binary>>,
          previous,
          acc
        )
-       when (previous == nil or {seq, n} > previous) and shape in [0, 1] and
-              break_on_hit in [0, 1] and
-              (live == 1 or (live == 2 and break_on_hit == 1)) and radius > 0 and
-              temperature > 0 and
-              glow >= 0 and flight >= 0 do
-    s = %{
+       when previous == nil or {seq, n} > previous do
+    f = %{
+      live: live,
       caster: caster,
       shape: shape,
-      break_on_hit: break_on_hit == 1,
-      radius_m: radius,
+      flags: flags,
+      size1_m: size1,
       temperature_k: temperature,
       glow_w: glow,
       origin: {ox, oy, oz},
       velocity: {vx, vy, vz},
       t0_us: t0,
       flight_s: flight,
-      rest: {rx, ry, rz}
+      rest: {rx, ry, rz},
+      size2_mm: size2,
+      size3_mm: size3,
+      proto_id: proto,
+      coupling_mask: coupling,
+      load: load,
+      coherence: coherence,
+      status: status,
+      failed_segments: failed,
+      anchor_type: anchor_type,
+      anchor_ref: anchor_ref
     }
 
-    s = if live == 2, do: Map.put(s, :live, 2), else: s
-    decode_semblances(rest, {seq, n}, Map.put(acc, {seq, n}, s))
+    if structure_fields_valid?(f),
+      do: decode_structures(rest, {seq, n}, Map.put(acc, {seq, n}, structure_record(f))),
+      else: {:error, :invalid_structure}
   end
 
-  defp decode_semblances(_, _, _), do: {:error, :invalid_semblance}
+  defp decode_structures(_, _, _), do: {:error, :invalid_structure}
+
+  # 记录（名字与布尔）→ 线上字段（位掩码）；缺键即显式失败（KeyError）。
+  defp structure_wire_fields(record) do
+    flags =
+      for {name, true} <- [ends_on_contact: record.ends_on_contact, massless: record.massless],
+          do: name
+
+    record
+    |> Map.take(
+      ~w(live caster shape size1_m temperature_k glow_w origin velocity t0_us flight_s rest
+         size2_mm size3_mm proto_id load coherence failed_segments anchor_type anchor_ref)a
+    )
+    |> Map.merge(%{
+      flags: names_mask(@structure_flags, flags),
+      coupling_mask: names_mask(@structure_couplings, record.coupling),
+      status: names_mask(@structure_status, record.status)
+    })
+  end
+
+  # 线上字段 → 记录：位掩码换回名字（按位序）。
+  defp structure_record(f) do
+    f
+    |> Map.drop([:flags, :coupling_mask])
+    |> Map.merge(%{
+      ends_on_contact: Bitwise.band(f.flags, 1) == 1,
+      massless: Bitwise.band(f.flags, 2) == 2,
+      coupling: mask_names(@structure_couplings, f.coupling_mask),
+      status: mask_names(@structure_status, f.status)
+    })
+  end
+
+  # 编码与解码共用的唯一约束（Hello 46）：live 1–6（live 2 须 ends_on_contact）；shape 0–2 且球的尺寸 2、3 为 0、
+  # 块与板为正；flags、coupling_mask、status 的保留位为 0；size1 > 0；温度、发光、飞行时长非负；anchor_type 0–1；
+  # 整数字段在各自宽度内（编码端防截断）。
+  defp structure_fields_valid?(f) do
+    f.live in 1..6 and (f.live != 2 or Bitwise.band(f.flags, 1) == 1) and
+      f.flags in 0..3 and f.coupling_mask in 0..63 and f.status in 0..63 and
+      f.shape in 0..2 and
+      if(f.shape == 0,
+        do: f.size2_mm == 0 and f.size3_mm == 0,
+        else: f.size2_mm in 1..0xFFFF and f.size3_mm in 1..0xFFFF
+      ) and
+      f.size1_m > 0 and f.temperature_k >= 0 and f.glow_w >= 0 and f.flight_s >= 0 and
+      f.proto_id in 0..0xFFFF and f.load in 0..255 and f.coherence in 0..255 and
+      f.failed_segments in 0..255 and f.anchor_type in 0..1 and
+      f.caster in 0..0xFFFF_FFFF_FFFF_FFFF and f.t0_us in 0..0xFFFF_FFFF_FFFF_FFFF and
+      byte_size(f.anchor_ref) == 12
+  end
 
   @doc """
-  施放前摇（协议 27，Voxim Docs/Magic.md §13.6）：待施放增量 `%{caster => 记录}` 的线字节，放在 PropertyBatch 末尾
-  （拟态之后）。大端、按 caster 升序且唯一，变长：
+  结构状态增量 `%{{seq, n} => 状态}` 的线字节（PropertyBatch `structure_states` 字段）。每条 20 B、大端、按 id 升序且唯一：
 
-      caster:u64, live:u8 (1 前摇中 / 0 已结算), outcome:u8 (0 成功 / 1 走火 / 2 结算时拒绝；live=1 时为 0),
-      t0_us:u64, origin_x/y/z:f64, n:u8, n × (adjust_s:f64, inject_s:f64), program_len:u16, program bytes
+      偏移 0 id_seq:u64 | 8 id_n:u32 | 12 load:u8 | 13 coherence:u8 | 14 status:u8 | 15 failed_segments:u8
+          16 temperature_dk:u16 (0.1 K，饱和到 65535) | 18 glow_w:u16 (W，饱和到 65535)
 
-  t0_us 是服务端墙钟（与拟态 t0_us、SessionStart.server_time_us 同源），第 k 步构型调整段接在前一步注能段之后；
+  状态的键：`load coherence status failed_segments temperature_dk glow_w`，含义与结构记录同名字段相同；由完整记录
+  投影得到（`structure_state/1`）。完整快照批不带增量；同一批已有结构记录的 id 不再出现在增量里（`decode_m1/1` 拒绝）。
+  发送条件（固定分箱，决策稿 §3.3）属于 World，编码端不判。超出字段宽度的值编码时显式失败（`ArgumentError`）。
+  """
+  def encode_structure_states(delta) do
+    for {{seq, n} = id, state} <- Enum.sort(delta), into: <<>> do
+      %{
+        load: load,
+        coherence: coherence,
+        status: status,
+        failed_segments: failed,
+        temperature_dk: temperature,
+        glow_w: glow
+      } = state
+
+      status = names_mask(@structure_status, status)
+
+      (load in 0..255 and coherence in 0..255 and failed in 0..255 and temperature in 0..0xFFFF and
+         glow in 0..0xFFFF) ||
+        raise ArgumentError, "结构状态增量 #{inspect(id)} 超出字段宽度：#{inspect(state)}"
+
+      <<seq::64, n::32, load::8, coherence::8, status::8, failed::8, temperature::16, glow::16>>
+    end
+  end
+
+  @doc "`encode_structure_states/1` 的逆，返回 `{:ok, %{{seq, n} => 状态}}` 或 `{:error, :invalid_structure_state}`。"
+  def decode_structure_states(bytes), do: decode_structure_states(bytes, nil, %{})
+
+  defp decode_structure_states(<<>>, _, acc), do: {:ok, acc}
+
+  defp decode_structure_states(
+         <<seq::64, n::32, load::8, coherence::8, status::8, failed::8, temperature::16, glow::16,
+           rest::binary>>,
+         previous,
+         acc
+       )
+       when (previous == nil or {seq, n} > previous) and status in 0..63 do
+    state = %{
+      load: load,
+      coherence: coherence,
+      status: mask_names(@structure_status, status),
+      failed_segments: failed,
+      temperature_dk: temperature,
+      glow_w: glow
+    }
+
+    decode_structure_states(rest, {seq, n}, Map.put(acc, {seq, n}, state))
+  end
+
+  defp decode_structure_states(_, _, _), do: {:error, :invalid_structure_state}
+
+  @doc """
+  完整结构记录 → 状态增量：装载、相干、状态、失效段原样；温度换成 0.1 K、发光换成 W，四舍五入（半数远离零）后
+  饱和到 65535。状态增量的量化只在这里定义。
+  """
+  def structure_state(record) do
+    %{
+      load: record.load,
+      coherence: record.coherence,
+      status: record.status,
+      failed_segments: record.failed_segments,
+      temperature_dk: min(0xFFFF, round(record.temperature_k * 10)),
+      glow_w: min(0xFFFF, round(record.glow_w))
+    }
+  end
+
+  # 爆发来源（Hello 49 / 52）：线上 `source` u8 的唯一编号表。
+  # 1 = 魔法结构终止时的一次性能量释放；2 = 机械撞击事件（结构砸墙、护盾挡弹/破盾，Hello 52）；其余编号保留，解码拒绝。
+  @burst_sources [structure: 1, mechanical_impact: 2]
+
+  @doc "爆发来源名 → 线上 `source` 编号（`encode_bursts/1` 的键）；表外名字显式失败。"
+  def burst_source(name), do: Keyword.fetch!(@burst_sources, name)
+
+  @doc """
+  能量爆发增量 `%{{来源, {ref_seq, ref_n}} => 爆发}` 的线字节（PropertyBatch `bursts` 字段，Hello 49）。
+  每条 69 B、大端、按 (source, ref_seq, ref_n) 严格升序且唯一；坐标为 canonical 米（Y-up）：
+
+      偏移  0 source:u8 (1 结构) | 1 ref_seq:u64 | 9 ref_n:u32 (来源内引用；结构 = 结构 id)
+          13 t0_us:u64 (服务器时间线 `MmoContracts.ServerTime`，爆发发生的提交时刻)
+          21 center:f64×3 | 45 radius_m:f64 (> 0) | 53 energy_mj:u64 (> 0，释放能量，整数 mJ)
+          61 temperature_k:f64 (≥ 0；0 表示非热释放，冷爆发)
+
+  爆发的键：`t0_us center radius_m energy_mj temperature_k`；来源名见 `burst_source/1`。爆发是瞬时事件：只随产生它的
+  那笔事务出现在增量批里，不落盘、不进完整快照（`decode_m1/1` 拒绝带爆发的完整批）。客户端按
+  (服务端时钟 µs − t0_us)/1e6 求已过时长，迟到的表现从该时刻接续。
+
+  不满足约束的爆发编码时显式失败（`ArgumentError`）。解码时浮点字段必须有限：Erlang 的 `float-64` 位串匹配不接受
+  NaN 与 ±Inf，这样的记录整体不匹配，返回 `{:error, :invalid_burst}`。
+  """
+  def encode_bursts(delta) do
+    delta
+    |> Enum.map(fn {{source, {seq, n}} = key, burst} ->
+      code = Keyword.get(@burst_sources, source)
+      f = Map.merge(burst, %{source: code, ref_seq: seq, ref_n: n})
+
+      burst_fields_valid?(f) ||
+        raise ArgumentError, "爆发 #{inspect(key)} 不满足 Hello 49 约束：#{inspect(burst)}"
+
+      f
+    end)
+    |> Enum.sort_by(&{&1.source, &1.ref_seq, &1.ref_n})
+    |> Enum.map(fn f ->
+      {x, y, z} = f.center
+
+      <<f.source::8, f.ref_seq::64, f.ref_n::32, f.t0_us::64, x::float-64, y::float-64,
+        z::float-64, f.radius_m::float-64, f.energy_mj::64, f.temperature_k::float-64>>
+    end)
+    |> IO.iodata_to_binary()
+  end
+
+  @doc "`encode_bursts/1` 的逆，返回 `{:ok, %{{来源, {ref_seq, ref_n}} => 爆发}}` 或 `{:error, :invalid_burst}`。"
+  def decode_bursts(bytes), do: decode_bursts(bytes, nil, %{})
+
+  defp decode_bursts(<<>>, _, acc), do: {:ok, acc}
+
+  defp decode_bursts(
+         <<source::8, seq::64, n::32, t0::64, x::float-64, y::float-64, z::float-64,
+           radius::float-64, energy::64, temperature::float-64, rest::binary>>,
+         previous,
+         acc
+       )
+       when previous == nil or {source, seq, n} > previous do
+    f = %{
+      source: source,
+      ref_seq: seq,
+      ref_n: n,
+      t0_us: t0,
+      center: {x, y, z},
+      radius_m: radius,
+      energy_mj: energy,
+      temperature_k: temperature
+    }
+
+    if burst_fields_valid?(f) do
+      {name, ^source} = List.keyfind(@burst_sources, source, 1)
+      burst = Map.take(f, [:t0_us, :center, :radius_m, :energy_mj, :temperature_k])
+      decode_bursts(rest, {source, seq, n}, Map.put(acc, {name, {seq, n}}, burst))
+    else
+      {:error, :invalid_burst}
+    end
+  end
+
+  defp decode_bursts(_, _, _), do: {:error, :invalid_burst}
+
+  # 编码与解码共用的唯一约束（Hello 49）：来源在编号表内；整数字段在各自宽度内（编码端防截断）；半径为正、能量为正、
+  # 温度非负。浮点有限性在解码端由位串匹配保证，编码端的 Erlang 浮点本身恒有限。
+  defp burst_fields_valid?(f) do
+    f.source in Keyword.values(@burst_sources) and f.ref_seq in 0..0xFFFF_FFFF_FFFF_FFFF and
+      f.ref_n in 0..0xFFFF_FFFF and f.t0_us in 0..0xFFFF_FFFF_FFFF_FFFF and
+      match?({x, y, z} when is_number(x) and is_number(y) and is_number(z), f.center) and
+      is_number(f.radius_m) and f.radius_m > 0 and f.energy_mj in 1..0xFFFF_FFFF_FFFF_FFFF and
+      is_number(f.temperature_k) and f.temperature_k >= 0
+  end
+
+  # 名字列表 ↔ 位掩码（位号 = 名字在表中的下标）。表外名字显式失败（`ArgumentError`）。
+  defp names_mask(table, names) do
+    Enum.reduce(names, 0, fn name, mask ->
+      case Enum.find_index(table, &(&1 == name)) do
+        nil -> raise ArgumentError, "未知的位名 #{inspect(name)}（位表 #{inspect(table)}）"
+        bit -> Bitwise.bor(mask, Bitwise.bsl(1, bit))
+      end
+    end)
+  end
+
+  defp mask_names(table, mask),
+    do:
+      for(
+        {name, bit} <- Enum.with_index(table),
+        Bitwise.band(mask, Bitwise.bsl(1, bit)) != 0,
+        do: name
+      )
+
+  @doc """
+  施放记录 v2（Hello 46，设计 §11.4.6，决策稿 slice3-protocol §3.3）：待施放增量 `%{caster => 记录}` 的线字节，
+  放在 PropertyBatch 末尾（结构记录之后、结构状态增量之前）。大端、按 caster 升序且唯一，变长（定长部分 46 B，每步 17 B）：
+
+      caster:u64, live:u8 (1 前摇中 / 0 已结算),
+      outcome:u8 (0 建成 / 1 建构在第 k 步中断 / 2 结算时拒绝、不扣能；live = 1 时为 0),
+      fail_step:u8 (outcome = 1 时为 k，1 起；其余为 0),
+      t0_us:u64, origin_x/y/z:f64,
+      n:u8, n × (part_index:u8, adjust_s:f64, inject_s:f64),
+      program_len:u16, program bytes (IR v2)
+
+  记录形状：
+
+  - 前摇中 `%{live: 1, t0_us:, origin: {x, y, z}, steps: [%{part_index:, adjust_s:, inject_s:}], program:}`。
+    `steps` 按服务端构造顺序（设计 §3.5）排列；`part_index` 是本步部件在规范字节中的 0 起序号，与签名、报价
+    `steps[].part_index` 同一编号，n 步的 `part_index` 必须是 0..n−1 的一个排列。编码端只取这三个键，可以直接
+    传 `VoxelRegion.Magic.Cost` 报价的 `steps`。
+  - 已结算 `%{live: 0, outcome:, fail_step:}`：其余字段全为 0（n = 0、program_len = 0）。
+
+  实际扣除量不进本记录（记录随批次广播，扣除量会泄露余额）；它只经 0x83 `spent_j` 发给施法者本人（v2.11 W3）。
+  t0_us 是服务器时间线 `MmoContracts.ServerTime`（与结构记录 t0_us、SessionStart.server_time_us 同源），第 k 步构型调整段接在前一步注能段之后；
   origin 是施法者手边位置（canonical 米，Y-up）；program 为施放意图里的规范程序字节原样。
-  已结算记录除 caster、live、outcome 外全为 0（n = 0、program_len = 0）。
+
+  违反上述约束的记录（`part_index` 不是排列、步数不在 1..255、`fail_step` 与 `outcome` 不符）编码时显式失败
+  （`ArgumentError`），不产生客户端会拒收的字节。
   """
   def encode_casts(delta) do
     for {caster, c} <- Enum.sort(delta), into: <<>> do
       case c do
-        %{live: 0, outcome: outcome} ->
-          <<caster::64, 0::8, outcome::8, 0::64, 0.0::float-64, 0.0::float-64, 0.0::float-64,
-            0::8, 0::16>>
+        %{live: 0, outcome: outcome, fail_step: fail_step} ->
+          settled_fail_step?(outcome, fail_step) ||
+            raise ArgumentError,
+                  "施放记录 #{caster}：outcome #{inspect(outcome)} 与 fail_step #{inspect(fail_step)} 不符"
+
+          <<caster::64, 0::8, outcome::8, fail_step::8, 0::64, 0.0::float-64, 0.0::float-64,
+            0.0::float-64, 0::8, 0::16>>
 
         %{live: 1, t0_us: t0, origin: {x, y, z}, steps: steps, program: program} ->
-          <<caster::64, 1::8, 0::8, t0::64, x::float-64, y::float-64, z::float-64,
+          part_permutation?(steps) ||
+            raise ArgumentError,
+                  "施放记录 #{caster}：part_index #{inspect(Enum.map(steps, & &1.part_index))} " <>
+                    "不是 0..n−1 的排列（n 须在 1..255）"
+
+          <<caster::64, 1::8, 0::8, 0::8, t0::64, x::float-64, y::float-64, z::float-64,
             length(steps)::8,
-            for({a, i} <- steps, into: <<>>, do: <<a::float-64, i::float-64>>)::binary,
-            byte_size(program)::16, program::binary>>
+            for(
+              %{part_index: p, adjust_s: a, inject_s: i} <- steps,
+              into: <<>>,
+              do: <<p::8, a::float-64, i::float-64>>
+            )::binary, byte_size(program)::16, program::binary>>
       end
     end
   end
 
   @doc """
-  `encode_casts/1` 的逆。已结算记录按同一布局解析，只取 caster、live、outcome（其余字段编码端写 0，解码端不用）；
-  前摇中记录要求 outcome 0、至少 1 步、各段时长非负、程序非空。
+  `encode_casts/1` 的逆，返回 `{:ok, %{caster => 记录}}` 或 `{:error, :invalid_cast}`。
+  已结算记录按同一布局解析，只取 caster、live、outcome、fail_step（其余字段编码端写 0，解码端不用）；
+  outcome 1 要求 fail_step ≥ 1，outcome 0 / 2 要求 fail_step = 0。前摇中记录要求 outcome 与 fail_step 为 0、
+  至少 1 步、各段时长非负、程序非空。任何记录的 `part_index` 都必须是 0..n−1 的排列。
   """
   def decode_casts(bytes), do: decode_casts(bytes, nil, %{})
 
   defp decode_casts(<<>>, _, acc), do: {:ok, acc}
 
   defp decode_casts(
-         <<caster::64, live::8, outcome::8, t0::64, x::float-64, y::float-64, z::float-64, n::8,
-           steps::binary-size(n * 16), size::16, program::binary-size(size), rest::binary>>,
+         <<caster::64, live::8, outcome::8, fail_step::8, t0::64, x::float-64, y::float-64,
+           z::float-64, n::8, steps::binary-size(n * 17), size::16, program::binary-size(size),
+           rest::binary>>,
          previous,
          acc
        )
        when previous == nil or caster > previous do
-    steps = for <<a::float-64, i::float-64 <- steps>>, do: {a, i}
+    steps =
+      for <<p::8, a::float-64, i::float-64 <- steps>>,
+        do: %{part_index: p, adjust_s: a, inject_s: i}
 
-    cond do
-      live == 0 and outcome in [0, 1, 2] ->
-        decode_casts(rest, caster, Map.put(acc, caster, %{live: 0, outcome: outcome}))
+    record =
+      cond do
+        not (n == 0 or part_permutation?(steps)) ->
+          :invalid
 
-      live == 1 and outcome == 0 and n > 0 and size > 0 and
-          Enum.all?(steps, fn {a, i} -> a >= 0 and i >= 0 end) ->
-        decode_casts(
-          rest,
-          caster,
-          Map.put(acc, caster, %{
-            live: 1,
-            t0_us: t0,
-            origin: {x, y, z},
-            steps: steps,
-            program: program
-          })
-        )
+        live == 0 and settled_fail_step?(outcome, fail_step) ->
+          %{live: 0, outcome: outcome, fail_step: fail_step}
 
-      true ->
-        {:error, :invalid_cast}
-    end
+        live == 1 and outcome == 0 and fail_step == 0 and n > 0 and size > 0 and
+            Enum.all?(steps, &(&1.adjust_s >= 0 and &1.inject_s >= 0)) ->
+          %{live: 1, t0_us: t0, origin: {x, y, z}, steps: steps, program: program}
+
+        true ->
+          :invalid
+      end
+
+    if record == :invalid,
+      do: {:error, :invalid_cast},
+      else: decode_casts(rest, caster, Map.put(acc, caster, record))
   end
 
   defp decode_casts(_, _, _), do: {:error, :invalid_cast}
+
+  # 已结算记录的 outcome / fail_step 组合：只有“第 k 步中断”（outcome 1）带步号，k 从 1 起。
+  defp settled_fail_step?(1, fail_step), do: fail_step in 1..255
+  defp settled_fail_step?(outcome, fail_step), do: outcome in [0, 2] and fail_step == 0
+
+  # 前摇各步的 part_index 是 0..n−1 的一个排列（设计 v2.11：构造顺序可以与字节序不同，但每个部件恰好一步）。
+  defp part_permutation?(steps) do
+    n = length(steps)
+    n in 1..255 and Enum.sort(Enum.map(steps, & &1.part_index)) == Enum.to_list(0..(n - 1))
+  end
 end

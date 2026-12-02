@@ -47,6 +47,7 @@ defmodule VoxelRegion.TestSupport.PageInvariant do
         for({{_, _, p} = slot, v} <- s.attachments, do: {{:chunk, :attachments, chunk(macro(p))}, {slot, v}}),
         for(cell <- s.liquid_active, do: {{:chunk, :liquid_active, chunk(cell)}, {cell, true}}),
         for({cell, v} <- (if s.thermal, do: s.thermal.sources, else: %{}), do: {{:chunk, :sources, chunk(cell)}, {cell, v}}),
+        for({cell, v} <- Map.get(s, :anima, %{}), do: {{:chunk, :anima, chunk(cell)}, {cell, v}}),
         for({cell, v} <- flat.(s.epochs), do: {{:chunk, :epochs, chunk(cell)}, {cell, v}}),
         for({cell, v} <- flat.(s.placed_by), do: {{:chunk, :placed_by, chunk(cell)}, {cell, v}}),
         for({key, t} <- s.damage, do: {damage_unit.(t), {key, t}}),

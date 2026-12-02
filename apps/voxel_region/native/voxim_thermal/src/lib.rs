@@ -5,7 +5,7 @@ mod kernel;
 mod sim;
 
 use domain::{Contact, Domain, Sight};
-use kernel::{Events, Input, Output, Radiation};
+use kernel::{Events, Input, Limit, Output, Radiation};
 #[cfg(test)]
 use kernel::PhaseInput;
 use rustler::{Error, NifResult, ResourceArc};
@@ -40,9 +40,11 @@ enum AdvanceOutput {
 
 type Advanced = (f64, Vec<AdvanceOutput>, f64, f64);
 
-// 纯数值调用保持原元组；World 额外声明点燃阈值、相变回写和共享完整度结算边界。
+// 纯数值调用保持原元组；World 额外声明点燃阈值、相变回写和共享完整度结算边界；
+// 受限的外部节点（魔法结构热端口）再附 {吞吐上限 W, 温度下限 K, 温度上限 K}（设计 §5.3.1），不附即不限。
 #[derive(rustler::NifUntaggedEnum)]
 enum AdvanceInput {
+    Limited((Input, Events, Limit)),
     Controlled((Input, Events)),
     Numeric(Input),
 }
@@ -57,9 +59,11 @@ struct NodeStatic(f64, f64, f64, f64, f64, Option<f64>, bool, Option<u32>, Vec<u
 #[derive(rustler::NifTuple)]
 struct NodeDynamic(f64, f64, f64, Option<f64>, f64, bool, Option<f64>, Option<(f64, f64, bool)>);
 
-/// 一步结算：{实际时长, 供能, 环境交换, 燃烧耗燃, 外部节点结果, 新热格, 点燃候选, 共享损失, 熄灭, 变化节点, 有限源余量, 所请求下标的温度}。
+/// 一步结算：{实际时长, 供能, 环境交换, 燃烧耗燃, 外部节点结果, 新热格, 点燃候选, 共享损失, 熄灭, 变化节点, 有限源余量,
+/// 所请求下标的温度, 内核计数 {子步数, 吞吐受限节点数, 温度钳制节点数, 最小吞吐缩放比}}。
 #[derive(rustler::NifTuple)]
-struct StepOut(f64, f64, f64, f64, Vec<Output>, Vec<u32>, Vec<u32>, Vec<(u32, f64, f64)>, Vec<u32>, Vec<u32>, Vec<(u32, f64)>, Vec<f64>);
+struct StepOut(f64, f64, f64, f64, Vec<Output>, Vec<u32>, Vec<u32>, Vec<(u32, f64, f64)>, Vec<u32>, Vec<u32>, Vec<(u32, f64)>,
+               Vec<f64>, (u32, u32, u32, f64));
 
 fn node(s: NodeStatic, d: NodeDynamic) -> Node {
     let mut n = Node {
@@ -87,6 +91,13 @@ fn dynamic(n: &Node) -> NodeDynamic {
 
 fn finite(values: &[f64]) -> bool { values.iter().all(|v| v.is_finite()) }
 
+fn lock_domain(domain: &DomainResource) -> NifResult<std::sync::MutexGuard<'_, Resident>> {
+    domain
+        .0
+        .lock()
+        .map_err(|_| Error::Term(Box::new("thermal_domain_poisoned")))
+}
+
 #[cfg_attr(not(test), rustler::nif(schedule = "DirtyCpu"))]
 fn batch(input: Vec<Input>, edges: Vec<(usize, usize)>, ambient: f64, exchange: f64,
          tolerance: f64, dt: f64, steps: u32) -> NifResult<(u32, Vec<Output>, f64, f64)> {
@@ -110,15 +121,18 @@ fn batch(input: Vec<Input>, edges: Vec<(usize, usize)>, ambient: f64, exchange: 
 #[cfg_attr(not(test), rustler::nif(schedule = "DirtyCpu"))]
 fn advance(nodes: Vec<AdvanceInput>, contacts: Vec<(usize,usize,f64)>, ambient: Ambient, exchange: f64,
            tolerance: f64, duration: f64, radiation: Radiation) -> NifResult<Advanced> {
-    let (input, events): (Vec<_>, Vec<_>) = nodes.into_iter().map(unpack).unzip();
+    let (mut input, mut events, mut limits) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, e, l) in nodes.into_iter().map(unpack) { input.push(i); events.push(e); limits.push(l); }
+    // 全部不限时传空表，与 domain_step 同一约定。
+    if limits.iter().all(Option::is_none) { limits.clear(); }
     let ambient = match ambient {
         Ambient::Uniform(a) => vec![a; input.len()],
         Ambient::PerNode(a) => a,
     };
-    if !kernel::valid(&input, &events, &contacts, &ambient, exchange, tolerance, duration, &radiation) {
+    if !kernel::valid(&input, &events, &limits, &contacts, &ambient, exchange, tolerance, duration, &radiation) {
         return Err(Error::BadArg);
     }
-    let out = kernel::advance(&input, &events, &contacts, &ambient, exchange, tolerance, duration, &radiation);
+    let out = kernel::advance(&input, &events, &limits, &contacts, &ambient, exchange, tolerance, duration, &radiation);
     let output = out.state.into_iter().zip(out.phases).map(|(s, p)| match p {
         Some(energy) => AdvanceOutput::Phase((s.0, s.1, s.2, energy)),
         None => AdvanceOutput::Numeric(s),
@@ -126,10 +140,11 @@ fn advance(nodes: Vec<AdvanceInput>, contacts: Vec<(usize,usize,f64)>, ambient: 
     Ok((out.elapsed, output, out.supplied, out.environment))
 }
 
-fn unpack(node: AdvanceInput) -> (Input, Events) {
+fn unpack(node: AdvanceInput) -> (Input, Events, Option<Limit>) {
     match node {
-        AdvanceInput::Controlled((input, events)) => (input, events),
-        AdvanceInput::Numeric(input) => (input, (None, None, false)),
+        AdvanceInput::Limited((input, events, limit)) => (input, events, Some(limit)),
+        AdvanceInput::Controlled((input, events)) => (input, events, None),
+        AdvanceInput::Numeric(input) => (input, (None, None, false), None),
     }
 }
 
@@ -147,7 +162,7 @@ fn domain_put(domain: ResourceArc<DomainResource>, nodes: Vec<(u32, Vec<Contact>
         || sights.iter().flat_map(|(_, s)| s).any(|&(_, a)| !a.is_finite() || a < 0.0) {
         return Err(Error::BadArg);
     }
-    let mut r = domain.0.lock().unwrap();
+    let mut r = lock_domain(&domain)?;
     r.sim.remove(&removed);
     r.domain.put(nodes, removed);
     if reset_sights { r.domain.clear_sights(); }
@@ -162,7 +177,7 @@ fn domain_load(domain: ResourceArc<DomainResource>, nodes: Vec<(u32, NodeStatic,
         || s.0 <= 0.0 || s.2 <= 0.0 || s.3 < 0.0 || s.5.is_some_and(|t| !t.is_finite() || t <= 0.0)) {
         return Err(Error::BadArg);
     }
-    domain.0.lock().unwrap().sim.load(nodes.into_iter().map(|(slot, s, d)| (slot, node(s, d))).collect());
+    lock_domain(&domain)?.sim.load(nodes.into_iter().map(|(slot, s, d)| (slot, node(s, d))).collect());
     Ok(rustler::types::atom::ok())
 }
 
@@ -171,16 +186,16 @@ fn domain_load(domain: ResourceArc<DomainResource>, nodes: Vec<(u32, NodeStatic,
 fn domain_reload(domain: ResourceArc<DomainResource>, nodes: Vec<(u32, NodeDynamic)>, only_clean: bool)
                  -> NifResult<rustler::Atom> {
     if nodes.iter().any(|(_, d)| !finite(&[d.0, d.1, d.2, d.4])) { return Err(Error::BadArg); }
-    let mut r = domain.0.lock().unwrap();
+    let mut r = lock_domain(&domain)?;
     for (slot, d) in nodes { r.sim.reload(slot, only_clean, |n| apply(n, d)); }
     Ok(rustler::types::atom::ok())
 }
 
 // 热格集合（World 的 ThermalWork.hot，宏格编号）。
 #[cfg_attr(not(test), rustler::nif(schedule = "DirtyCpu"))]
-fn domain_hot(domain: ResourceArc<DomainResource>, cells: Vec<u32>) -> rustler::Atom {
-    domain.0.lock().unwrap().sim.set_hot(cells);
-    rustler::types::atom::ok()
+fn domain_hot(domain: ResourceArc<DomainResource>, cells: Vec<u32>) -> NifResult<rustler::Atom> {
+    lock_domain(&domain)?.sim.set_hot(cells);
+    Ok(rustler::types::atom::ok())
 }
 
 // 本轮节点次序（槽位列表，World 按节点键序给出；决定内核下标与发边次序）；返回 {边数, 互见半对数, 对天空面数}。
@@ -190,14 +205,14 @@ fn domain_index(domain: ResourceArc<DomainResource>, order: Vec<u32>, emissivity
     if !emissivity.is_finite() || !(0.0..2.0).contains(&emissivity) {
         return Err(Error::BadArg);
     }
-    let mut r = domain.0.lock().unwrap();
+    let mut r = lock_domain(&domain)?;
     if order.iter().any(|&slot| r.sim.node(slot).is_none()) { return Err(Error::BadArg); }
     r.domain.index(&order, emissivity);
     Ok((r.domain.edges.len(), r.domain.pairs.len(), r.domain.sky.len()))
 }
 
 // 一个内核步：世界节点取自常驻工作副本（上次 `domain_index` 的次序）；外部节点（拟态、身体）的接触追加在世界边之后，
-// 外部辐射项排在世界辐射项之前，与 World 端原拼接次序相同。`sources` 为 {宏格编号, 功率, 余能}，`powers` 为 {槽位, 电功率}，
+// 外部辐射项排在世界辐射项之前，与 World 端原拼接次序相同。外部节点可带限流参数（见 `AdvanceInput::Limited`）。`sources` 为 {宏格编号, 功率, 余能}，`powers` 为 {槽位, 电功率}，
 // `epsilon` 为燃料耗尽阈值（VoxelRegion.Combustion.fuel_epsilon_j/0）。
 #[cfg_attr(not(test), rustler::nif(schedule = "DirtyCpu"))]
 fn domain_step(domain: ResourceArc<DomainResource>, duration: f64, exchange: f64, tolerance: f64, epsilon: f64,
@@ -207,7 +222,7 @@ fn domain_step(domain: ResourceArc<DomainResource>, duration: f64, exchange: f64
     if sources.iter().any(|&(_, p, r)| !finite(&[p, r]) || p <= 0.0) || powers.iter().any(|&(_, p)| !p.is_finite()) {
         return Err(Error::BadArg);
     }
-    let mut guard = domain.0.lock().unwrap();
+    let mut guard = lock_domain(&domain)?;
     let Resident { domain, sim } = &mut *guard;
     if requested.iter().any(|&i| i >= domain.nodes) { return Err(Error::BadArg); }
     let contacts = domain.edges.iter().copied().chain(extra_contacts).collect();
@@ -217,35 +232,36 @@ fn domain_step(domain: ResourceArc<DomainResource>, duration: f64, exchange: f64
     let extra = extra.into_iter().map(unpack).collect();
     let s = sim.step(&domain.order, contacts, radiation, duration, exchange, tolerance, epsilon, &sources, &powers,
                      extra, extra_ambient, &requested).ok_or(Error::BadArg)?;
+    let k = s.kernel;
     Ok(StepOut(s.elapsed, s.supplied, s.environment, s.combustion, s.extra, s.hot, s.ignitions, s.losses,
-               s.extinguished, s.changed, s.sources, s.requested))
+               s.extinguished, s.changed, s.sources, s.requested, (k.steps, k.throttled, k.clamped, k.min_scale)))
 }
 
 // 取回自上次取回以来变化的节点当前值 {槽位, 动态量}，交 World 写回属性记录。
 #[cfg_attr(not(test), rustler::nif(schedule = "DirtyCpu"))]
-fn domain_flush(domain: ResourceArc<DomainResource>) -> Vec<(u32, NodeDynamic)> {
-    domain.0.lock().unwrap().sim.take_dirty().iter().map(|(slot, n)| (*slot, dynamic(n))).collect()
+fn domain_flush(domain: ResourceArc<DomainResource>) -> NifResult<Vec<(u32, NodeDynamic)>> {
+    Ok(lock_domain(&domain)?.sim.take_dirty().iter().map(|(slot, n)| (*slot, dynamic(n))).collect())
 }
 
 // 节点当前值（不改变待写回标记）；不在热域内为 nil。
 #[cfg_attr(not(test), rustler::nif)]
-fn domain_values(domain: ResourceArc<DomainResource>, slots: Vec<u32>) -> Vec<Option<NodeDynamic>> {
-    let r = domain.0.lock().unwrap();
-    slots.into_iter().map(|slot| r.sim.node(slot).map(dynamic)).collect()
+fn domain_values(domain: ResourceArc<DomainResource>, slots: Vec<u32>) -> NifResult<Vec<Option<NodeDynamic>>> {
+    let r = lock_domain(&domain)?;
+    Ok(slots.into_iter().map(|slot| r.sim.node(slot).map(dynamic)).collect())
 }
 
 // 槽位在本轮节点次序中的内核下标；不在节点集内为 nil。
 #[cfg_attr(not(test), rustler::nif)]
-fn domain_positions(domain: ResourceArc<DomainResource>, slots: Vec<u32>) -> Vec<Option<usize>> {
-    let r = domain.0.lock().unwrap();
-    slots.into_iter().map(|slot| r.domain.at(slot)).collect()
+fn domain_positions(domain: ResourceArc<DomainResource>, slots: Vec<u32>) -> NifResult<Vec<Option<usize>>> {
+    let r = lock_domain(&domain)?;
+    Ok(slots.into_iter().map(|slot| r.domain.at(slot)).collect())
 }
 
 // 上次 `domain_index` 生成的 {内核边, 互见半对, 对天空}，供核对与 World 端参考规则逐项相同。
 #[cfg_attr(not(test), rustler::nif)]
-fn domain_terms(domain: ResourceArc<DomainResource>) -> (Vec<(usize,usize,f64)>, Radiation) {
-    let r = domain.0.lock().unwrap();
-    (r.domain.edges.clone(), (r.domain.pairs.clone(), r.domain.sky.clone()))
+fn domain_terms(domain: ResourceArc<DomainResource>) -> NifResult<(Vec<(usize,usize,f64)>, Radiation)> {
+    let r = lock_domain(&domain)?;
+    Ok((r.domain.edges.clone(), (r.domain.pairs.clone(), r.domain.sky.clone())))
 }
 
 #[cfg(not(test))]
@@ -331,5 +347,18 @@ mod tests {
         assert_eq!(out[0].2, 0.0);
         assert!((supplied - 0.3).abs() < 1.0e-12);
         assert_eq!(environment, 0.0);
+    }
+
+    // 互斥锁中毒时返回显式错误，避免在 NIF 边界再次 panic。
+    #[test]
+    fn poisoned_domain_mutex_returns_error_instead_of_panicking() {
+        let domain = std::sync::Arc::new(DomainResource(Mutex::new(Resident::default())));
+        let poisoner = std::sync::Arc::clone(&domain);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.0.lock().unwrap();
+            panic!("模拟持锁期间 panic 导致锁中毒");
+        })
+        .join();
+        assert!(lock_domain(&domain).is_err());
     }
 }

@@ -2,6 +2,12 @@ defmodule MmoContracts.Session.Identity do
   @moduledoc "M1 Identity 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2。"
   @enforce_keys [:session_epoch, :scene_id, :scene_epoch]
   defstruct @enforce_keys
+
+  @type t :: %__MODULE__{
+          session_epoch: non_neg_integer(),
+          scene_id: non_neg_integer(),
+          scene_epoch: non_neg_integer()
+        }
 end
 
 defmodule MmoContracts.Session.State do
@@ -11,7 +17,7 @@ defmodule MmoContracts.Session.State do
 end
 
 defmodule MmoContracts.Session.Profile do
-  @moduledoc "M1 Profile 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2。"
+  @moduledoc "M1 Profile 不可变契约值；Hello 50 起追加 4 个动量标量（共 19 个 f64 + fixed_hz）。"
   @enforce_keys [
     :radius,
     :half_height,
@@ -28,6 +34,10 @@ defmodule MmoContracts.Session.Profile do
     :snap_distance,
     :skin,
     :slope_radians,
+    :mass_kg,
+    :ground_slide_friction,
+    :air_drag_coeff,
+    :max_speed_mps,
     :fixed_hz
   ]
   defstruct @enforce_keys
@@ -220,5 +230,211 @@ end
 defmodule MmoContracts.Session.SayResult do
   @moduledoc "全局对话 Hello40：request_id 关联受理回执；reason=ok 表示排入当时听众的可靠出口。"
   @enforce_keys [:identity, :request_id, :conversation_id, :turn, :reason]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.WalletQuery do
+  @moduledoc "全局经济 Hello46：已鉴权角色查询自身权威基础货币余额（底层中性字段，玩家层默认显示为维尔 / Vael）。"
+  @enforce_keys [:identity, :request_id]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.WalletState do
+  @moduledoc "全局经济 Hello46：服务端权威基础货币余额快照；balance 为非负整数最小单位，revision 随账本入账单调递增。"
+  @enforce_keys [:identity, :balance, :revision]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.TradeAsset do
+  @moduledoc "全局经济 Hello47：面对面交易单条资产报价；kind=1 为材料（id=material_id，amount=units），预留物品堆叠。"
+  @enforce_keys [:kind, :id, :amount]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.TradeAction do
+  @moduledoc """
+  全局经济 Hello47：面对面双边交易上行操作（含单向给予）。
+  action: 1=invite, 2=accept, 3=set_offer, 4=lock, 5=confirm, 6=cancel。
+  """
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :trade_id,
+    :action,
+    :target_id,
+    :revision,
+    :currency,
+    :assets
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.TradeUpdate do
+  @moduledoc """
+  全局经济 Hello47：面对面交易双端视角推送；每方收到以自己为 self、对端为 peer 的不可变快照。
+  state: 1=invited, 2=negotiating, 3=locked, 4=settled, 5=cancelled。
+  """
+  @enforce_keys [
+    :identity,
+    :trade_id,
+    :state,
+    :revision,
+    :peer_id,
+    :peer_name,
+    :self_currency,
+    :self_assets,
+    :peer_currency,
+    :peer_assets,
+    :self_locked,
+    :peer_locked,
+    :self_confirmed,
+    :peer_confirmed,
+    :tax_bps,
+    :reason
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.TradeResult do
+  @moduledoc """
+  全局经济 Hello47：与 TradeAction.request_id 关联的受理/结算回执。
+  status: 0=ok, 1=rejected, 2=settled, 3=failed。
+  """
+  @enforce_keys [:identity, :request_id, :trade_id, :status, :reason, :world_seq]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.MarketOrderEntry do
+  @moduledoc """
+  全局经济 Hello48：区域订单簿单条挂单快照。
+  side: 1=buy, 2=sell；asset_kind: 1=material；owner_kind: 1=character, 2=npc_seed。
+  """
+  @enforce_keys [
+    :order_id,
+    :side,
+    :asset_kind,
+    :asset_id,
+    :unit_pack,
+    :unit_price,
+    :qty_remaining,
+    :owner_kind,
+    :expires_at_ms
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.MarketDeliveryEntry do
+  @moduledoc """
+  全局经济 Hello48：区域市集待领交付箱单条条目。
+  source_kind: 1=buy_fill, 2=sell_cancel, 3=sell_expired, 4=sell_refund。
+  """
+  @enforce_keys [:delivery_id, :asset_kind, :asset_id, :amount, :source_kind]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.MarketQuery do
+  @moduledoc "全局经济 Hello48：查询指定枢纽的订单簿、本人挂单与待领交付箱；asset_kind=0 表示不过滤。"
+  @enforce_keys [:identity, :request_id, :hub_id, :asset_kind, :asset_id]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.MarketView do
+  @moduledoc "全局经济 Hello48：区域市集盘口与个人待领交付箱快照。"
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :hub_id,
+    :buy_orders,
+    :sell_orders,
+    :my_orders,
+    :deliveries,
+    :broker_fee_bps,
+    :sales_tax_bps
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.MarketAction do
+  @moduledoc """
+  全局经济 Hello48：区域订单簿市场上行操作。
+  action: 1=place_buy, 2=place_sell, 3=instant_buy, 4=instant_sell, 5=cancel_order, 6=claim_delivery。
+  """
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :hub_id,
+    :action,
+    :order_id,
+    :asset_kind,
+    :asset_id,
+    :unit_price,
+    :quantity
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.MarketResult do
+  @moduledoc """
+  全局经济 Hello48：与 MarketAction.request_id 关联的受理/成交回执。
+  status: 0=ok, 1=rejected, 2=failed。
+  """
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :status,
+    :reason,
+    :order_id,
+    :filled_qty,
+    :balance,
+    :world_seq
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.SpellEntry do
+  @moduledoc "全局系统功能 Hello50：角色云端法术书单条已保存咒语。"
+  @enforce_keys [:spell_id, :name, :program, :catalog_digest, :updated_at_ms]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.SkillBarSlot do
+  @moduledoc """
+  全局系统功能 Hello50：角色 9 格战斗技能栏单格定义。
+  kind: 0=Empty, 1=Tool (tool_id>0), 2=Preset (preset_id 1..64B), 3=Mine (spell_id>0)。
+  """
+  @enforce_keys [:kind, :tool_id, :spell_id, :preset_id]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.SpellBookState do
+  @moduledoc "全局系统功能 Hello50：服务端权威云端法术书与 9 格战斗技能栏完整快照。"
+  @enforce_keys [:identity, :request_id, :max_spells, :spells, :has_skill_bar, :skill_bar]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.SpellBookAction do
+  @moduledoc """
+  全局系统功能 Hello50：云端法术书与战斗技能栏上行操作。
+  action: 0=list, 1=create, 2=update, 3=delete, 4=save_skill_bar。
+  """
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :action,
+    :spell_id,
+    :name,
+    :catalog_digest,
+    :program,
+    :skill_bar
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.SpellBookResult do
+  @moduledoc """
+  全局系统功能 Hello50：与 SpellBookAction.request_id 关联的受理回执。
+  action: 0..4；status: 0=ok, 1=rejected。
+  """
+  @enforce_keys [:identity, :request_id, :action, :status, :reason, :spell_id, :updated_at_ms]
   defstruct @enforce_keys
 end

@@ -454,7 +454,7 @@ defmodule VoxelRegion.World.Liquids do
     :ok = Log.append_log(before, state, txn, :system)
     state = Log.remember_entry(state, txn)
     Observation.fanout(state, txn)
-    Observation.fanout_canonical(state, txn, [], [], state)
+    state = Observation.fanout_canonical(state, txn, [], [], state)
     state
   end
 

@@ -6,7 +6,7 @@ defmodule VoxelRegion.Replica do
   """
   use GenServer, restart: :temporary
   require Logger
-  alias MmoContracts.Voxel.{CanonicalSnapshot, Codec}
+  alias MmoContracts.Voxel.{CanonicalSnapshot, Codec, SolidCollider, SolidOp}
   alias VoxelRegion.{CollisionSource, World}
 
   @doc "从唯一上游完整加载显式 L0 区域，完成后才返回。"
@@ -57,14 +57,16 @@ defmodule VoxelRegion.Replica do
           baseline_seq: snapshot.transaction_seq,
           regions: Map.new(snapshot.regions),
           chunks: Map.new(snapshot.chunks, &{&1.coord, &1}),
+          # 动量切片 3c（C4）：静止结构运动学碰撞体视图（仅镜像 World 真值，不自行推断）。
+          solids: Map.new(Map.get(snapshot, :solids, []), &{{&1.seq, &1.n}, &1}),
           damage: Map.new(Map.get(snapshot,:property_states,[]),&{VoxelRegion.Damage.key(&1),&1}),
           property_context: Map.get(snapshot, :property_context),
           epochs: Map.get(snapshot, :epochs, %{}),
           food_receipts: Map.get(snapshot, :food_receipts, %{}),
           # 受保护区域（World 真值在本副本窗口内的投影）；只转发给订阅者，副本不裁决。
           protection: Map.get(snapshot, :protection, %{}),
-          # 拟态（魔法增量 2，World thermal 真值在窗口内的投影）；同受保护区域只转发、不裁决。
-          semblances: Map.get(snapshot, :semblances, %{}),
+          # 存在中的结构记录（魔法 v2 切片 4c，World 结构真值在窗口内的线上投影）；同受保护区域只转发、不裁决。
+          structures: Map.get(snapshot, :structures, %{}),
           # 待施放（施放前摇，World 内存状态在窗口内的投影，不持久化）；只转发、不裁决。
           casts: Map.get(snapshot, :casts, %{}),
           subscribers: %{},
@@ -134,16 +136,23 @@ defmodule VoxelRegion.Replica do
             |> Enum.sort_by(& &1.coord),
           else: []
 
+      solids =
+        state.solids
+        |> Map.values()
+        |> Enum.filter(&VoxelRegion.PropertyObservation.solid_in_window?(&1, box))
+        |> Enum.sort_by(&{&1.seq, &1.n})
+
       snapshot = %CanonicalSnapshot{
         content_version: state.cv,
         transaction_seq: state.seq,
         l0_min: min,
         l0_max_exclusive: max,
         regions: regions,
-        chunks: chunks
+        chunks: chunks,
+        solids: solids
       }
 
-      snapshot = Map.merge(snapshot, %{property_states: Enum.map(state.damage,fn {_,t}->%{t | seq: state.seq,request_id: 0} end), property_context: state.property_context, epochs: state.epochs, food_receipts: state.food_receipts, protection: state.protection, semblances: state.semblances, casts: state.casts}) |> VoxelRegion.PropertyObservation.project(box)
+      snapshot = Map.merge(snapshot, %{property_states: Enum.map(state.damage,fn {_,t}->%{t | seq: state.seq,request_id: 0} end), property_context: state.property_context, epochs: state.epochs, food_receipts: state.food_receipts, protection: state.protection, structures: state.structures, casts: state.casts}) |> VoxelRegion.PropertyObservation.project(box)
       unless Map.has_key?(state.subscribers, pid), do: Process.monitor(pid)
       send(pid, {:canonical_snapshot, request, snapshot})
       {:reply, :ok, %{state | subscribers: Map.put(state.subscribers, pid, box)}}
@@ -162,7 +171,7 @@ defmodule VoxelRegion.Replica do
       | seq: delta.transaction_seq,
         regions: Map.merge(state.regions, Map.new(regions)),
         chunks: Map.merge(state.chunks, Map.new(delta.chunks, &{&1.coord, &1})),
-        deltas: [%{delta | transaction: Map.drop(delta.transaction, [:liquid_falls, :casts, :operation])} | state.deltas],
+        deltas: [%{delta | transaction: Map.drop(delta.transaction, VoxelRegion.World.Log.broadcast_only())} | state.deltas],
         update_payload_bytes:
           state.update_payload_bytes + Enum.sum(Enum.map(regions, &byte_size(elem(&1, 1))))
     }
@@ -174,16 +183,33 @@ defmodule VoxelRegion.Replica do
       {id, nil}, acc -> Map.delete(acc, id)
       {id, region}, acc -> Map.put(acc, id, region)
     end)
-    semblances = Enum.reduce(Map.get(delta.transaction, :semblances, %{}), state.semblances, fn
+    # 结构增量按决策稿 §3.2 物化：删除（nil）与终止事件（live 2–6）都移出存活表，原始增量照常转发；状态增量带同一结构
+    # 的最新完整记录，存活表随之更新，新订阅者的快照因此是当前状态。
+    structures = Enum.reduce(Map.get(delta.transaction, :structures, %{}), state.structures, fn
       {id, nil}, acc -> Map.delete(acc, id)
-      {id, %{live: 2}}, acc -> Map.delete(acc, id)
-      {id, semblance}, acc -> Map.put(acc, id, semblance)
+      {id, %{live: live}}, acc when live in 2..6 -> Map.delete(acc, id)
+      {id, record}, acc -> Map.put(acc, id, record)
+    end)
+    structures = Enum.reduce(Map.get(delta.transaction, :structure_states, %{}), structures, fn
+      {id, record}, acc -> if Map.has_key?(acc, id), do: Map.put(acc, id, record), else: acc
     end)
     casts = Enum.reduce(Map.get(delta.transaction, :casts, %{}), state.casts, fn
       {caster, %{live: 0}}, acc -> Map.delete(acc, caster)
       {caster, cast}, acc -> Map.put(acc, caster, cast)
     end)
-    state = %{state | damage: damage, protection: protection, semblances: semblances, casts: casts, epochs: Map.merge(state.epochs, Map.get(delta.transaction,:epochs,%{})),
+    prev_solids = state.solids
+    solid_ops = Map.get(delta, :solid_ops, [])
+
+    solids =
+      Enum.reduce(solid_ops, prev_solids, fn
+        %SolidOp{op: :remove, seq: seq, n: n}, acc ->
+          Map.delete(acc, {seq, n})
+
+        %SolidOp{op: :set, seq: seq, n: n, center_m: c, half_m: h}, acc ->
+          Map.put(acc, {seq, n}, %SolidCollider{seq: seq, n: n, center_m: c, half_m: h})
+      end)
+
+    state = %{state | solids: solids, damage: damage, protection: protection, structures: structures, casts: casts, epochs: Map.merge(state.epochs, Map.get(delta.transaction,:epochs,%{})),
       food_receipts: VoxelRegion.World.Production.merge_food_receipts(state.food_receipts, Map.get(delta.transaction, :food_receipts, %{})),
       property_context: Map.get(delta.transaction,:property_context,state.property_context)}
     Enum.each(state.subscribers, fn {pid, box} ->
@@ -191,7 +217,8 @@ defmodule VoxelRegion.Replica do
         pid,
         {:canonical_delta,
          %{delta | transaction: VoxelRegion.PropertyObservation.project(delta.transaction,box),
-           chunks: Enum.filter(delta.chunks, &CollisionSource.in_box?(&1.coord, box))}}
+           chunks: Enum.filter(delta.chunks, &CollisionSource.in_box?(&1.coord, box)),
+           solid_ops: VoxelRegion.World.Observation.project_solid_ops(solid_ops, prev_solids, box)}}
       )
     end)
 

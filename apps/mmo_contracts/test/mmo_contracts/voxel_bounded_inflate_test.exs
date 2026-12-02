@@ -34,7 +34,7 @@ defmodule MmoContracts.VoxelBoundedInflateTest do
   test "CanonicalBootstrap retains its legal header but aborts the larger real expansion" do
     fixture =
       Path.expand(
-        "../../../../../Voxim/Docs/M1/fixtures/movement-wire/elixir_canonical_bootstrap.bin",
+        "../../../../../Voxim/Docs/M1/fixtures/movement-wire-v53/elixir_canonical_bootstrap.bin",
         __DIR__
       )
 

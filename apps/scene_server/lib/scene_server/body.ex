@@ -20,7 +20,7 @@ defmodule SceneServer.Body do
   另存局部接触组织块温度 `tissue_k`：鞋底 / 触碰处约 0.06 kg 的皮肤组织，是 World 热内核里接在皮肤上的小热容外部节点，
   只随 World 回传的热变化；烧伤 / 冻伤剂量读它。另存衣物湿度 `wetness`（0 干 .. 1 湿透）：只随浸水与干燥变化。
   另存两个复活 debuff 的剩余秒数 `weak_s`（虚弱）、`daze_s`（恍惚），`Repair.tick/4` 按时间递减。
-  身体不跨登录（已知缺口，同 §10.7）；死亡后由 Player 换成 `revive/0` 的统一复活状态（身体闭环 H2）。
+  完整身体、待吸收热与分世界食物游标由 `SceneServer.Movement.Player` 经 `SceneServer.Body.Snapshot` / `DataService.BodyStore` 跨登录持久化（离线冻结，重登继续）；死亡后由 Player 换成 `revive/0` 的统一复活状态（身体闭环 H2）。
 
   状态推进由 `SceneServer.Body.Repair.tick/4`（修复 → `SceneServer.Body.Thermo.step/3`）完成；本模块只放数据、参数与推导。
 
@@ -155,6 +155,28 @@ defmodule SceneServer.Body do
     # 游戏手感参数，不是临床速度模型。只读当前严重度，不叠乘，不另存移动恢复进度。——
     frost_movement_initial: [0.85, 0.65],
     frost_movement_recovered_at: 0.5,
+    # —— 机械外伤曲线（动量设计 §7.2，探索友好试调候选；所有机械冲击的唯一入口）——
+    # 部位无伤安全接近速度（m/s）：高于平地跳 7.0 m/s、常态跑 8.0 m/s 与一层矮台 4.1 m 跌落。
+    mechanical_safe_speed_mps: %{legs: 9.0, torso: 9.0, head: 8.0},
+    # 部位半饱和有效损伤能量 E50（J）、Hill 陡度指数 γ、最大单次深度 d_max。
+    mechanical_e50_j: %{legs: 5_500.0, torso: 4_000.0, head: 2_400.0},
+    mechanical_hill_gamma: 1.5,
+    mechanical_max_depth: 0.98,
+    # 饱和度 s → 蛋白需求 g（1 + 24s）与愈合时长 s（30 + 1170s，落入 [30, 1800]）；深度低于 0.02 忽略。
+    mechanical_protein_base_g: 1.0,
+    mechanical_protein_span_g: 24.0,
+    mechanical_heal_base_s: 30.0,
+    mechanical_heal_span_s: 1_170.0,
+    mechanical_min_depth: 0.02,
+    # 空中按住蓄势缓冲（Hold-to-Brace，设计 §7.2 F1）：触地腿部停止距离倍率。
+    mechanical_brace_factor: 1.8,
+    # 部位固有缓冲参考距离 d_part（m）；刚性表面 d_surface = 0 时乘子简化为 1 / k_brace。
+    mechanical_part_stop_m: %{legs: 0.35, torso: 0.15, head: 0.05},
+    # 锐器接触应力集中系数（设计 §7.2，工具直接输入使用）。
+    mechanical_sharp_factor: 1.5,
+    # 腿伤移动系数（设计 §7.3）：f_legs = 1 - 0.65 * depth * (1 - heal)；综合移动系数下限 0.25。
+    legs_trauma_movement_penalty: 0.65,
+    movement_factor_min: 0.25,
     # —— 修复账（身体闭环 H1，Magic.md §6.5–6.7，body/README.md“修复账”）——
     # 伤口组织量 = 局部接触组织块面积 0.03 m² × 深度 × 1000 kg/m³；深度：1 度 0.1 mm（表皮）、2 度 1 mm（真皮中层）、
     # 3 度与深冻伤 2 mm（全层，即组织块厚度）；浅冻伤 1 mm（临床浅冻伤 = 1–2 度、清亮水疱，同 2 度烧伤的部分厚度）。
@@ -323,6 +345,72 @@ defmodule SceneServer.Body do
     %{body | traumas: Map.put(body.traumas, part, wound)}
   end
 
+  @doc """
+  唯一机械外伤响应曲线（动量设计 §7.2、实施稿 I7）：将物理冲击映射为 `{depth, protein_g, heal_s, effective_j}`，
+  未达起伤阈值返回 `nil`。
+
+  支持两类物理输入：
+  - 环境／碰撞钝击：`%{part: part, dissipated_j: j, mass_kg: m}`（可选 `braced: bool`、`surface_stop_m: float`）
+    —— 扣除部位安全速度能量 ½·m·u_safe² 并按停止距离（含腿部蓄势缓冲）缩放后进 Hill 曲线；
+  - 工具／局部直接打击：`%{part: part, energy_j: j, contact_kind: :blunt | :sharp}`
+    —— 不扣全身安全速度项，按接触类型系数（`:sharp` 放大应力集中）直接进同一 Hill 曲线。
+  """
+  @spec mechanical_wound(map()) ::
+          %{depth: float(), protein_g: float(), heal_s: float(), effective_j: float()} | nil
+  def mechanical_wound(%{part: part, dissipated_j: dissipated_j, mass_kg: mass_kg} = input)
+      when part in [:head, :torso, :legs] and is_number(dissipated_j) and is_number(mass_kg) and
+             mass_kg > 0 do
+    u_safe = Map.fetch!(@params.mechanical_safe_speed_mps, part)
+    safe_j = 0.5 * mass_kg * u_safe * u_safe
+    excess_j = max(0.0, dissipated_j - safe_j)
+    braced = part == :legs and Map.get(input, :braced, false) == true
+    k_brace = if braced, do: @params.mechanical_brace_factor, else: 1.0
+    d_part = Map.fetch!(@params.mechanical_part_stop_m, part)
+    d_surface = max(0.0, Map.get(input, :surface_stop_m, 0.0) / 1)
+    effective_j = excess_j * (d_part / (k_brace * d_part + d_surface))
+    hill_wound(part, effective_j)
+  end
+
+  def mechanical_wound(%{part: part, energy_j: energy_j} = input)
+      when part in [:head, :torso, :legs] and is_number(energy_j) and energy_j >= 0 do
+    k_contact =
+      case Map.get(input, :contact_kind, :blunt) do
+        :sharp -> @params.mechanical_sharp_factor
+        :blunt -> 1.0
+      end
+
+    hill_wound(part, k_contact * energy_j)
+  end
+
+  @doc "唯一机械外伤入口（动量设计 §7.2）：物理冲击经 `mechanical_wound/1` 转为 `trauma/3`。"
+  @spec mechanical_impact(t(), map()) :: t()
+  def mechanical_impact(%__MODULE__{} = body, %{part: part} = input) do
+    case mechanical_wound(input) do
+      nil -> body
+      wound -> trauma(body, part, Map.take(wound, [:depth, :protein_g, :heal_s]))
+    end
+  end
+
+  defp hill_wound(_part, effective_j) when effective_j <= 0.0, do: nil
+
+  defp hill_wound(part, effective_j) do
+    e50 = Map.fetch!(@params.mechanical_e50_j, part)
+    ratio = :math.pow(effective_j / e50, @params.mechanical_hill_gamma)
+    s = ratio / (1.0 + ratio)
+    depth = @params.mechanical_max_depth * s
+
+    if depth < @params.mechanical_min_depth do
+      nil
+    else
+      %{
+        depth: depth,
+        protein_g: @params.mechanical_protein_base_g + @params.mechanical_protein_span_g * s,
+        heal_s: @params.mechanical_heal_base_s + @params.mechanical_heal_span_s * s,
+        effective_j: effective_j
+      }
+    end
+  end
+
   @doc "部位外伤的循环功能乘数，和热伤沿同一系统合成。"
   # 浮点连乘按部位键序（部位无加入次序；不依赖 map 遍历次序），与 `injuries/1` 的部位排序一致。
   def trauma_factor(%__MODULE__{} = body),
@@ -460,21 +548,34 @@ defmodule SceneServer.Body do
   end
 
   @doc """
-  冻伤移动系数：无冻伤为 1.0，浅 / 深冻伤初始为 0.85 / 0.65，随 `frost_heal` 线性恢复，修复到 50% 即全速。
-  只取当前严重度，不叠乘浅与深冻伤；烧伤、虚弱与恍惚不额外影响移动。不另存恢复状态。
+  综合移动能力系数（设计 §7.3）：同时消费冻伤与腿部机械外伤，取较小值并夹在 `[0.25, 1.0]`。
+
+  - 冻伤：浅 / 深初始为 0.85 / 0.65，随 `frost_heal` 线性恢复，修复到 50% 即全速；
+  - 腿部外伤：`1.0 - 0.65 * depth * (1 - heal)`，最重腿伤仍保留 ≥ 0.35 挪动能力，随真实蛋白修复平滑恢复；
+  - 烧伤、虚弱与恍惚不额外影响移动；不另存移动恢复状态。
   """
   @spec movement_factor(t()) :: float()
   def movement_factor(%__MODULE__{} = body) do
-    case severity(body, :frostbite) do
-      0 ->
-        1.0
+    f_frost =
+      case severity(body, :frostbite) do
+        0 ->
+          1.0
 
-      severity ->
-        initial = Enum.at(@params.frost_movement_initial, severity - 1)
+        severity ->
+          initial = Enum.at(@params.frost_movement_initial, severity - 1)
 
-        1.0 -
-          (1.0 - initial) * max(0.0, 1.0 - body.frost_heal / @params.frost_movement_recovered_at)
-    end
+          1.0 -
+            (1.0 - initial) *
+              max(0.0, 1.0 - body.frost_heal / @params.frost_movement_recovered_at)
+      end
+
+    f_legs =
+      case Map.get(body.traumas, :legs) do
+        nil -> 1.0
+        wound -> 1.0 - @params.legs_trauma_movement_penalty * wound.depth * (1.0 - wound.heal)
+      end
+
+    max(@params.movement_factor_min, min(f_frost, f_legs))
   end
 
   @doc "由致命系统（循环、神经）推导的生命值 0..100：合成后的致命水平（`lethal_level/1`）× 100 后四舍五入。"

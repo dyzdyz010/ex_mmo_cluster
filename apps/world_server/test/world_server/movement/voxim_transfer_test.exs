@@ -126,7 +126,7 @@ defmodule WorldServer.Movement.VoximTransferTest do
               axis_x: if(seq <= 45, do: 32767, else: 0),
               axis_z: 0,
               yaw: 0,
-              jump_pressed: 0
+              action_flags: 0
             }
 
       Player.input(source, old, %Movement.InputBatch{identity: old, frames: frames})

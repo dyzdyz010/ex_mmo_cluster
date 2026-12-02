@@ -193,7 +193,7 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
   end
 
   defp frame(seq, axis_x),
-    do: %Movement.InputFrame{input_seq: seq, axis_x: axis_x, axis_z: 0, yaw: 0, jump_pressed: 0}
+    do: %Movement.InputFrame{input_seq: seq, axis_x: axis_x, axis_z: 0, yaw: 0, action_flags: 0}
 
   defp step(ctx, p, seq, axis_x) do
     Player.input(p, identity(), %Movement.InputBatch{
@@ -251,13 +251,14 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
         CollisionUpdates.operations(snapshot({{-1, 7, -1}, {2, 10, 2}}).chunks)
       )
 
-    <<bytes::binary-size(120), 60::16>> = Session.Codec.encode_profile(start.profile)
+    profile_bytes = Session.Codec.profile_float_bytes()
+    <<bytes::binary-size(^profile_bytes), 60::16>> = Session.Codec.encode_profile(start.profile)
     profile = for(<<v::float-64 <- bytes>>, do: v) |> List.to_tuple()
     {x, z} = Movement.Codec.axes(frame(0, axis_x))
 
-    [{20, next}] =
+    [{20, next, _, _}] =
       native.step_characters(world, profile, [
-        {20, {spawned.position, spawned.velocity, spawned.grounded}, {x, z, 0}}
+        {20, {spawned.position, spawned.velocity, spawned.grounded}, {x, z, 0}, 1.0, 1.0, []}
       ])
 
     next
@@ -364,7 +365,7 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
       target: target_context,
       request_id: 42,
       part: :torso,
-      impact: %{depth: 0.2, protein_g: 2.0, heal_s: 100.0},
+      impact: %{energy_j: 1614.43, impulse_ns: 0.0, contact_kind: :blunt},
       actor: %{
         identity: identity(),
         position: target_context.position,

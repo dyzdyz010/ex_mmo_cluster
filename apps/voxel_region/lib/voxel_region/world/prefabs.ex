@@ -556,10 +556,12 @@ defmodule VoxelRegion.World.Prefabs do
       metadata = %{metadata | property_states:
         Enum.reject(carried_rows,&MapSet.member?(written,Damage.key(&1))) ++ rows}
       metadata = if state.thermal,do: Map.put(metadata,:thermal,state.thermal),else: metadata
+      {state, anima_extra} = apply_anima_rest_shifts(before, state, cells)
 
       txn =
         Map.merge(%{coarse_txn | entries: entries ++ coarse_txn.entries}, metadata)
         |> Map.merge(settlement)
+        |> Map.merge(anima_extra)
         |> Production.ownership_metadata(before,state,cells)
         |> VoxelRegion.World.Interactions.settle(state)
 
@@ -569,7 +571,7 @@ defmodule VoxelRegion.World.Prefabs do
         log_done = System.monotonic_time(:microsecond)
         state = Log.remember_entry(state, txn)
         Observation.fanout(state, txn)
-        Observation.fanout_canonical(state, txn, chunks, keys, before)
+        state = Observation.fanout_canonical(state, txn, chunks, keys, before)
 
         Logger.info(
           "voxel_prefab seq=#{state.seq} cells=#{length(cells)} regions=#{region_count} structure_cells=#{length(structure_cells)} " <>

@@ -12,7 +12,7 @@ defmodule SceneServer.Movement.VoximImmutableNativeTest do
       |> Jason.decode!()
       |> Map.fetch!("profile")
 
-    ~w(radius half_height speed acceleration braking air_braking friction braking_friction_factor air_control gravity jump_speed step_height snap_distance skin slope_radians)
+    ~w(radius half_height speed acceleration braking air_braking friction braking_friction_factor air_control gravity jump_speed step_height snap_distance skin slope_radians mass_kg ground_slide_friction air_drag_coeff max_speed_mps)
     |> Enum.map(&(Map.fetch!(p, &1) / 1))
     |> List.to_tuple()
   end
@@ -44,8 +44,10 @@ defmodule SceneServer.Movement.VoximImmutableNativeTest do
 
     replay = fn handle, jump ->
       Enum.reduce(1..120, start, fn tick, s ->
-        [{1, next}] =
-          Native.step_characters(handle, p, [{1, s, {0.0, 0.0, if(tick == 1, do: jump, else: 0)}}])
+        [{1, next, _, _}] =
+          Native.step_characters(handle, p, [
+            {1, s, {0.0, 0.0, if(tick == 1, do: jump, else: 0)}, 1.0, 1.0, []}
+          ])
 
         next
       end)

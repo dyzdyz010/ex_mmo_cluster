@@ -226,7 +226,7 @@ defmodule NpcServer.NpcBodyWorldTest do
           # 只测试：combat 用例给镐加人物作用（同 tool_action_test 的伤身参数）。
           |> Map.merge(
             if(context[:combat],
-              do: %{body_impact: %{depth: 0.2, protein_g: 2, heal_s: 100}},
+              do: %{body_impact: %{energy_j: 1614.43, impulse_ns: 0.0, contact_kind: "blunt"}},
               else: %{}
             )
           )
@@ -1920,13 +1920,17 @@ defmodule NpcServer.NpcBodyWorldTest do
     Body.command(a, %{id: :hit, verb: :use_tool, tool_id: 1, target: handle})
     assert %{status: :done, data: receipt} = outcome(a, :hit, 5_000)
 
-    # 新伤口按目录 depth 0.2 取满：生命 = 100 × (1 − 0.2)（同 tool_action_test 的手算）。
+    # 动量切片 1c：1614.43 J 钝击在躯干处标定为 depth ≈ 0.2（生命 = 80）；
+    # s = 0.2 / 0.98 ≈ 0.2041 → 蛋白 1 + 24s ≈ 5.90 g，愈合 30 + 1170s ≈ 268.8 s。
     assert %{source_id: @npc, target_id: ^target, target_life: ^life, life: 80, part: part} =
              receipt
 
     traumas = SceneServer.Movement.Player.body_snapshot(b_player).body.traumas
     assert [String.to_existing_atom(part)] == Map.keys(traumas)
-    assert %{depth: 0.2, protein_g: 2, heal_s: 100} = traumas[String.to_existing_atom(part)]
+    wound = traumas[String.to_existing_atom(part)]
+    assert_in_delta wound.depth, 0.2, 1.0e-3
+    assert_in_delta wound.protein_g, 5.9, 0.05
+    assert_in_delta wound.heal_s, 268.8, 1.0
   end
 
   # 同一列两层：y 选层。地面层（64）直接可达；柱顶（67）不可达。

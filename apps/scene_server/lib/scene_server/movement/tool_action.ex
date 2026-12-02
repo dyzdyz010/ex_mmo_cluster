@@ -3,7 +3,8 @@ defmodule SceneServer.Movement.ToolAction do
   Global system：角色工具编排，只由 `SceneServer.Movement.Intent` 调用（玩家 Gate 编辑 worker 与 NPC Body 共用）。
   Player 授权身份，World 判遮挡和频率，目标 Player 唯一提交 Body。
   """
-  alias SceneServer.Movement.{Harm, Player, Scene, ToolHit}
+  alias MmoContracts.Harm
+  alias SceneServer.Movement.{Player, Scene, ToolHit}
   alias VoxelRegion.World
   require Logger
 
@@ -35,7 +36,7 @@ defmodule SceneServer.Movement.ToolAction do
   # 有可作用者时只在其中选；提交全部被目标 owner 拒绝＝首个拒绝原因。战斗关闭直接拒绝，不消耗频率。
   defp area_tool(world, actor, request) do
     with {:ok, tool} <- World.tool_definition(world, request.tool_id),
-         %{} = impact <- tool["body_impact"],
+         {:ok, impact} <- parse_body_impact(tool["body_impact"]),
          {:ok, players} <- Scene.tool_candidates(actor.scene) do
       # Harm 许可随候选交 World（同投射物采样的判断）：禁伤人物不参与单体选择，但“区内有人”仍可区分于打空。
       targets =
@@ -61,11 +62,7 @@ defmodule SceneServer.Movement.ToolAction do
                   target: target,
                   part: part,
                   request_id: request.request_id,
-                  impact: %{
-                    depth: impact["depth"],
-                    protein_g: impact["protein_g"],
-                    heal_s: impact["heal_s"]
-                  }
+                  impact: impact
                 })
 
               case result do
@@ -89,7 +86,7 @@ defmodule SceneServer.Movement.ToolAction do
           error
       end
     else
-      nil -> {:error, :unsupported_body_tool}
+      :unsupported -> {:error, :unsupported_body_tool}
       :error -> {:error, :invalid_tool}
       {:error, _} = error -> error
     end
@@ -101,7 +98,7 @@ defmodule SceneServer.Movement.ToolAction do
     with {:ok, tool} <- World.tool_definition(world, request.tool_id),
          # 只有精确工具经人物射线攻击；战斗招式一律走 g=6 判定区。探测（action 0）任何工具照旧。
          true <- request.action == 0 or Map.get(tool, "target_mode", "precise") == "precise",
-         %{} = impact <- tool["body_impact"],
+         {:ok, impact} <- parse_body_impact(tool["body_impact"]),
          {:ok, players} <- Scene.tool_candidates(actor.scene),
          {:ok, target, distance, part} <-
            nearest(
@@ -134,11 +131,7 @@ defmodule SceneServer.Movement.ToolAction do
           target: target,
           part: part,
           request_id: request.request_id,
-          impact: %{
-            depth: impact["depth"],
-            protein_g: impact["protein_g"],
-            heal_s: impact["heal_s"]
-          }
+          impact: impact
         }
 
         case Player.receive_effect(target.player, hit) do
@@ -147,12 +140,27 @@ defmodule SceneServer.Movement.ToolAction do
         end
       end
     else
-      nil -> {:error, :unsupported_body_tool}
+      :unsupported -> {:error, :unsupported_body_tool}
       :error -> {:error, :invalid_tool}
       false -> {:error, :stale_or_forbidden_target}
       {:error, _} = error -> error
     end
   end
+
+  # 动量切片 1c（D4）：运行时只接纳新物理口径 {energy_j, impulse_ns, contact_kind}；
+  # 旧目录手写表格式显式拒绝，不保留第二套机械伤路径。
+  defp parse_body_impact(%{
+         "energy_j" => energy_j,
+         "impulse_ns" => impulse_ns,
+         "contact_kind" => kind
+       })
+       when is_number(energy_j) and energy_j > 0 and is_number(impulse_ns) and impulse_ns >= 0 and
+              kind in ["blunt", "sharp"] do
+    contact_kind = if kind == "sharp", do: :sharp, else: :blunt
+    {:ok, %{energy_j: energy_j / 1, impulse_ns: impulse_ns / 1, contact_kind: contact_kind}}
+  end
+
+  defp parse_body_impact(_), do: :unsupported
 
   defp nearest(players, actor, direction, range, body_for) do
     # 仅请求时查看本场成员；没有每帧扫描，也没有从可视缓存推断命中。

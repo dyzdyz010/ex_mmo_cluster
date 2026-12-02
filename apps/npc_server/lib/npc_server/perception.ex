@@ -362,7 +362,7 @@ defmodule NpcServer.Perception do
          :protection,
          :property_context,
          :liquid_quantities,
-         :semblances
+         :structures
        ])
        |> Map.put(:bounds_region_half_open, box)}
 
@@ -729,6 +729,15 @@ defmodule NpcServer.Perception do
     do: Map.put(data, :protection, regions)
 
   defp maybe_put_protection(data, _raw), do: data
+
+  defp maybe_put_semblances(data, %{structures: structures}) when is_map(structures) do
+    rows =
+      for {id, %{} = s} <- Enum.sort(structures) do
+        Map.merge(%{id: id}, present_fields(s, @semblance_fields))
+      end
+
+    Map.put(data, :semblances, rows)
+  end
 
   defp maybe_put_semblances(data, %{semblances: semblances}) when is_map(semblances) do
     rows =

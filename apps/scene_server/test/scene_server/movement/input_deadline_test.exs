@@ -9,7 +9,7 @@ defmodule SceneServer.Movement.InputDeadlineTest do
   defp identity, do: %Session.Identity{session_epoch: 1, scene_id: 1, scene_epoch: 1}
 
   defp frame(seq, x \\ 32767, jump \\ 0),
-    do: %Movement.InputFrame{input_seq: seq, axis_x: x, axis_z: 0, yaw: 123, jump_pressed: jump}
+    do: %Movement.InputFrame{input_seq: seq, axis_x: x, axis_z: 0, yaw: 123, action_flags: jump}
 
   defp batch(frames), do: %Movement.InputBatch{identity: identity(), frames: frames}
 
@@ -18,7 +18,7 @@ defmodule SceneServer.Movement.InputDeadlineTest do
       InputSlots.receive_batch(InputSlots.new(identity(), 100), batch([frame(1, 32767, 1)]))
 
     {s, actual, :received} = InputSlots.take_observed(s, 100)
-    assert actual.jump_pressed == 1
+    assert actual.action_flags == 1
 
     {s, held} =
       Enum.reduce(101..103, {s, []}, fn tick, {slots, values} ->
@@ -26,7 +26,7 @@ defmodule SceneServer.Movement.InputDeadlineTest do
         {next, values ++ [f]}
       end)
 
-    assert Enum.map(held, &{&1.input_seq, &1.axis_x, &1.jump_pressed}) == [
+    assert Enum.map(held, &{&1.input_seq, &1.axis_x, &1.action_flags}) == [
              {2, 32767, 0},
              {3, 32767, 0},
              {4, 32767, 0}
@@ -34,7 +34,7 @@ defmodule SceneServer.Movement.InputDeadlineTest do
 
     {s, stopped, :neutral} = InputSlots.take_observed(s, 104)
 
-    assert {stopped.input_seq, stopped.axis_x, stopped.yaw, stopped.jump_pressed} ==
+    assert {stopped.input_seq, stopped.axis_x, stopped.yaw, stopped.action_flags} ==
              {5, 0, 123, 0}
 
     assert s.processed_input_seq == 5
@@ -46,7 +46,7 @@ defmodule SceneServer.Movement.InputDeadlineTest do
     s =
       Enum.reduce(100..123, InputSlots.new(identity(), 100), fn tick, slots ->
         {next, f, :neutral} = InputSlots.take_observed(slots, tick)
-        assert f.jump_pressed == 0
+        assert f.action_flags == 0
         next
       end)
 
@@ -59,9 +59,9 @@ defmodule SceneServer.Movement.InputDeadlineTest do
     assert [{_, :late}] = decisions
     {s, :accepted, _} = InputSlots.receive_batch_observed(s, batch([frame(25, 0, 1)]), 123)
     {s, f, :received} = InputSlots.take_observed(s, 124)
-    assert {f.input_seq, f.axis_x, f.jump_pressed} == {25, 0, 1}
+    assert {f.input_seq, f.axis_x, f.action_flags} == {25, 0, 1}
     {_, f, :held} = InputSlots.take_observed(s, 125)
-    assert f.jump_pressed == 0
+    assert f.action_flags == 0
   end
 
   test "截止按接收时刻判断，即使物理仍在等碰撞也不能补交过去输入" do
@@ -88,7 +88,7 @@ defmodule SceneServer.Movement.InputDeadlineTest do
     {s, applied} =
       Enum.reduce(100..105, {s, []}, fn tick, {slots, values} ->
         {next, f, :received} = InputSlots.take_observed(slots, tick)
-        {next, values ++ [{f.input_seq, f.axis_x, f.jump_pressed}]}
+        {next, values ++ [{f.input_seq, f.axis_x, f.action_flags}]}
       end)
 
     assert applied == [
@@ -103,6 +103,6 @@ defmodule SceneServer.Movement.InputDeadlineTest do
     assert {^s, :late} = InputSlots.receive_batch(s, batch(Enum.reverse(frames)), 105)
     assert {^s, :waiting, :waiting} = InputSlots.take_observed(s, 105)
     {_, next, :held} = InputSlots.take_observed(s, 106)
-    assert {next.axis_x, next.jump_pressed} == {0, 0}
+    assert {next.axis_x, next.action_flags} == {0, 0}
   end
 end

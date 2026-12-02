@@ -9,11 +9,10 @@ defmodule VoxelRegion.World.Observation do
   require Logger
   alias VoxelRegion.Damage
   alias VoxelRegion.{CollisionSource, Prefab}
-  alias VoxelRegion.Magic
-  alias MmoContracts.Voxel.{CanonicalDelta, CanonicalSnapshot, Codec}
-  alias VoxelRegion.World.Thermal
+  alias VoxelRegion.AnimaField
+  alias MmoContracts.Voxel.{CanonicalDelta, CanonicalSnapshot, Codec, SolidCollider, SolidOp}
   import VoxelRegion.World.Canonical
-  alias VoxelRegion.World.{Payloads}
+  alias VoxelRegion.World.{Payloads, Structures}
 
   # ---- 订阅
 
@@ -52,9 +51,21 @@ defmodule VoxelRegion.World.Observation do
       regions_done = System.monotonic_time(:microsecond)
       state = if geometry == nil, do: prepare_component_cache(state, box), else: state
 
+      solids =
+        state
+        |> Structures.stationary_contact_solids()
+        |> Enum.filter(&VoxelRegion.PropertyObservation.solid_in_window?(&1, box))
+
       snapshot =
-        %CanonicalSnapshot{content_version: state.cv, transaction_seq: state.seq, l0_min: l0_min,
-          l0_max_exclusive: l0_max, regions: regions, chunks: []}
+        %CanonicalSnapshot{
+          content_version: state.cv,
+          transaction_seq: state.seq,
+          l0_min: l0_min,
+          l0_max_exclusive: l0_max,
+          regions: regions,
+          chunks: [],
+          solids: solids
+        }
         |> Map.merge(property_snapshot(state, box, geometry))
         |> Map.put(:food_receipts, state.food_receipts)
 
@@ -82,27 +93,65 @@ defmodule VoxelRegion.World.Observation do
       :circuit_peltier_absorbed_j, :circuit_peltier_released_j, :circuit_light_j, :circuit_removed_j, :parameter_rebase_j, :fuel_rebase_j,
       :phase_paid_j, :phase_unused_j, :phase_supplied_j, :phase_authored_units, :phase_authored_energy_j,
       :transform_j, :transform_units, :transform_reductant_fuel_j,
-      :caster_drawn_j, :draw_loss_j, :cast_waste_j, :spell_heat_j,
+      :caster_granted_j, :caster_drawn_j, :caster_anima_j, :draw_loss_j, :cast_waste_j, :spell_heat_j, :cast_interrupt_heat_j, :cast_interrupt_radiation_j,
       :semblance_created_j, :semblance_exchanged_j, :semblance_light_j, :semblance_released_j, :body_exchange_j,
       :projectile_body_j, :projectile_rejected_j])
     sources = for {cell, source} <- thermal.sources, in_box.(cell), into: %{},
       do: {cell, Map.take(source, [:remaining_j, :power_w])}
     ledger = Map.put(ledger, :sources, sources)
 
-    # 拟态账的剩余项是整个世界的快照：显热 ΣC(T − T_amb) 与其余存量（飞行动能 + 发光余量）；只在出现过拟态的世界里有。
-    # 闭合：semblance_created_j = exchanged + light + released + thermal + stored。
+    # 结构账（魔法 v2 切片 4c，决策稿 §4.2 按去向记的整数 mJ 科目）与存量快照：闭合式
+    # created + heat_in = light + anima_radiated + leak_heat + released + stored（+ 内核舍入残差另列 rounding_mj）。
+    # 只在出现过结构的世界里有（科目与拍号同 thermal 里的键，`structures` 为个数，`structure_stored_mj` 为存量快照）。
+    ledger = Map.merge(ledger, Map.take(thermal, VoxelRegion.World.Structures.accounts() ++ [:structure_rounding_mj, :commit_tick]))
+
     case thermal do
-      %{semblances: semblances} ->
-        live = Map.values(semblances)
-        ambient = thermal.config["ambient_kelvin"]
-        thermal_j = Enum.sum(Enum.map(live, &Magic.Semblance.thermal_j(&1, ambient))) * 1.0
-        stored_j = Enum.sum(Enum.map(live, &Magic.Semblance.stored_j(&1, ambient))) * 1.0
-        Map.merge(ledger, %{semblance_thermal_j: thermal_j, semblance_stored_j: stored_j - thermal_j})
+      %{structures: structures} ->
+        Map.merge(ledger, %{structures: map_size(structures), structure_stored_mj: VoxelRegion.World.Structures.stored_mj(structures)})
 
       _ ->
         ledger
     end
   end
+
+  @doc """
+  灵炁场读数（灵炁场 S1 / U-1b）：求值时刻、场账、驻留记录数与两项求和、盒内逐条记录（含各自 `rest_j`）。灵炁场参数未接入目录时为 nil。
+  场账 `state.anima_ledger` 键：`field_taken_mj`（整数 mJ，累计取走）、`field_loss_radiated_mj`（整数 mJ，取用损耗回到背景，
+  与结构账 `anima_radiated_mj` 区分）、`field_background_j`（浮点 J，已兑现的背景流入）、`anima_rest_shift_j`（浮点 J，材料变化造成的静息量移位）。
+  闭合式（测试侧核对）：`deviation_j = field_background_j + pending_j + anima_rest_shift_j − field_taken_mj / 1000`，
+  `field_taken_mj = round(caster_anima_j * 1000) + field_loss_radiated_mj`。两项求和只覆盖驻留的记录。
+  """
+  def anima_accounting(%{magic: %{anima: params}} = state, in_box) when params != nil do
+    now = MmoContracts.ServerTime.server_us(state.server_clock)
+    {mu_map, _state} = anima_mu_map(state, Map.keys(state.anima))
+    mu_fn = &Map.fetch!(mu_map, &1)
+
+    records =
+      for {cell, r} <- state.anima, in_box.(cell), into: %{} do
+        mu = mu_fn.(cell)
+
+        {cell,
+         %{
+           a_now_j: AnimaField.value(r, params, now, mu),
+           a0_j: r.a_j,
+           at_us: r.at_us,
+           expires_at_us: AnimaField.expires_at_us(r, params, mu),
+           rest_j: AnimaField.rest_j(params, mu)
+         }}
+      end
+
+    %{
+      evaluated_at_us: now,
+      rest_j: AnimaField.rest_j(params),
+      ledger: state.anima_ledger,
+      record_count: map_size(state.anima),
+      deviation_j: AnimaField.deviation_j(state.anima, params, now, mu_fn),
+      pending_j: AnimaField.pending_j(state.anima, params, now, mu_fn),
+      records: records
+    }
+  end
+
+  def anima_accounting(_state, _in_box), do: nil
 
   # 全局系统功能：占用与属性在同一 GenServer 提交点采样。
   # 有气候区时附上同一份区表（Scene 的身体按所在格取空气温度，VoxelRegion.Climate.air_k/2）；没有时不加键。
@@ -211,9 +260,13 @@ defmodule VoxelRegion.World.Observation do
       for {_, t} <- state.damage,
           t.granularity in [0, 1, 4],
           VoxelRegion.PropertyObservation.relevant?(t, box),
-          do: %{t | seq: state.seq, request_id: 0}
+          do: attach_anima(state, t, %{t | seq: state.seq, request_id: 0})
 
-    macros = (macros ++ owned_macro_observations(state,box)) |> Map.new(&{Damage.key(&1),&1}) |> Map.values()
+    macros =
+      (macros ++ owned_macro_observations(state, box) ++ anima_macro_observations(state, box))
+      |> Map.new(&{Damage.key(&1), &1})
+      |> Map.values()
+
     components = if geometry == nil, do: component_observations(state, box), else: component_rows(state, box, geometry)
     %{
       property_states:
@@ -221,7 +274,7 @@ defmodule VoxelRegion.World.Observation do
       property_context: property_context(state),
       epochs: VoxelRegion.EpochChunk.flat(state.epochs, box),
       protection: state.protection.regions,
-      semblances: Thermal.semblances(state),
+      structures: VoxelRegion.World.Structures.records(state),
       casts: Map.new(state.pending_casts, fn {cid, pending} -> {cid, pending.record} end)
     }
     |> public_properties()
@@ -240,6 +293,76 @@ defmodule VoxelRegion.World.Observation do
       property_state(state,target)
     end
   end
+
+  # 安全定位整宏格目标：跳过细化格、空气与未驻留区域。
+  defp macro_target_at(state, cell) do
+    if Map.has_key?(state.refined, cell) do
+      {nil, state}
+    else
+      case cell_value(state, 0, cell) do
+        {:ok, {0, _}, s} ->
+          {nil, s}
+
+        {:ok, {_m, _}, s} ->
+          target_at(Prefab.micro_coord(cell, 0), s)
+
+        {:error, _reason, s} ->
+          {nil, s}
+      end
+    end
+  end
+
+  # 快照中窗口内偏离静息的高聚灵整宏格（μ > 1，如聚灵石）。
+  defp anima_macro_observations(%{properties: nil}, _box), do: []
+
+  defp anima_macro_observations(%{magic: %{anima: params}} = state, box) when params != nil do
+    {rows, _state} =
+      Enum.reduce(state.anima, {[], state}, fn {cell, _record}, {acc, s} ->
+        if box == nil or VoxelRegion.PropertyObservation.contains?(cell, box) do
+          case macro_target_at(s, cell) do
+            {%{granularity: 0, material: m} = target, s} when m != 0 ->
+              if Damage.anima_capacity(s.properties, m) > 1.0,
+                do: {[property_state(s, target) | acc], s},
+                else: {acc, s}
+
+            {_, s} ->
+              {acc, s}
+          end
+        else
+          {acc, s}
+        end
+      end)
+
+    rows
+  end
+
+  defp anima_macro_observations(_state, _box), do: []
+
+  # 事务提交后的灵炁变动投影：仅对非空气整宏格且小批量（≤ 4 格）、高聚灵（μ > 1）或已有 damage 记录的格发出属性行。
+  defp anima_transaction_observations(%{properties: nil}, _txn), do: []
+
+  defp anima_transaction_observations(%{magic: %{anima: params}} = state, %{anima: delta})
+       when params != nil and is_map(delta) and map_size(delta) > 0 do
+    small? = map_size(delta) <= 4
+
+    {rows, _state} =
+      Enum.reduce(delta, {[], state}, fn {cell, _record}, {acc, s} ->
+        case macro_target_at(s, cell) do
+          {%{granularity: 0, material: m} = target, s} when m != 0 ->
+            if small? or Damage.anima_capacity(s.properties, m) > 1.0 or
+                 Map.has_key?(s.damage, Damage.key(target)),
+               do: {[property_state(s, target) | acc], s},
+               else: {acc, s}
+
+          {_, s} ->
+            {acc, s}
+        end
+      end)
+
+    rows
+  end
+
+  defp anima_transaction_observations(_state, _txn), do: []
 
   def property_transaction(before, state, txn) do
     # 几何变化发布统一叶子汇总；删除保留提交前实际占用范围。
@@ -295,14 +418,40 @@ defmodule VoxelRegion.World.Observation do
       |> Enum.filter(fn cell -> (Map.has_key?(before.macro_owners, cell) or Map.has_key?(state.macro_owners, cell)) and
         (Map.get(before.macro_owners,cell) != Map.get(state.macro_owners,cell) or VoxelRegion.EpochChunk.get(before.epochs,cell) != VoxelRegion.EpochChunk.get(state.epochs,cell)) end)
       |> MapSet.new()
-    rows = if MapSet.size(changed_macros) == 0 do
-      rows
-    else
-      removed = owned_macro_observations(before,nil,changed_macros)
-        |> Enum.map(&%{&1 | seq: state.seq,hp: 0.0,flags: 1,request_id: 0})
-      fresh = owned_macro_observations(state,nil,changed_macros)
-      (removed ++ rows ++ fresh) |> Map.new(&{Damage.key(&1),&1}) |> Map.values()
-    end
+    rows =
+      if MapSet.size(changed_macros) == 0 do
+        rows
+      else
+        removed =
+          owned_macro_observations(before, nil, changed_macros)
+          |> Enum.map(&%{&1 | seq: state.seq, hp: 0.0, flags: 1, request_id: 0})
+
+        fresh = owned_macro_observations(state, nil, changed_macros)
+        (removed ++ rows ++ fresh) |> Map.new(&{Damage.key(&1), &1}) |> Map.values()
+      end
+
+    # 灵炁场增量投影（Hello 47 A4）：只投影提交后仍为非空气整宏格且满足筛选条件的变动格，
+    # 空气格一律不发，防止〈聚〉将球内大量空气格刷进 PropertyBatch。
+    anima_rows = anima_transaction_observations(state, txn)
+
+    rows =
+      if anima_rows == [],
+        do: rows,
+        else: (rows ++ anima_rows) |> Map.new(&{Damage.key(&1), &1}) |> Map.values()
+
+    # 存活整宏格的灵炁三元组始终按唯一真值 state.anima 刷新，防止经 damage 携带过期值。
+    rows =
+      if match?(%{magic: %{anima: params}} when params != nil, state) and state.properties != nil do
+        Enum.map(rows, fn
+          %{granularity: 0, flags: flags} = row ->
+            if Bitwise.band(flags, 1) == 0, do: attach_anima(state, row, row), else: row
+
+          row ->
+            row
+        end)
+      else
+        rows
+      end
 
     # 观察格 = 提交前后该叶子／附件实际占的宏格：各建一次 owner/id → 格索引（只含本批行涉及的身份），
     # 不再每行各扫一遍全世界的细化格与附件槽（行数随实例子树线性增长时会变成平方级）。
@@ -389,21 +538,71 @@ defmodule VoxelRegion.World.Observation do
     end
   end
 
+  @doc "比较前后静止接触碰撞体表，产出按 `{seq, n}` 严格升序排列的最小 `SolidOp` 增量列表。"
+  def diff_contact_solids(prev, curr) when prev == curr, do: []
+
+  def diff_contact_solids(prev, curr) do
+    keys = (Map.keys(prev) ++ Map.keys(curr)) |> Enum.uniq() |> Enum.sort()
+
+    Enum.flat_map(keys, fn {seq, n} = key ->
+      case {Map.get(prev, key), Map.get(curr, key)} do
+        {same, same} ->
+          []
+
+        {_, %SolidCollider{center_m: c, half_m: h}} ->
+          [%SolidOp{op: :set, seq: seq, n: n, center_m: c, half_m: h}]
+
+        {%SolidCollider{}, nil} ->
+          [%SolidOp{op: :remove, seq: seq, n: n}]
+      end
+    end)
+  end
+
+  @doc "按订阅窗口 `box` 投影静止接触碰撞体增量，保持 `{seq, n}` 严格升序且不向无关窗口广播移除。"
+  def project_solid_ops([], _prev_solids, _box), do: []
+
+  def project_solid_ops(ops, prev_solids, box) do
+    Enum.flat_map(ops, fn
+      %SolidOp{op: :set, seq: seq, n: n, center_m: center} = op ->
+        cond do
+          VoxelRegion.PropertyObservation.solid_point_in_window?(center, box) ->
+            [op]
+
+          match?(%SolidCollider{}, Map.get(prev_solids, {seq, n})) and
+              VoxelRegion.PropertyObservation.solid_in_window?(Map.fetch!(prev_solids, {seq, n}), box) ->
+            [%SolidOp{op: :remove, seq: seq, n: n}]
+
+          true ->
+            []
+        end
+
+      %SolidOp{op: :remove, seq: seq, n: n} = op ->
+        if match?(%SolidCollider{}, Map.get(prev_solids, {seq, n})) and
+             VoxelRegion.PropertyObservation.solid_in_window?(Map.fetch!(prev_solids, {seq, n}), box) do
+          [op]
+        else
+          []
+        end
+    end)
+  end
+
   def fanout_canonical(
-         %{canonical_subs: subs, replica_subs: replicas},
+         %{canonical_subs: subs, replica_subs: replicas} = state,
          _txn,
          _chunks,
          _keys,
          _before
        )
-       when map_size(subs) == 0 and map_size(replicas) == 0, do: :ok
+       when map_size(subs) == 0 and map_size(replicas) == 0 do
+    %{state | published_contact_solids: Structures.stationary_contact_solids_map(state)}
+  end
 
   def fanout_canonical(state, %{coord: _} = entry, chunks, keys, before) do
     fanout_canonical(
       state,
       Map.merge(
         %{seq: entry.seq, entries: [%{entry | coarse: []}], coarse: entry.coarse},
-        Map.take(entry, [:property_states, :epochs])
+        Map.take(entry, [:property_states, :epochs, :anima])
       ),
       chunks,
       keys,
@@ -413,6 +612,9 @@ defmodule VoxelRegion.World.Observation do
 
   def fanout_canonical(state, transaction, chunks, keys, before) do
     transaction = property_transaction(before, state, transaction)
+    prev_solids = Map.get(state, :published_contact_solids, %{})
+    curr_solids = Structures.stationary_contact_solids_map(state)
+    all_solid_ops = diff_contact_solids(prev_solids, curr_solids)
 
     Enum.each(state.canonical_subs, fn {pid, box} ->
       # 只读验收证据：真实 canonical 订阅的投影前流动帧，保留排他上界。
@@ -426,7 +628,8 @@ defmodule VoxelRegion.World.Observation do
       delta = %CanonicalDelta{
         transaction_seq: state.seq,
         transaction: VoxelRegion.PropertyObservation.project(transaction, box),
-        chunks: Enum.filter(chunks, &CollisionSource.in_box?(&1.coord, box))
+        chunks: Enum.filter(chunks, &CollisionSource.in_box?(&1.coord, box)),
+        solid_ops: project_solid_ops(all_solid_ops, prev_solids, box)
       }
 
       send(Map.fetch!(state.canonical_feeds, pid), {:canonical_delta, delta})
@@ -473,7 +676,8 @@ defmodule VoxelRegion.World.Observation do
       delta = %CanonicalDelta{
         transaction_seq: state.seq,
         transaction: VoxelRegion.PropertyObservation.project(transaction, box),
-        chunks: Enum.filter(chunks, &CollisionSource.in_box?(&1.coord, box))
+        chunks: Enum.filter(chunks, &CollisionSource.in_box?(&1.coord, box)),
+        solid_ops: project_solid_ops(all_solid_ops, prev_solids, box)
       }
 
       send(
@@ -482,6 +686,8 @@ defmodule VoxelRegion.World.Observation do
          Enum.filter(regions, &MapSet.member?(wanted, elem(&1, 0)))}
       )
     end)
+
+    %{state | published_contact_solids: curr_solids}
   end
 
   def send_filtered(pid, entry, filter) do

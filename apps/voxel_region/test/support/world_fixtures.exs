@@ -81,9 +81,21 @@ defmodule VoxelRegion.TestSupport do
     def handle_call({:tool_context,_},_,state),do: {:reply,{:error,:invalid_state},state}
     def handle_call({:coherence, factor}, _, state), do: {:reply, :ok, %{state | coherence_factor: factor}}
     def handle_call({:eye,eye},_,state),do: {:reply,:ok,%{state | eye: eye}}
+    # 角色移动（眼与脚一起变）：之后的授权 / 检查快照按新姿态求射线、脚下与施法域。
+    def handle_call({:pose,eye,feet},_,state),do: {:reply,:ok,%{state | eye: eye, feet: feet}}
     def handle_call(:seal,_,state),do: {:reply,:ok,%{state | identity: :sealed}}
+    # 魔法 v2 切片 7：以本进程（会话 owner 替身）经公共 API 推送施法者在场，World 监视的就是它。
+    def handle_call({:presence,world,status},_,state) do
+      VoxelRegion.World.caster_presence(world, state.cid, status)
+      {:reply,:ok,state}
+    end
     # World 单元测试显式提供授权；不模拟角色前摇 owner。
     def handle_info({:cast_prepared, _, _}, state), do: {:noreply, state}
+    # 干预剂量通知（魔法 v2 切片 6）：只转给初始状态里登记的 `observer`（测试进程），不模拟 Player 的打断。
+    def handle_info({:windup_disrupted, _, _} = message, state) do
+      if observer = state[:observer], do: send(observer, message)
+      {:noreply, state}
+    end
   end
 
   defmodule Log do
@@ -117,6 +129,16 @@ defmodule VoxelRegion.TestSupport do
     state.thermal_run == nil and map_size(state.page_load.tasks) == 0 and :queue.is_empty(state.input_ready)
   end
 
+  @doc """
+  只测试：投射物拍（魔法 v2 切片 5）已处理完——没有在途采样任务、过闸的输入队列为空、没有装页任务。测试直接投递
+  `:projectile_tick` 后据此等待（任务结果经页闸回到 World，不能只看投递是否返回）。
+  """
+  def projectiles_settled?(world) do
+    state = :sys.get_state(world)
+    state.projectile_task == nil and state.input_current == nil and :queue.is_empty(state.input_ready) and
+      map_size(state.page_load.tasks) == 0
+  end
+
   @doc "只测试：消费限定窗口/角色的只读契约；键表仅便于按目标身份断言，不读取进程 state。"
   def observe(world, characters, box) do
     snapshot = VoxelRegion.World.simulation_snapshot(world, characters, box)
@@ -125,7 +147,7 @@ defmodule VoxelRegion.TestSupport do
       phase_inventory: snapshot.phase_inventory, epochs: snapshot.epochs,
       property_digest: snapshot.property_context.digest,
       material_balances: Map.new(snapshot.material_balances, &{{&1.character, &1.material}, &1.units}),
-      semblances: Map.get(snapshot, :semblances, %{}), casts: Map.get(snapshot, :casts, %{})}
+      structures: Map.get(snapshot, :structures, %{}), casts: Map.get(snapshot, :casts, %{})}
   end
 
   @doc """

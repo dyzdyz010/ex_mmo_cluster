@@ -29,6 +29,12 @@ defmodule VoxelRegion.World.Log do
 
   defp delta(old, now), do: for({id, _} <- Map.merge(old, now), Map.get(old, id) != Map.get(now, id), into: %{}, do: {id, Map.get(now, id)})
 
+  # 只随本次广播、从不落盘也不进回放尾的事务字段（唯一定义）：实时落体帧、待施放记录、操作反馈与能量爆发（Hello 49）。
+  @broadcast_only [:liquid_falls, :casts, :operation, :bursts]
+
+  @doc "只随本次广播的事务字段：日志、检查点、回放尾与副本的增量历史都不保留它们。"
+  def broadcast_only, do: @broadcast_only
+
   @doc """
   按已备好的日志表示追加；实时落体帧、待施放与操作反馈只随本次广播。
 
@@ -38,8 +44,9 @@ defmodule VoxelRegion.World.Log do
   """
   def append_journal(%{log: {backend, handle}} = state, journal, principal) do
     with :ok <- VoxelRegion.Access.authorize_writes(principal, state.protection, fn -> write_set(state, journal) end),
-      do: backend.append(handle, Map.drop(journal, [:liquid_falls, :casts, :operation]))
+      do: backend.append(handle, Map.drop(journal, @broadcast_only))
   end
+
 
   defp write_set(state, journal) do
     rows = Map.get(journal, :property_states, [])
@@ -55,6 +62,7 @@ defmodule VoxelRegion.World.Log do
     do: Map.merge(journal(state, txn), %{attachment_owners: state.attachment_owners, prefab_instances: state.instances})
 
   # 附件 ID 分配水位与活动液体集随同一日志持久化；网络槽副本仍只需要全局ID。
+  # 运行中结构以显式字段 map 落盘（魔法 v2 切片 4c，决策稿 Q4-7；恢复时 `World.Structures.restore/1` 一次校验）。
   defp journal(state, txn),
     do:
       Map.merge(txn, %{
@@ -62,6 +70,12 @@ defmodule VoxelRegion.World.Log do
         material_units_per_micro: state.material_units_per_micro,
         liquid_active: Enum.to_list(state.liquid_active)
       })
+      |> persist_thermal()
+
+  defp persist_thermal(%{thermal: thermal} = journal) when thermal != nil,
+    do: %{journal | thermal: VoxelRegion.World.Structures.persisted_thermal(thermal)}
+
+  defp persist_thermal(journal), do: journal
 
   # 事务正文唯一持有；区域索引只由成功提交、重放或压实的同一条目派生。
   def remember_entry(state, full) do
@@ -89,7 +103,7 @@ defmodule VoxelRegion.World.Log do
     # 正文在持久日志里。检查点正文是整份世界（全部世代、属性行与账本），线上检查点经任务消息复制回来、不与 World 状态共享。
     txn = if match?(%{entries: [], coarse: []}, full) or Map.has_key?(full, :interaction_history),
       do: projection(full),
-      else: Map.drop(full, [:liquid_falls, :casts, :operation, :interaction, :interaction_floor])
+      else: Map.drop(full, @broadcast_only ++ [:interaction, :interaction_floor])
     %{state | entries: Map.put(state.entries, txn.seq, txn),
       entry_regions: LogProjection.index(state.entry_regions, txn)}
   end
@@ -326,7 +340,7 @@ defmodule VoxelRegion.World.Log do
     state
     |> Map.take([:log, :seq, :cv, :source, :source_state, :region_bases, :overlay, :overlay_regions,
       :snapshots, :refined, :refined_owners, :refined_regions, :instances, :structure, :macro_owners, :macro_owner_regions, :macro_owner_cells, :attachments, :attachment_regions, :liquid_units, :liquid_regions, :structure_pages, :canopy,
-      :properties, :damage, :epochs, :material_balances, :caster_energy, :material_supplies, :craft_ledger,
+      :properties, :damage, :epochs, :material_balances, :caster_energy, :anima, :anima_ledger, :material_supplies, :trade_receipts, :craft_ledger,
       :food_ledger, :food_receipts, :placed_by, :protection, :beacons, :beacon_attunements, :phase_inventory, :thermal,
       :attachment_serial, :attachment_owners, :material_units_per_micro, :liquid_active,
       :cache, :decoded])
@@ -363,7 +377,10 @@ defmodule VoxelRegion.World.Log do
         epochs: VoxelRegion.EpochChunk.flat(state.epochs),
         material_balances: state.material_balances,
         caster_energy: state.caster_energy,
+        anima: state.anima,
+        anima_ledger: state.anima_ledger,
         material_supplies: state.material_supplies,
+        trade_receipts: state.trade_receipts,
         craft_ledger: state.craft_ledger,
         food_ledger: state.food_ledger,
         food_receipts: state.food_receipts,
@@ -461,6 +478,7 @@ defmodule VoxelRegion.World.Log do
         thermal: Map.get(txn, :thermal, state.thermal),
         phase_inventory: Map.merge(state.phase_inventory, Map.get(txn, :phase_inventory, %{})),
         material_supplies: Map.merge(state.material_supplies, Map.get(txn, :material_supplies, %{})),
+        trade_receipts: VoxelRegion.World.Economy.merge_trade_receipts(state.trade_receipts, Map.get(txn, :trade_receipts, %{})),
         craft_ledger: Map.get(txn, :craft_ledger, state.craft_ledger),
         food_ledger: Map.get(txn, :food_ledger, state.food_ledger),
         food_receipts: Production.merge_food_receipts(state.food_receipts, Map.get(txn, :food_receipts, %{})),
@@ -471,7 +489,10 @@ defmodule VoxelRegion.World.Log do
         instances: instances_after(state, txn),
         material_balances:
           Map.merge(state.material_balances, Map.get(txn, :material_balances, %{})),
-        caster_energy: Map.merge(state.caster_energy, Map.get(txn, :caster_energy, %{}))
+        caster_energy: Map.merge(state.caster_energy, Map.get(txn, :caster_energy, %{})),
+        # 灵炁场：按格增量（nil = 删除，与在线提交同一 `AnimaField.apply_delta/2`）；场账整值替换。
+        anima: VoxelRegion.AnimaField.apply_delta(state.anima, Map.get(txn, :anima, %{})),
+        anima_ledger: Map.get(txn, :anima_ledger, state.anima_ledger)
     }
     # 归属增量（nil = 删除，与 Production.merge_placed 同义）经 put_macro_owner 同步维护派生索引。
     |> then(&Enum.reduce(Map.get(txn, :macro_owners, %{}), &1, fn {cell, owner}, s -> put_macro_owner(s, cell, owner) end))

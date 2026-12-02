@@ -307,6 +307,10 @@ defmodule NpcServer.NpcStrikeTest do
       snap_distance: 0.1,
       skin: 0.02,
       slope_radians: 0.8,
+      mass_kg: 70.0,
+      ground_slide_friction: 0.4,
+      air_drag_coeff: 0.01,
+      max_speed_mps: 30.0,
       fixed_hz: 60
     }
   end

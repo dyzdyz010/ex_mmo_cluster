@@ -50,7 +50,10 @@ defmodule VoxelRegion.Access do
     quote_cast: :character_intent,
     prepare_cast: :character_intent,
     authorize_cast: :character_intent,
+    check_cast: :character_intent,
     cancel_cast: :character_intent,
+    # 发施法者状态时可能开户（一次性充能事务），以角色身份提交
+    send_caster_state: :character_intent,
     production_intent: :character_intent,
     attachment_intent: :character_intent,
     prefab_intent: :character_intent,
@@ -60,9 +63,13 @@ defmodule VoxelRegion.Access do
     prepare_sort: :character_intent,
     commit_sort: :character_intent,
     body_contact: :character_intent,
+    # 动量切片 3c（C4）：角色对静止结构的单向接触载荷回报（累计到 pending_contact_loads 并唤醒热拍）
+    structure_contact_load: :character_intent,
     body_death: :character_intent,
     body_detach: :character_intent,
     body_coherence: :character_intent,
+    # 魔法 v2 切片 7：Player 推送的施法者在场（只改派生的在场集合）
+    caster_presence: :character_intent,
     retry_death_drop: :character_intent,
 
     # 原始格编辑：不经玩法裁决，只给运维与创世 NPC
@@ -117,10 +124,15 @@ defmodule VoxelRegion.Access do
     thermal_tick: :simulation,
     thermal_step: :simulation,
     projectile_tick: :simulation,
+    # 动量切片 3：爆发冲击波候选路由回报（主体 :system，过页闭包后按射线遮挡分发冲量）
+    burst_shockwave_candidates: :simulation,
     input_continue: :simulation,
     timeout: :simulation,
     reference: :simulation,
     DOWN: :simulation,
+    # 跨 World 经济结算（主体 :system，由编排层/恢复器调用；不开放给玩家意图直接触发）
+    settle_trade: :simulation,
+    cancel_trade_receipt: :simulation,
 
     # 只读查询与订阅
     content_version: :read,
@@ -133,8 +145,8 @@ defmodule VoxelRegion.Access do
     stats: :read,
     magic_range: :read,
     magic_digest: :read,
+    validate_spell_program: :read,
     caster_state: :read,
-    send_caster_state: :read,
     tool_range: :read,
     tool_definition: :read,
     material_balances: :read,

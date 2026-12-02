@@ -318,8 +318,9 @@ defmodule VoxelRegion.World.Edits do
               if_phase_dirty = (phase_dirty ++ fresh_phase) |> Enum.flat_map(&[&1 | VoxelRegion.Thermal.neighbors(&1)])
             state = Thermal.drop_geometry(state, if_phase_dirty)
             metadata = if state.thermal, do: Map.put(metadata,:thermal,state.thermal), else: metadata
+            {state, anima_extra} = apply_anima_rest_shifts(before, state, Enum.map(geometry_changed, &elem(&1, 1)))
             imaged = System.monotonic_time(:microsecond)
-            txn = Map.merge(txn, metadata) |> Map.merge(settlement)
+            txn = Map.merge(txn, metadata) |> Map.merge(settlement) |> Map.merge(anima_extra)
               |> Production.ownership_metadata(before,state,Enum.map(geometry_changed,&elem(&1,1)))
 
             txn =

@@ -7,7 +7,12 @@ defmodule SceneServer.Movement.P0BodyLifecycleTest do
 
   setup do
     MmoTest.Database.start!()
-    cid = System.unique_integer([:positive]) + 500_000
+
+    # 身体经 DataService.BodyStore 落到 character_bodies（主键 cid，bigint）。测试库可由 MMO_TEST_DB_NAME 显式跨次共用，
+    # 而 System.unique_integer 每个 VM 从头计数，跨次会撞上上一轮留下的行（:stale_owner 或读到旧身体）。
+    # 取微秒系统时间（同 config/test.exs 默认测试库名的跨次唯一做法）：每次运行、每个用例各有自己的角色，
+    # VM 内不回退且用例串行（async: false）；约 1.8e15，在 bigint 与 u64 线协议 / NIF 位宽之内。
+    cid = System.system_time(:microsecond)
     replication = start_supervised!({Replication, [sink: MmoContracts.Session.Outbound]})
 
     profile =
@@ -105,7 +110,8 @@ defmodule SceneServer.Movement.P0BodyLifecycleTest do
       key: {identity, 1},
       request_id: 1,
       part: :legs,
-      impact: %{depth: 0.2, protein_g: 3.0, heal_s: 60.0},
+      # 动量切片 1c（I7）：腿部机械外伤能量输入，通过唯一外伤曲线产生创伤。
+      impact: %{energy_j: 1614.43, impulse_ns: 0.0, contact_kind: :blunt},
       actor: %{position: target.position, cid: 999, life_generation: 1, identity: identity}
     }
 
@@ -128,6 +134,8 @@ defmodule SceneServer.Movement.P0BodyLifecycleTest do
     {player, old} = open(ctx, 1)
     receipt = wound(player, old)
     assert receipt.body.life < 100
+    expected_depth = Player.body_snapshot(player).body.traumas.legs.depth
+    assert expected_depth > 0.1
 
     # 仅 World 发送者替身：提交序号及营养量为手写小例，不调用被测算法构造期望。
     food = %{ctx.cid => %{9 => %{protein_g: 0.0, energy_j: 1000.0}}}
@@ -135,7 +143,7 @@ defmodule SceneServer.Movement.P0BodyLifecycleTest do
     assert :ok = Player.stop(player)
     {fresh, _} = open(ctx, 2, snapshot)
     saved = Player.body_snapshot(fresh)
-    assert saved.body.traumas.legs.depth == 0.2
+    assert saved.body.traumas.legs.depth == expected_depth
     assert saved.body.traumas.legs.heal == 0.0
     assert saved.food_cursors == %{731 => 9}
     assert_in_delta Body.heat_content_j(saved.body), Body.heat_content_j(Body.new()), 1.0e-6
@@ -149,11 +157,13 @@ defmodule SceneServer.Movement.P0BodyLifecycleTest do
   test "已回复的伤害在 owner 被kill后仍可恢复", ctx do
     {player, identity} = open(ctx, 1)
     wound(player, identity)
+    expected_depth = Player.body_snapshot(player).body.traumas.legs.depth
+    assert expected_depth > 0.1
     ref = Process.monitor(player)
     Process.exit(player, :kill)
     assert_receive {:DOWN, ^ref, :process, ^player, :killed}
     {restored, _} = open(ctx, 2)
-    assert Player.body_snapshot(restored).body.traumas.legs.depth == 0.2
+    assert Player.body_snapshot(restored).body.traumas.legs.depth == expected_depth
     assert :ok = Player.stop(restored)
   end
 

@@ -638,14 +638,47 @@ defmodule NpcServer.MindCoreFormatsAcceptTest do
     end
 
     test "Accept 拒绝全部 5 类 forbidden_binding_sems 并允许 move_to 绑 null（P1-1 修复）" do
-      store = base_store()
+      base = base_store()
+
+      store = %{
+        base
+        | experiences:
+            Map.put(base.experiences, "remove_prefab_instance", %{
+              name: "remove_prefab_instance",
+              version: 1,
+              retired: false,
+              source: :outer,
+              intent: "Remove a placed prefab instance.",
+              params: %{
+                "instance" => %{
+                  sem: :instance,
+                  type: "array",
+                  items: %{type: "integer"},
+                  minItems: 2,
+                  maxItems: 2
+                }
+              },
+              steps: %{
+                "atom" => "prefab",
+                "args" => %{
+                  "op" => "remove",
+                  "definition" => nil,
+                  "x" => nil,
+                  "y" => nil,
+                  "z" => nil,
+                  "orientation" => nil,
+                  "instance" => %{"$param" => "instance"}
+                }
+              }
+            })
+      }
 
       forbidden_cases = [
         {"restock_and_build", [%{"param" => "anchor_micro", "value" => [200, 4088, 288]}]},
         {"make_my_way", [%{"param" => "route", "value" => "walk"}]},
         {"go_and_say", [%{"param" => "entity_id", "value" => 42}]},
         {"use_tool", [%{"param" => "target", "value" => "anything"}]},
-        {"cast_spell", [%{"param" => "semblance", "value" => "anything"}]}
+        {"remove_prefab_instance", [%{"param" => "instance", "value" => [1, 2]}]}
       ]
 
       for {way, bindings} <- forbidden_cases do

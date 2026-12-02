@@ -4,6 +4,18 @@ defmodule MmoContracts.Voxel.ChunkOccupancy do
   defstruct @enforce_keys
 end
 
+defmodule MmoContracts.Voxel.SolidCollider do
+  @moduledoc "静止结构运动学碰撞体（Hello 53）：唯一权威结构 id (seq, n) 与米制中心/半尺寸。"
+  @enforce_keys [:seq, :n, :center_m, :half_m]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Voxel.SolidOp do
+  @moduledoc "静止结构运动学碰撞体增量操作（Hello 53）：op 为 :remove (0) 或 :set (1)。"
+  @enforce_keys [:op, :seq, :n]
+  defstruct @enforce_keys ++ [center_m: nil, half_m: nil]
+end
+
 defmodule MmoContracts.Voxel.CanonicalSnapshot do
   @moduledoc "M1 CanonicalSnapshot 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2。"
   @enforce_keys [
@@ -14,19 +26,19 @@ defmodule MmoContracts.Voxel.CanonicalSnapshot do
     :regions,
     :chunks
   ]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [solids: []]
 end
 
 defmodule MmoContracts.Voxel.CanonicalDelta do
   @moduledoc "M1 CanonicalDelta 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2。"
   @enforce_keys [:transaction_seq, :transaction, :chunks]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [solid_ops: []]
 end
 
 defmodule MmoContracts.Voxel.CollisionApplied do
   @moduledoc "M1 CollisionApplied 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2。"
   @enforce_keys [:identity, :collision_revision, :transaction_seq, :apply_tick, :changed_chunks]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [solid_ops: []]
 end
 
 defmodule MmoContracts.Voxel.CanonicalBootstrap do
@@ -42,7 +54,7 @@ defmodule MmoContracts.Voxel.CanonicalBootstrap do
     :travel_max_exclusive_m,
     :regions
   ]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [solids: []]
 end
 
 defmodule MmoContracts.Voxel.TimelineFence do
@@ -65,7 +77,7 @@ defmodule MmoContracts.Voxel.CollisionWindow do
     :travel_max_exclusive_m,
     :regions
   ]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [solids: []]
 end
 
 defmodule MmoContracts.Voxel.Relocate do
@@ -75,7 +87,7 @@ defmodule MmoContracts.Voxel.Relocate do
   流送会话里它紧接在同一 `apply_tick` 的 CollisionWindow 之前（新窗口覆盖出生点），非流送会话单独发出。
   """
   @enforce_keys [:identity, :apply_tick, :state]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [flags: 1]
 end
 
 defmodule MmoContracts.Voxel.PropertyBatch do
@@ -94,7 +106,17 @@ defmodule MmoContracts.Voxel.PropertyBatch do
     :states
   ]
   # 协议 19：受保护区域记录（`Voxel.Codec.encode_protection/1`）；完整批次为窗口内全部区域，增量批次为本事务的变化。
-  # 魔法增量 2（协议 25）：拟态记录（`Voxel.Codec.encode_semblances/1`），完整批次为窗口内全部拟态，增量批次为本事务的变化。
+  # 魔法 v2（Hello 46）：结构记录 v2（`Voxel.Codec.encode_structures/1`，每条 160 B），完整批次为窗口内全部存在中的结构，
+  # 增量批次为本事务的变化（含删除与终止事件 live 2–6）。
   # 施放前摇（协议 27）：待施放记录（`Voxel.Codec.encode_casts/1`），完整批次为窗口内全部待施放，增量批次为本事务的变化。
-  defstruct @enforce_keys ++ [protection: <<>>, semblances: <<>>, casts: <<>>]
+  # 结构状态增量（Hello 46，`Voxel.Codec.encode_structure_states/1`，每条 20 B）：只在增量批次出现。
+  # 能量爆发（Hello 49，`Voxel.Codec.encode_bursts/1`，每条 69 B）：瞬时事件，只在产生它的那笔事务的增量批次出现。
+  defstruct @enforce_keys ++
+              [
+                protection: <<>>,
+                structures: <<>>,
+                casts: <<>>,
+                structure_states: <<>>,
+                bursts: <<>>
+              ]
 end

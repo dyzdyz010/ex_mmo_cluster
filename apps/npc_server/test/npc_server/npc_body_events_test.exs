@@ -94,6 +94,10 @@ defmodule NpcServer.NpcBodyEventsTest do
       snap_distance: 0.1,
       skin: 0.02,
       slope_radians: 0.8,
+      mass_kg: 70.0,
+      ground_slide_friction: 0.4,
+      air_drag_coeff: 0.01,
+      max_speed_mps: 30.0,
       fixed_hz: 60
     }
   end
@@ -395,24 +399,35 @@ defmodule NpcServer.NpcBodyEventsTest do
         seq: 10,
         energy_j: 898_000.0,
         capacity_j: 5.0e6,
-        coherence: 4.0,
+        resolution_eff: 16.0,
         quote_j: 0.0,
         quote_s: 0.0,
         spent_j: 0.0,
-        quote_windup_s: 0.0
+        quote_windup_s: 0.0,
+        x0: 0.0,
+        x_star: 0.0,
+        e_min_j: 0.0,
+        p_maint_w: 0.0,
+        life_s: 0.0,
+        detect_w: 0.0,
+        fail_step: 0,
+        rejects: [],
+        entries_charge: 0,
+        entries_spoof: 0,
+        first_tick_min_j: 0.0
       }
 
       {:ok, bytes} = Voxel.Codec.encode({:voxel_caster_state, caster})
       send(body, {:mmo_voxel_bytes, @identity, IO.iodata_to_binary(bytes)})
 
-      assert %{energy_j: 898_000.0, capacity_j: 5.0e6, coherence: 4.0} ==
+      assert %{energy_j: 898_000.0, capacity_j: 5.0e6, resolution_eff: 16.0} ==
                Body.observe(body).caster
 
       # 畸形 0x83 不崩 Body，也不破坏既有缓存。
       send(body, {:mmo_voxel_bytes, @identity, <<0x83, 1, 2, 3>>})
       assert Process.alive?(body)
 
-      assert %{energy_j: 898_000.0, capacity_j: 5.0e6, coherence: 4.0} ==
+      assert %{energy_j: 898_000.0, capacity_j: 5.0e6, resolution_eff: 16.0} ==
                Body.observe(body).caster
     end
   end

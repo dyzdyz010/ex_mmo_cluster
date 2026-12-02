@@ -7,18 +7,13 @@ defmodule NpcServer.NpcPerceptionInspectTest do
   只测试：P1-B（决策稿 §三 P-2）的纯算法与契约：
   1. `NpcServer.Perception.project/3` 对 `:inspect` 的完整场投影（g0/g1 热/火/燃料/开关/电路活跃格、
      g2 构件与 g3 附件的可选热电开关字段、保护区、拟态、环境温度、液体数量，以及 `Context.plain` 的 JSON 可编码性）；
-  2. `NpcServer.WorldRequest.build/2` 与 `NpcServer.Abilities.command/4` 对 `cast_spell` 的可选 `semblance` 传递与非法值拒收；
-  3. `NpcServer.Perception.read/3` 对 `:inspect`、`:catalog :materials` 与 `:catalog :tools` 的真实 World 只读补齐。
+  2. `NpcServer.Perception.read/3` 对 `:inspect`、`:catalog :materials` 与 `:catalog :tools` 的真实 World 只读补齐。
   """
   use ExUnit.Case, async: true
   @moduletag :t0
 
-  alias MmoContracts.Voxel.Codec
-  alias NpcServer.{Abilities, Context, Perception, WorldRequest}
+  alias NpcServer.{Context, Perception}
 
-  @context %{seq: 5, scene_id: 1, eye: nil}
-  @ignite ~s({"v":1,"target":{"kind":"aim"},"emit":"at_target","steps":[{"sym":"act.heat","args":{"energy_j":400000,"power_w":200000}}]})
-  @dispel ~s({"v":1,"target":{"kind":"aim"},"emit":"at_target","steps":[{"sym":"act.dispel","args":{}}]})
   @digest :binary.copy(<<0xEE>>, 32)
 
   describe "Perception.project(:inspect) 世界场投影" do
@@ -278,117 +273,6 @@ defmodule NpcServer.NpcPerceptionInspectTest do
     end
   end
 
-  describe "cast_spell semblance（解除 act.dispel 死锁）" do
-    test "WorldRequest.build 支持非零 semblance 并与 0x82 线帧逐字段一致，缺省仍为 {0, 0}" do
-      handle = %{
-        granularity: 2,
-        micro: {-17, 513, 83},
-        incarnation: 12,
-        owner: {12, 1},
-        material: 11
-      }
-
-      # 手写 0x82 线帧，拟态 id = {42, 3}（0x2A, 0x03）。
-      head = "0000000000000005" <> "00000005" <> "0000000000000001"
-
-      body =
-        String.duplicate("EE", 32) <>
-          "3FE3333333333333" <>
-          "0000000000000000" <>
-          "BFE999999999999A" <>
-          "FFFFFFFFFFFFFFEF" <>
-          "0000000000000201" <>
-          "0000000000000053" <>
-          "000000000000000C" <>
-          "000000000000000C" <>
-          "00000001" <>
-          "000B" <>
-          "02" <>
-          "000000000000002A" <> "00000003"
-
-      raw =
-        Base.decode16!("82" <> head <> "01" <> body) <>
-          <<byte_size(@dispel)::16, @dispel::binary>>
-
-      assert {:ok, {:voxel_spell_intent, decoded}} = Codec.decode(raw)
-
-      command = %{
-        verb: :cast_spell,
-        program: @dispel,
-        direction: {0.6, 0.0, -0.8},
-        target: handle,
-        semblance: {42, 3}
-      }
-
-      assert {:voxel_spell_intent, built} = WorldRequest.build(command, @context)
-      assert %{built | catalog_digest: @digest} == decoded
-
-      # 缺省仍为 {0, 0}。
-      assert {:voxel_spell_intent, %{semblance: {0, 0}}} =
-               WorldRequest.build(Map.delete(command, :semblance), @context)
-
-      # 非法 semblance 全部拒收（返回 nil）。
-      for bad <- [
-            nil,
-            [42, 3],
-            "42:3",
-            {42.0, 3},
-            {42, 3.0},
-            {-1, 0},
-            {1, -1},
-            {1, 0x1_0000_0000},
-            {42}
-          ] do
-        assert WorldRequest.build(%{command | semblance: bad}, @context) == nil, inspect(bad)
-      end
-    end
-
-    test "Abilities.command 对 cast_spell 支持可选 semblance 数组，缺省与 null 保持向后兼容" do
-      profile = %{spells: %{"ignite" => @ignite, "dispel" => @dispel}}
-
-      pillar = %{
-        "granularity" => 0,
-        "micro" => [128, 520, 80],
-        "incarnation" => 3,
-        "owner" => [0, 0],
-        "material" => 11,
-        "direction" => [1, 0, 0]
-      }
-
-      assert %{
-               id: 1,
-               verb: :cast_spell,
-               program: @dispel,
-               direction: {1.0, +0.0, +0.0},
-               semblance: {42, 3}
-             } =
-               Abilities.command(
-                 "cast_spell",
-                 %{"spell" => "dispel", "target" => pillar, "semblance" => [42, 3]},
-                 1,
-                 profile
-               )
-
-      # null 与缺省都不附带 :semblance，保持与既有命令形状全等。
-      for args <- [
-            %{"spell" => "ignite", "target" => pillar},
-            %{"spell" => "ignite", "target" => pillar, "semblance" => nil}
-          ] do
-        cmd = Abilities.command("cast_spell", args, 2, profile)
-        assert cmd.verb == :cast_spell
-        refute Map.has_key?(cmd, :semblance)
-      end
-
-      assert %{verb: :invalid_tool_arguments} =
-               Abilities.command(
-                 "cast_spell",
-                 %{"spell" => "dispel", "target" => pillar, "semblance" => [42]},
-                 3,
-                 profile
-               )
-    end
-  end
-
   describe "Perception.read/3 真实 World 场快照与目录能力标识" do
     test "read(:inspect) 带回 protection/property_context/liquid_quantities/semblances；read(:catalog) 带回材料能力标识与工具 target_mode" do
       fixtures = Path.expand("../../../voxel_region/test/fixtures/combustion", __DIR__)
@@ -461,7 +345,7 @@ defmodule NpcServer.NpcPerceptionInspectTest do
       assert %{thermal_enabled: true, ambient_kelvin: k} = inspected.property_context
       assert is_number(k) and k > 0
       assert Map.has_key?(inspected, :liquid_quantities)
-      assert Map.has_key?(inspected, :semblances)
+      assert Map.has_key?(inspected, :structures)
 
       assert {:ok, %{materials: materials}} =
                Perception.read(world, 1001, {:catalog, :materials, nil})

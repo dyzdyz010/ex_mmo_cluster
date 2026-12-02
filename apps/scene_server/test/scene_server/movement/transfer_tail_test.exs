@@ -138,7 +138,7 @@ defmodule SceneServer.Movement.TransferTailTest do
             axis_x: 32767,
             axis_z: 0,
             yaw: 0,
-            jump_pressed: 0
+            action_flags: 0
           }
 
     for batch <- Enum.chunk_every(frames, 6),

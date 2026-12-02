@@ -3,10 +3,34 @@ defmodule MmoContracts.Session.Wire do
   import Bitwise
   alias MmoContracts.Session
 
-  @profile_fields ~w(radius half_height speed acceleration braking air_braking friction braking_friction_factor air_control gravity jump_speed step_height snap_distance skin slope_radians)a
+  @profile_fields ~w(radius half_height speed acceleration braking air_braking friction braking_friction_factor air_control gravity jump_speed step_height snap_distance skin slope_radians mass_kg ground_slide_friction air_drag_coeff max_speed_mps)a
   @profile Enum.map(@profile_fields, &{&1, :profile_f64}) ++ [fixed_hz: {:constant, :u16, 60}]
   @identity [session_epoch: :u64, scene_id: :u64, scene_epoch: :u64]
   @state [position: :vec3, velocity: :vec3, grounded: :bool, yaw: :u16]
+
+  @doc "Profile 浮点区字节数（不含末尾 2 字节 fixed_hz），供配置加载与测试推导，不写死数字。"
+  def profile_float_bytes, do: length(@profile_fields) * 8
+
+  @doc "Profile 声明顺序的浮点字段名列表。"
+  def profile_fields, do: @profile_fields
+
+  @doc "信任边界一次校验 Profile 物理域合法性；非法则抛出 MatchError。"
+  def valid_profile!(%Session.Profile{
+        speed: speed,
+        mass_kg: mass_kg,
+        ground_slide_friction: friction,
+        air_drag_coeff: drag,
+        max_speed_mps: max_speed,
+        fixed_hz: 60
+      }) do
+    true =
+      is_float(mass_kg) and mass_kg > 0.0 and
+        is_float(friction) and friction >= 0.0 and
+        is_float(drag) and drag >= 0.0 and
+        is_float(max_speed) and max_speed > speed
+
+    :ok
+  end
 
   @doc "合法不可变消息编码为完整 M1 envelope；不含 stream purpose/长度。"
   def encode(domain, messages, %{__struct__: module} = value) do
@@ -30,14 +54,14 @@ defmodule MmoContracts.Session.Wire do
     end
   end
 
-  @doc "15 个 profile f64 按声明顺序导出；两种零都规范为 +0，末尾固定 60Hz。"
+  @doc "19 个 profile f64 按声明顺序导出（154 字节）；两种零都规范为 +0，末尾固定 60Hz。"
   def encode_profile(%Session.Profile{} = profile) do
     IO.iodata_to_binary(write(:profile, profile))
   end
 
-  @doc "profile 与阻挡元数据的 SHA256 身份；第二参为原始 32 字节。"
+  @doc "profile 与阻挡元数据的 SHA256 身份；第二参为原始 32 字节（Hello 50 升为 v2 前缀）。"
   def profile_id(profile, <<blocking_hash::binary-size(32)>>) do
-    :crypto.hash(:sha256, ["voxim-profile-v1\n", encode_profile(profile), blocking_hash])
+    :crypto.hash(:sha256, ["voxim-profile-v2\n", encode_profile(profile), blocking_hash])
   end
 
   defp write_fields(fields, value),
@@ -75,6 +99,33 @@ defmodule MmoContracts.Session.Wire do
   defp write(:state, value), do: write_fields(@state, value)
   defp write(:profile, value), do: write_fields(@profile, value)
   defp write(:region, {coord, bytes}), do: [write(:coord, coord), write(:bytes, bytes)]
+
+  # Hello 53（动量切片 3c）：静止结构运动学碰撞体（60 B 小端）与增量操作（remove 13 B / set 61 B 小端）。
+  defp write(:solid, %MmoContracts.Voxel.SolidCollider{
+         seq: seq,
+         n: n,
+         center_m: {cx, cy, cz},
+         half_m: {hx, hy, hz}
+       }) do
+    <<seq::unsigned-little-64, n::unsigned-little-32, cx::float-little-64, cy::float-little-64,
+      cz::float-little-64, hx::float-little-64, hy::float-little-64, hz::float-little-64>>
+  end
+
+  defp write(:solid_op, %MmoContracts.Voxel.SolidOp{op: :remove, seq: seq, n: n}) do
+    <<0::8, seq::unsigned-little-64, n::unsigned-little-32>>
+  end
+
+  defp write(:solid_op, %MmoContracts.Voxel.SolidOp{
+         op: :set,
+         seq: seq,
+         n: n,
+         center_m: {cx, cy, cz},
+         half_m: {hx, hy, hz}
+       }) do
+    <<1::8, seq::unsigned-little-64, n::unsigned-little-32, cx::float-little-64,
+      cy::float-little-64, cz::float-little-64, hx::float-little-64, hy::float-little-64,
+      hz::float-little-64>>
+  end
 
   defp write({:array, count_type, type}, values),
     do: [write(count_type, length(values)), Enum.map(values, &write(type, &1))]
@@ -134,6 +185,46 @@ defmodule MmoContracts.Session.Wire do
     {{coord, payload}, rest}
   end
 
+  # Hello 53：小端解出静止结构碰撞体与增量操作；float-little-64 自动拒绝 NaN/±Inf，并校 seq >= 1 与 half > 0。
+  defp read(
+         :solid,
+         <<seq::unsigned-little-64, n::unsigned-little-32, cx::float-little-64,
+           cy::float-little-64, cz::float-little-64, hx::float-little-64, hy::float-little-64,
+           hz::float-little-64, rest::binary>>
+       )
+       when seq >= 1 and hx > 0.0 and hy > 0.0 and hz > 0.0 do
+    {%MmoContracts.Voxel.SolidCollider{
+       seq: seq,
+       n: n,
+       center_m: {cx, cy, cz},
+       half_m: {hx, hy, hz}
+     }, rest}
+  end
+
+  defp read(
+         :solid_op,
+         <<0::8, seq::unsigned-little-64, n::unsigned-little-32, rest::binary>>
+       )
+       when seq >= 1 do
+    {%MmoContracts.Voxel.SolidOp{op: :remove, seq: seq, n: n}, rest}
+  end
+
+  defp read(
+         :solid_op,
+         <<1::8, seq::unsigned-little-64, n::unsigned-little-32, cx::float-little-64,
+           cy::float-little-64, cz::float-little-64, hx::float-little-64, hy::float-little-64,
+           hz::float-little-64, rest::binary>>
+       )
+       when seq >= 1 and hx > 0.0 and hy > 0.0 and hz > 0.0 do
+    {%MmoContracts.Voxel.SolidOp{
+       op: :set,
+       seq: seq,
+       n: n,
+       center_m: {cx, cy, cz},
+       half_m: {hx, hy, hz}
+     }, rest}
+  end
+
   defp read({:array, count_type, type}, bytes) do
     {count, bytes} = read(count_type, bytes)
     read_array(count, type, bytes, [])
@@ -146,7 +237,7 @@ defmodule MmoContracts.Session.Wire do
     read_array(count - 1, type, rest, [value | acc])
   end
 
-  @doc "?????????/????????????????"
+  @doc "校验序列严格递增（无重复、无乱序）；供线协议解码边界断言，不满足时抛出 MatchError。"
   def ordered!(values),
     do: true = Enum.chunk_every(values, 2, 1, :discard) |> Enum.all?(fn [a, b] -> a < b end)
 end

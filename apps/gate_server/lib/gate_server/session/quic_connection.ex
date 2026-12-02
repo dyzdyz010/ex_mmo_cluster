@@ -5,59 +5,93 @@ defmodule GateServer.Session.QuicConnection do
   alias MmoContracts.{Session, Movement}
   alias GateServer.Session.Auth
 
+  # 连接状态字段显式冻结为结构体，防止拼写错误在运行时静默写入隐式键。
+  defstruct conn: nil,
+            listener: nil,
+            hello: nil,
+            hello_seen: false,
+            identity: nil,
+            cid: nil,
+            joined_ms: nil,
+            end_reason: nil,
+            route: nil,
+            player: nil,
+            pending_transfer: nil,
+            transfer_prepared: 0,
+            transfer_committed: 0,
+            previous_scene_id: nil,
+            transfer_pending_inputs: 0,
+            transfer_last_us: 0,
+            edit_worker: nil,
+            edit_ref: nil,
+            edit_pending: 0,
+            edit_completed: 0,
+            edit_queue_wait_us: 0,
+            edit_worker_us: 0,
+            bounds: nil,
+            voxim_overlay: false,
+            scene: SceneServer.Movement.Scene,
+            auth: Auth,
+            auth_monitor: nil,
+            router: WorldServer.Movement,
+            economy_wallet_reader: &DataService.Economy.wallet_state/1,
+            economy_settler: &WorldServer.Economy.settle/1,
+            market_mod: WorldServer.Market,
+            spell_book_mod: DataService.CharacterSpells,
+            world_mod: VoxelRegion.World,
+            streams: %{},
+            purposes: %{},
+            max_datagram: 0,
+            closing: false,
+            stale_identity: 0,
+            bytes_in: 0,
+            bytes_out: 0,
+            reliable: %{},
+            busy: nil,
+            queue_age_us: 0,
+            reliable_completed: 0,
+            pending_datagrams: nil,
+            snapshot_keys: %{},
+            snapshot_order: 0,
+            datagram_busy: false,
+            datagrams_replaced: 0,
+            datagrams_sent: 0,
+            snapshot_records_sent: 0,
+            snapshot_datagrams_sent: 0,
+            snapshot_bytes_sent: 0
+
+  @type t :: %__MODULE__{}
+
+  # 上行帧长度上限（信任边界首帧即拒，防止未鉴权或恶意大长度头无限攒缓冲导致 OOM）：
+  # control 流最大合法帧远小于 128 KiB（单字段 UTF-8 上限 u16）；
+  # voxel 流需容纳玩家运行时 VXPD 发布（VoxelRegion.Prefab.limits().bytes ≈ 15.3 MiB），留 2 倍余量至 32 MiB。
+  @max_control_frame_bytes 131_072
+  @max_voxel_frame_bytes 33_554_432
+
   @doc "在 listener 转交连接 owner 之前创建邮箱。"
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
   @impl true
   def init(opts) do
     {:ok,
-     %{
+     %__MODULE__{
        conn: Keyword.fetch!(opts, :conn),
        listener: Keyword.fetch!(opts, :listener),
        hello: Keyword.fetch!(opts, :hello),
-       hello_seen: false,
-       identity: nil,
-       cid: nil,
-       route: nil,
-       player: nil,
-       pending_transfer: nil,
-       transfer_prepared: 0,
-       transfer_committed: 0,
-       previous_scene_id: nil,
-       transfer_pending_inputs: 0,
-       transfer_last_us: 0,
-       edit_worker: nil,
        edit_ref: make_ref(),
-       edit_pending: 0,
-       edit_completed: 0,
-       edit_queue_wait_us: 0,
-       edit_worker_us: 0,
        bounds: Keyword.get(opts, :bounds),
-       voxim_overlay: false,
        scene: Keyword.get(opts, :scene_module, SceneServer.Movement.Scene),
        auth: Keyword.get(opts, :auth_module, Auth),
-       auth_monitor: nil,
        router: Keyword.get(opts, :route_module, WorldServer.Movement),
-       streams: %{},
-       purposes: %{},
-       max_datagram: 0,
-       closing: false,
-       stale_identity: 0,
-       bytes_in: 0,
-       bytes_out: 0,
+       economy_wallet_reader:
+         Keyword.get(opts, :economy_wallet_reader, &DataService.Economy.wallet_state/1),
+       economy_settler: Keyword.get(opts, :economy_settler, &WorldServer.Economy.settle/1),
+       market_mod: Keyword.get(opts, :market_mod, WorldServer.Market),
+       spell_book_mod: Keyword.get(opts, :spell_book_mod, DataService.CharacterSpells),
+       world_mod: Keyword.get(opts, :world_mod, VoxelRegion.World),
        reliable: %{1 => :queue.new(), 2 => :queue.new()},
        busy: MapSet.new(),
-       queue_age_us: 0,
-       reliable_completed: 0,
-       pending_datagrams: :gb_trees.empty(),
-       snapshot_keys: %{},
-       snapshot_order: 0,
-       datagram_busy: false,
-       datagrams_replaced: 0,
-       datagrams_sent: 0,
-       snapshot_records_sent: 0,
-       snapshot_datagrams_sent: 0,
-       snapshot_bytes_sent: 0
+       pending_datagrams: :gb_trees.empty()
      }}
   end
 
@@ -71,9 +105,14 @@ defmodule GateServer.Session.QuicConnection do
 
   @impl true
   def handle_cast(:activate, state) do
-    {:ok, _} = :quicer.async_accept_stream(state.conn, %{active: true})
-    :ok = :quicer.async_handshake(state.conn)
-    {:noreply, state}
+    with {:ok, _} <- :quicer.async_accept_stream(state.conn, %{active: true}),
+         :ok <- :quicer.async_handshake(state.conn) do
+      {:noreply, state}
+    else
+      error ->
+        Logger.warning("mmo_session_activate_failed error=#{inspect(error)}")
+        {:stop, :normal, %{state | closing: true, end_reason: :transport_closed}}
+    end
   end
 
   @impl true
@@ -138,11 +177,18 @@ defmodule GateServer.Session.QuicConnection do
       when is_reference(ref),
       do: {:stop, :normal, close(state, :auth_rejected, "auth_session_down")}
 
+  def handle_info({:quic, :new_stream, _stream, _props}, %{closing: true} = state),
+    do: {:noreply, state}
+
   def handle_info({:quic, :new_stream, stream, %{flags: flags}}, state) do
     if flags == 0 and map_size(state.streams) < 2 do
-      :ok = :quicer.setopt(stream, :active, true)
-      {:ok, _} = :quicer.async_accept_stream(state.conn, %{active: true})
-      {:noreply, put_in(state.streams[stream], %{purpose: nil, buffer: <<>>, started: false})}
+      with :ok <- :quicer.setopt(stream, :active, true),
+           {:ok, _} <- :quicer.async_accept_stream(state.conn, %{active: true}) do
+        {:noreply, put_in(state.streams[stream], %{purpose: nil, buffer: <<>>, started: false})}
+      else
+        error ->
+          {:noreply, close(state, :transport_closed, "new_stream_error " <> inspect(error))}
+      end
     else
       {:noreply, close(state, :protocol_violation, "unexpected_stream")}
     end
@@ -183,10 +229,15 @@ defmodule GateServer.Session.QuicConnection do
     if state.closing do
       {:noreply, state}
     else
-      entry = Map.fetch!(state.streams, stream)
-      state = put_in(state.streams[stream].buffer, entry.buffer <> bytes)
-      state = %{state | bytes_in: state.bytes_in + byte_size(bytes)}
-      {:noreply, consume(state, stream)}
+      case Map.fetch(state.streams, stream) do
+        {:ok, entry} ->
+          state = put_in(state.streams[stream].buffer, entry.buffer <> bytes)
+          state = %{state | bytes_in: state.bytes_in + byte_size(bytes)}
+          {:noreply, consume(state, stream)}
+
+        :error ->
+          {:noreply, close(state, :protocol_violation, "unknown_stream")}
+      end
     end
   end
 
@@ -334,6 +385,9 @@ defmodule GateServer.Session.QuicConnection do
     {:noreply, flush_reliable(state, purpose)}
   end
 
+  def handle_info({:quic, :send_complete, _stream, true}, %{closing: false} = state),
+    do: {:noreply, close(state, :transport_closed, "send_canceled")}
+
   def handle_info(
         {:mmo_datagram, identity, message},
         %{identity: identity, closing: false} = state
@@ -362,22 +416,29 @@ defmodule GateServer.Session.QuicConnection do
           {state, bytes, queued_at, records} =
             pack_datagram(state, message, bytes, queued_at, iterator)
 
-          {:ok, count} = :quicer.async_send_dgram(state.conn, bytes)
+          case :quicer.async_send_dgram(state.conn, bytes) do
+            {:ok, count} ->
+              {:noreply,
+               %{
+                 state
+                 | datagram_busy: true,
+                   datagrams_sent: state.datagrams_sent + 1,
+                   bytes_out: state.bytes_out + count,
+                   snapshot_records_sent: state.snapshot_records_sent + records,
+                   snapshot_datagrams_sent:
+                     state.snapshot_datagrams_sent + if(records > 0, do: 1, else: 0),
+                   snapshot_bytes_sent:
+                     state.snapshot_bytes_sent + if(records > 0, do: count, else: 0),
+                   queue_age_us:
+                     max(state.queue_age_us, System.monotonic_time(:microsecond) - queued_at)
+               }}
 
-          {:noreply,
-           %{
-             state
-             | datagram_busy: true,
-               datagrams_sent: state.datagrams_sent + 1,
-               bytes_out: state.bytes_out + count,
-               snapshot_records_sent: state.snapshot_records_sent + records,
-               snapshot_datagrams_sent:
-                 state.snapshot_datagrams_sent + if(records > 0, do: 1, else: 0),
-               snapshot_bytes_sent:
-                 state.snapshot_bytes_sent + if(records > 0, do: count, else: 0),
-               queue_age_us:
-                 max(state.queue_age_us, System.monotonic_time(:microsecond) - queued_at)
-           }}
+            {:error, :closed} ->
+              {:noreply, %{state | closing: true}}
+
+            error ->
+              {:noreply, close(state, :transport_closed, "dgram_send_error " <> inspect(error))}
+          end
         else
           {:noreply, close(state, :protocol_violation, "snapshot_exceeds_datagram_limit")}
         end
@@ -419,7 +480,15 @@ defmodule GateServer.Session.QuicConnection do
   def handle_info({:mmo_datagram, _, _}, state), do: {:noreply, state}
 
   @impl true
-  def terminate(_reason, state) do
+  def terminate(reason, state) do
+    if state.joined_ms,
+      do:
+        GateServer.Telemetry.session_end(
+          state.cid,
+          state.joined_ms,
+          to_string(state.end_reason || inspect(reason))
+        )
+
     if state.edit_worker, do: Process.exit(state.edit_worker, :kill)
 
     if state.pending_transfer do
@@ -523,6 +592,12 @@ defmodule GateServer.Session.QuicConnection do
           close(state, :protocol_violation, "stream_purpose purpose=#{purpose}")
         end
 
+      %{purpose: 1, buffer: <<length::32, _::binary>>} when length > @max_control_frame_bytes ->
+        close(state, :protocol_violation, "frame_too_large purpose=1 length=#{length}")
+
+      %{purpose: 2, buffer: <<length::32, _::binary>>} when length > @max_voxel_frame_bytes ->
+        close(state, :protocol_violation, "frame_too_large purpose=2 length=#{length}")
+
       %{purpose: purpose, buffer: <<length::32, payload::binary-size(length), tail::binary>>}
       when purpose != nil ->
         state = put_in(state.streams[stream].buffer, tail)
@@ -555,8 +630,7 @@ defmodule GateServer.Session.QuicConnection do
         # bootstrap. This admission never creates an independent Gate log sender.
         # 魔法增量 1：接纳时经编辑 worker 下发一次施法者状态（request_id 0）。
         # 传送信标：同时下发一次信标目录（request_id 0）。
-        state
-        |> Map.put(:voxim_overlay, true)
+        %{state | voxim_overlay: true}
         |> enqueue_edit(
           {:voxel_caster_state_request,
            %{request_id: 0, logical_scene_id: state.identity.scene_id}}
@@ -645,6 +719,11 @@ defmodule GateServer.Session.QuicConnection do
       player: state.player,
       scene: state.scene,
       scene_ref: state.route.scene_ref,
+      economy_wallet_reader: state.economy_wallet_reader,
+      economy_settler: state.economy_settler,
+      market_mod: state.market_mod,
+      spell_book_mod: state.spell_book_mod,
+      world_mod: state.world_mod,
       identity: state.identity,
       cid: state.cid,
       received_us: queued_at,
@@ -702,8 +781,16 @@ defmodule GateServer.Session.QuicConnection do
           }
 
           case result do
-            {:ok, player} -> %{state | player: player}
-            {:error, :closed} -> state
+            {:ok, player} ->
+              GateServer.Telemetry.session_start(join.cid)
+              state = %{state | player: player, joined_ms: System.monotonic_time(:millisecond)}
+
+              if state.spell_book_mod != nil,
+                do: enqueue_edit(state, {:spell_book_sync, %{request_id: 0}}),
+                else: state
+
+            {:error, :closed} ->
+              state
           end
 
         _ ->
@@ -798,6 +885,106 @@ defmodule GateServer.Session.QuicConnection do
     end
   end
 
+  defp control(%{identity: identity} = state, %Session.WalletQuery{} = request)
+       when identity != nil do
+    cond do
+      request.identity != identity ->
+        %{state | stale_identity: state.stale_identity + 1}
+
+      state.pending_transfer != nil ->
+        state
+
+      true ->
+        enqueue_edit(state, {:wallet_query, request})
+    end
+  end
+
+  defp control(%{identity: identity} = state, %Session.TradeAction{} = request)
+       when identity != nil do
+    reason =
+      cond do
+        request.identity != identity -> "invalid_session"
+        state.pending_transfer != nil -> "transfer_in_progress"
+        true -> nil
+      end
+
+    if reason do
+      send_message(state, 1, %Session.TradeResult{
+        identity: identity,
+        request_id: request.request_id,
+        trade_id: request.trade_id,
+        status: 1,
+        reason: reason,
+        world_seq: 0
+      })
+    else
+      enqueue_edit(state, {:trade_action, request})
+    end
+  end
+
+  defp control(%{identity: identity} = state, %Session.MarketQuery{} = request)
+       when identity != nil do
+    cond do
+      request.identity != identity ->
+        %{state | stale_identity: state.stale_identity + 1}
+
+      state.pending_transfer != nil ->
+        state
+
+      true ->
+        enqueue_edit(state, {:market_query, request})
+    end
+  end
+
+  defp control(%{identity: identity} = state, %Session.MarketAction{} = request)
+       when identity != nil do
+    reason =
+      cond do
+        request.identity != identity -> "invalid_session"
+        state.pending_transfer != nil -> "transfer_in_progress"
+        true -> nil
+      end
+
+    if reason do
+      send_message(state, 1, %Session.MarketResult{
+        identity: identity,
+        request_id: request.request_id,
+        status: 1,
+        reason: reason,
+        order_id: 0,
+        filled_qty: 0,
+        balance: 0,
+        world_seq: 0
+      })
+    else
+      enqueue_edit(state, {:market_action, request})
+    end
+  end
+
+  defp control(%{identity: identity} = state, %Session.SpellBookAction{} = request)
+       when identity != nil do
+    reason =
+      cond do
+        request.identity != identity -> "invalid_session"
+        state.pending_transfer != nil -> "transfer_in_progress"
+        true -> nil
+      end
+
+    if reason do
+      send_message(state, 1, %Session.SpellBookResult{
+        identity: identity,
+        request_id: request.request_id,
+        action: request.action,
+        status: 1,
+        reason: reason,
+        spell_id: request.spell_id,
+        updated_at_ms: 0
+      })
+    else
+      enqueue_edit(state, {:spell_book_action, request})
+    end
+  end
+
   defp control(%{identity: identity} = state, %Session.SessionEnd{identity: identity, reason: 1})
        when identity != nil,
        do: close(state, :client_leave, "client_leave")
@@ -852,6 +1039,7 @@ defmodule GateServer.Session.QuicConnection do
         {1, _} -> Session.Codec.encode(message)
         {2, %Session.Transfer{}} -> Session.Codec.encode(message)
         {2, %MmoContracts.Movement.SpeedScale{}} -> MmoContracts.Movement.Codec.encode(message)
+        {2, %MmoContracts.Movement.Impulse{}} -> MmoContracts.Movement.Codec.encode(message)
         {2, %{__struct__: _}} -> MmoContracts.Voxel.Codec.encode_m1(message)
         {2, _} -> MmoContracts.Voxel.Codec.encode(message)
       end
@@ -902,9 +1090,11 @@ defmodule GateServer.Session.QuicConnection do
         }
 
       {:error, :closed} ->
-        # Observed when the peer closes after receiving a malformed test frame
-        # while a prior SEND_COMPLETE is already queued in this mailbox.
+        # 对端在收到异常帧后可能已关闭流，此时前一条 SEND_COMPLETE 仍排在本邮箱里。
         %{state | closing: true}
+
+      error ->
+        close(state, :transport_closed, "stream_send_error " <> inspect(error))
     end
   end
 
@@ -921,11 +1111,21 @@ defmodule GateServer.Session.QuicConnection do
       "mmo_session_closed reason=#{reason} code=#{code} cid=#{inspect(state.cid)} identity=#{inspect(state.identity)} detail=#{detail}"
     )
 
-    shutdown(state, code)
+    shutdown(%{state | end_reason: reason}, code)
   end
 
   defp shutdown(%{identity: nil} = state, code) do
-    :ok = :quicer.async_shutdown_connection(state.conn, 0, Session.Codec.pre_auth_close(code))
+    case :quicer.async_shutdown_connection(state.conn, 0, Session.Codec.pre_auth_close(code)) do
+      :ok ->
+        :ok
+
+      {:error, :closed} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("mmo_pre_auth_shutdown_failed reason=#{inspect(reason)}")
+    end
+
     %{state | closing: true}
   end
 

@@ -212,7 +212,7 @@ defmodule SceneServer.Movement.VoximAoiSceneTest do
           axis_x: axis,
           axis_z: 0,
           yaw: if(axis < 0, do: 32768, else: 0),
-          jump_pressed: 0
+          action_flags: 0
         }
       end
 

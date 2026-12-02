@@ -11,7 +11,7 @@ defmodule VoxelRegion.World.CoarseRebuild do
 
   @metadata [:seq, :cv, :refined, :instances, :macro_owners, :macro_owner_regions, :macro_owner_cells, :attachments, :attachment_regions,
     :attachment_serial, :attachment_owners, :liquid_units, :liquid_regions, :liquid_active,
-    :damage, :epochs, :material_balances, :caster_energy, :material_supplies,
+    :damage, :epochs, :material_balances, :caster_energy, :anima, :anima_ledger, :material_supplies, :trade_receipts,
     :craft_ledger, :food_ledger, :food_receipts, :placed_by, :protection,
     :phase_inventory, :thermal, :material_units_per_micro,
     :interaction_history, :interaction_floor]

@@ -220,7 +220,7 @@ defmodule WorldServer.Movement.P0BodyWorldTest do
             axis_x: 4000,
             axis_z: 0,
             yaw: 0,
-            jump_pressed: 0
+            action_flags: 0
           }
 
     Player.input(b, bi, %Movement.InputBatch{identity: bi, frames: frames})
@@ -240,22 +240,21 @@ defmodule WorldServer.Movement.P0BodyWorldTest do
       position: ac.position
     }
 
-    # 只测试：查询输入是纯弹道值；不向在线 World/身体写入测试真值。
+    # 只测试：查询输入是纯弹道值（World 飞行驱动交给后端的结构形状，魔法 v2 切片 5）；不向在线 World/身体写入测试真值。
     shot = %{
       projectile_source: source,
       origin: {x - 1.0, y, z},
       velocity: {20.0, 0.0, 0.0},
       age_s: 0.0,
-      flight_s: 0.08,
-      lifetime_s: 1.0,
+      massless: false,
       radius_m: 0.2,
-      t0_us: System.system_time(:microsecond) - 100_000
+      t0_us: MmoContracts.ServerTime.server_us() - 100_000
     }
 
     [{_, _, {:sample, age, actor, {_, target}, sampled_us}}] =
-      WorldServer.Movement.Projectile.poll([{{50, 0}, shot}], 123)
+      WorldServer.Movement.Projectile.poll([{{50, 0}, shot}], {MmoContracts.ServerTime, nil})
 
-    assert age >= 0.1 and age > shot.flight_s
+    assert age >= 0.1
     assert sampled_us >= shot.t0_us + 100_000
     assert target.id == ctx.cid + 1
     assert target.position != before.position
@@ -292,6 +291,34 @@ defmodule WorldServer.Movement.P0BodyWorldTest do
     newer = %{hit | key: {123, 51, 0}}
     assert {:error, :stale_owner} = WorldServer.Movement.Projectile.deliver(newer)
     assert Player.body_snapshot(restored) == saved
+
+    # 20 m 水平 30 m/s 投射物身体采样——无质量（g = 0，Q17(a)）直线命中目标胶囊，有质量下坠 ½·9.81·(2/3)² = 2.18 m 脱靶。
+    {:ok, target_ctx} = Player.hit_context(restored)
+    {tx, ty, tz} = target_ctx.position
+
+    long_shot = %{
+      projectile_source: source,
+      origin: {tx - 20.0, ty, tz},
+      velocity: {30.0, 0.0, 0.0},
+      age_s: 0.0,
+      radius_m: 0.05,
+      t0_us: MmoContracts.ServerTime.server_us() - 750_000
+    }
+
+    [{_, _, {:sample, _, _, {frac, hit_target}, _}}] =
+      WorldServer.Movement.Projectile.poll(
+        [{{52, 0}, Map.put(long_shot, :massless, true)}],
+        {MmoContracts.ServerTime, nil}
+      )
+
+    assert hit_target.id == ctx.cid + 1
+    assert frac > 0.0 and frac < 1.0
+
+    [{_, _, {:sample, _, _, nil, _}}] =
+      WorldServer.Movement.Projectile.poll(
+        [{{53, 0}, Map.put(long_shot, :massless, false)}],
+        {MmoContracts.ServerTime, nil}
+      )
   end
 
   @tag :thermal
@@ -340,7 +367,7 @@ defmodule WorldServer.Movement.P0BodyWorldTest do
             axis_x: if(seq <= 60, do: 32767, else: 0),
             axis_z: 0,
             yaw: 0,
-            jump_pressed: 0
+            action_flags: 0
           }
 
     Player.input(source, old, %Movement.InputBatch{identity: old, frames: frames})

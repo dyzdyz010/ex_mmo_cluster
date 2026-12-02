@@ -1,9 +1,11 @@
 defmodule SceneServer.Movement.Player do
   @moduledoc "每个已鉴权 identity 的唯一输入与物理 owner；只消费 Scene 已发布的连续时间线。"
   use GenServer, restart: :temporary
+  import Bitwise
   require Logger
   alias MmoContracts.{Session, Movement, Voxel}
-  alias SceneServer.Movement.{InputSlots, CollisionUpdates, Replication, Clock, Harm}
+  alias SceneServer.Movement.{InputSlots, CollisionUpdates, Replication, Clock, PlayerWire}
+  alias MmoContracts.Harm
   alias VoxelRegion.CollisionStream
   alias SceneServer.Body
   alias SceneServer.Body.Snapshot
@@ -44,11 +46,20 @@ defmodule SceneServer.Movement.Player do
     :authority_ref,
     :revive,
     :movement_scales,
+    :brace_recover_until_tick,
+    :pending_impulses,
+    :impulse_seq,
+    :push_attribution,
     :life_generation,
     :effect_receipts,
     :tool_action,
     :teleported_at_us
   ]
+
+  @push_attribution_ttl_ticks 600
+  @push_attribution_steady_ticks 90
+  # 动量切片 3c（C4）：静止结构单向载荷聚合刷新间隔（15 模拟拍 ≈ 250 ms）。
+  @structure_load_flush_interval_ticks 15
 
   @doc "由 Scene 的 DynamicSupervisor 创建；断线不从派生状态重启。"
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -58,7 +69,7 @@ defmodule SceneServer.Movement.Player do
         identity,
         batch,
         received_us \\ {node(), System.monotonic_time(:microsecond),
-         System.system_time(:microsecond)}
+         MmoContracts.ServerTime.server_us()}
       ),
       do: GenServer.cast(player, {:input, identity, batch, received_us})
 
@@ -138,12 +149,18 @@ defmodule SceneServer.Movement.Player do
 
   @doc """
   施放（0x82 action 1）的角色 owner 入口：异步排进与 `spell/4` 同一处理，调用方不等前摇。前摇与授权由本进程推进，
-  World结算先回Player的本请求relay，再向原reply_to转交一次 `{tag, {:ok, %{seq, outcome, caster}} | {:error, reason}}`；
-  立即拒绝（`cast_too_soon`、`dead`、`invalid_state` 等）、取消（`cast_cancelled`）与会话结束（`invalid_session`）
-  经同一 `reply_to`，本进程处理到的每次施放恰好一个回复；处理前本进程已退出则没有回复，调用方以本进程的 DOWN 收尾
-  （Dispatch 的等待进程与 Body 都监视它）。成功结算的施法者状态由 World 先发往 `ingress.caster_recipient`
+  World结算先回Player的本请求relay，再向原reply_to转交一次 `{tag, {:ok, %{seq, outcome, fail_step, caster}} | {:error, reason}}`；
+  立即拒绝（`cast_too_soon`、`dead`、`invalid_state` 等）、系统撤销（移交 / 下线 / 等待者退出：`cast_cancelled`）与会话结束
+  （`invalid_session`）经同一 `reply_to`，本进程处理到的每次施放恰好一个回复；处理前本进程已退出则没有回复，调用方以本进程的
+  DOWN 收尾（Dispatch 的等待进程与 Body 都监视它）。成功结算的施法者状态由 World 先发往 `ingress.caster_recipient`
   （`{pid, ref}` → `{:mmo_spell_reply, ref, request, reply}`）。函数头要求两者都是 `{pid, tag}`：缺 caster_recipient 时
   World 在结算出口 KeyError（能力库设计稿 F26 / S4）。调用方只有 Gate 的 `Dispatch` 与 NPC `Body`。
+
+  前摇打断（魔法 v2 切片 6，设计 §5.5 打断行；落地稿 D7：本进程是唯一 owner）：主动取消（action 2）、离开前摇起点超过
+  0.25 m、Body 新增创伤、World 报来施法者处的干预扰乱量达阈值（`{:windup_disrupted, key, dose}`），原因依次为
+  `interrupted_cancelled / moved / wounded / disrupted`（决策稿 Q6-4）。本进程按前摇已流逝时间对照 World 广播的各步时长
+  求进行中的步 k（第 1 步调整段内为 0），发 `{:cancel_cast, key, reason, k}`；World 接纳前摇后的结账与回复都归 World：
+  k = 0 回 `{:error, reason}`，k ≥ 1 按第 k 步中断扣费并回 `{:ok, %{outcome: reason, fail_step: k, ...}}`。
   """
   def cast_spell(
         player,
@@ -260,8 +277,19 @@ defmodule SceneServer.Movement.Player do
         body_heat: %{q_j: 0.0, tissue_j: 0.0, max_contact_k: nil, sole_k: nil, immersed: 0.0},
         body_exchange_j: 0.0,
         body_sent: nil,
-        # 冻伤系数的已发布变化点（新到旧）；固定步按自己的 tick 消费，积压不追溯应用新身体状态。
+        # 冻伤／腿伤与输入限幅的已发布变化点（新到旧）；固定步按自己的 tick 消费，积压不追溯应用新身体状态。
         movement_scales: [{0, 1.0, 1.0}],
+        # 空中蓄势缓冲（Hold-to-Brace）成功卸力后的收势限速截止 tick（设计 §7.2 F1，候选 0.35 s = 21 ticks）；
+        # nil 表示当前无收势限速。经既有 movement_scales 发布 input_limit，不新增 Session.State 字段。
+        brace_recover_until_tick: nil,
+        # 动量切片 2（设计 §9.1 / D5）：已定拍待在 apply_tick 执行的外力冲量队列与单调序列号。
+        pending_impulses: [],
+        impulse_seq: 0,
+        # 动量切片 2（设计 §11.2 F2）：单槽推落归因标签（外力推飞后 10 s 内二次撞伤归责，站稳 1.5 s 或主动起跳清除）。
+        push_attribution: nil,
+        # 动量切片 3c（C4）：静止结构单向载荷聚合器（%{{seq, n} => %{impulse_ns, support_ticks, max_approach_mps, hit_count}}）与上次刷新拍号。
+        pending_structure_loads: %{},
+        structure_load_flush_tick: 0,
         action: nil,
         action_seq: 0,
         # 只持有本Player转交的施法/报价等待；World接纳和支付真值仍由原owner维护。
@@ -281,7 +309,9 @@ defmodule SceneServer.Movement.Player do
         teleported_at_us: nil,
         teleport_reply: nil,
         # 热环境（全局 ambient_kelvin + 可选气候区），来自 World 快照的 property_context；身体按所在格取空气温度。
-        climate: nil
+        climate: nil,
+        # 周期身体快照落盘节流时间（monotonic ms）；死亡/受伤/进食/停机/移交仍立即同步落盘。
+        body_persisted_at_ms: 0
       })
 
     state =
@@ -481,18 +511,29 @@ defmodule SceneServer.Movement.Player do
         profile: state.config.profile,
         scope: Map.get(state.config, :combat_scope),
         status: state.body.status,
+        # 局部接触组织块此刻的温度（含已收未推进的组织热）与热容：结构命中人物时 World 按它把热份额至多加热到
+        # T_port（魔法 v2 切片 5，Q5-2）。
+        tissue_k: state.body.tissue_k + state.body_heat.tissue_j / Body.tissue_capacity_j_per_k(),
+        tissue_c_j_per_k: Body.tissue_capacity_j_per_k(),
         body: if(state.id == body_for, do: Body.report(state.body, 1.0), else: nil)
       }}, state}
   end
 
   def handle_call({:hit_context, _}, _, state), do: {:reply, {:error, :invalid_state}, state}
 
-  def handle_call({:receive_effect, effect}, _, state) do
+  def handle_call({:receive_effect, effect}, from, state) do
     receipts = state.effect_receipts
+    self_effect? = Map.get(effect, :actor) != nil and Map.get(effect.actor, :cid) == state.id
+    bypass_harm? = self_effect? or Map.get(effect, :bypass_harm, false) == true
 
     cond do
       Map.has_key?(receipts, effect.key) ->
-        {:reply, {:ok, Map.fetch!(receipts, effect.key)}, state}
+        receipt = Map.fetch!(receipts, effect.key)
+        log_impulse_replay(state, effect, receipt)
+        {:reply, {:ok, receipt}, state}
+
+      Enum.any?(state.pending_impulses, &(&1.effect.key == effect.key)) ->
+        attach_pending_impulse_reply(state, effect.key, from)
 
       state.life_generation != effect.target.life_generation or state.body.status == :dead ->
         {:reply, {:error, :stale_life}, state}
@@ -503,23 +544,77 @@ defmodule SceneServer.Movement.Player do
       not state.ready or state.transfer != nil or state.failure != nil ->
         {:reply, {:error, :invalid_state}, state}
 
-      not Harm.permitted?(
-        Map.get(state.config, :combat_scope),
-        effect.actor.position,
-        state.state.position
-      ) ->
+      not bypass_harm? and
+          not Harm.permitted?(
+            Map.get(state.config, :combat_scope),
+            effect.actor.position,
+            state.state.position
+          ) ->
         {:reply, {:error, :combat_not_permitted}, state}
 
       true ->
-        # 即时作用使用本次 live owner 采样的命中几何；采样后继续移动不撤回该作用。
-        # 提交仍复核生命、存活和当前战斗范围，不能把等待 World 的时间当成“必须站定”。
-        {receipt, next} = apply_effect(state, effect)
+        case impulse_for_effect(state, effect) do
+          {:impulse, impulse_ns, source_kind} ->
+            requested_tick =
+              case Map.get(effect, :impact_time_us) do
+                us when is_integer(us) -> Clock.tick_at_us(state, us)
+                _ -> state.tick + 1
+              end
 
-        next =
-          %{next | effect_receipts: Map.put(receipts, effect.key, receipt)}
-          |> persist_body()
+            apply_tick = max(state.tick + 1, max(state.simulation_tick + 1, requested_tick))
+            impulse_seq = state.impulse_seq + 1
 
-        {:reply, {:ok, receipt}, publish_effect(next, effect, receipt)}
+            reliable(state, :voxel, %Movement.Impulse{
+              identity: state.identity,
+              apply_tick: apply_tick,
+              impulse_seq: impulse_seq,
+              impulse_ns: impulse_ns,
+              source_kind: source_kind
+            })
+
+            item = %{
+              apply_tick: apply_tick,
+              impulse_seq: impulse_seq,
+              impulse_ns: impulse_ns,
+              source_kind: source_kind,
+              effect: effect,
+              reply_to: from
+            }
+
+            next = %{
+              state
+              | impulse_seq: impulse_seq,
+                pending_impulses: state.pending_impulses ++ [item]
+            }
+
+            character_event(next, next, :movement_impulse, %{
+              effect_key: inspect(effect.key),
+              source_kind: source_kind,
+              apply_tick: apply_tick,
+              impulse_seq: impulse_seq,
+              impulse_ns: Tuple.to_list(impulse_ns),
+              disposition: :queued
+            })
+
+            # D5：挂起调用方 from 不阻塞 Player 与 World，到达 apply_tick 结算后单次 GenServer.reply。
+            {:noreply, next}
+
+          :none ->
+            {receipt, next} = apply_effect(state, effect)
+
+            next =
+              %{next | effect_receipts: Map.put(receipts, effect.key, receipt)}
+              |> persist_body()
+
+            next =
+              if next.body.traumas != state.body.traumas do
+                next |> interrupt_spell(:interrupted_wounded) |> publish_movement_scale(next.body)
+              else
+                next
+              end
+
+            {:reply, {:ok, receipt}, publish_effect(next, effect, receipt)}
+        end
     end
   end
 
@@ -578,6 +673,8 @@ defmodule SceneServer.Movement.Player do
       |> register_body_contact()
       |> advance()
       |> publish()
+      # 移交后的新 owner 在激活时接替在场（旧 owner seal 时已推 :absent；World 按 pid 登记，先后无关）。
+      |> push_presence(:present)
 
     fence(state)
     {:reply, :ok, state}
@@ -701,7 +798,7 @@ defmodule SceneServer.Movement.Player do
 
   def handle_cast({:ready, identity, seq, revision}, %{identity: identity} = state) do
     if state.baseline == {seq, revision},
-      do: {:noreply, %{state | ready: true}},
+      do: {:noreply, push_presence(%{state | ready: true}, :present)},
       else: finish(fail(state, 8))
   end
 
@@ -768,15 +865,97 @@ defmodule SceneServer.Movement.Player do
     end
   end
 
+  # 施放前摇（魔法 v2，设计 v2.11 W1；落地稿 D7：本进程是前摇计时器的唯一 owner，World 只回判定结果）。
+  # World 接纳前摇后给出计划 %{windup_s, checkpoint_s}：checkpoint_s 非 nil 表示 World 预判出第 k 步中断，计时器先设在
+  # t_k（第 k 步结束），到时发 `{:check_cast, key, actor, request}` 请 World 用当时的值重判第 1..k 步；回 :continue 则为
+  # 剩余前摇重设计时器，回 :ended 表示 World 已结算（或这次施放已不存在），动作槽清空。没有预判时计时器直接设在前摇终点。
+  # 两段计时按整毫秒切分（ceil(t_k)、ceil(windup) − ceil(t_k)），总长与无检查时相同。
+  # 计划里的 `steps`（各步 {调整, 注能} 秒）与此刻的单调时钟随动作槽保存，打断时据此求进行中的步 k（`interrupt_spell/2`）。
+  # `basic_attack` 是 World 在前摇开始时判定的“持物普攻”（本进程不解析程序、不查持物表）；
+  # `allow_move` 是 World 判定的“前摇中允许移动而不打断”（持物普攻与〈聚〉 U4 等，缺省回退到 `basic_attack`）：
+  # 为真时免除移动打断，受伤、驱散剂量与主动取消照样打断。
   def handle_info(
-        {:cast_prepared, key, windup_s},
+        {:cast_prepared, key,
+         %{
+           windup_s: windup_s,
+           checkpoint_s: checkpoint_s,
+           steps: steps,
+           basic_attack: basic_attack
+         } = plan},
         %{action: %{key: key, phase: :preparing} = action} = state
       ) do
-    timer = Process.send_after(self(), {:release_cast, key}, ceil(windup_s * 1000))
-    {:noreply, %{state | action: %{action | phase: :windup, timer: timer}}}
+    {message, delay_ms} =
+      if checkpoint_s,
+        do: {{:cast_checkpoint, key}, ceil(checkpoint_s * 1000)},
+        else: {{:release_cast, key}, ceil(windup_s * 1000)}
+
+    timer = Process.send_after(self(), message, delay_ms)
+
+    action =
+      Map.merge(action, %{
+        phase: :windup,
+        timer: timer,
+        windup_s: windup_s,
+        checkpoint_s: checkpoint_s,
+        steps: steps,
+        basic_attack: basic_attack,
+        allow_move: Map.get(plan, :allow_move, basic_attack),
+        started_ms: System.monotonic_time(:millisecond)
+      })
+
+    {:noreply, %{state | action: action}}
   end
 
   def handle_info({:cast_prepared, _, _}, state), do: {:noreply, state}
+
+  def handle_info(
+        {:cast_checkpoint, key},
+        %{action: %{key: key, phase: :windup} = action} = state
+      ) do
+    if state.body.status == :dead or state.failure != nil or state.transfer != nil do
+      {:noreply, cancel_cast(state, :cast_cancelled)}
+    else
+      actor = actor_context(state)
+
+      character_event(state, state, :cast_checkpoint, %{
+        client_intent_seq: action.request.client_intent_seq,
+        checkpoint_s: action.checkpoint_s,
+        coherence_factor: actor.coherence_factor
+      })
+
+      send(state.authority_ref, {:check_cast, key, actor, action.request})
+      {:noreply, %{state | action: %{action | phase: :checking, timer: nil}}}
+    end
+  end
+
+  def handle_info({:cast_checkpoint, _}, state), do: {:noreply, state}
+
+  def handle_info(
+        {:cast_checked, key, :continue},
+        %{action: %{key: key, phase: :checking} = action} = state
+      ) do
+    remaining_ms = max(ceil(action.windup_s * 1000) - ceil(action.checkpoint_s * 1000), 0)
+    timer = Process.send_after(self(), {:release_cast, key}, remaining_ms)
+    {:noreply, %{state | action: %{action | phase: :windup, timer: timer, checkpoint_s: nil}}}
+  end
+
+  def handle_info({:cast_checked, key, :ended}, %{action: %{key: key}} = state),
+    do: {:noreply, clear_cast(state)}
+
+  def handle_info({:cast_checked, _, _}, state), do: {:noreply, state}
+
+  # 干预剂量打断（设计 §5.5、§7.3；落地稿 D7）：World 在热提交拍累计施法者处的扰乱量，首次达到阈值时报来一次；
+  # 本进程只在这次施放仍在前摇时打断，已出手、已结束或换了动作的旧通知忽略。
+  def handle_info(
+        {:windup_disrupted, key, dose},
+        %{action: %{key: key, kind: :spell, phase: phase}} = state
+      )
+      when phase in [:windup, :checking] do
+    Logger.info("voxel_player_windup_disrupted id=#{state.id} key=#{inspect(key)} dose=#{dose}")
+    {:noreply, interrupt_spell(state, :interrupted_disrupted)}
+  end
+
+  def handle_info({:windup_disrupted, _, _}, state), do: {:noreply, state}
 
   # 传送信标：World 校验开始 → 读条；读条起点记下，移动超过 0.25 m 即打断（`interrupt_channel/1`）。
   def handle_info(
@@ -1019,17 +1198,17 @@ defmodule SceneServer.Movement.Player do
               profile: state.config.profile
             })
 
-            reliable(state, :voxel, %Voxel.CanonicalBootstrap{
-              identity: state.identity,
-              content_version: content_version,
-              collision_revision: updates.revision,
-              transaction_seq: snapshot.transaction_seq,
-              l0_min: snapshot.l0_min,
-              l0_max_exclusive: snapshot.l0_max_exclusive,
-              travel_min_m: elem(state.config.travel, 0),
-              travel_max_exclusive_m: elem(state.config.travel, 1),
-              regions: snapshot.regions
-            })
+            reliable(
+              state,
+              :voxel,
+              PlayerWire.canonical_bootstrap(
+                state.identity,
+                content_version,
+                updates.revision,
+                snapshot,
+                state.config.travel
+              )
+            )
 
             property_batch(state, snapshot, true, {snapshot.l0_min, snapshot.l0_max_exclusive})
             fence(state)
@@ -1098,7 +1277,7 @@ defmodule SceneServer.Movement.Player do
           %{state | tick: tick, updates: updates} |> deliver_transactions(tick, events)
       end
 
-    state = advance(state) |> input_start()
+    state = advance(state) |> expire_brace_recovery() |> input_start()
 
     state =
       if tick == state.tick and rem(tick, 3) == 0 and state.failure == nil and
@@ -1147,7 +1326,7 @@ defmodule SceneServer.Movement.Player do
       Map.merge(step, %{world_seq: step.seq, body_exchange_j: next.body_exchange_j})
     )
 
-    {:noreply, persist_body(%{next | body_heat: heat})}
+    {:noreply, persist_body_periodic(%{next | body_heat: heat}, false)}
   end
 
   def handle_info(
@@ -1226,9 +1405,11 @@ defmodule SceneServer.Movement.Player do
 
   defp begin_body_detach(%{transfer: transfer} = state, :stop, from)
        when transfer in [:prepared, :sealed],
-       do: complete_body_detach(state, :stop, [{:stop, from}])
+       do: complete_body_detach(push_presence(state, :absent), :stop, [{:stop, from}])
 
   defp begin_body_detach(state, action, from) do
+    state = state |> flush_structure_loads() |> push_presence(:absent)
+
     state =
       Enum.reduce(
         Map.keys(state.spell_requests),
@@ -1268,7 +1449,15 @@ defmodule SceneServer.Movement.Player do
   defp seal_body(state) do
     # 同一发送者到流的屏障：cut 中的在途窗口请求必须已经被流接纳；不等待 World 或快照完成。
     if state.stream, do: :ok = CollisionStream.synchronize(state.stream)
-    state = persist_body(state)
+    # D5 / S2-3：移交封口时对挂起回复立即回 {:retry, :target_unavailable}，
+    # 但保留已下发客户端的 pending_impulses 随 @carried_fields 到新 owner，避免双端分叉。
+    carried_impulses =
+      Enum.map(state.pending_impulses, fn item ->
+        if item.reply_to, do: GenServer.reply(item.reply_to, {:retry, :target_unavailable})
+        %{item | reply_to: nil}
+      end)
+
+    state = %{state | pending_impulses: carried_impulses} |> persist_body()
     fence(state)
 
     checkpoint =
@@ -1293,9 +1482,16 @@ defmodule SceneServer.Movement.Player do
     {{:ok, cut}, %{state | transfer: :sealed}}
   end
 
-  # 作用按类型结算（§1.1 响应各一处）：工具冲击 → 部位外伤；投射物热 → 局部组织待吸收热。
-  defp apply_effect(state, %{impact: impact} = hit) do
-    body = Body.trauma(state.body, hit.part, impact)
+  # 作用按类型结算（§1.1 响应各一处）：工具冲击 → 唯一机械外伤曲线 Body.mechanical_impact/2（切片 1 暂不施加 impulse_ns，留切片 2）；
+  # 投射物热 → 局部组织待吸收热。
+  defp apply_effect(state, %{impact: %{energy_j: energy_j, contact_kind: kind}} = hit) do
+    body =
+      Body.mechanical_impact(state.body, %{
+        part: hit.part,
+        energy_j: energy_j,
+        contact_kind: kind
+      })
+
     report = Body.report(body, 1.0)
 
     receipt = %{
@@ -1325,18 +1521,41 @@ defmodule SceneServer.Movement.Player do
   end
 
   defp apply_effect(state, %{q_j: q} = hit) do
-    next = absorb_heat(state, q, q)
+    next = if q > 0.0, do: absorb_heat(state, q, q), else: state
 
-    character_event(next, next, :projectile_heat, %{
-      projectile: inspect(hit.key),
-      source_id: hit.actor.cid,
-      target_id: state.id,
-      target_life: state.life_generation,
-      q_j: q,
-      tissue_j: q
-    })
+    next =
+      case Map.get(hit, :mechanical) do
+        %{energy_j: e_j, part: part} = mech when is_number(e_j) and e_j > 0 ->
+          body =
+            Body.mechanical_impact(next.body, %{
+              part: part,
+              energy_j: e_j / 1,
+              contact_kind: Map.get(mech, :contact_kind, :blunt)
+            })
+
+          %{next | body: body}
+
+        _ ->
+          next
+      end
+
+    if q > 0.0 do
+      character_event(next, next, :projectile_heat, %{
+        projectile: inspect(hit.key),
+        source_id: hit.actor.cid,
+        target_id: state.id,
+        target_life: state.life_generation,
+        q_j: q,
+        tissue_j: q
+      })
+    end
 
     {Map.take(hit, [:key, :q_j, :position, :target, :actor]), next}
+  end
+
+  defp apply_effect(state, %{impulse_ns: _} = hit) do
+    {Map.take(hit, [:key, :impulse_ns, :source_kind, :energy_j, :position, :target, :actor]),
+     state}
   end
 
   # 工具回执即时下发双方并发布身体；投射物收据由 World 事务提交后经 `{:projectile_receipt}` 下发。
@@ -1350,7 +1569,204 @@ defmodule SceneServer.Movement.Player do
     publish_body(state, receipt.body)
   end
 
-  defp publish_effect(state, %{q_j: _}, _), do: state
+  defp publish_effect(state, _, _), do: state
+
+  # 动量切片 2：判断作用是否携带非零瞬时外力冲量，工具目录 impulse_ns 沿攻击者→目标方向施加并附微小抬升。
+  defp impulse_for_effect(_state, %{impulse_ns: {jx, jy, jz}} = effect)
+       when is_number(jx) and is_number(jy) and is_number(jz) do
+    mag2 = jx * jx + jy * jy + jz * jz
+
+    if mag2 > 0.0 do
+      source_kind = Map.get(effect, :source_kind, 0)
+      {:impulse, {jx / 1, jy / 1, jz / 1}, source_kind}
+    else
+      :none
+    end
+  end
+
+  defp impulse_for_effect(state, %{impact: %{impulse_ns: mag}, actor: %{position: {ax, _ay, az}}})
+       when is_number(mag) and mag > 0 do
+    {tx, _ty, tz} = state.state.position
+    dx = tx - ax
+    dz = tz - az
+    horiz = :math.sqrt(dx * dx + dz * dz)
+    {hx, hz} = if horiz > 1.0e-6, do: {dx / horiz, dz / horiz}, else: {1.0, 0.0}
+
+    # 轻微抬升分量（0.25）使强重击能脱开地面抓地；归一化保持总冲量幅值等于 mag。
+    lift = 0.25
+    norm = :math.sqrt(1.0 + lift * lift)
+    {:impulse, {hx * mag / norm, lift * mag / norm, hz * mag / norm}, 1}
+  end
+
+  defp impulse_for_effect(_, _), do: :none
+
+  defp attach_pending_impulse_reply(state, key, from) do
+    case Enum.split_while(state.pending_impulses, &(&1.effect.key != key)) do
+      {before, [%{reply_to: nil} = item | tail]} ->
+        next = %{state | pending_impulses: before ++ [%{item | reply_to: from} | tail]}
+        {:noreply, next}
+
+      _ ->
+        {:reply, {:retry, :target_unavailable}, state}
+    end
+  end
+
+  defp log_impulse_replay(state, effect, receipt) do
+    if Map.has_key?(effect, :impulse_ns) or
+         match?(%{impact: %{impulse_ns: m}} when is_number(m) and m > 0, effect) do
+      character_event(state, state, :movement_impulse, %{
+        effect_key: inspect(effect.key),
+        source_kind: Map.get(effect, :source_kind, 0),
+        disposition:
+          case receipt do
+            {:cancelled, :target_revived} -> :cancelled_revived
+            _ -> :replayed_receipt
+          end
+      })
+    end
+  end
+
+  # 动量切片 2（设计 §9.4 / §10）：死亡／复活／清除冲量重定位时，未执行的待应用冲量转为稳定未应用终态，
+  # 写进 effect_receipts 防止旧 key 重投二次施加，并对挂起的 D5 调用方立即返回明确错误。
+  defp cancel_pending_impulses(%{pending_impulses: []} = state, _reason, _reply_error),
+    do: %{state | push_attribution: nil}
+
+  defp cancel_pending_impulses(state, reason, reply_error) do
+    receipts =
+      Enum.reduce(state.pending_impulses, state.effect_receipts, fn item, acc ->
+        if item.reply_to, do: GenServer.reply(item.reply_to, {:error, reply_error})
+
+        character_event(state, state, :movement_impulse, %{
+          effect_key: inspect(item.effect.key),
+          source_kind: item.source_kind,
+          apply_tick: item.apply_tick,
+          impulse_seq: item.impulse_seq,
+          impulse_ns: Tuple.to_list(item.impulse_ns),
+          disposition: if(reason == :target_revived, do: :cancelled_revived, else: :rejected)
+        })
+
+        Map.put(acc, item.effect.key, {:cancelled, reason})
+      end)
+
+    %{state | pending_impulses: [], push_attribution: nil, effect_receipts: receipts}
+    |> persist_body()
+  end
+
+  defp impulse_dv_bound(impulses, tick, mass_kg) do
+    Enum.reduce(impulses, 0.0, fn item, acc ->
+      if item.apply_tick == tick do
+        {jx, jy, jz} = item.impulse_ns
+        acc + :math.sqrt(jx * jx + jy * jy + jz * jz) / mass_kg
+      else
+        acc
+      end
+    end)
+  end
+
+  defp settle_due_impulses(state, [], _tick, _v_before, _v_after, _impulse_dk), do: state
+
+  defp settle_due_impulses(state, due_impulses, tick, v_before, v_after, impulse_dk) do
+    Enum.reduce(due_impulses, state, fn item, acc ->
+      effect = item.effect
+      {receipt, next} = apply_effect(acc, effect)
+
+      receipt =
+        if is_map(receipt) do
+          Map.merge(receipt, %{
+            apply_tick: tick,
+            impulse_seq: item.impulse_seq,
+            impulse_ns: item.impulse_ns,
+            delta_k_j: impulse_dk
+          })
+        else
+          receipt
+        end
+
+      next =
+        %{next | effect_receipts: Map.put(next.effect_receipts, effect.key, receipt)}
+        |> persist_body()
+
+      next =
+        if next.body.traumas != acc.body.traumas do
+          report = Body.report(next.body, 1.0)
+
+          next =
+            next
+            |> interrupt_spell(:interrupted_wounded)
+            |> publish_movement_scale(next.body)
+
+          if report.key != next.body_sent, do: publish_body(next, report), else: next
+        else
+          next
+        end
+
+      next = publish_effect(next, effect, receipt)
+
+      # F2：外源强推记录单槽推落归因标签（非本人、source_kind 0/1/2）。
+      next =
+        case effect do
+          %{actor: %{cid: cid, identity: actor_identity}}
+          when cid != next.id and item.source_kind in [0, 1, 2] ->
+            %{
+              next
+              | push_attribution: %{
+                  actor_cid: cid,
+                  actor_identity: actor_identity,
+                  expires_tick: tick + @push_attribution_ttl_ticks,
+                  grounded_since_tick: nil
+                }
+            }
+
+          _ ->
+            next
+        end
+
+      character_event(next, next, :movement_impulse, %{
+        effect_key: inspect(effect.key),
+        source_kind: item.source_kind,
+        apply_tick: tick,
+        impulse_seq: item.impulse_seq,
+        impulse_ns: Tuple.to_list(item.impulse_ns),
+        v_before: Tuple.to_list(v_before),
+        v_after: Tuple.to_list(v_after),
+        delta_k_j: impulse_dk,
+        disposition: :applied
+      })
+
+      if item.reply_to, do: GenServer.reply(item.reply_to, {:ok, receipt})
+      next
+    end)
+  end
+
+  defp update_push_attribution(%{push_attribution: nil} = state, _tick, _prev, _flags, _walk),
+    do: state
+
+  defp update_push_attribution(state, tick, prev_grounded, action_flags, walk_speed) do
+    attr = state.push_attribution
+    {vx, _vy, vz} = state.state.velocity
+    h_speed = :math.sqrt(vx * vx + vz * vz)
+
+    voluntary_jump? =
+      prev_grounded == 1 and band(action_flags, Movement.Codec.action_jump()) != 0 and
+        state.state.grounded == 0
+
+    cond do
+      voluntary_jump? or tick >= attr.expires_tick ->
+        %{state | push_attribution: nil}
+
+      state.state.grounded == 1 and h_speed <= walk_speed + 0.05 ->
+        since = attr.grounded_since_tick || tick
+
+        if tick - since >= @push_attribution_steady_ticks do
+          %{state | push_attribution: nil}
+        else
+          %{state | push_attribution: %{attr | grounded_since_tick: since}}
+        end
+
+      true ->
+        %{state | push_attribution: %{attr | grounded_since_tick: nil}}
+    end
+  end
 
   # 进入身体的热（J）只在这里累计：投射物命中与 World 接触热共用，下一次 1 Hz 推进时吃进 Body。
   defp absorb_heat(state, q_j, tissue_j) do
@@ -1370,13 +1786,31 @@ defmodule SceneServer.Movement.Player do
     persist_body(%{state | body_owned: true})
   end
 
+  # 周期落盘节流（5 秒）：常态行走时不每秒在 60 Hz 移动 owner 进程内同步 fsync PostgreSQL；
+  # 死亡/复活/受伤/进食/移交/停止等状态变更仍走 persist_body/1 立即同步落盘。
+  @body_periodic_persist_ms 5_000
+
   defp persist_body(%{body_owned: false} = state), do: state
   defp persist_body(%{transfer: :sealed} = state), do: state
 
   defp persist_body(state) do
     {store, opts} = state.body_store
     :ok = store.save(state.id, state.identity.session_epoch, Snapshot.encode(state), opts)
-    state
+    Map.put(state, :body_persisted_at_ms, System.monotonic_time(:millisecond))
+  end
+
+  defp persist_body_periodic(%{body_owned: false} = state, _force), do: state
+  defp persist_body_periodic(%{transfer: :sealed} = state, _force), do: state
+  defp persist_body_periodic(state, true), do: persist_body(state)
+
+  defp persist_body_periodic(state, false) do
+    now = System.monotonic_time(:millisecond)
+
+    if now - Map.get(state, :body_persisted_at_ms, 0) >= @body_periodic_persist_ms do
+      persist_body(state)
+    else
+      state
+    end
   end
 
   defp consume_food(state, artifact) do
@@ -1457,11 +1891,14 @@ defmodule SceneServer.Movement.Player do
         })
 
     state =
-      persist_body(%{
-        state
-        | body: body,
-          body_heat: %{q_j: 0.0, tissue_j: 0.0, max_contact_k: nil, sole_k: nil, immersed: 0.0}
-      })
+      persist_body_periodic(
+        %{
+          state
+          | body: body,
+            body_heat: %{q_j: 0.0, tissue_j: 0.0, max_contact_k: nil, sole_k: nil, immersed: 0.0}
+        },
+        body.status != before
+      )
 
     coherence = Body.coherence_factor(body)
     state = publish_movement_scale(state, body)
@@ -1528,21 +1965,7 @@ defmodule SceneServer.Movement.Player do
 
   # 与 fence 共用可靠时间线，生效点在已发布世界之后；同 tick 后到的值覆盖先到值。
   defp publish_body(state, report) do
-    reliable(state, :control, %Session.BodyState{
-      identity: state.identity,
-      life: report.life,
-      recoverable: report.recoverable,
-      status: report.status,
-      core_k: report.core_k,
-      skin_k: report.skin_k,
-      protein_g: report.protein_g,
-      injuries:
-        for(
-          {tag, n, heal, left} <- report.injuries,
-          do: %Session.BodyInjury{tag: tag, severity: n, heal: heal, remaining_s: left}
-        )
-    })
-
+    reliable(state, :control, PlayerWire.body_state(state.identity, report))
     %{state | body_sent: report.key}
   end
 
@@ -1551,13 +1974,18 @@ defmodule SceneServer.Movement.Player do
 
   defp actor_context(state) do
     {x, y, z} = state.state.position
+    eye = eye_position(state.state.position)
+    aim_eyes = predicted_aim_eyes(state, eye)
 
     %{
       player: self(),
       gate: state.gate,
       cid: state.id,
       identity: state.identity,
-      eye: eye_position(state.state.position),
+      eye: eye,
+      # 服务端权威预测眼点序列（首项为当前 simulation_tick 眼点，后续为沿已收缓冲移动输入在权威碰撞体上步进出的预测眼点），
+      # 用于消除客户端预测超前 lead_ticks (133 ms) 导致的移动/急停平行射线偏移；静止时仅含 [eye]。
+      aim_eyes: aim_eyes,
       position: {x, y, z},
       # 该确认位置对应的模拟 tick；只进 voxel_area_tool 观察日志。
       sim_tick: state.simulation_tick,
@@ -1566,9 +1994,151 @@ defmodule SceneServer.Movement.Player do
       feet: {x, y - state.config.profile.half_height, z},
       tick_us: Clock.deadline(state, 1) - Clock.deadline(state, 0),
       coherence_factor: Body.coherence_factor(state.body),
-      life_generation: state.life_generation
+      life_generation: state.life_generation,
+      # 本场战斗范围（`MmoContracts.Harm`）：施法快照带进 World，结构存下施放时的值，驱散脉冲作用于他人结构与他人前摇前据此判
+      # （魔法 v2 切片 6，决策稿 §6.1、Q6-3）。
+      combat_scope: Map.get(state.config, :combat_scope),
+      # 施法者身份（魔法 v2 切片 7，决策稿 Q7-2）：入场时由入口声明的角色 kind（`Scene.join` 一处映射，客户端不能自报），
+      # World 的分区准入按它区分玩家与 NPC 配额（`VoxelRegion.World.MagicAdmission`）。
+      controller: controller(state)
     }
   end
+
+  # 仅沿本进程权威碰撞世界与已收到的真实输入槽向前推演最多 8 步（+ 移动中至多 2 步在途输入延续），
+  # 绝不信任客户端自报坐标；角色静止且无待处理移动输入时零 NIF 开销、仅返回 [base_eye]。
+  @max_aim_predict_ticks 8
+  @max_aim_extrapolate_ticks 2
+
+  defp predicted_aim_eyes(
+         %{slots: %InputSlots{} = slots, origin: origin, updates: %{world: world}} = state,
+         base_eye
+       )
+       when origin != nil and world != nil do
+    pending = slots.pending
+    next_seq = slots.processed_input_seq + 1
+    {vx, vy, vz} = state.state.velocity
+    moving_now? = vx * vx + vy * vy + vz * vz > 1.0e-6
+
+    frames =
+      Enum.reduce_while(0..(@max_aim_predict_ticks - 1), [], fn offset, acc ->
+        case Map.fetch(pending, next_seq + offset) do
+          {:ok, frame} -> {:cont, [frame | acc]}
+          :error -> {:halt, acc}
+        end
+      end)
+      |> Enum.reverse()
+
+    has_motion_input? =
+      Enum.any?(frames, fn f -> f.axis_x != 0 or f.axis_z != 0 or f.action_flags != 0 end)
+
+    if not moving_now? and not has_motion_input? do
+      [base_eye]
+    else
+      travel = domain_at(state, state.simulation_tick).travel
+      profile = state.config.profile_tuple
+
+      step_one = fn current, tick, {ax, az, action_flags}, yaw ->
+        {_apply, movement_factor, input_limit} = movement_scale(state, tick)
+
+        due_impulses =
+          state.pending_impulses
+          |> Enum.filter(&(&1.apply_tick == tick))
+          |> Enum.sort_by(& &1.impulse_seq)
+          |> Enum.map(&{&1.impulse_ns, &1.source_kind})
+
+        [{_, result, _contacts, _energy}] =
+          state.updates.native.step_characters(world, profile, [
+            {state.id, pod(current), {ax, az, action_flags}, movement_factor, input_limit,
+             due_impulses}
+          ])
+
+        from_pod(state.updates.native.constrain_travel(pod(current), result, travel), yaw)
+      end
+
+      {after_pending, last_tick, last_input, last_yaw, mid_eye} =
+        frames
+        |> Enum.with_index(1)
+        |> Enum.reduce(
+          {state.state, state.simulation_tick, {0.0, 0.0, 0}, state.state.yaw, nil},
+          fn {frame, idx}, {cur, t, _, _, mid} ->
+            tick = t + 1
+            {x, z} = Movement.Codec.axes(frame)
+            next_state = step_one.(cur, tick, {x, z, frame.action_flags}, frame.yaw)
+
+            mid =
+              if idx == div(length(frames), 2), do: eye_position(next_state.position), else: mid
+
+            {next_state, tick, {x, z, 0}, frame.yaw, mid}
+          end
+        )
+
+      end_eye = eye_position(after_pending.position)
+
+      # 若仍在移动，沿最后输入再外推最多 2 步以覆盖 UDP 输入包与可靠流意图之间 1~2 tick 的在途相位差。
+      {evx, evy, evz} = after_pending.velocity
+      extra_steps = min(@max_aim_extrapolate_ticks, @max_aim_predict_ticks - length(frames))
+
+      extrapolated_eye =
+        if extra_steps > 0 and
+             (evx * evx + evy * evy + evz * evz > 1.0e-6 or last_input != {0.0, 0.0, 0}) do
+          extrap_input =
+            if frames == [] do
+              {x, z} =
+                Movement.Codec.axes(%Movement.InputFrame{
+                  input_seq: 0,
+                  axis_x: slots.axis_x,
+                  axis_z: slots.axis_z,
+                  yaw: slots.yaw,
+                  action_flags: 0
+                })
+
+              {x, z, 0}
+            else
+              last_input
+            end
+
+          {final_state, _} =
+            Enum.reduce(1..extra_steps, {after_pending, last_tick}, fn _, {cur, t} ->
+              tick = t + 1
+              {step_one.(cur, tick, extrap_input, last_yaw), tick}
+            end)
+
+          eye_position(final_state.position)
+        else
+          nil
+        end
+
+      [base_eye, end_eye, extrapolated_eye, mid_eye]
+      |> Enum.reject(&is_nil/1)
+      |> dedup_eyes()
+    end
+  end
+
+  defp predicted_aim_eyes(_state, base_eye), do: [base_eye]
+
+  defp dedup_eyes(eyes) do
+    Enum.reduce(eyes, [], fn {x, y, z} = eye, acc ->
+      if Enum.any?(acc, fn {ax, ay, az} ->
+           (x - ax) * (x - ax) + (y - ay) * (y - ay) + (z - az) * (z - az) < 1.0e-8
+         end) do
+        acc
+      else
+        acc ++ [eye]
+      end
+    end)
+  end
+
+  defp controller(%{kind: 1}), do: :npc
+  defp controller(%{kind: 0}), do: :player
+
+  # 施法者在场（魔法 v2 切片 7，决策稿 Q7-1、设计 §5.6“Scene 推送，World 不拉取”）：玩家 Player 在会话就绪时推 :present、
+  # 会话解除时推 :absent；NPC 不计入在场、不推送。World 监视本进程，进程退出时自行移出，所以这里不需要兜底重试。
+  defp push_presence(%{authority_ref: world, kind: 0} = state, status) when world != nil do
+    VoxelRegion.World.caster_presence(world, state.id, status)
+    state
+  end
+
+  defp push_presence(state, _status), do: state
 
   defp handle_spell(
          identity,
@@ -1607,7 +2177,14 @@ defmodule SceneServer.Movement.Player do
 
         next = %{
           state
-          | action: %{key: key, request: request, phase: :preparing, timer: nil},
+          | action: %{
+              key: key,
+              kind: :spell,
+              request: request,
+              phase: :preparing,
+              timer: nil,
+              origin: state.state.position
+            },
             action_seq: request.client_intent_seq
         }
 
@@ -1617,7 +2194,7 @@ defmodule SceneServer.Movement.Player do
         {:reply, {:error, :cast_too_soon}, state}
 
       {2, %{key: ^key}} ->
-        {:reply, {:ok, :controlled}, cancel_cast(state, :cast_cancelled)}
+        {:reply, {:ok, :controlled}, interrupt_spell(state, :interrupted_cancelled)}
 
       {3, %{key: ^key} = action} ->
         # 控制请求只更新当前动作的方向，不替换程序和目标。
@@ -1652,7 +2229,7 @@ defmodule SceneServer.Movement.Player do
       {request, pending} ->
         Process.demonitor(request.monitor, [:flush])
         GenServer.cast(state.authority_ref, {:page_cancel, ref})
-        if request.key, do: send(state.authority_ref, {:cancel_cast, request.key, reason})
+        if request.key, do: send(state.authority_ref, {:cancel_cast, request.key, reason, 0})
         GenServer.reply(request.from, {:error, reason})
         state = %{state | spell_requests: pending}
 
@@ -1688,14 +2265,70 @@ defmodule SceneServer.Movement.Player do
             cancel_spell_request(state, ref, reason)
 
           nil ->
-            send(state.authority_ref, {:cancel_cast, key, reason})
+            send(state.authority_ref, {:cancel_cast, key, reason, 0})
             clear_cast(state)
         end
     end
   end
 
+  # 施法前摇打断（魔法 v2 切片 6，设计 §5.5 打断行、§14.0 Q6；决策稿 §6.1、Q6-1、Q6-4）。`reason` 是四种打断原因之一。
+  # - World 还没接纳前摇（:preparing）：按原取消路径收尾（本进程回等待方、撤销读闸），k = 0。
+  # - 前摇中（:windup / :checking）：按已流逝时间求进行中的步 k，发 `{:cancel_cast, key, reason, k}`，动作槽立即释放；
+  #   本次施放的唯一回复由 World 给出（k = 0 免费回错误，k ≥ 1 结账回结算），所以这里不回等待方、保留请求跟踪。
+  defp interrupt_spell(%{action: %{kind: :spell, phase: :preparing}} = state, reason),
+    do: cancel_cast(state, reason)
+
+  defp interrupt_spell(%{action: %{kind: :spell, phase: phase} = action} = state, reason)
+       when phase in [:windup, :checking] do
+    elapsed_s = (System.monotonic_time(:millisecond) - action.started_ms) / 1000
+    k = step_in_progress(action.steps, elapsed_s)
+
+    character_event(state, state, :cast_interrupted, %{
+      client_intent_seq: action.request.client_intent_seq,
+      reason: reason,
+      k: k,
+      elapsed_s: elapsed_s
+    })
+
+    send(state.authority_ref, {:cancel_cast, action.key, reason, k})
+    clear_cast(state)
+  end
+
+  defp interrupt_spell(state, _reason), do: state
+
+  # 进行中的步号 k（设计 §5.5 打断行“第一笔注能前”）：对照已广播的各步 {调整, 注能} 时长；仍在第 1 步调整段即第一笔注能之前，
+  # k = 0；之后取已流逝时间所在的步（某步调整段也算该步，与分阶段失败“第 k 步失败扣第 1..k 步”同一口径）；各步之后的
+  # 出手前置段算最后一步。
+  @doc false
+  def step_in_progress(steps, elapsed_s), do: step_in_progress(steps, elapsed_s, 1, 0.0)
+
+  defp step_in_progress([], _elapsed_s, k, _start), do: k - 1
+
+  defp step_in_progress([%{adjust_s: adjust, inject_s: inject} | rest], elapsed_s, k, start) do
+    cond do
+      k == 1 and elapsed_s < start + adjust -> 0
+      elapsed_s < start + adjust + inject -> k
+      true -> step_in_progress(rest, elapsed_s, k + 1, start + adjust + inject)
+    end
+  end
+
   # 传送信标、分选与传送回出生点读条中离开起点超过 @channel_interrupt_m 即打断（Voxim Docs/Gameplay/Beacon.md §3；
   # 分选 Docs/Items.md §3.2 回 cast_cancelled；原因按 @channel_moved）。
+  # 施法前摇同一距离（魔法 v2 切片 6），World 判定允许移动的程序（`allow_move: true`，含持物普攻与〈聚〉 U4）
+  # 除外：它们落到末尾的空操作子句。
+  defp interrupt_channel(
+         %{
+           action: %{kind: :spell, phase: phase, allow_move: false, origin: {ox, oy, oz}},
+           state: %{position: {x, y, z}}
+         } = state
+       )
+       when phase in [:windup, :checking] do
+    if (x - ox) * (x - ox) + (y - oy) * (y - oy) + (z - oz) * (z - oz) >
+         @channel_interrupt_m * @channel_interrupt_m,
+       do: interrupt_spell(state, :interrupted_moved),
+       else: state
+  end
+
   defp interrupt_channel(
          %{
            action: %{kind: kind, phase: :windup, origin: {ox, oy, oz}},
@@ -1723,16 +2356,32 @@ defmodule SceneServer.Movement.Player do
     publish_movement_scale(%{state | action: nil}, state.body)
   end
 
+  @brace_recovery_ticks 21
+
+  defp brace_recovering?(%{brace_recover_until_tick: until}, apply_tick) when is_integer(until),
+    do: apply_tick < until
+
+  defp brace_recovering?(_state, _apply_tick), do: false
+
+  defp expire_brace_recovery(%{brace_recover_until_tick: until} = state) when is_integer(until) do
+    if state.tick + 1 >= until do
+      publish_movement_scale(%{state | brace_recover_until_tick: nil}, state.body)
+    else
+      state
+    end
+  end
+
+  defp expire_brace_recovery(state), do: state
+
   defp publish_movement_scale(state, body) do
     factor = Body.movement_factor(body)
     {_, previous, previous_limit} = hd(state.movement_scales)
-    limit = if state.action, do: 0.35, else: 1.0
+    tick = state.tick + 1
+    limit = if state.action != nil or brace_recovering?(state, tick), do: 0.35, else: 1.0
 
     if factor == previous and limit == previous_limit do
       state
     else
-      tick = state.tick + 1
-
       reliable(state, :voxel, %Movement.SpeedScale{
         identity: state.identity,
         apply_tick: tick,
@@ -1766,7 +2415,11 @@ defmodule SceneServer.Movement.Player do
   # 死亡（Magic.md §6.10）：通知 World 在死亡点附近按 5% 掷骰掉落（`{:body_death, cid, 脚位}`，World 裁决并记账），
   # 并开始回会话出生点（`relocate/2`）。
   defp died(state) do
-    state = cancel_cast(state, :cast_cancelled)
+    state =
+      %{state | brace_recover_until_tick: nil}
+      |> cancel_pending_impulses(:target_revived, :target_dead)
+      |> cancel_cast(:cast_cancelled)
+
     {x, y, z} = state.state.position
     feet = {x, y - state.config.profile.half_height, z}
 
@@ -1782,8 +2435,15 @@ defmodule SceneServer.Movement.Player do
   end
 
   defp revive(state) do
+    state = cancel_pending_impulses(state, :target_revived, :target_dead)
     character_event(state, state, :body_revived, %{position: Tuple.to_list(state.state.position)})
-    %{state | body: Body.revive(), life_generation: state.life_generation + 1}
+
+    %{
+      state
+      | body: Body.revive(),
+        brace_recover_until_tick: nil,
+        life_generation: state.life_generation + 1
+    }
   end
 
   # 瞬移到探针柱：复活与传送回出生点回会话出生柱（`state.probe`），传送信标到落点；reason（:death | :beacon | :teleport）进瞬移事件。
@@ -1814,12 +2474,9 @@ defmodule SceneServer.Movement.Player do
       {:ok, native} ->
         tick = state.simulation_tick + 1
         spawned = from_pod(native, state.state.yaw)
+        state = cancel_pending_impulses(state, :target_relocated, :target_relocated)
 
-        reliable(state, :voxel, %Voxel.Relocate{
-          identity: state.identity,
-          apply_tick: tick,
-          state: spawned
-        })
+        reliable(state, :voxel, PlayerWire.relocate(state.identity, tick, spawned, 1))
 
         character_event(state, state, :revive_relocate, %{
           apply_tick: tick,
@@ -1895,29 +2552,19 @@ defmodule SceneServer.Movement.Player do
 
   defp register_body_contact(state) do
     if authority = Map.get(state, :authority_ref) do
-      body = state.body
-      {x, y, z} = state.state.position
-      profile = state.config.profile
+      contact =
+        PlayerWire.body_contact(
+          state.state.position,
+          state.config.profile,
+          state.body,
+          state.body_heat
+        )
+
+      send(authority, {:body_contact, state.id, self(), contact})
 
       send(
         authority,
-        {:body_contact, state.id, self(),
-         %{
-           feet: {x, y - profile.half_height, z},
-           height: 2 * profile.half_height,
-           radius: profile.radius,
-           skin_k: body.skin_k,
-           capacity: Body.skin_capacity_j_per_k(),
-           area: Body.params().area_m2,
-           tissue_k: body.tissue_k + state.body_heat.tissue_j / Body.tissue_capacity_j_per_k(),
-           tissue_capacity: Body.tissue_capacity_j_per_k(),
-           tissue_g: Body.params().contact_tissue_m2 * Body.Thermo.contact_tissue_w_per_m2_k(body)
-         }}
-      )
-
-      send(
-        authority,
-        {:body_coherence, state.id, Body.coherence_factor(body), state.gate, state.identity}
+        {:body_coherence, state.id, Body.coherence_factor(state.body), state.gate, state.identity}
       )
     end
 
@@ -1977,7 +2624,16 @@ defmodule SceneServer.Movement.Player do
       state.state == nil or state.simulation_tick >= state.tick ->
         state
 
-      not query_allowed?(state, state.state) ->
+      not query_allowed?(
+        state,
+        state.state,
+        nil,
+        impulse_dv_bound(
+          state.pending_impulses,
+          state.simulation_tick + 1,
+          elem(state.config.profile_tuple, 15)
+        )
+      ) ->
         fail(state, 4)
 
       true ->
@@ -1996,20 +2652,21 @@ defmodule SceneServer.Movement.Player do
               {{0.0, 0.0, 0}, state.state.yaw}
             else
               {x, z} = Movement.Codec.axes(frame)
-              {{x, z, frame.jump_pressed}, frame.yaw}
+              {{x, z, frame.action_flags}, frame.yaw}
             end
 
           {world, revision} = CollisionUpdates.at_tick(state.updates, tick)
           {movement_apply_tick, movement_factor, input_limit} = movement_scale(state, tick)
-          input = Movement.Codec.constrain(input, input_limit)
-          {x, z, jump} = input
+          {x, z, action_flags} = input
+          profile = state.config.profile_tuple
 
-          profile =
-            put_elem(
-              state.config.profile_tuple,
-              2,
-              elem(state.config.profile_tuple, 2) * movement_factor
-            )
+          {due_impulses, remaining_impulses} =
+            Enum.split_with(state.pending_impulses, &(&1.apply_tick == tick))
+
+          due_impulses = Enum.sort_by(due_impulses, & &1.impulse_seq)
+          nif_impulses = Enum.map(due_impulses, &{&1.impulse_ns, &1.source_kind})
+          v_before = state.state.velocity
+          prev_grounded = state.state.grounded
 
           character_event(state, state, :input_selected, %{
             input_seq: if(frame == :joining_zero, do: nil, else: frame.input_seq),
@@ -2019,21 +2676,21 @@ defmodule SceneServer.Movement.Player do
             axis_x: if(frame == :joining_zero, do: 0, else: frame.axis_x),
             axis_z: if(frame == :joining_zero, do: 0, else: frame.axis_z),
             yaw: yaw,
-            jump_pressed: jump,
+            action_flags: action_flags,
             native_axis_x: x,
             native_axis_z: z,
             movement_factor: movement_factor,
             input_limit: input_limit,
             movement_apply_tick: movement_apply_tick,
-            movement_speed: elem(profile, 2),
+            movement_speed: elem(profile, 2) * movement_factor,
             selection: selection,
             lag_ticks: state.tick - tick
           })
 
-          {us, [{_, result}]} =
+          {us, [{_, result, contacts, energy}]} =
             :timer.tc(fn ->
               state.updates.native.step_characters(world, profile, [
-                {state.id, pod(state.state), input}
+                {state.id, pod(state.state), input, movement_factor, input_limit, nif_impulses}
               ])
             end)
 
@@ -2047,38 +2704,289 @@ defmodule SceneServer.Movement.Player do
 
           state = %{state | resume_pending: false}
 
-          next =
-            from_pod(
-              state.updates.native.constrain_travel(
-                pod(state.state),
-                result,
-                domain_at(state, tick).travel
-              ),
-              yaw
+          constrained =
+            state.updates.native.constrain_travel(
+              pod(state.state),
+              result,
+              domain_at(state, tick).travel
             )
 
-          state = %{
-            state
-            | step_us: state.step_us + us,
-              physics_steps: state.physics_steps + 1,
-              substitutions:
-                state.substitutions + if(selection in [:held, :neutral], do: 1, else: 0)
-          }
+          next = from_pod(constrained, yaw)
+          {_v_pre, impulse_dk, _fric_j, _cap_j, _dropped, _support_seq, _support_n} = energy
 
-          %{
+          state = %{
             state
             | state: next,
               slots: slots,
               simulation_tick: tick,
               simulation_revision: revision,
+              step_us: state.step_us + us,
+              physics_steps: state.physics_steps + 1,
+              substitutions:
+                state.substitutions + if(selection in [:held, :neutral], do: 1, else: 0),
               movement_scales: retire_movement_scales(state.movement_scales, tick),
+              pending_impulses: remaining_impulses,
               updates: CollisionUpdates.retire_before(state.updates, tick)
           }
+
+          state =
+            settle_due_impulses(state, due_impulses, tick, v_before, next.velocity, impulse_dk)
+
+          # 运行域保护（constrain_travel 拦截越界）不具备物理耗散含义，绝不产生撞伤或接触日志（设计 §6）。
+          state =
+            if constrained == result do
+              state
+              |> apply_movement_contacts(tick, revision, action_flags, result, contacts, energy)
+              |> accumulate_structure_loads(tick, contacts, energy)
+            else
+              state
+            end
+
+          state =
+            update_push_attribution(
+              state,
+              tick,
+              prev_grounded,
+              action_flags,
+              elem(profile, 2) * movement_factor
+            )
+
+          state
           |> stream_window()
           |> boundary()
           |> advance()
         end
     end
+  end
+
+  # 动量切片 1b（设计 §7、§13.2）：消费运动核的分类接触事实，只对 NewImpact 映射部位、同部位合并后经唯一
+  # Body.mechanical_wound/1 产伤；受伤或蓄势缓冲收势当拍立即发布 SpeedScale（I5、I4），不等 1 Hz body_tick。
+  defp apply_movement_contacts(state, tick, revision, action_flags, result, contacts, energy) do
+    {v_pre, _impulse_dk, _fric_j, safety_cap_removed_j, _dropped, _support_seq, _support_n} =
+      energy
+
+    {_pos, v_post, _grounded} = result
+    pt = state.config.profile_tuple
+    mass_kg = elem(pt, 15)
+
+    if safety_cap_removed_j > 0.0 do
+      character_event(state, state, :movement_contact, %{
+        simulation_tick: tick,
+        collision_revision: revision,
+        life_generation: state.life_generation,
+        mass_kg: mass_kg,
+        v_pre: Tuple.to_list(v_pre),
+        v_post: Tuple.to_list(v_post),
+        contact_kind: :clamped_by_safety_cap,
+        source: :kcc_effective_estimate,
+        dissipated_j: safety_cap_removed_j,
+        body_depth: 0.0,
+        life_before: Body.life(state.body),
+        life_after: Body.life(state.body)
+      })
+    end
+
+    new_impacts = Enum.filter(contacts, fn c -> elem(c, 7) == 1 end)
+
+    if new_impacts == [] do
+      state
+    else
+      braced = band(action_flags, Movement.Codec.action_brace()) != 0
+      u_safe_legs = Body.params().mechanical_safe_speed_mps.legs
+      legs_safe_j = 0.5 * mass_kg * u_safe_legs * u_safe_legs
+      grouped = Enum.group_by(new_impacts, fn c -> impact_part(elem(c, 1), elem(c, 2), pt) end)
+
+      {body, brace_triggered?} =
+        Enum.reduce([:head, :torso, :legs], {state.body, false}, fn part,
+                                                                    {acc_body, triggered?} ->
+          case Map.fetch(grouped, part) do
+            :error ->
+              {acc_body, triggered?}
+
+            {:ok, group} ->
+              dissipated_j = Enum.sum(for c <- group, do: elem(c, 6))
+              rep = Enum.max_by(group, &elem(&1, 3))
+
+              {point, normal, _local_y, u_n, _u_t, impulse_n_ns, _dj, _kind, _walkable,
+               _struct_seq, _struct_n} = rep
+
+              life_before = Body.life(acc_body)
+
+              {next_body, wound_depth} =
+                if acc_body.status == :dead do
+                  {acc_body, 0.0}
+                else
+                  case Body.mechanical_wound(%{
+                         part: part,
+                         dissipated_j: dissipated_j,
+                         mass_kg: mass_kg,
+                         contact_kind: :blunt,
+                         braced: braced
+                       }) do
+                    nil ->
+                      {acc_body, 0.0}
+
+                    wound ->
+                      {Body.trauma(
+                         acc_body,
+                         part,
+                         Map.take(wound, [:depth, :protein_g, :heal_s])
+                       ), wound.depth}
+                  end
+                end
+
+              character_event(state, state, :movement_contact, %{
+                simulation_tick: tick,
+                collision_revision: revision,
+                life_generation: state.life_generation,
+                mass_kg: mass_kg,
+                v_pre: Tuple.to_list(v_pre),
+                v_post: Tuple.to_list(v_post),
+                contact_kind: :new_impact,
+                source: :kcc_effective_estimate,
+                part: part,
+                point: Tuple.to_list(point),
+                normal: Tuple.to_list(normal),
+                u_n: u_n,
+                impulse_n_ns: impulse_n_ns,
+                dissipated_j: dissipated_j,
+                braced: part == :legs and braced,
+                body_depth: wound_depth,
+                life_before: life_before,
+                life_after: Body.life(next_body),
+                attributed_actor_cid:
+                  if(wound_depth > 0.0 and state.push_attribution != nil,
+                    do: state.push_attribution.actor_cid,
+                    else: nil
+                  )
+              })
+
+              brace_now? =
+                triggered? or
+                  (part == :legs and braced and acc_body.status != :dead and
+                     dissipated_j > legs_safe_j)
+
+              {next_body, brace_now?}
+          end
+        end)
+
+      body_changed? = body != state.body
+
+      state =
+        if brace_triggered? do
+          %{state | brace_recover_until_tick: state.tick + 1 + @brace_recovery_ticks}
+        else
+          state
+        end
+
+      state =
+        if body_changed? do
+          wounded? = body.traumas != state.body.traumas
+          next = %{state | body: body} |> persist_body()
+          next = if wounded?, do: interrupt_spell(next, :interrupted_wounded), else: next
+          next = publish_movement_scale(next, body)
+          report = Body.report(body, 1.0)
+          if report.key != next.body_sent, do: publish_body(next, report), else: next
+        else
+          if brace_triggered?, do: publish_movement_scale(state, state.body), else: state
+        end
+
+      state
+    end
+  end
+
+  # 设计 §7.1 部位映射：脚底／可站立坡面 → :legs；头顶／向下法线 → :head；其余 → :torso。
+  defp impact_part({_nx, ny, _nz}, local_y, pt) do
+    cos_slope = :math.cos(elem(pt, 14))
+    cap_y = elem(pt, 1) - elem(pt, 0)
+
+    cond do
+      ny >= cos_slope or local_y <= -cap_y -> :legs
+      ny <= -0.5 or local_y >= cap_y -> :head
+      true -> :torso
+    end
+  end
+
+  # 动量切片 3c（C4）：从固定步接触与支撑事实聚合静止结构接触载荷；
+  # 存在新鲜法向冲量或距上次汇报满 @structure_load_flush_interval_ticks（15 拍 / ~250 ms）即单向刷新到 World。
+  defp accumulate_structure_loads(state, tick, contacts, energy) do
+    {_v_pre, _impulse_dk, _fric_j, _cap_j, _dropped, support_seq, support_n} = energy
+
+    {loads, fresh_impact?} =
+      Enum.reduce(contacts, {state.pending_structure_loads, false}, fn
+        {_p, _n, _ly, approach_mps, _t, impulse_n_ns, _dj, _kind, _walkable, seq, n}, {acc, hit?}
+        when seq > 0 ->
+          key = {seq, n}
+          imp = max(impulse_n_ns * 1.0, 0.0)
+          app = max(approach_mps * 1.0, 0.0)
+
+          entry =
+            Map.get(acc, key, %{
+              impulse_ns: 0.0,
+              support_ticks: 0,
+              max_approach_mps: 0.0,
+              hit_count: 0
+            })
+
+          updated = %{
+            entry
+            | impulse_ns: entry.impulse_ns + imp,
+              max_approach_mps: max(entry.max_approach_mps, app),
+              hit_count: entry.hit_count + if(imp > 0.0, do: 1, else: 0)
+          }
+
+          {Map.put(acc, key, updated), hit? or imp > 0.0}
+
+        _, acc ->
+          acc
+      end)
+
+    loads =
+      if support_seq > 0 do
+        key = {support_seq, support_n}
+
+        entry =
+          Map.get(loads, key, %{
+            impulse_ns: 0.0,
+            support_ticks: 0,
+            max_approach_mps: 0.0,
+            hit_count: 0
+          })
+
+        Map.put(loads, key, %{entry | support_ticks: entry.support_ticks + 1})
+      else
+        loads
+      end
+
+    state = %{state | pending_structure_loads: loads}
+
+    if map_size(loads) > 0 and
+         (fresh_impact? or
+            tick - state.structure_load_flush_tick >= @structure_load_flush_interval_ticks) do
+      flush_structure_loads(state)
+    else
+      state
+    end
+  end
+
+  defp flush_structure_loads(%{pending_structure_loads: loads} = state)
+       when map_size(loads) == 0,
+       do: state
+
+  defp flush_structure_loads(state) do
+    if authority = Map.get(state, :authority_ref) do
+      pt = state.config.profile_tuple
+      weight_n = elem(pt, 15) * elem(pt, 9)
+
+      payload =
+        Map.new(state.pending_structure_loads, fn {key, entry} ->
+          {key, Map.put(entry, :weight_n, weight_n)}
+        end)
+
+      VoxelRegion.World.structure_contact_load(authority, state.id, self(), payload)
+    end
+
+    %{state | pending_structure_loads: %{}, structure_load_flush_tick: state.simulation_tick}
   end
 
   defp fail(state, reason), do: %{state | failure: reason}
@@ -2116,97 +3024,60 @@ defmodule SceneServer.Movement.Player do
     for event <- events do
       case event do
         {:relocate, apply_tick, spawned} ->
-          reliable(state, :voxel, %Voxel.Relocate{
-            identity: state.identity,
-            apply_tick: apply_tick,
-            state: spawned
-          })
+          reliable(state, :voxel, PlayerWire.relocate(state.identity, apply_tick, spawned))
 
         {:window, snapshot, revision} ->
           domain = window_domain(snapshot)
 
-          reliable(state, :voxel, %Voxel.CollisionWindow{
-            identity: state.identity,
-            apply_tick: tick,
-            content_version: state.content_version,
-            collision_revision: revision,
-            transaction_seq: snapshot.transaction_seq,
-            l0_min: snapshot.l0_min,
-            l0_max_exclusive: snapshot.l0_max_exclusive,
-            travel_min_m: elem(domain.travel, 0),
-            travel_max_exclusive_m: elem(domain.travel, 1),
-            regions: snapshot.regions
-          })
+          reliable(
+            state,
+            :voxel,
+            PlayerWire.collision_window(
+              state.identity,
+              state.content_version,
+              tick,
+              snapshot,
+              revision,
+              domain
+            )
+          )
 
           property_batch(state, snapshot, true, {snapshot.l0_min, snapshot.l0_max_exclusive})
 
         {payload, n, r, chunks, delta} ->
           reliable(state, :voxel, {:voxel_log_transaction_payload, payload})
-          property_batch(state, delta.transaction, false, property_box(state, tick))
 
-          if chunks != [],
+          property_batch(
+            state,
+            delta.transaction,
+            false,
+            PlayerWire.property_box(domain_at(state, tick))
+          )
+
+          solid_ops = Map.get(delta, :solid_ops, [])
+
+          if chunks != [] or solid_ops != [],
             do:
-              reliable(state, :voxel, %Voxel.CollisionApplied{
-                identity: state.identity,
-                collision_revision: r,
-                transaction_seq: n,
-                apply_tick: tick,
-                changed_chunks: Enum.map(chunks, & &1.coord)
-              })
+              reliable(
+                state,
+                :voxel,
+                PlayerWire.collision_applied(state.identity, tick, n, r, chunks, solid_ops)
+              )
       end
     end
   end
 
   # 全局系统功能：同一 Player 顺序发送窗口和属性；属性不改变碰撞。
-  defp property_box(state, tick) do
-    domain = domain_at(state, tick)
-    extent = Voxel.Payload.extent() - 2
-    {low, high} = domain.bounds
-
-    {low |> Tuple.to_list() |> Enum.map(&floor(&1 / extent)) |> List.to_tuple(),
-     high |> Tuple.to_list() |> Enum.map(&floor(&1 / extent)) |> List.to_tuple()}
-  end
-
-  defp property_batch(state, value, complete, {low, high}) do
-    case Map.fetch(value, :property_context) do
-      :error ->
+  defp property_batch(state, value, complete, box) do
+    case PlayerWire.property_batch(state.identity, value, complete, box) do
+      :skip ->
         :ok
 
-      {:ok, context} ->
-        rows = Map.get(value, :property_states, [])
-
-        epochs =
-          for {{x, y, z}, epoch} <- Enum.sort(Map.get(value, :epochs, %{})),
-              into: <<>>,
-              do: <<x::signed-32, y::signed-32, z::signed-32, epoch::64>>
-
-        states =
-          Enum.map(rows, fn row ->
-            {:ok, bytes} = Voxel.Codec.encode({:voxel_property_state, row})
-            IO.iodata_to_binary(bytes)
-          end)
-
-        message = %Voxel.PropertyBatch{
-          identity: state.identity,
-          transaction_seq: Map.get(value, :transaction_seq, Map.get(value, :seq)),
-          l0_min: low,
-          l0_max_exclusive: high,
-          complete: if(complete, do: 1, else: 0),
-          hp_enabled: if(context.hp_enabled, do: 1, else: 0),
-          digest: context.digest,
-          thermal_enabled: if(context.thermal_enabled, do: 1, else: 0),
-          ambient_kelvin: context.ambient_kelvin,
-          epochs: epochs,
-          states: states,
-          protection: Voxel.Codec.encode_protection(Map.get(value, :protection, %{})),
-          semblances: Voxel.Codec.encode_semblances(Map.get(value, :semblances, %{})),
-          casts: Voxel.Codec.encode_casts(Map.get(value, :casts, %{}))
-        }
-
+      {:ok, message, stats} ->
         reliable(state, :voxel, message)
 
         Logger.info(
-          "voxel_property_batch seq=#{message.transaction_seq} complete=#{complete} states=#{length(rows)} epochs=#{div(byte_size(epochs), 20)} body_bytes=#{byte_size(epochs) + Enum.sum(Enum.map(states, &byte_size/1))} box=#{inspect({low, high})}"
+          "voxel_property_batch seq=#{message.transaction_seq} complete=#{complete} states=#{stats.states} epochs=#{stats.epochs} body_bytes=#{stats.body_bytes} box=#{inspect(box)}"
         )
     end
   end
@@ -2315,6 +3186,9 @@ defmodule SceneServer.Movement.Player do
       state: state.state,
       origin_tick: state.origin,
       simulation_tick: state.simulation_tick,
+      mass_kg: elem(state.config.profile_tuple, 15),
+      pending_impulses: length(state.pending_impulses),
+      last_impulse_seq: state.impulse_seq,
       movement_factor: movement_factor,
       input_limit: input_limit,
       movement_apply_tick: movement_apply_tick,
@@ -2363,8 +3237,8 @@ defmodule SceneServer.Movement.Player do
   # 同节点使用原单调样本；跨节点沿现有服务器时间映射，不能相减两个 VM 的单调零点。
   defp input_monotonic(_state, {source, mono, _wall}) when source == node(), do: mono
 
-  defp input_monotonic(state, {_source, _mono, wall}),
-    do: state.time_mono_origin + wall - state.time_origin
+  defp input_monotonic(state, {_source, _mono, server_us}),
+    do: state.time_mono_origin + server_us - state.time_origin
 
   defp input_monotonic(_state, mono) when is_integer(mono), do: mono
 
@@ -2383,7 +3257,7 @@ defmodule SceneServer.Movement.Player do
         axis_x: frame.axis_x,
         axis_z: frame.axis_z,
         yaw: frame.yaw,
-        jump_pressed: frame.jump_pressed,
+        action_flags: frame.action_flags,
         disposition: disposition
       })
     end
@@ -2431,8 +3305,14 @@ defmodule SceneServer.Movement.Player do
     end)
   end
 
-  defp query_allowed?(state, value, domain \\ nil) do
-    {lo, hi} = state.updates.native.query_bounds(state.config.profile_tuple, pod(value))
+  defp query_allowed?(state, value, domain \\ nil, impulse_dv_bound \\ 0.0) do
+    {lo, hi} =
+      state.updates.native.query_bounds(
+        state.config.profile_tuple,
+        pod(value),
+        impulse_dv_bound
+      )
+
     domain = domain || domain_at(state, state.simulation_tick + 1)
     {min, max} = domain.bounds
 
@@ -2467,25 +3347,7 @@ defmodule SceneServer.Movement.Player do
   defp domain_at(state, tick),
     do: state.window_domains |> Enum.find(fn {t, _} -> t <= tick end) |> elem(1)
 
-  defp window_domain(snapshot) do
-    extent = Voxel.Payload.extent() - 2
-    min = snapshot.l0_min |> Tuple.to_list() |> Enum.map(&(&1 * extent / 1)) |> List.to_tuple()
-
-    max =
-      snapshot.l0_max_exclusive
-      |> Tuple.to_list()
-      |> Enum.map(&(&1 * extent / 1))
-      |> List.to_tuple()
-
-    %{
-      l0_box: {snapshot.l0_min, snapshot.l0_max_exclusive},
-      bounds: {min, max},
-      travel: {
-        min |> Tuple.to_list() |> Enum.map(&(&1 + extent / 4)) |> List.to_tuple(),
-        max |> Tuple.to_list() |> Enum.map(&(&1 - extent / 4)) |> List.to_tuple()
-      }
-    }
-  end
+  defp window_domain(snapshot), do: PlayerWire.window_domain(snapshot)
 
   defp stream_window(%{stream: nil} = state), do: state
 

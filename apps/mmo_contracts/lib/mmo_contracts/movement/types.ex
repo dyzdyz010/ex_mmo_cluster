@@ -4,9 +4,19 @@ defmodule MmoContracts.Movement.SpeedScale do
   defstruct @enforce_keys ++ [input_limit: 1.0]
 end
 
+defmodule MmoContracts.Movement.Impulse do
+  @moduledoc """
+  全局系统（动量切片 2，Hello 51，domain 2 kind 5）：在 `apply_tick` 生效的单笔瞬时外力冲量，
+  走可靠 `:voxel` 流并严格在覆盖该 `apply_tick` 的 `TimelineFence` 之前下发。
+  `source_kind`：0=环境/爆发，1=工具/近战，2=弹体/魔法，3=反冲。
+  """
+  @enforce_keys [:identity, :apply_tick, :impulse_seq, :impulse_ns]
+  defstruct @enforce_keys ++ [source_kind: 0]
+end
+
 defmodule MmoContracts.Movement.InputFrame do
-  @moduledoc "M1 InputFrame 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2。"
-  @enforce_keys [:input_seq, :axis_x, :axis_z, :yaw, :jump_pressed]
+  @moduledoc "M1 InputFrame 不可变契约值；action_flags 位域：bit 0 = jump，bit 1 = brace（其余保留位须为 0）。"
+  @enforce_keys [:input_seq, :axis_x, :axis_z, :yaw, :action_flags]
   defstruct @enforce_keys
 end
 
