@@ -158,16 +158,16 @@ defmodule MmoContracts.AnimaWireTest do
     assert binary_part(plain, 121, 8) == <<300.0::float-64>>
   end
 
-  test "5. Hello 49 通过，Hello 45 / 46 / 47 / 48 在线边界拒绝" do
-    assert Session.Codec.protocol_version() == 53
-    hello = %Session.Hello{protocol_version: 53, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+  test "5. Hello 54 通过，Hello 45 / 46 / 47 / 48 / 49 / 53 在线边界拒绝" do
+    assert Session.Codec.protocol_version() == 54
+    hello = %Session.Hello{protocol_version: 54, kernel_id: <<1::256>>, profile_id: <<2::256>>}
     {:ok, packet} = Session.Codec.encode(hello)
     bytes = IO.iodata_to_binary(packet)
-    <<prefix::binary-size(9), 53::16, tail::binary>> = bytes
+    <<prefix::binary-size(9), 54::16, tail::binary>> = bytes
 
     assert {:ok, ^hello} = Session.Codec.decode(bytes)
 
-    for old <- [45, 46, 47, 48] do
+    for old <- [45, 46, 47, 48, 49] do
       assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<old::16>> <> tail)
     end
   end

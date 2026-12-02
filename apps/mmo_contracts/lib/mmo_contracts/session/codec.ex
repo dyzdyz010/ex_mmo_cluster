@@ -7,11 +7,27 @@ defmodule MmoContracts.Session.Codec do
   #           `PropertyBatch.bursts`（69 B 不变）扩展 `source = 2`（`:mechanical_impact`，用于结构/体素机械撞击广播）。
   # Hello 53：动量切片 3c（C4）——Voxel.CollisionApplied 末尾追加 `solid_ops`（LE `SolidOp` 数组），
   #           Voxel.CanonicalBootstrap 与 Voxel.CollisionWindow 末尾追加 `solids`（LE 60 B `SolidCollider` 数组）。
-  @protocol_version 53
+  # Hello 54：合并 master 云端法术书与 9 格战斗技能栏帧（control 流 kind 27..29：SpellBookState / SpellBookAction / SpellBookResult），
+  #           与动量切片 Hello 50..53 全量线契约并存。
+  @protocol_version 54
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
   def protocol_version, do: @protocol_version
   alias MmoContracts.Session
+
+  @spell_entry [
+    spell_id: :u64,
+    name: :utf8,
+    program: :bytes,
+    catalog_digest: :hash,
+    updated_at_ms: :u64
+  ]
+  @skill_bar_slot [
+    kind: :u8,
+    tool_id: :u16,
+    spell_id: :u64,
+    preset_id: :utf8
+  ]
 
   @trade_asset {:struct, Session.TradeAsset, [kind: :u8, id: :u32, amount: :u64]}
   @max_trade_assets 16
@@ -296,6 +312,40 @@ defmodule MmoContracts.Session.Codec do
          filled_qty: :u64,
          balance: :u64,
          world_seq: :u64
+       ]},
+    # Hello 50：服务端权威云端法术书（character_spells）与 9 格战斗技能栏（character_skill_bars）。
+    27 =>
+      {Session.SpellBookState,
+       [
+         identity: :identity,
+         request_id: :u64,
+         max_spells: :u16,
+         spells: {:array, :u16, {:struct, Session.SpellEntry, @spell_entry}},
+         has_skill_bar: :u8,
+         skill_bar: {:array, :u16, {:struct, Session.SkillBarSlot, @skill_bar_slot}}
+       ]},
+    28 =>
+      {Session.SpellBookAction,
+       [
+         identity: :identity,
+         request_id: :u64,
+         action: :u8,
+         spell_id: :u64,
+         name: :utf8,
+         catalog_digest: :hash,
+         program: :bytes,
+         skill_bar: {:array, :u16, {:struct, Session.SkillBarSlot, @skill_bar_slot}}
+       ]},
+    29 =>
+      {Session.SpellBookResult,
+       [
+         identity: :identity,
+         request_id: :u64,
+         action: :u8,
+         status: :u8,
+         reason: :utf8,
+         spell_id: :u64,
+         updated_at_ms: :u64
        ]}
   }
 
@@ -553,7 +603,107 @@ defmodule MmoContracts.Session.Codec do
     :ok
   end
 
+  defp accept_m1(%Session.SpellBookState{
+         max_spells: max_spells,
+         spells: spells,
+         has_skill_bar: has_skill_bar,
+         skill_bar: skill_bar
+       }) do
+    true =
+      max_spells > 0 and length(spells) <= max_spells and
+        Enum.all?(spells, &valid_spell_entry?/1) and
+        has_skill_bar in [0, 1] and
+        ((has_skill_bar == 0 and skill_bar == []) or
+           (has_skill_bar == 1 and length(skill_bar) == 9 and
+              Enum.all?(skill_bar, &valid_skill_bar_slot?/1)))
+
+    :ok
+  end
+
+  defp accept_m1(%Session.SpellBookAction{
+         action: action,
+         spell_id: spell_id,
+         name: name,
+         program: program,
+         skill_bar: skill_bar
+       }) do
+    true = action in 0..4 and byte_size(name) <= 64 and byte_size(program) <= 512
+
+    true =
+      case action do
+        0 ->
+          spell_id == 0 and name == "" and program == <<>> and skill_bar == []
+
+        1 ->
+          spell_id == 0 and byte_size(name) in 1..64 and byte_size(program) in 1..512 and
+            skill_bar == []
+
+        2 ->
+          spell_id > 0 and byte_size(name) in 1..64 and byte_size(program) in 1..512 and
+            skill_bar == []
+
+        3 ->
+          spell_id > 0 and name == "" and program == <<>> and skill_bar == []
+
+        4 ->
+          spell_id == 0 and name == "" and program == <<>> and
+            length(skill_bar) in [0, 9] and Enum.all?(skill_bar, &valid_skill_bar_slot?/1)
+      end
+
+    :ok
+  end
+
+  defp accept_m1(%Session.SpellBookResult{action: action, status: status, reason: reason}) do
+    true = action in 0..4 and status in [0, 1] and byte_size(reason) in 1..64
+    :ok
+  end
+
   defp accept_m1(_), do: :ok
+
+  defp valid_spell_entry?(%Session.SpellEntry{
+         spell_id: spell_id,
+         name: name,
+         program: program
+       }) do
+    spell_id > 0 and byte_size(name) in 1..64 and byte_size(program) in 1..512
+  end
+
+  defp valid_skill_bar_slot?(%Session.SkillBarSlot{
+         kind: 0,
+         tool_id: 0,
+         spell_id: 0,
+         preset_id: ""
+       }),
+       do: true
+
+  defp valid_skill_bar_slot?(%Session.SkillBarSlot{
+         kind: 1,
+         tool_id: tool_id,
+         spell_id: 0,
+         preset_id: ""
+       })
+       when tool_id > 0,
+       do: true
+
+  defp valid_skill_bar_slot?(%Session.SkillBarSlot{
+         kind: 2,
+         tool_id: 0,
+         spell_id: 0,
+         preset_id: preset_id
+       })
+       when byte_size(preset_id) in 1..64,
+       do: true
+
+  defp valid_skill_bar_slot?(%Session.SkillBarSlot{
+         kind: 3,
+         tool_id: 0,
+         spell_id: spell_id,
+         preset_id: ""
+       })
+       when spell_id > 0,
+       do: true
+
+  defp valid_skill_bar_slot?(_), do: false
 
   defp valid_market_orders!(orders) do
     true = length(orders) <= @max_market_entries

@@ -222,7 +222,7 @@ defmodule SceneServer.Movement.VoximCollisionTransferTest do
       |> Jason.decode!()
       |> Map.fetch!("profile")
 
-    ~w(radius half_height speed acceleration braking air_braking friction braking_friction_factor air_control gravity jump_speed step_height snap_distance skin slope_radians)
+    ~w(radius half_height speed acceleration braking air_braking friction braking_friction_factor air_control gravity jump_speed step_height snap_distance skin slope_radians mass_kg ground_slide_friction air_drag_coeff max_speed_mps)
     |> Enum.map(&(Map.fetch!(p, &1) / 1))
     |> List.to_tuple()
   end

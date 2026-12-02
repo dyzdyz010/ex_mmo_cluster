@@ -143,6 +143,7 @@ defmodule VoxelRegion.Access do
     stats: :read,
     magic_range: :read,
     magic_digest: :read,
+    validate_spell_program: :read,
     caster_state: :read,
     tool_range: :read,
     tool_definition: :read,

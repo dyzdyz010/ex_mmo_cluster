@@ -63,15 +63,30 @@ defmodule SceneServer.Movement.CollisionUpdates do
     }
   end
 
-  @doc "在 FIFO 快照切点替换完整占用，旧版本保留到历史锚点退休。"
+  @doc "在 FIFO 快照切点替换完整占用与静止结构碰撞体，旧版本保留到历史锚点退休；未变化的 chunk 与静止结构增量复用原 SharedShape 与 BVH。"
   def replace_window(updates, snapshot, tick) do
     true = snapshot.transaction_seq == updates.transaction_seq
-    solids = Map.get(snapshot, :solids, [])
+    new_chunks = Map.new(snapshot.chunks, &{&1.coord, &1})
+    old_chunks = Map.get(updates.artifacts, updates.revision, %{})
+    chunk_ops = window_diff_operations(old_chunks, new_chunks)
+
+    new_solids = solids_map(Map.get(snapshot, :solids, []))
+    old_solids = Map.get(updates.solid_artifacts, updates.revision, %{})
+    solid_ops = diff_solids(old_solids, new_solids)
 
     {us, world} =
-      :timer.tc(fn ->
-        apply_native(updates.native, updates.native.new_world(), snapshot.chunks, solids)
-      end)
+      cond do
+        chunk_ops == [] and solid_ops == [] ->
+          {0, updates.world}
+
+        solid_ops == [] ->
+          :timer.tc(fn -> updates.native.set_chunks(updates.world, chunk_ops) end)
+
+        true ->
+          :timer.tc(fn ->
+            updates.native.apply_updates(updates.world, chunk_ops, solid_operations(solid_ops))
+          end)
+      end
 
     revision = updates.revision + 1
 
@@ -81,9 +96,25 @@ defmodule SceneServer.Movement.CollisionUpdates do
         revision: revision,
         build_us: updates.build_us + us,
         revisions: [{tick, revision, world} | updates.revisions],
-        artifacts: Map.put(updates.artifacts, revision, Map.new(snapshot.chunks, &{&1.coord, &1})),
-        solid_artifacts: Map.put(updates.solid_artifacts, revision, solids_map(solids))
+        artifacts: Map.put(updates.artifacts, revision, new_chunks),
+        solid_artifacts: Map.put(updates.solid_artifacts, revision, new_solids)
     }
+  end
+
+  # 相邻换窗通常有 18/27 个 tile（1,152 个 chunk）完全不变：只对退场 chunk 发 remove、只对新增或内容变化的 chunk 发 set，
+  # 并按坐标严格升序排列以满足原生 NIF 契约。
+  defp window_diff_operations(old_chunks, new_chunks) do
+    removes =
+      for {coord, _} <- old_chunks,
+          not Map.has_key?(new_chunks, coord),
+          do: {:remove, coord}
+
+    sets =
+      for {coord, chunk} <- new_chunks,
+          Map.get(old_chunks, coord) != chunk,
+          do: {:set, chunk.coord, chunk.n, chunk.scale_m, chunk.origin_m, chunk.cells}
+
+    Enum.sort_by(removes ++ sets, &elem(&1, 1))
   end
 
   @doc "跨区导出仍需回放的窗口占用、静止结构碰撞体和尚未消费的 canonical 队列。"

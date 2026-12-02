@@ -110,7 +110,8 @@ defmodule SceneServer.Movement.P0BodyLifecycleTest do
       key: {identity, 1},
       request_id: 1,
       part: :legs,
-      impact: %{depth: 0.2, protein_g: 3.0, heal_s: 60.0},
+      # 动量切片 1c（I7）：腿部机械外伤能量输入，通过唯一外伤曲线产生创伤。
+      impact: %{energy_j: 1614.43, impulse_ns: 0.0, contact_kind: :blunt},
       actor: %{position: target.position, cid: 999, life_generation: 1, identity: identity}
     }
 
@@ -133,6 +134,8 @@ defmodule SceneServer.Movement.P0BodyLifecycleTest do
     {player, old} = open(ctx, 1)
     receipt = wound(player, old)
     assert receipt.body.life < 100
+    expected_depth = Player.body_snapshot(player).body.traumas.legs.depth
+    assert expected_depth > 0.1
 
     # 仅 World 发送者替身：提交序号及营养量为手写小例，不调用被测算法构造期望。
     food = %{ctx.cid => %{9 => %{protein_g: 0.0, energy_j: 1000.0}}}
@@ -140,7 +143,7 @@ defmodule SceneServer.Movement.P0BodyLifecycleTest do
     assert :ok = Player.stop(player)
     {fresh, _} = open(ctx, 2, snapshot)
     saved = Player.body_snapshot(fresh)
-    assert saved.body.traumas.legs.depth == 0.2
+    assert saved.body.traumas.legs.depth == expected_depth
     assert saved.body.traumas.legs.heal == 0.0
     assert saved.food_cursors == %{731 => 9}
     assert_in_delta Body.heat_content_j(saved.body), Body.heat_content_j(Body.new()), 1.0e-6
@@ -154,11 +157,13 @@ defmodule SceneServer.Movement.P0BodyLifecycleTest do
   test "已回复的伤害在 owner 被kill后仍可恢复", ctx do
     {player, identity} = open(ctx, 1)
     wound(player, identity)
+    expected_depth = Player.body_snapshot(player).body.traumas.legs.depth
+    assert expected_depth > 0.1
     ref = Process.monitor(player)
     Process.exit(player, :kill)
     assert_receive {:DOWN, ^ref, :process, ^player, :killed}
     {restored, _} = open(ctx, 2)
-    assert Player.body_snapshot(restored).body.traumas.legs.depth == 0.2
+    assert Player.body_snapshot(restored).body.traumas.legs.depth == expected_depth
     assert :ok = Player.stop(restored)
   end
 

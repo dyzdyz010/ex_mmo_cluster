@@ -529,7 +529,8 @@ defmodule SceneServer.Movement.BeaconTravelTest do
       target: target,
       request_id: 42,
       part: :torso,
-      impact: %{depth: 0.2, protein_g: 2.0, heal_s: 100.0},
+      # 动量切片 1c（I7）：躯干 depth = 0.2 对应的机械钝击能量，经唯一外伤曲线新增创伤并打断前摇。
+      impact: %{energy_j: 1614.43, impulse_ns: 0.0, contact_kind: :blunt},
       actor: source
     }
 

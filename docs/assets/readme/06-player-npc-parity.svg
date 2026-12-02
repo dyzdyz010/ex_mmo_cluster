@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 510" width="1200" height="510">
+<defs>
+<pattern id="dot-grid" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="#E2E8F0"/></pattern>
+<marker id="arrow-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#4E7E78"/></marker>
+<marker id="arrow-start-teal" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#4E7E78"/></marker>
+<marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#517092"/></marker>
+<marker id="arrow-start-blue" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#517092"/></marker>
+<marker id="arrow-indigo" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#5B6391"/></marker>
+<marker id="arrow-start-indigo" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#5B6391"/></marker>
+<marker id="arrow-violet" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#73608F"/></marker>
+<marker id="arrow-start-violet" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#73608F"/></marker>
+<marker id="arrow-fuchsia" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#8C6181"/></marker>
+<marker id="arrow-start-fuchsia" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#8C6181"/></marker>
+<marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#9C7152"/></marker>
+<marker id="arrow-start-amber" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#9C7152"/></marker>
+<marker id="arrow-emerald" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#4D7C62"/></marker>
+<marker id="arrow-start-emerald" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#4D7C62"/></marker>
+<marker id="arrow-rose" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#995E64"/></marker>
+<marker id="arrow-start-rose" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#995E64"/></marker>
+<marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#646E7A"/></marker>
+<marker id="arrow-start-slate" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#646E7A"/></marker>
+</defs>
+    <rect x="1" y="1" width="1198" height="508" rx="20" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5"/>
+    <rect x="1" y="1" width="1198" height="508" rx="20" fill="url(#dot-grid)"/>
+    <text x="36" y="32" font-family="'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, monospace" font-size="11" font-weight="700" letter-spacing="1.6" fill="#73608F">PLAYER-NPC PARITY</text>
+    <text x="36" y="58" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="21" font-weight="800" fill="#0F172A">玩家与常驻自治 NPC 严格同权架构</text>
+    <g><rect x="1069.4" y="28" width="96.6" height="24" rx="12" fill="#FFFFFF" stroke="#B5CFBE" stroke-width="1"/><circle cx="1081.4" cy="40" r="4" fill="#4D7C62"/><text x="1091.4" y="44" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11" font-weight="600" fill="#334155">唯一世界真值</text></g><g><rect x="934.3" y="28" width="125.0" height="24" rx="12" fill="#FFFFFF" stroke="#BDC2DB" stroke-width="1"/><circle cx="946.3" cy="40" r="4" fill="#5B6391"/><text x="956.3" y="44" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11" font-weight="600" fill="#334155">100% 共享权威管道</text></g><g><rect x="847.9" y="28" width="76.4" height="24" rx="12" fill="#FFFFFF" stroke="#D6BED0" stroke-width="1"/><circle cx="859.9" cy="40" r="4" fill="#8C6181"/><text x="869.9" y="44" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11" font-weight="600" fill="#334155">自治 NPC</text></g><g><rect x="764.2" y="28" width="73.8" height="24" rx="12" fill="#FFFFFF" stroke="#B4CFCB" stroke-width="1"/><circle cx="776.2" cy="40" r="4" fill="#4E7E78"/><text x="786.2" y="44" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11" font-weight="600" fill="#334155">真实玩家</text></g>
+    <line x1="36" y1="74" x2="1164" y2="74" stroke="#E2E8F0" stroke-width="1.2"/>
+    <g>
+<rect x="36" y="102" width="510" height="118" rx="16" fill="#F8FBFA" stroke="#B4CFCB" stroke-width="1.3" stroke-dasharray="6 5"/>
+<rect x="50" y="91" width="93.8" height="22" rx="11" fill="#FFFFFF" stroke="#B4CFCB" stroke-width="1.15"/>
+<text x="61" y="106" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11.5" font-weight="700" fill="#4E7E78">真实玩家入口</text>
+<rect x="443.6" y="92" width="88.4" height="20" rx="10" fill="#FFFFFF" stroke="#B4CFCB" stroke-width="1"/><text x="487.8" y="105.5" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, monospace" font-size="10.5" font-weight="600" fill="#355954" opacity="0.8">Human Player</text>
+</g>
+<g>
+<rect x="56" y="126" width="210" height="76" rx="14" fill="#F4F8F7" stroke="#B4CFCB" stroke-width="1.4"/>
+<rect x="57.5" y="140" width="3.5" height="48" rx="2" fill="#4E7E78"/>
+<g transform="translate(72.0,142.0) scale(0.750)" fill="none" stroke="#4E7E78" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 12h4M8 10v4M15 13h.01M18 11h.01M17.32 5H6.68a4 4 0 0 0-3.978 3.59c-.006.052-.01.101-.017.152C2.604 9.416 2 14.456 2 16a3 3 0 0 0 3 3c1 0 1.5-.5 2-1l1.414-1.414A2 2 0 0 1 9.828 16h4.344a2 2 0 0 1 1.414.586L17 18c.5.5 1 1 2 1a3 3 0 0 0 3-3c0-1.545-.604-6.584-.685-7.258-.007-.05-.011-.1-.017-.151A4 4 0 0 0 17.32 5z"/></g>
+<text x="98" y="156" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="14.5" font-weight="700" fill="#0F172A">Voxim (UE 5.8)</text>
+<text x="74" y="180.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.0" fill="#475569">玩家真实操作输入</text>
+</g>
+<g>
+<rect x="316" y="126" width="210" height="76" rx="14" fill="#F4F7FA" stroke="#B8C9DB" stroke-width="1.4"/>
+<rect x="317.5" y="140" width="3.5" height="48" rx="2" fill="#517092"/>
+<g transform="translate(332.0,142.0) scale(0.750)" fill="none" stroke="#517092" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></g>
+<text x="358" y="156" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="14.5" font-weight="700" fill="#0F172A">gate_server</text>
+<text x="334" y="180.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.0" fill="#475569">QUIC 鉴权与分帧</text>
+</g>
+<path d="M 266 164 L 316 164" fill="none" stroke="#4E7E78" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow-teal)"/>
+<g>
+<rect x="36" y="248" width="510" height="232" rx="16" fill="#FCF9FB" stroke="#D6BED0" stroke-width="1.3" stroke-dasharray="6 5"/>
+<rect x="50" y="237" width="269.7" height="22" rx="11" fill="#FFFFFF" stroke="#D6BED0" stroke-width="1.15"/>
+<text x="61" y="252" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11.5" font-weight="700" fill="#8C6181">常驻自治 NPC · npc_server（与 Gate 平级）</text>
+<rect x="402.5" y="238" width="129.5" height="20" rx="10" fill="#FFFFFF" stroke="#D6BED0" stroke-width="1"/><text x="467.2" y="251.5" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, monospace" font-size="10.5" font-weight="600" fill="#614159" opacity="0.8">Autonomous Resident</text>
+</g>
+<g>
+<rect x="56" y="272" width="224" height="96" rx="14" fill="#F9F5F8" stroke="#D6BED0" stroke-width="1.4"/>
+<rect x="57.5" y="286" width="3.5" height="68" rx="2" fill="#8C6181"/>
+<g transform="translate(72.0,288.0) scale(0.750)" fill="none" stroke="#8C6181" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 4.44-1.54zM14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-4.44-1.54z"/></g>
+<text x="98" y="302" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="14.5" font-weight="700" fill="#0F172A">可插拔大脑</text>
+<text x="74" y="326.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.0" fill="#475569">脚本 / 巡逻 / 行为树 (Settler)</text>
+<text x="74" y="346.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.0" fill="#475569">LLM · 统一心智 (52维人格+Jev)</text>
+</g>
+<g>
+<rect x="300" y="272" width="226" height="96" rx="14" fill="#F7F5FA" stroke="#C9BEDB" stroke-width="1.4"/>
+<rect x="301.5" y="286" width="3.5" height="68" rx="2" fill="#73608F"/>
+<g transform="translate(316.0,288.0) scale(0.750)" fill="none" stroke="#73608F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></g>
+<text x="342" y="302" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="14.5" font-weight="700" fill="#0F172A">Life 记忆与护栏</text>
+<text x="318" y="326.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.0" fill="#475569">情绪 · Hindsight 向量记忆</text>
+<text x="318" y="346.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.0" fill="#475569">日计划反思 · SpendBudget 熔断</text>
+</g>
+<g>
+<rect x="56" y="386" width="224" height="76" rx="14" fill="#F5F6FA" stroke="#BDC2DB" stroke-width="1.4"/>
+<rect x="57.5" y="400" width="3.5" height="48" rx="2" fill="#5B6391"/>
+<g transform="translate(72.0,402.0) scale(0.750)" fill="none" stroke="#5B6391" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></g>
+<text x="98" y="416" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="14.5" font-weight="700" fill="#0F172A">Abilities 唯一能力库</text>
+<text x="74" y="440.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.0" fill="#475569">同源派生 Schema &amp; 规范指令</text>
+</g>
+<g>
+<rect x="300" y="386" width="226" height="76" rx="14" fill="#F9F5F8" stroke="#D6BED0" stroke-width="1.4"/>
+<rect x="301.5" y="400" width="3.5" height="48" rx="2" fill="#8C6181"/>
+<g transform="translate(316.0,402.0) scale(0.750)" fill="none" stroke="#8C6181" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="10" rx="2"/><circle cx="12" cy="5" r="2"/><path d="M12 7v4M8 16h.01M16 16h.01"/></g>
+<text x="342" y="416" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="14.5" font-weight="700" fill="#0F172A">NPC Body</text>
+<text x="318" y="440.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.0" fill="#475569">无 Socket 会话 · 断线自愈</text>
+</g>
+<path d="M 280 320 L 300 320" fill="none" stroke="#73608F" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-start="url(#arrow-start-violet)" marker-end="url(#arrow-violet)"/>
+<path d="M 168 368 L 168 386" fill="none" stroke="#8C6181" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow-fuchsia)"/>
+<path d="M 280 424 L 300 424" fill="none" stroke="#5B6391" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow-indigo)"/>
+<g>
+<rect x="626" y="102" width="538" height="378" rx="16" fill="#F9FAFC" stroke="#BDC2DB" stroke-width="1.3" stroke-dasharray="6 5"/>
+<rect x="640" y="91" width="231.1" height="22" rx="11" fill="#FFFFFF" stroke="#BDC2DB" stroke-width="1.15"/>
+<text x="651" y="106" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11.5" font-weight="700" fill="#5B6391">100% 共享权威裁决管道（零特权后门）</text>
+<rect x="1007.7" y="92" width="142.3" height="20" rx="10" fill="#FFFFFF" stroke="#BDC2DB" stroke-width="1"/><text x="1078.8" y="105.5" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, monospace" font-size="10.5" font-weight="600" fill="#3E4469" opacity="0.8">Zero-Privilege Parity</text>
+</g>
+<g>
+<rect x="652" y="130" width="486" height="72" rx="14" fill="#F5F6FA" stroke="#BDC2DB" stroke-width="1.4"/>
+<rect x="653.5" y="144" width="3.5" height="44" rx="2" fill="#5B6391"/>
+<g transform="translate(668.0,146.0) scale(0.750)" fill="none" stroke="#5B6391" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></g>
+<text x="694" y="160" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="14.5" font-weight="700" fill="#0F172A">WorldServer.Session</text>
+<text x="670" y="184.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.0" fill="#475569">统一会话占用 · 顶替保护 · 跨 Scene 移交（玩家与 NPC 同等身份）</text>
+</g>
+<g>
+<rect x="652" y="220" width="486" height="72" rx="14" fill="#F7F5FA" stroke="#C9BEDB" stroke-width="1.4"/>
+<rect x="653.5" y="234" width="3.5" height="44" rx="2" fill="#73608F"/>
+<g transform="translate(668.0,236.0) scale(0.750)" fill="none" stroke="#73608F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></g>
+<text x="694" y="250" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="14.5" font-weight="700" fill="#0F172A">Scene / Player</text>
+<text x="670" y="274.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.0" fill="#475569">同一套移动积分 · 7 层 Body · 12 m 公开对话 · 施法前摇计时</text>
+</g>
+<g>
+<rect x="652" y="310" width="486" height="72" rx="14" fill="#F4F7FA" stroke="#B8C9DB" stroke-width="1.4"/>
+<rect x="653.5" y="324" width="3.5" height="44" rx="2" fill="#517092"/>
+<g transform="translate(668.0,326.0) scale(0.750)" fill="none" stroke="#517092" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18M3 7h18M6 7l-3 7a3 3 0 0 0 6 0L6 7zM18 7l-3 7a3 3 0 0 0 6 0l-3-7z"/></g>
+<text x="694" y="340" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="14.5" font-weight="700" fill="#0F172A">Intent.run/3  &amp;  Player.cast_spell/5</text>
+<text x="670" y="364.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.0" fill="#475569">工具 / 采矿 / 建造 / 合成 / 进食 / 施法的唯一角色意图入口</text>
+</g>
+<g>
+<rect x="652" y="400" width="486" height="62" rx="14" fill="#F4F8F5" stroke="#B5CFBE" stroke-width="1.4"/>
+<rect x="653.5" y="414" width="3.5" height="34" rx="2" fill="#4D7C62"/>
+<g transform="translate(668.0,416.0) scale(0.750)" fill="none" stroke="#4D7C62" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></g>
+<text x="694" y="430" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="14.5" font-weight="700" fill="#0F172A">VoxelRegion.World</text>
+<rect x="1066.3" y="414" width="59.7" height="20" rx="10" fill="#E4F0E8" stroke="#B5CFBE" stroke-width="1"/><text x="1096.2" y="427.5" text-anchor="middle" font-family="'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, monospace" font-size="10.5" font-weight="600" fill="#345744">唯一真值</text>
+<text x="670" y="454.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.0" fill="#475569">同一套 Access 权限 · EditBounds 编辑盒 · Harm 伤害许可</text>
+</g>
+<path d="M 895 202 L 895 220" fill="none" stroke="#5B6391" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow-indigo)"/>
+<path d="M 895 292 L 895 310" fill="none" stroke="#73608F" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow-violet)"/>
+<path d="M 895 382 L 895 400" fill="none" stroke="#4D7C62" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow-emerald)"/>
+<path d="M 526 164 L 652 164" fill="none" stroke="#4E7E78" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow-teal)"/>
+<path d="M 526 424 L 588 424 L 588 182 L 652 182" fill="none" stroke="#8C6181" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow-fuchsia)"/>
+<g><rect x="556.1" y="291.0" width="63.8" height="22" rx="11" fill="#FFFFFF" stroke="#BDC2DB" stroke-width="1.2"/><text x="588.0" y="306.0" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="11.0" font-weight="600" fill="#3E4469">同权接入</text></g>
+</svg>

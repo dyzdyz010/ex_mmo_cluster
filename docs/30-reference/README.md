@@ -4,7 +4,7 @@
 
 **收录标准**：被反复引用为既定前提、且不绑定某个已完成阶段的规范 / 契约 / 概览类文档。子组：`protocol/`（协议）·`engineering/`（工程手册）·`overview/`（架构概览）·`contracts/`（契约）。
 
-> 上层文档地图见 [`../README.md`](../README.md)。本层共 **27** 篇（按子系统分组）。
+> 上层文档地图见 [`../README.md`](../README.md)。本层共 **28** 篇（按子系统分组）。
 
 ## 索引
 
@@ -25,6 +25,7 @@
 - [`2026-04-20-movement-reference-audit.md`](engineering/2026-04-20-movement-reference-audit.md)
 - [`2026-04-27-物理尺寸约定.md`](engineering/2026-04-27-物理尺寸约定.md)
 - [`2026-06-25-voxel-world-production-architecture.md`](engineering/2026-06-25-voxel-world-production-architecture.md)
+- [`ci-and-voxim-fixtures.md`](engineering/ci-and-voxim-fixtures.md)
 - [`phoenix-phx-new-guidelines.md`](engineering/phoenix-phx-new-guidelines.md)
 - [`project-engineering-guide.md`](engineering/project-engineering-guide.md)
 - [`voxel_size.md`](engineering/voxel_size.md)

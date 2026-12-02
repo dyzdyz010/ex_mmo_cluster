@@ -319,7 +319,10 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
         ] do
       info = advance(ctx, tick)
 
-      assert [{:p1_install, operations}, {:p1_step, [{10, _, _}], [{10, _}], probes}] =
+      assert [
+               {:p1_install, operations},
+               {:p1_step, [{10, _, _, _, _, _}], [{10, _, _, _}], probes}
+             ] =
                native_events()
 
       assert operations == CollisionUpdates.operations(d.chunks)
@@ -506,7 +509,7 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
       assert {:mmo_reliable, ^who, 1, %Session.BodyState{status: 0, life: 100, protein_g: 100.0}} =
                next_output()
 
-      assert [{:p1_step, [{20, _, _}], _, [{:ok, _}, :not_found]}] = native_events()
+      assert [{:p1_step, [{20, _, _, _, _, _}], _, [{:ok, _}, :not_found]}] = native_events()
       advance(ctx, 3)
       events = outputs()
 
@@ -525,7 +528,9 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
       assert [{:p1_install, ops3} | steps] = native_events()
       assert length(steps) == 2
 
-      assert Enum.map(steps, fn {:p1_step, [{cid, _, _}], _, [:not_found, :not_found]} -> cid end)
+      assert Enum.map(steps, fn {:p1_step, [{cid, _, _, _, _, _}], _, [:not_found, :not_found]} ->
+               cid
+             end)
              |> Enum.sort() == [10, 20]
 
       assert ops3 == CollisionUpdates.operations(d3.chunks)
@@ -687,7 +692,7 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
     assert info.collision_revision == 2
 
     assert [{:p1_install, operations} | steps] = native_events()
-    assert Enum.sort(for {:p1_step, [{id, _, _}], _, _} <- steps, do: id) == [10, 20]
+    assert Enum.sort(for {:p1_step, [{id, _, _, _, _, _}], _, _} <- steps, do: id) == [10, 20]
     assert length(steps) == 2
 
     assert operations == CollisionUpdates.operations(d1.chunks)
@@ -813,7 +818,7 @@ defmodule SceneServer.Movement.VoximCollisionTimelineTest do
       info = advance(ctx, tick)
       assert info.character_count == 1
       assert hd(info.characters).processed_input_seq == tick - origin + 1
-      assert [{:p1_step, [{10, _, _}], _, _}] = native_events()
+      assert [{:p1_step, [{10, _, _, _, _, _}], _, _}] = native_events()
       events = outputs()
 
       if rem(tick, 3) == 0 do

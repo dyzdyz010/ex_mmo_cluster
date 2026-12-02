@@ -118,10 +118,10 @@ defmodule MmoContracts.SourceWireTest do
   end
 
   test "Hello 23：Hello 21/22 在线边界拒绝" do
-    assert Session.Codec.protocol_version() == 53
-    hello = %Session.Hello{protocol_version: 53, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+    assert Session.Codec.protocol_version() == 54
+    hello = %Session.Hello{protocol_version: 54, kernel_id: <<1::256>>, profile_id: <<2::256>>}
     {:ok, packet} = Session.Codec.encode(hello)
-    <<prefix::binary-size(9), 53::16, tail::binary>> = packet
+    <<prefix::binary-size(9), 54::16, tail::binary>> = packet
 
     for old <- [21, 22],
         do:

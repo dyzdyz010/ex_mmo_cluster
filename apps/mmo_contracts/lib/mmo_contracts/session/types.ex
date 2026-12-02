@@ -390,3 +390,51 @@ defmodule MmoContracts.Session.MarketResult do
   ]
   defstruct @enforce_keys
 end
+
+defmodule MmoContracts.Session.SpellEntry do
+  @moduledoc "全局系统功能 Hello50：角色云端法术书单条已保存咒语。"
+  @enforce_keys [:spell_id, :name, :program, :catalog_digest, :updated_at_ms]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.SkillBarSlot do
+  @moduledoc """
+  全局系统功能 Hello50：角色 9 格战斗技能栏单格定义。
+  kind: 0=Empty, 1=Tool (tool_id>0), 2=Preset (preset_id 1..64B), 3=Mine (spell_id>0)。
+  """
+  @enforce_keys [:kind, :tool_id, :spell_id, :preset_id]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.SpellBookState do
+  @moduledoc "全局系统功能 Hello50：服务端权威云端法术书与 9 格战斗技能栏完整快照。"
+  @enforce_keys [:identity, :request_id, :max_spells, :spells, :has_skill_bar, :skill_bar]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.SpellBookAction do
+  @moduledoc """
+  全局系统功能 Hello50：云端法术书与战斗技能栏上行操作。
+  action: 0=list, 1=create, 2=update, 3=delete, 4=save_skill_bar。
+  """
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :action,
+    :spell_id,
+    :name,
+    :catalog_digest,
+    :program,
+    :skill_bar
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.SpellBookResult do
+  @moduledoc """
+  全局系统功能 Hello50：与 SpellBookAction.request_id 关联的受理回执。
+  action: 0..4；status: 0=ok, 1=rejected。
+  """
+  @enforce_keys [:identity, :request_id, :action, :status, :reason, :spell_id, :updated_at_ms]
+  defstruct @enforce_keys
+end

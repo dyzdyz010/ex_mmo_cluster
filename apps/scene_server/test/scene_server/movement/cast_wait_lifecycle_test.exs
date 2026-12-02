@@ -468,8 +468,8 @@ defmodule SceneServer.Movement.CastWaitLifecycleTest do
   test "战斗范围关闭（combat_scope nil）时法杖光弹与取能照常前摇：真实 Player 按成本模型前摇并交 World 结算", c do
     assert c.config.combat_scope == nil
     refute MmoContracts.Harm.open?(c.config.combat_scope)
-    # 开户（玩家接纳同一出口）：497 084 850 mJ。
-    assert {:ok, %{energy_j: 497_084.85}} =
+    # 开户满灵能（玩家接纳同一出口，8ad4e841 起满槽 5 000 000 000 mJ）。
+    assert {:ok, %{energy_j: 5_000_000.0}} =
              World.send_caster_state(c.world, 1001, 0, {self(), c.identity})
 
     bolt_bytes = Base.decode16!(@bolt_hex, case: :lower)
@@ -516,7 +516,7 @@ defmodule SceneServer.Movement.CastWaitLifecycleTest do
          }
        ]
   test "法杖普攻固定前摇：真实 Player 按 basic_windup_s 0.3 s 完成 IR v2 光弹前摇", c do
-    assert {:ok, %{energy_j: 497_084.85}} =
+    assert {:ok, %{energy_j: 5_000_000.0}} =
              World.send_caster_state(c.world, 1001, 0, {self(), c.identity})
 
     [%{"basic_spell" => hex}] = c.holdables

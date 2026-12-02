@@ -309,7 +309,9 @@ defmodule SceneServer.Movement.Player do
         teleported_at_us: nil,
         teleport_reply: nil,
         # 热环境（全局 ambient_kelvin + 可选气候区），来自 World 快照的 property_context；身体按所在格取空气温度。
-        climate: nil
+        climate: nil,
+        # 周期身体快照落盘节流时间（monotonic ms）；死亡/受伤/进食/停机/移交仍立即同步落盘。
+        body_persisted_at_ms: 0
       })
 
     state =
@@ -1324,7 +1326,7 @@ defmodule SceneServer.Movement.Player do
       Map.merge(step, %{world_seq: step.seq, body_exchange_j: next.body_exchange_j})
     )
 
-    {:noreply, persist_body(%{next | body_heat: heat})}
+    {:noreply, persist_body_periodic(%{next | body_heat: heat}, false)}
   end
 
   def handle_info(
@@ -1780,13 +1782,31 @@ defmodule SceneServer.Movement.Player do
     persist_body(%{state | body_owned: true})
   end
 
+  # 周期落盘节流（5 秒）：常态行走时不每秒在 60 Hz 移动 owner 进程内同步 fsync PostgreSQL；
+  # 死亡/复活/受伤/进食/移交/停止等状态变更仍走 persist_body/1 立即同步落盘。
+  @body_periodic_persist_ms 5_000
+
   defp persist_body(%{body_owned: false} = state), do: state
   defp persist_body(%{transfer: :sealed} = state), do: state
 
   defp persist_body(state) do
     {store, opts} = state.body_store
     :ok = store.save(state.id, state.identity.session_epoch, Snapshot.encode(state), opts)
-    state
+    Map.put(state, :body_persisted_at_ms, System.monotonic_time(:millisecond))
+  end
+
+  defp persist_body_periodic(%{body_owned: false} = state, _force), do: state
+  defp persist_body_periodic(%{transfer: :sealed} = state, _force), do: state
+  defp persist_body_periodic(state, true), do: persist_body(state)
+
+  defp persist_body_periodic(state, false) do
+    now = System.monotonic_time(:millisecond)
+
+    if now - Map.get(state, :body_persisted_at_ms, 0) >= @body_periodic_persist_ms do
+      persist_body(state)
+    else
+      state
+    end
   end
 
   defp consume_food(state, artifact) do
@@ -1867,11 +1887,14 @@ defmodule SceneServer.Movement.Player do
         })
 
     state =
-      persist_body(%{
-        state
-        | body: body,
-          body_heat: %{q_j: 0.0, tissue_j: 0.0, max_contact_k: nil, sole_k: nil, immersed: 0.0}
-      })
+      persist_body_periodic(
+        %{
+          state
+          | body: body,
+            body_heat: %{q_j: 0.0, tissue_j: 0.0, max_contact_k: nil, sole_k: nil, immersed: 0.0}
+        },
+        body.status != before
+      )
 
     coherence = Body.coherence_factor(body)
     state = publish_movement_scale(state, body)
@@ -1947,13 +1970,18 @@ defmodule SceneServer.Movement.Player do
 
   defp actor_context(state) do
     {x, y, z} = state.state.position
+    eye = eye_position(state.state.position)
+    aim_eyes = predicted_aim_eyes(state, eye)
 
     %{
       player: self(),
       gate: state.gate,
       cid: state.id,
       identity: state.identity,
-      eye: eye_position(state.state.position),
+      eye: eye,
+      # 服务端权威预测眼点序列（首项为当前 simulation_tick 眼点，后续为沿已收缓冲移动输入在权威碰撞体上步进出的预测眼点），
+      # 用于消除客户端预测超前 lead_ticks (133 ms) 导致的移动/急停平行射线偏移；静止时仅含 [eye]。
+      aim_eyes: aim_eyes,
       position: {x, y, z},
       # 该确认位置对应的模拟 tick；只进 voxel_area_tool 观察日志。
       sim_tick: state.simulation_tick,
@@ -1970,6 +1998,130 @@ defmodule SceneServer.Movement.Player do
       # World 的分区准入按它区分玩家与 NPC 配额（`VoxelRegion.World.MagicAdmission`）。
       controller: controller(state)
     }
+  end
+
+  # 仅沿本进程权威碰撞世界与已收到的真实输入槽向前推演最多 8 步（+ 移动中至多 2 步在途输入延续），
+  # 绝不信任客户端自报坐标；角色静止且无待处理移动输入时零 NIF 开销、仅返回 [base_eye]。
+  @max_aim_predict_ticks 8
+  @max_aim_extrapolate_ticks 2
+
+  defp predicted_aim_eyes(
+         %{slots: %InputSlots{} = slots, origin: origin, updates: %{world: world}} = state,
+         base_eye
+       )
+       when origin != nil and world != nil do
+    pending = slots.pending
+    next_seq = slots.processed_input_seq + 1
+    {vx, vy, vz} = state.state.velocity
+    moving_now? = vx * vx + vy * vy + vz * vz > 1.0e-6
+
+    frames =
+      Enum.reduce_while(0..(@max_aim_predict_ticks - 1), [], fn offset, acc ->
+        case Map.fetch(pending, next_seq + offset) do
+          {:ok, frame} -> {:cont, [frame | acc]}
+          :error -> {:halt, acc}
+        end
+      end)
+      |> Enum.reverse()
+
+    has_motion_input? =
+      Enum.any?(frames, fn f -> f.axis_x != 0 or f.axis_z != 0 or f.action_flags != 0 end)
+
+    if not moving_now? and not has_motion_input? do
+      [base_eye]
+    else
+      travel = domain_at(state, state.simulation_tick).travel
+      profile = state.config.profile_tuple
+
+      step_one = fn current, tick, {ax, az, action_flags}, yaw ->
+        {_apply, movement_factor, input_limit} = movement_scale(state, tick)
+
+        due_impulses =
+          state.pending_impulses
+          |> Enum.filter(&(&1.apply_tick == tick))
+          |> Enum.sort_by(& &1.impulse_seq)
+          |> Enum.map(&{&1.impulse_ns, &1.source_kind})
+
+        [{_, result, _contacts, _energy}] =
+          state.updates.native.step_characters(world, profile, [
+            {state.id, pod(current), {ax, az, action_flags}, movement_factor, input_limit,
+             due_impulses}
+          ])
+
+        from_pod(state.updates.native.constrain_travel(pod(current), result, travel), yaw)
+      end
+
+      {after_pending, last_tick, last_input, last_yaw, mid_eye} =
+        frames
+        |> Enum.with_index(1)
+        |> Enum.reduce(
+          {state.state, state.simulation_tick, {0.0, 0.0, 0}, state.state.yaw, nil},
+          fn {frame, idx}, {cur, t, _, _, mid} ->
+            tick = t + 1
+            {x, z} = Movement.Codec.axes(frame)
+            next_state = step_one.(cur, tick, {x, z, frame.action_flags}, frame.yaw)
+
+            mid =
+              if idx == div(length(frames), 2), do: eye_position(next_state.position), else: mid
+
+            {next_state, tick, {x, z, 0}, frame.yaw, mid}
+          end
+        )
+
+      end_eye = eye_position(after_pending.position)
+
+      # 若仍在移动，沿最后输入再外推最多 2 步以覆盖 UDP 输入包与可靠流意图之间 1~2 tick 的在途相位差。
+      {evx, evy, evz} = after_pending.velocity
+      extra_steps = min(@max_aim_extrapolate_ticks, @max_aim_predict_ticks - length(frames))
+
+      extrapolated_eye =
+        if extra_steps > 0 and
+             (evx * evx + evy * evy + evz * evz > 1.0e-6 or last_input != {0.0, 0.0, 0}) do
+          extrap_input =
+            if frames == [] do
+              {x, z} =
+                Movement.Codec.axes(%Movement.InputFrame{
+                  input_seq: 0,
+                  axis_x: slots.axis_x,
+                  axis_z: slots.axis_z,
+                  yaw: slots.yaw,
+                  action_flags: 0
+                })
+
+              {x, z, 0}
+            else
+              last_input
+            end
+
+          {final_state, _} =
+            Enum.reduce(1..extra_steps, {after_pending, last_tick}, fn _, {cur, t} ->
+              tick = t + 1
+              {step_one.(cur, tick, extrap_input, last_yaw), tick}
+            end)
+
+          eye_position(final_state.position)
+        else
+          nil
+        end
+
+      [base_eye, end_eye, extrapolated_eye, mid_eye]
+      |> Enum.reject(&is_nil/1)
+      |> dedup_eyes()
+    end
+  end
+
+  defp predicted_aim_eyes(_state, base_eye), do: [base_eye]
+
+  defp dedup_eyes(eyes) do
+    Enum.reduce(eyes, [], fn {x, y, z} = eye, acc ->
+      if Enum.any?(acc, fn {ax, ay, az} ->
+           (x - ax) * (x - ax) + (y - ay) * (y - ay) + (z - az) * (z - az) < 1.0e-8
+         end) do
+        acc
+      else
+        acc ++ [eye]
+      end
+    end)
   end
 
   defp controller(%{kind: 1}), do: :npc

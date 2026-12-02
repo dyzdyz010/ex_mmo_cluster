@@ -57,6 +57,13 @@ defmodule MmoContracts.StateRegistry do
       app: :data_service,
       spec: "流通与经济系统决策稿 E3",
       note: "区域订单簿市场挂单与待领交付箱（PostgreSQL 真值）"
+    },
+    %{
+      holder: DataService.CharacterSpells,
+      state_class: :durable_authoritative,
+      app: :data_service,
+      spec: "Hello 50 云端法术书与战斗技能栏",
+      note: "角色个人已保存咒语（character_spells）与 9 格战斗技能栏（character_skill_bars）PostgreSQL 真值"
     }
   ]
 

@@ -489,9 +489,9 @@ defmodule SceneServer.Movement.VoximInstrumentationTest do
     assert distance <= start.profile.speed * ((after_us - before_us) / 1_000_000 + 1 / 60)
 
     steps = native_steps([])
-    jumps = for {arguments, result} <- steps, {10, _, {_, _, 1}} <- arguments, do: result
+    jumps = for {arguments, result} <- steps, {10, _, {_, _, 1}, _, _, _} <- arguments, do: result
     assert length(jumps) == 1
-    assert [{10, {_, {_, jump_speed, _}, 0}}] = hd(jumps)
+    assert [{10, {_, {_, jump_speed, _}, 0}, _, _}] = hd(jumps)
     assert jump_speed > 0.0
 
     IO.puts(
