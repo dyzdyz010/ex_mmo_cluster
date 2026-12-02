@@ -207,6 +207,8 @@ defmodule NpcServer.Body do
        origin: nil,
        sent: 0,
        yaw: 0,
+       # 权威最近一次确认的朝向（Session.State.yaw）；g=6 战斗出招先对齐此朝向再发 0x7D，避免 :facing 误拒。
+       confirmed_yaw: 0,
        position: nil,
        velocity: {0.0, 0.0, 0.0},
        # 已送出、权威还没处理的帧：[{seq, 是否带方向}]；限速用它推算这些帧生效后的速度。
@@ -225,6 +227,8 @@ defmodule NpcServer.Body do
        # path = :planning | 剩余要走到的水平点（末项恒为 target），from = 当前这一段的起点，
        # mark = {position, tick}：上次挪动超过 @stall_m 时的位置与 tick。
        move: nil,
+       # 等待权威确认转向后发出的 g=6 战斗出招：%{id, tool_id, direction, target_yaw, ready_seq}；nil = 没有。
+       pending_strike: nil,
        # 在途世界事务：id => verb（施法同样登记在这里，终态只按这张表收尾）。
        world: %{},
        # 在途施放的请求：id => request（world 里同一 id 是 :cast_spell）；取消用其中最早提交的那次（同一 client_intent_seq，
@@ -321,6 +325,8 @@ defmodule NpcServer.Body do
         origin: nil,
         sent: 0,
         yaw: 0,
+        # 权威最近一次确认的朝向（Session.State.yaw）；g=6 战斗出招先对齐此朝向再发 0x7D，避免 :facing 误拒。
+        confirmed_yaw: 0,
         position: nil,
         velocity: {0.0, 0.0, 0.0},
         inflight: [],
@@ -334,6 +340,21 @@ defmodule NpcServer.Body do
     }
 
     state = lose_replies(state, replies)
+
+    state =
+      case state.pending_strike do
+        nil ->
+          state
+
+        pending ->
+          emit(%{state | pending_strike: nil}, %{
+            id: pending.id,
+            verb: :strike,
+            status: :rejected,
+            reason: :session_lost,
+            data: nil
+          })
+      end
 
     case state.move do
       nil ->
@@ -793,11 +814,13 @@ defmodule NpcServer.Body do
         state
         | position: session.position,
           velocity: session.velocity,
+          confirmed_yaw: session.yaw,
           tick: server_tick,
           processed: processed,
           inflight: Enum.drop_while(state.inflight, fn {seq, _} -> seq <= processed end)
       }
       |> finish_move()
+      |> finish_pending_strike()
 
     state =
       state
@@ -843,6 +866,7 @@ defmodule NpcServer.Body do
       balances: state.balances,
       pending:
         if(state.move, do: [Map.take(state.move, [:id, :verb])], else: []) ++
+          if(state.pending_strike, do: [%{id: state.pending_strike.id, verb: :strike}], else: []) ++
           for({id, verb} <- Enum.sort(state.world), do: %{id: id, verb: verb})
     }
   end
@@ -951,6 +975,15 @@ defmodule NpcServer.Body do
 
         {%{state | move: move}, if(aim, do: steer(aim, target), else: {0, 0, state.yaw}), limit}
     end
+  end
+
+  defp steering(%{move: nil, pending_strike: %{target_yaw: yaw} = pending} = state, due) do
+    pending =
+      if pending.ready_seq == nil,
+        do: %{pending | ready_seq: max(state.sent, due) + 1},
+        else: pending
+
+    {%{state | pending_strike: pending}, {0, 0, yaw}, 0.0}
   end
 
   defp steering(state, _due), do: {state, {0, 0, state.yaw}, 0.0}
@@ -1197,6 +1230,55 @@ defmodule NpcServer.Body do
         mark: nil
       })
 
+  # g=6 近战/范围战斗招式：按 target_id（AOI 可见人物）或水平 direction 解出水平单位方向；
+  # 若权威 confirmed_yaw 与目标朝向偏差超过 ~10°，先发零位移转向帧待权威确认后再投递 0x7D g=6（不绕过 AreaTool 朝向校验）。
+  defp apply_command(state, %{id: id, verb: :strike, tool_id: tool} = command)
+       when is_integer(tool) and tool > 0 do
+    case resolve_strike_direction(state, command) do
+      {:ok, {hx, _, hz} = direction} ->
+        target_yaw = yaw_for(hx, hz)
+
+        if state.pending_strike == nil and
+             abs(Session.Codec.yaw_delta(state.confirmed_yaw, target_yaw)) <= 1820 do
+          submit_strike(state, id, tool, direction)
+        else
+          state =
+            case state.pending_strike do
+              nil ->
+                state
+
+              old ->
+                emit(%{state | pending_strike: nil}, %{
+                  id: old.id,
+                  verb: :strike,
+                  status: :rejected,
+                  reason: :replaced,
+                  data: nil
+                })
+            end
+
+          %{
+            state
+            | pending_strike: %{
+                id: id,
+                tool_id: tool,
+                direction: direction,
+                target_yaw: target_yaw,
+                ready_seq: nil
+              }
+          }
+        end
+
+      {:error, :invalid_command} ->
+        log_rejected(state.cid, id, "verb=strike", :invalid_command)
+        invalid(state, command)
+
+      {:error, reason} ->
+        log_rejected(state.cid, id, "verb=strike", reason)
+        emit(state, %{id: id, verb: :strike, status: :rejected, reason: reason, data: nil})
+    end
+  end
+
   # 世界写意图：拼成线解码同形的 {kind, request}；需按眼点补方向而位置还不知道（claim 后、首个 ACK 前）时回 invalid_session。
   defp apply_command(state, %{id: id, verb: verb} = command) when verb in @world_verbs do
     eye = state.position && Player.eye_position(state.position)
@@ -1292,6 +1374,65 @@ defmodule NpcServer.Body do
 
   # Brain 是可插拔的外部输入（含 LLM）：不合法的命令回报为拒绝，不让 Body 崩溃。
   defp apply_command(state, command), do: invalid(state, command)
+
+  defp finish_pending_strike(%{pending_strike: nil} = state), do: state
+
+  defp finish_pending_strike(
+         %{pending_strike: %{ready_seq: seq} = pending, processed: processed} = state
+       )
+       when is_integer(seq) and processed >= seq do
+    submit_strike(%{state | pending_strike: nil}, pending.id, pending.tool_id, pending.direction)
+  end
+
+  defp finish_pending_strike(state), do: state
+
+  defp resolve_strike_direction(state, %{target_id: target_id})
+       when is_integer(target_id) and target_id > 0 do
+    cond do
+      state.position == nil ->
+        {:error, :invalid_session}
+
+      entity = Map.get(state.entities, target_id) ->
+        dir =
+          WorldRequest.horizontal_toward(state.position, entity.position) ||
+            Session.Codec.yaw_forward(state.confirmed_yaw)
+
+        {:ok, dir}
+
+      true ->
+        {:error, :target_not_visible}
+    end
+  end
+
+  defp resolve_strike_direction(_state, %{direction: dir}) when dir != nil do
+    case WorldRequest.horizontal_unit(dir) do
+      nil -> {:error, :invalid_command}
+      unit -> {:ok, unit}
+    end
+  end
+
+  defp resolve_strike_direction(_state, _command), do: {:error, :invalid_command}
+
+  defp submit_strike(state, id, tool_id, direction) do
+    context = %{seq: state.request_seq + 1, scene_id: state.scene_id, eye: nil}
+
+    case WorldRequest.build(%{verb: :strike, tool_id: tool_id, direction: direction}, context) do
+      nil ->
+        log_rejected(state.cid, id, "verb=strike", :invalid_command)
+        emit(state, %{id: id, verb: :strike, status: :rejected, reason: :invalid_command, data: nil})
+
+      intent ->
+        submit(state, id, intent)
+
+        %{
+          state
+          | request_seq: state.request_seq + 1,
+            world: Map.put(state.world, id, :strike)
+        }
+    end
+  end
+
+  defp yaw_for(hx, hz), do: rem(round(:math.atan2(hz, hx) * 65536 / (2 * :math.pi())) + 65536, 65536)
 
   # 关注命令的结果带本角色的采样版本（自身 tick、场景、会话代次）。
   defp attention_result(state, command, {:ok, attention, data}) do

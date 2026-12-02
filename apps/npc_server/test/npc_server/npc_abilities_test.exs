@@ -73,6 +73,8 @@ defmodule NpcServer.NpcAbilitiesTest do
            material: 11
          }
        }},
+      {"strike", %{"tool_id" => 1, "target_id" => 99, "direction" => [3, 0, 4]},
+       %{verb: :strike, tool_id: 1, target_id: 99, direction: {0.6, 0.0, 0.8}}},
       {"dismantle", %{"tool_id" => 1, "target" => leaf},
        %{
          verb: :dismantle,
@@ -461,7 +463,7 @@ defmodule NpcServer.NpcAbilitiesTest do
   end
 
   test "the Demo LLM profile projects exactly the hand-listed tools; dialogue follows its own group" do
-    assert ~w(move_to stop teleport_to_spawn probe_toward probe_cell use_tool dismantle place attach detach prefab look survey inspect query_balances read_catalog find_route remember recall search_memory set_plan) ==
+    assert ~w(move_to stop teleport_to_spawn probe_toward probe_cell use_tool strike dismantle place attach detach prefab look survey inspect query_balances read_catalog find_route remember recall search_memory set_plan) ==
              Enum.map(Abilities.tools(@demo), & &1.name)
 
     llm = %{goal: "g", endpoint: %{model: "m"}} |> Map.merge(@demo)
@@ -472,7 +474,7 @@ defmodule NpcServer.NpcAbilitiesTest do
       balances: nil
     }
 
-    assert ~w(move_to stop teleport_to_spawn probe_toward probe_cell use_tool dismantle place attach detach prefab look survey inspect query_balances read_catalog find_route remember recall search_memory set_plan wait) ==
+    assert ~w(move_to stop teleport_to_spawn probe_toward probe_cell use_tool strike dismantle place attach detach prefab look survey inspect query_balances read_catalog find_route remember recall search_memory set_plan wait) ==
              Enum.map(NpcServer.Brain.Llm.body(llm, observation, []).tools, & &1.name)
 
     # instructions 只依赖 profile 的工具表：不点名被 groups 裁掉的工具（Demo 没有 :attend 组，也没配技能）。
@@ -481,7 +483,7 @@ defmodule NpcServer.NpcAbilitiesTest do
     pruned =
       Enum.map(Abilities.entries(@full), & &1.name) --
         String.split(
-          "move_to stop teleport_to_spawn probe_toward probe_cell use_tool dismantle place attach detach prefab look survey inspect query_balances read_catalog find_route remember recall search_memory set_plan"
+          "move_to stop teleport_to_spawn probe_toward probe_cell use_tool strike dismantle place attach detach prefab look survey inspect query_balances read_catalog find_route remember recall search_memory set_plan"
         )
 
     assert "get_aim" in pruned and "design_house" in pruned

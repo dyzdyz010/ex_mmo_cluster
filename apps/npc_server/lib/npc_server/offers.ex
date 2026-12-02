@@ -128,6 +128,7 @@ defmodule NpcServer.Offers do
 
     # —— withheld：不给 NPC ——
     "probe_cell" => {:withheld, "MindCore 按宏格直瞄辅助，旧 Offers 走 gather 内部 probe_toward。"},
+    "strike" => {:withheld, "MindCore g=6 近战/范围战斗招式，旧 Offers 无战斗调用方。"},
     "dismantle" => {:withheld, "批 2 前不开放：对象（只列自己放的）要从 Life 的建筑栏生成。"},
     # inspect 不随其它感知原语归 inside（稿 A §4 初稿的说法）：统一形态里没有任何技能调用它，归 inside 就是登记了一个不存在的用法。
     "inspect" => {:withheld, "批 2 前不开放：统一形态里还没有调用方，批 2 作为点火 / 加热等对象的来源接入。"},

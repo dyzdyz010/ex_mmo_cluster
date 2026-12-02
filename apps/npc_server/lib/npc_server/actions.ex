@@ -171,6 +171,32 @@ defmodule NpcServer.Actions do
         build: &target_command(:use_tool, &1, &2)
       },
       %{
+        name: "strike",
+        group: :act,
+        description:
+          "用近战或范围战斗工具 tool_id（如 22 近战击打、23 前方重击，target_mode 为 object 或 direction）沿水平朝向发动一次 g=6 球形判定出招；" <>
+            "可传附近人物 target_id 由 Body 自动转身瞄准对方，或直接给水平方向 direction [dx, dy, dz]（两者至少给一个）。" <>
+            "只作用于人物，不破坏方块；成功返回 data.seq 与受击回执列表 data.receipts（打空时 receipts 为空）。",
+        en_description:
+          "Perform a melee or area combat strike (granularity 6) with combat tool_id (target_mode 'object' or 'direction', e.g., 22 melee or 23 area heavy strike). " <>
+            "Pass a nearby character's target_id to automatically face and aim at them, or a horizontal direction [dx, dy, dz] (at least one required). " <>
+            "Body aligns yaw toward the strike direction before executing. Only affects characters, never blocks. " <>
+            "Done: committed by the World (data.seq, data.receipts; empty receipts means a clean miss). Refusals come unchanged from authority (invalid_tool, facing, tool_cooldown, combat_not_permitted, target_not_visible).",
+        done: "World 已结算（data.seq，data.receipts 为受击人物回执列表，打空为空列表）；被拒时 reason 原样来自权威。",
+        params: [
+          tool_id: :belt,
+          target_id: {:nullable, :integer},
+          direction: {:nullable, vector}
+        ],
+        sem: %{tool_id: :tool, target_id: :person, direction: :direction},
+        result_schema: %{},
+        build: fn %{tool_id: tool, target_id: target_id, direction: direction}, _ ->
+          base = %{verb: :strike, tool_id: tool}
+          base = if is_integer(target_id), do: Map.put(base, :target_id, target_id), else: base
+          if direction != nil, do: Map.put(base, :direction, unit(direction)), else: base
+        end
+      },
+      %{
         name: "dismantle",
         group: :act,
         description:

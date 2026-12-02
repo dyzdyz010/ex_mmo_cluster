@@ -25,8 +25,8 @@ defmodule NpcServer.NpcWorldCoverageTest do
 
   # World `:character_intent` → 已接入的 `NpcServer.Abilities` 能力名列表。
   @world_intent_abilities %{
-    tool_intent: ["probe_toward", "use_tool", "dismantle"],
-    body_tool: ["use_tool"],
+    tool_intent: ["probe_toward", "use_tool", "strike", "dismantle"],
+    body_tool: ["use_tool", "strike"],
     prepare_cast: ["cast_spell"],
     authorize_cast: ["cast_spell"],
     cancel_cast: ["cancel_cast"],

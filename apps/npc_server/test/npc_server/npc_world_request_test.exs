@@ -80,6 +80,34 @@ defmodule NpcServer.NpcWorldRequestTest do
       assert WorldRequest.build(cmd, %{@context | eye: {23.5, 518.5, 23.5}}) == nil
     end
 
+    test "a1 g=6 战斗招式 strike 拼出合法 0x7D g=6 帧（水平归一化，纯竖直方向显式拒绝）" do
+      assert {:voxel_tool_intent, req} =
+               WorldRequest.build(
+                 %{verb: :strike, tool_id: 23, direction: {3.0, 5.0, 4.0}},
+                 @context
+               )
+
+      assert req.action == 1
+      assert req.tool_id == 23
+      assert req.granularity == 6
+      assert req.micro == {0, 0, 0}
+      assert req.owner == {0, 0}
+      assert req.incarnation == 0
+      assert req.material == 0
+      assert req.beacon_id == ""
+      assert {hx, hy, hz} = req.direction
+      assert hy == 0.0
+      assert_in_delta hx, 0.6, 1.0e-9
+      assert_in_delta hz, 0.8, 1.0e-9
+      assert Codec.intent?({:voxel_tool_intent, req})
+
+      # 纯竖直方向没有水平出招朝向，显式返回 nil
+      assert WorldRequest.build(
+               %{verb: :strike, tool_id: 22, direction: {0.0, 1.0, 0.0}},
+               @context
+             ) == nil
+    end
+
     test "a1 地形格 g0（负 micro）与附件 g3（非零 owner）按探测返回的身份寻址" do
       same(
         "7D" <>

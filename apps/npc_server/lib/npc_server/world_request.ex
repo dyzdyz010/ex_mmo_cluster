@@ -18,6 +18,8 @@ defmodule NpcServer.WorldRequest do
   alias MmoContracts.Voxel.Codec
 
   @tool %{probe_toward: 0, use_tool: 1, dismantle: 2}
+  # 战斗招式（g=6 球形判定区）复用 0x7D action=1；水平朝向最小长度与 AreaTool.@vertical 同口径。
+  @vertical 1.0e-6
   @production %{place: 1, scoop: 2, pour: 3}
   # 合成与进食不读坐标与工具（World 生产意图 action 4 / 5），与玩家客户端同样填零坐标与 1 号工具。
   @inventory %{craft: 4, eat: 5}
@@ -30,7 +32,7 @@ defmodule NpcServer.WorldRequest do
   # 工具目标句柄里进请求的身份字段（与 0x7D 线帧同名）。
   @handle [:micro, :incarnation, :owner, :material, :granularity]
   @verbs Enum.flat_map([@tool, @production, @inventory, @attachment, @prefab], &Map.keys/1) ++
-           [:cast_spell]
+           [:strike, :cast_spell]
 
   @type context :: %{
           seq: pos_integer(),
@@ -87,6 +89,21 @@ defmodule NpcServer.WorldRequest do
   end
 
   @doc """
+  水平朝向单位向量 `{hx, 0.0, hz}`（自 `from` 指向 `to`，单位米）；水平距离短于 `1.0e-6` 返回 nil。
+  与 `VoxelRegion.World.AreaTool` 的水平判定球朝向同口径。
+  """
+  def horizontal_toward({fx, _fy, fz}, {tx, _ty, tz}), do: horizontal_unit({tx - fx, 0.0, tz - fz})
+  def horizontal_toward(_, _), do: nil
+
+  @doc "将任意三维向量投影到水平面并归一化为 `{hx, 0.0, hz}`；水平分量短于 `1.0e-6` 返回 nil。"
+  def horizontal_unit({dx, dy, dz}) when is_number(dx) and is_number(dy) and is_number(dz) do
+    length = :math.sqrt(dx * dx + dz * dz)
+    if length >= @vertical, do: {dx / length, 0.0, dz / length}
+  end
+
+  def horizontal_unit(_), do: nil
+
+  @doc """
   前摇中取消施法：`build/2` 拼出的施放请求换 action 2 与本次 request_id（`context.seq`），client_intent_seq 不变——
   角色 owner 按 `{identity, client_intent_seq}` 找到这次施法（与玩家客户端再按 M 发的同一帧）。
   """
@@ -104,6 +121,25 @@ defmodule NpcServer.WorldRequest do
       do:
         {:voxel_tool_intent,
          common(context, Map.merge(fields, %{action: @tool[verb], tool_id: tool, beacon_id: ""}))}
+  end
+
+  # g=6 战斗招式（单体段 object / 范围段 direction）：不依赖射线探测，填零坐标与无提示 owner {0,0}/incarnation 0，
+  # 方向投影到水平单位向量；完整约束由 Codec.tool_intent?/1 与 AreaTool 统一裁决。
+  defp shape(%{verb: :strike, tool_id: tool, direction: dir}, context) when is_integer(tool) do
+    if direction = horizontal_unit(dir) do
+      {:voxel_tool_intent,
+       common(context, %{
+         action: 1,
+         tool_id: tool,
+         direction: direction,
+         micro: {0, 0, 0},
+         incarnation: 0,
+         owner: {0, 0},
+         material: 0,
+         granularity: 6,
+         beacon_id: ""
+       })}
+    end
   end
 
   defp shape(
