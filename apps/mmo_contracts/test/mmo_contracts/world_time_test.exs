@@ -91,4 +91,72 @@ defmodule MmoContracts.WorldTimeTest do
       assert error.message =~ inspect(raw)
     end
   end
+
+  test "hour_of_day 与客户端对账并在纪元前保持非负" do
+    assert_in_delta WorldTime.hour_of_day(@epoch), 6.0, 1.0e-12
+    assert_in_delta WorldTime.hour_of_day(@epoch + 150 * @sec), 7.0, 1.0e-12
+    assert_in_delta WorldTime.hour_of_day(@epoch + 45 * 60 * @sec), 0.0, 1.0e-12
+    assert_in_delta WorldTime.hour_of_day(@epoch - 150 * @sec), 5.0, 1.0e-12
+    # 纪元前 3000 秒 × 24 = -20 小时，06:00 - 20h = 前一日 10:00（绝不为负）。
+    assert_in_delta WorldTime.hour_of_day(@epoch - 3000 * @sec), 10.0, 1.0e-12
+  end
+
+  test "天气分钟与平年日历手算小例（VoxelWeatherTests.Calendar）" do
+    assert WorldTime.weather_minute(@epoch, @epoch, 12) == 0
+    assert WorldTime.weather_minute(@epoch + 4_999_999, @epoch, 12) == 0
+    assert WorldTime.weather_minute(@epoch + 5_000_000, @epoch, 12) == 1
+    assert WorldTime.weather_minute(@epoch + 7_200_000_000, @epoch, 12) == 1440
+    assert_in_delta WorldTime.weather_minutes(@epoch + 7_500_000, @epoch, 12), 1.5, 1.0e-12
+
+    assert WorldTime.month_of_minute(90, 0) == 3
+    assert WorldTime.month_of_minute(90, 43_199) == 3
+    assert WorldTime.month_of_minute(90, 43_200) == 4
+    assert WorldTime.month_of_minute(90, 395_999) == 11
+    assert WorldTime.month_of_minute(90, 396_000) == 0
+    assert WorldTime.month_of_minute(90, 525_600) == 3
+    assert WorldTime.month_of_minute(119, 1439) == 3
+    assert WorldTime.month_of_minute(119, 1440) == 4
+    assert WorldTime.month_of_minute(0, 58 * 1440) == 1
+    assert WorldTime.month_of_minute(0, 59 * 1440) == 2
+  end
+
+  test "calendar_rate = 1 按真实 UTC 公历查月并正确处理 2028 闰年 2/29 与 3/1（陷阱 A/B）" do
+    # 2028-02-28T00:00:00Z = Unix 1_835_308_800 秒（闰年）
+    feb28_us = 1_835_308_800 * 1_000_000
+    w_mul = 12
+    # 真实 1 天 = 86400 s → 天气分钟 = 86400 * 12 / 60 = 17280
+    one_real_day_wmin = 17_280
+
+    # 2028-02-28（0）、2028-02-29（+1 真实日）均属 2 月（下标 1）；2028-03-01（+2 真实日）进入 3 月（下标 2）。
+    assert WorldTime.calendar_month(feb28_us, w_mul, 1, 90, 0) == 1
+    assert WorldTime.calendar_month(feb28_us, w_mul, 1, 90, one_real_day_wmin) == 1
+    assert WorldTime.calendar_month(feb28_us, w_mul, 1, 90, 2 * one_real_day_wmin - 1) == 1
+    assert WorldTime.calendar_month(feb28_us, w_mul, 1, 90, 2 * one_real_day_wmin) == 2
+
+    # 2028-03-01 为闰年第 60 日（0 起），按 365/366 缩放（忠实复现 C++ CalendarDayOfYear）。
+    doy_mar1 = WorldTime.calendar_day_of_year(feb28_us, w_mul, 1, 90, 2 * one_real_day_wmin)
+    assert_in_delta doy_mar1, 60.0 * 365.0 / 366.0, 1.0e-9
+
+    # calendar_rate = 240（Test-only 加速）按平年倍率换算。
+    assert WorldTime.calendar_month(@epoch, 12, 240, 90, 2160) == 4
+  end
+
+  test "test_positive_int! 与 test_non_neg_int! 解析正常值与拒绝非法值" do
+    assert WorldTime.test_positive_int!("VOXIM_TEST_DAY_CLOCK_MULTIPLIER", nil, 24) == 24
+    assert WorldTime.test_positive_int!("VOXIM_TEST_DAY_CLOCK_MULTIPLIER", "48", 24) == 48
+    assert WorldTime.test_non_neg_int!("VOXIM_TEST_CALENDAR_CLOCK_MULTIPLIER", nil, 1) == 1
+    assert WorldTime.test_non_neg_int!("VOXIM_TEST_CALENDAR_CLOCK_MULTIPLIER", "0", 1) == 0
+
+    for bad <- ["0", "-1", "abc", "12.5"] do
+      assert_raise ArgumentError, fn ->
+        WorldTime.test_positive_int!("VOXIM_TEST_DAY_CLOCK_MULTIPLIER", bad, 24)
+      end
+    end
+
+    for bad <- ["-1", "abc", "1.0"] do
+      assert_raise ArgumentError, fn ->
+        WorldTime.test_non_neg_int!("VOXIM_TEST_CALENDAR_CLOCK_MULTIPLIER", bad, 1)
+      end
+    end
+  end
 end

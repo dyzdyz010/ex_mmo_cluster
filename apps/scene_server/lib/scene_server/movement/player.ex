@@ -310,6 +310,9 @@ defmodule SceneServer.Movement.Player do
         teleport_reply: nil,
         # 热环境（全局 ambient_kelvin + 可选气候区），来自 World 快照的 property_context；身体按所在格取空气温度。
         climate: nil,
+        # 权威天气缓存（Hello 55：{WorldClock, WeatherFrame} | nil）与上次发出的时钟，用于只在时钟变化或首次/移交激活时发 WorldClock。
+        weather: Keyword.get(opts, :weather),
+        last_weather_clock: nil,
         # 周期身体快照落盘节流时间（monotonic ms）；死亡/受伤/进食/停机/移交仍立即同步落盘。
         body_persisted_at_ms: 0
       })
@@ -671,6 +674,7 @@ defmodule SceneServer.Movement.Player do
     state =
       %{state | transfer: nil, deferred: [], body_owned: true}
       |> register_body_contact()
+      |> send_weather(true)
       |> advance()
       |> publish()
       # 移交后的新 owner 在激活时接替在场（旧 owner seal 时已推 :absent；World 按 pid 登记，先后无关）。
@@ -957,6 +961,23 @@ defmodule SceneServer.Movement.Player do
 
   def handle_info({:windup_disrupted, _, _}, state), do: {:noreply, state}
 
+  # 权威天气帧推送（Hello 55，由 Scene 从 :pg 转发）：未锚定或移交准备态只缓存不提前发包；锚定且活跃时下发到 :control 流。
+  def handle_info(
+        {:weather_update, %Session.WorldClock{} = clock, %Session.WeatherFrame{} = frame},
+        state
+      ) do
+    state = %{state | weather: {clock, frame}}
+
+    state =
+      if state.state != nil and state.transfer == nil and state.failure == nil do
+        send_weather(state, false)
+      else
+        state
+      end
+
+    {:noreply, state}
+  end
+
   # 传送信标：World 校验开始 → 读条；读条起点记下，移动超过 0.25 m 即打断（`interrupt_channel/1`）。
   def handle_info(
         {:beacon_prepared, key, result},
@@ -1197,6 +1218,8 @@ defmodule SceneServer.Movement.Player do
               state: spawned,
               profile: state.config.profile
             })
+
+            state = send_weather(state, true)
 
             reliable(
               state,
@@ -3414,6 +3437,19 @@ defmodule SceneServer.Movement.Player do
       do: CollisionStream.set_simulation_windows(state.stream, windows)
 
     state
+  end
+
+  # 向人类玩家客户端在有序 :control 流下发权威世界钟与天气帧（Hello 55）；NPC（kind == 1）由 NpcServer.Runtime 直接只读采样，不走控制流。
+  defp send_weather(%{kind: 1} = state, _force_clock?), do: state
+  defp send_weather(%{weather: nil} = state, _force_clock?), do: state
+
+  defp send_weather(%{weather: {clock, frame}} = state, force_clock?) do
+    if force_clock? or clock != state.last_weather_clock do
+      reliable(state, :control, %{clock | identity: state.identity})
+    end
+
+    reliable(state, :control, %{frame | identity: state.identity})
+    %{state | last_weather_clock: clock}
   end
 
   defp pod(state), do: {state.position, state.velocity, state.grounded}

@@ -26,6 +26,10 @@ defmodule MmoContracts.WorldTime do
 
   @minute_us 60_000_000
   @day_us 24 * 60 * @minute_us
+  @minutes_per_day 1440
+  @days_per_year 365
+  # 平年月界（Voxim Docs/Weather.md §4.7.2）：月 m（0..11）为满足 month_start[m] <= 年内日 的最大 m。
+  @month_starts {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365}
 
   @params %{epoch_us: 1_792_972_800_000_000, game0: 6 * 60 * @minute_us, rate: 24}
 
@@ -35,6 +39,14 @@ defmodule MmoContracts.WorldTime do
   @doc "游戏时间（微秒，自游戏零点起，可为负）。"
   def game_us(t_us, %{epoch_us: epoch_us, game0: game0, rate: rate} \\ @params),
     do: game0 + (t_us - epoch_us) * rate
+
+  @doc "昼夜日内小时（浮点数 `[0.0, 24.0)`），向下取整除模，纪元前亦无负数缺陷。"
+  @spec hour_of_day(integer(), map()) :: float()
+  def hour_of_day(t_us, params \\ @params) do
+    game_us(t_us, params)
+    |> Integer.mod(@day_us)
+    |> Kernel./(3_600_000_000.0)
+  end
 
   @doc "昼夜日号 `day`、日内分钟 `minute_of_day`（0..1439）与星期 `weekday`（0..6，`day` 对 7 取模）。"
   def at(t_us, params \\ @params) do
@@ -46,6 +58,89 @@ defmodule MmoContracts.WorldTime do
       minute_of_day: game |> Integer.mod(@day_us) |> div(@minute_us),
       weekday: Integer.mod(day, 7)
     }
+  end
+
+  @doc "天气分钟（整数，向下取整）；`t_us >= epoch_us` 时与客户端 `WeatherMinute` 逐位一致。"
+  @spec weather_minute(integer(), integer(), pos_integer()) :: integer()
+  def weather_minute(t_us, epoch_us, weather_rate)
+      when is_integer(t_us) and is_integer(epoch_us) and is_integer(weather_rate) and
+             weather_rate > 0 do
+    Integer.floor_div((t_us - epoch_us) * weather_rate, @minute_us)
+  end
+
+  @doc "天气分钟（连续浮点），供段内求值使用。"
+  @spec weather_minutes(integer(), integer(), pos_integer()) :: float()
+  def weather_minutes(t_us, epoch_us, weather_rate)
+      when is_integer(t_us) and is_integer(epoch_us) and is_integer(weather_rate) and
+             weather_rate > 0 do
+    (t_us - epoch_us) * weather_rate / @minute_us
+  end
+
+  @doc "365 日平年月下标 `0..11`（`Voxim Docs/Weather.md §4.7.2`）。"
+  @spec month_of_minute(integer(), integer()) :: 0..11
+  def month_of_minute(epoch_day_of_year, minute)
+      when is_integer(epoch_day_of_year) and is_integer(minute) do
+    day =
+      Integer.mod(Integer.floor_div(minute, @minutes_per_day) + epoch_day_of_year, @days_per_year)
+
+    month_for_day(day, 0)
+  end
+
+  @doc """
+  按气候年历倍率求月下标 `0..11`（与 `VoxelWeather.cpp::CalendarMonthOfMinute` 逐位对齐）：
+  - `calendar_rate == 0`：沿用天气时钟（365 日平年）；
+  - `calendar_rate == 1`：按真实 UTC 公历取月（含闰年）；
+  - `calendar_rate > 1`：按加速倍率换算至 365 日平年。
+  """
+  @spec calendar_month(integer(), pos_integer(), non_neg_integer(), integer(), integer()) :: 0..11
+  def calendar_month(_epoch_us, _weather_rate, calendar_rate, epoch_day_of_year, minute)
+      when is_integer(calendar_rate) and calendar_rate <= 0 do
+    month_of_minute(epoch_day_of_year, minute)
+  end
+
+  def calendar_month(epoch_us, weather_rate, 1, _epoch_day_of_year, minute)
+      when is_integer(epoch_us) and is_integer(weather_rate) and weather_rate > 0 and
+             is_integer(minute) do
+    epoch_sec = Integer.floor_div(epoch_us, 1_000_000)
+    delta_sec = div(minute * 60, weather_rate)
+    DateTime.from_unix!(epoch_sec + delta_sec).month - 1
+  end
+
+  def calendar_month(_epoch_us, weather_rate, calendar_rate, epoch_day_of_year, minute)
+      when is_integer(weather_rate) and weather_rate > 0 and is_integer(calendar_rate) and
+             calendar_rate > 1 and is_integer(minute) do
+    cal_minute = div(minute * calendar_rate, weather_rate)
+    month_of_minute(epoch_day_of_year, cal_minute)
+  end
+
+  @doc """
+  按气候年历倍率求连续年内日 `[0.0, 365.0)`（与 `VoxelWeather.cpp::CalendarDayOfYear` 对齐）。
+  闰年下 `calendar_rate == 1` 将 `[0, 366)` 线性缩放至 `[0, 365)` 以匹配 365 项逐日序列。
+  """
+  @spec calendar_day_of_year(integer(), pos_integer(), non_neg_integer(), integer(), number()) ::
+          float()
+  def calendar_day_of_year(_epoch_us, _weather_rate, calendar_rate, epoch_day_of_year, minute)
+      when is_integer(calendar_rate) and calendar_rate <= 0 do
+    fmod_pos(minute / @minutes_per_day + epoch_day_of_year, 365.0)
+  end
+
+  def calendar_day_of_year(epoch_us, weather_rate, 1, _epoch_day_of_year, minute)
+      when is_integer(epoch_us) and is_integer(weather_rate) and weather_rate > 0 do
+    real_sec = epoch_us * 1.0e-6 + minute * 60.0 / weather_rate
+    whole_sec = floor(real_sec)
+    frac_sec = real_sec - whole_sec
+    dt = DateTime.from_unix!(whole_sec)
+    year_days = if Calendar.ISO.leap_year?(dt.year), do: 366.0, else: 365.0
+    year_start = DateTime.new!(Date.new!(dt.year, 1, 1), ~T[00:00:00], "Etc/UTC")
+    day_in_year = (DateTime.diff(dt, year_start, :second) + frac_sec) / 86_400.0
+    fmod_pos(day_in_year * (365.0 / year_days), 365.0)
+  end
+
+  def calendar_day_of_year(_epoch_us, weather_rate, calendar_rate, epoch_day_of_year, minute)
+      when is_integer(weather_rate) and weather_rate > 0 and is_integer(calendar_rate) and
+             calendar_rate > 1 do
+    cal_minute = minute * calendar_rate / weather_rate
+    fmod_pos(cal_minute / @minutes_per_day + epoch_day_of_year, 365.0)
   end
 
   @doc """
@@ -64,5 +159,44 @@ defmodule MmoContracts.WorldTime do
         raise ArgumentError,
               "VOXIM_TEST_WORLD_CLOCK_OFFSET_S 必须是十进制整数秒（可带正负号，不带空白与单位），实际为 #{inspect(raw)}"
     end
+  end
+
+  @doc "只测试：解析正整数倍率环境变量；未设（`nil`）返回 `default`，非法原值 raise `ArgumentError`。"
+  @spec test_positive_int!(String.t(), String.t() | nil, pos_integer()) :: pos_integer()
+  def test_positive_int!(_env_name, nil, default), do: default
+
+  def test_positive_int!(env_name, raw, _default) when is_binary(env_name) and is_binary(raw) do
+    case Integer.parse(raw) do
+      {value, ""} when value > 0 ->
+        value
+
+      _ ->
+        raise ArgumentError, "#{env_name} 必须是正十进制整数，实际为 #{inspect(raw)}"
+    end
+  end
+
+  @doc "只测试：解析非负整数倍率环境变量（如日历倍率 `0 | 1 | >1`）；未设返回 `default`，非法 raise。"
+  @spec test_non_neg_int!(String.t(), String.t() | nil, non_neg_integer()) :: non_neg_integer()
+  def test_non_neg_int!(_env_name, nil, default), do: default
+
+  def test_non_neg_int!(env_name, raw, _default) when is_binary(env_name) and is_binary(raw) do
+    case Integer.parse(raw) do
+      {value, ""} when value >= 0 ->
+        value
+
+      _ ->
+        raise ArgumentError, "#{env_name} 必须是非负十进制整数，实际为 #{inspect(raw)}"
+    end
+  end
+
+  defp month_for_day(day, m) when m < 11 do
+    if elem(@month_starts, m + 1) <= day, do: month_for_day(day, m + 1), else: m
+  end
+
+  defp month_for_day(_day, 11), do: 11
+
+  defp fmod_pos(x, period) do
+    r = x - Float.floor(x / period) * period
+    if r >= period or r < 0.0, do: 0.0, else: r
   end
 end

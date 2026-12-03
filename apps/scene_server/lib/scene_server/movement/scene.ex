@@ -157,6 +157,24 @@ defmodule SceneServer.Movement.Scene do
     {:ok, replication} =
       Replication.start_link(sink: Keyword.get(opts, :sink, MmoContracts.Session.Outbound))
 
+    weather_ref = Keyword.get(opts, :weather_ref)
+
+    weather_pg_scope =
+      Keyword.get(opts, :weather_pg_scope, VoxelRegion.Weather.default_pg_scope())
+
+    weather_pg_group =
+      Keyword.get(opts, :weather_pg_group, VoxelRegion.Weather.default_pg_group())
+
+    # 全服权威天气订阅（Hello 55，决策稿 D3）：先加入 :pg 组再拉取当前态，避免与 Weather 启动广播竞态；
+    # Weather 进程重启后会自动向组重播当前态，无需额外租约或轮询。
+    initial_weather =
+      if weather_ref != nil do
+        :ok = VoxelRegion.Weather.join_subscribers(weather_pg_scope, weather_pg_group)
+        pull_initial_weather(weather_ref)
+      else
+        nil
+      end
+
     state = %{
       players: players,
       replication: replication,
@@ -164,6 +182,8 @@ defmodule SceneServer.Movement.Scene do
       scene_epoch: Keyword.fetch!(opts, :scene_epoch),
       world_ref: Keyword.fetch!(opts, :world_ref),
       world_api: Keyword.get(opts, :world_api, VoxelRegion.World),
+      weather_ref: weather_ref,
+      weather: initial_weather,
       sink: Keyword.get(opts, :sink, MmoContracts.Session.Outbound),
       body_store: Keyword.get(opts, :body_store, {DataService.BodyStore, []}),
       clock: clock,
@@ -487,6 +507,7 @@ defmodule SceneServer.Movement.Scene do
         content_version: state.content_version,
         scene_id: state.scene_id,
         scene_epoch: state.scene_epoch,
+        weather: state.weather,
         import: cut,
         tick: state.tick,
         tail: tail
@@ -635,6 +656,7 @@ defmodule SceneServer.Movement.Scene do
           content_version: state.content_version,
           scene_id: state.scene_id,
           scene_epoch: state.scene_epoch,
+          weather: state.weather,
           initial_tick: state.tick,
           authority_ref:
             if(state.config.streaming_radius > 0,
@@ -767,6 +789,15 @@ defmodule SceneServer.Movement.Scene do
   end
 
   def handle_info({:timeout, _, :trade_expire}, state), do: {:noreply, state}
+
+  # 权威天气帧广播（Hello 55，来自 VoxelRegion.Weather 经 :pg）：更新 Scene 缓存并原样转交本 Scene 在线 Player。
+  def handle_info(
+        {:weather_update, %Session.WorldClock{} = clock, %Session.WeatherFrame{} = frame},
+        state
+      ) do
+    for {_, c} <- state.characters, do: send(c.player, {:weather_update, clock, frame})
+    {:noreply, %{state | weather: {clock, frame}}}
+  end
 
   def handle_info({:projectile_receipt, id, identity, life, hit, seq}, state) do
     case Map.get(state.characters, identity) do
@@ -1216,6 +1247,20 @@ defmodule SceneServer.Movement.Scene do
         )
       )
     end)
+  end
+
+  defp pull_initial_weather(weather_ref) do
+    case VoxelRegion.Weather.wire_snapshot(weather_ref) do
+      {:ok, {clock, frame}} -> {clock, frame}
+      _ -> nil
+    end
+  catch
+    :exit, reason ->
+      Logger.warning(
+        "voxim_scene_weather_snapshot_unavailable ref=#{inspect(weather_ref)} reason=#{inspect(reason)}"
+      )
+
+      nil
   end
 
   defp inside?(point, domain), do: SceneServer.Movement.Authority.contains?(point, domain)

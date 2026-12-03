@@ -9,7 +9,9 @@ defmodule MmoContracts.Session.Codec do
   #           Voxel.CanonicalBootstrap 与 Voxel.CollisionWindow 末尾追加 `solids`（LE 60 B `SolidCollider` 数组）。
   # Hello 54：合并 master 云端法术书与 9 格战斗技能栏帧（control 流 kind 27..29：SpellBookState / SpellBookAction / SpellBookResult），
   #           与动量切片 Hello 50..53 全量线契约并存。
-  @protocol_version 54
+  # Hello 55：全服权威天气与世界钟（control 流 kind 30..31：WorldClock / WeatherFrame；新增 `:i64` 线类型；
+  #           去除模型私有 `regime`/`segment_index` 与跨进程全局单调 `revision`，补齐四季呈现语义）。
+  @protocol_version 55
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
   def protocol_version, do: @protocol_version
@@ -52,6 +54,29 @@ defmodule MmoContracts.Session.Codec do
                             source_kind: :u8
                           ]}
   @max_market_entries 64
+
+  @weather_sample {:struct, Session.WeatherSample,
+                   [
+                     month: :u8,
+                     air_temperature_c: :f64,
+                     precipitation_mm_per_h: :f64,
+                     snow_share: :f64,
+                     wind_direction_deg: :f64,
+                     wind_speed_mps: :f64,
+                     wind_gust_intensity: :f64,
+                     cloud_coverage: :f64,
+                     fog: :f64,
+                     dust: :f64,
+                     thunder_lightning: :f64,
+                     season_phase: :f64,
+                     season_spring: :f64,
+                     season_summer: :f64,
+                     season_autumn: :f64,
+                     season_winter: :f64,
+                     season_frost: :f64,
+                     season_aridity: :f64
+                   ]}
+  @world_clock_day_us 86_400_000_000
 
   @m1_messages %{
     1 =>
@@ -346,6 +371,26 @@ defmodule MmoContracts.Session.Codec do
          reason: :utf8,
          spell_id: :u64,
          updated_at_ms: :u64
+       ]},
+    # Hello 55：全服权威昼夜世界钟（kind 30）与天气语义关键帧区间（kind 31）。
+    30 =>
+      {Session.WorldClock,
+       [
+         identity: :identity,
+         epoch_us: :i64,
+         game0_us: :i64,
+         day_rate: :u32,
+         offset_us: :i64
+       ]},
+    31 =>
+      {Session.WeatherFrame,
+       [
+         identity: :identity,
+         source: :u8,
+         t0_us: :i64,
+         t1_us: :i64,
+         from: @weather_sample,
+         to: @weather_sample
        ]}
   }
 
@@ -658,7 +703,69 @@ defmodule MmoContracts.Session.Codec do
     :ok
   end
 
+  defp accept_m1(%Session.WorldClock{game0_us: game0_us, day_rate: day_rate}) do
+    true = game0_us >= 0 and game0_us < @world_clock_day_us and day_rate > 0
+    :ok
+  end
+
+  defp accept_m1(%Session.WeatherFrame{
+         source: source,
+         t0_us: t0_us,
+         t1_us: t1_us,
+         from: from,
+         to: to
+       }) do
+    true = source in [0, 1] and t1_us > t0_us
+    valid_weather_sample!(from)
+    valid_weather_sample!(to)
+    :ok
+  end
+
   defp accept_m1(_), do: :ok
+
+  defp valid_weather_sample!(%Session.WeatherSample{
+         month: month,
+         air_temperature_c: air_t,
+         precipitation_mm_per_h: precip,
+         snow_share: snow,
+         wind_direction_deg: wind_dir,
+         wind_speed_mps: wind_speed,
+         wind_gust_intensity: gust,
+         cloud_coverage: cloud,
+         fog: fog,
+         dust: dust,
+         thunder_lightning: thunder,
+         season_phase: phase,
+         season_spring: sp,
+         season_summer: su,
+         season_autumn: au,
+         season_winter: wi,
+         season_frost: frost,
+         season_aridity: aridity
+       }) do
+    true =
+      month in 1..12 and
+        air_t >= -100.0 and air_t <= 100.0 and
+        precip >= 0.0 and
+        snow >= 0.0 and snow <= 1.0 and
+        wind_dir >= 0.0 and wind_dir < 360.0 and
+        wind_speed >= 0.0 and
+        gust >= 0.0 and gust <= 1.0 and
+        cloud >= 0.0 and cloud <= 1.0 and
+        fog >= 0.0 and fog <= 1.0 and
+        dust >= 0.0 and dust <= 1.0 and
+        thunder >= 0.0 and thunder <= 1.0 and
+        phase >= 0.0 and phase < 4.0 and
+        sp >= 0.0 and sp <= 1.0 and
+        su >= 0.0 and su <= 1.0 and
+        au >= 0.0 and au <= 1.0 and
+        wi >= 0.0 and wi <= 1.0 and
+        abs(sp + su + au + wi - 1.0) <= 1.0e-6 and
+        frost >= 0.0 and frost <= 1.0 and
+        aridity >= 0.0 and aridity <= 1.0
+
+    :ok
+  end
 
   defp valid_spell_entry?(%Session.SpellEntry{
          spell_id: spell_id,

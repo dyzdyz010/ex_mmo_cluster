@@ -1,0 +1,394 @@
+defmodule SceneServer.Movement.WeatherSyncTest do
+  @moduledoc """
+  只测试（2.2 场景与玩家天气推送集成）：真实 `VoxelRegion.Weather` + 真实 `:pg` 独立 scope +
+  真实 `SceneServer.Movement.Scene` + 真实 `SceneServer.Movement.Player`。
+  验证玩家登录下发、NPC 跳过控制流、在线推送时钟去重、`Weather` 崩溃重启自愈与真实移动跨 Scene 移交激活。
+  """
+
+  use ExUnit.Case, async: false
+
+  alias MmoContracts.{Movement, Session, Voxel}
+  alias MmoContracts.Weather.Calibration
+  alias SceneServer.Movement.{Player, Scene}
+  alias VoxelRegion.Weather, as: WeatherServer
+
+  defmodule TestClock do
+    def now(ref), do: :atomics.get(ref, 1)
+    def schedule(_, _, _), do: :ok
+  end
+
+  defmodule TestSource do
+    use GenServer
+    def start_link(snapshot), do: GenServer.start_link(__MODULE__, snapshot)
+    def init(snapshot), do: {:ok, snapshot}
+
+    def canonical_snapshot_and_subscribe(pid, _, subscriber, ref, _),
+      do: GenServer.call(pid, {:snapshot, subscriber, ref})
+
+    def canonical_deltas_after(_pid, _seq), do: []
+
+    def handle_call({:snapshot, subscriber, ref}, _, snapshot) do
+      send(subscriber, {:canonical_snapshot, ref, snapshot})
+      {:reply, :ok, snapshot}
+    end
+  end
+
+  defp sample_weather_config do
+    caps = [
+      %{
+        "id" => "steering_wind",
+        "availability" => "available",
+        "reason" => nil,
+        "substitute" => nil
+      },
+      %{
+        "id" => "eady_growth_rate",
+        "availability" => "available",
+        "reason" => nil,
+        "substitute" => nil
+      },
+      %{
+        "id" => "relative_humidity",
+        "availability" => "available",
+        "reason" => nil,
+        "substitute" => nil
+      }
+    ]
+
+    months =
+      for i <- 0..11 do
+        %{
+          "month" => i + 1,
+          "air_temperature_c" => 15.0 - 10.0 * :math.cos(2.0 * :math.pi() * i / 12.0),
+          "precipitation_mm_day" => 2.0,
+          "relative_humidity" => 0.65,
+          "near_surface_wind_en_m_s" => [1.0, 1.5],
+          "steering_flow_toward_bearing_deg" => 90.0,
+          "eady_growth_rate_per_day" => 0.8,
+          "wind_shear_en_m_s" => [15.0, 2.0]
+        }
+      end
+
+    export = %{
+      "schema_version" => 2,
+      "source" => %{
+        "terrain_source" => "civ_atlas",
+        "world_seed" => 42,
+        "surface_fingerprint" => "sf",
+        "global_circulation_fingerprint" => "gcf",
+        "build_result_hash" => "brh",
+        "climate_profile" => "diagnostic_seasonal_v1",
+        "quality_profile" => "standard",
+        "sekai_package_version" => "0.1.1"
+      },
+      "region" => %{
+        "anchor_cell" => 100,
+        "anchor_lat_deg" => 35.0,
+        "anchor_lon_deg" => 106.0,
+        "heading_deg" => 0.0,
+        "scale" => 1.0,
+        "elevation_m" => %{"mean" => 850.0, "min" => 500.0, "max" => 1200.0}
+      },
+      "capabilities" => caps,
+      "months" => months
+    }
+
+    {:ok, config, _report} =
+      Calibration.build_from_export(export, String.duplicate("b", 64), years: 1, k: :auto)
+
+    config
+  end
+
+  defp scene_config(overrides \\ %{}) do
+    Map.merge(
+      %{
+        "schema" => "voxim-m1-demo-v1",
+        "l0_min" => [-1, -1, -1],
+        "l0_max_exclusive" => [1, 1, 1],
+        "travel_min_m" => [-30.0, -30.0, -30.0],
+        "travel_max_exclusive_m" => [30.0, 30.0, 30.0],
+        "spawn_probes_m" => [[2.0, 10.0, 2.0], [3.0, 10.0, 2.0]],
+        "spawn_min_y_m" => -20.0,
+        "profile" => %{
+          "radius" => 0.34,
+          "half_height" => 0.88,
+          "speed" => 6.0,
+          "acceleration" => 20.0,
+          "braking" => 20.0,
+          "air_braking" => 2.0,
+          "friction" => 8.0,
+          "braking_friction_factor" => 1.0,
+          "air_control" => 0.35,
+          "gravity" => 9.8,
+          "jump_speed" => 5.0,
+          "step_height" => 0.45,
+          "snap_distance" => 0.1,
+          "skin" => 0.02,
+          "slope_radians" => 0.7853981633974483,
+          "mass_kg" => 70.0,
+          "ground_slide_friction" => 0.4,
+          "air_drag_coeff" => 0.02,
+          "max_speed_mps" => 50.0,
+          "fixed_hz" => 60
+        }
+      },
+      overrides
+    )
+  end
+
+  defp test_snapshot do
+    %Voxel.CanonicalSnapshot{
+      content_version: 11,
+      transaction_seq: 0,
+      l0_min: {-1, -1, -1},
+      l0_max_exclusive: {1, 1, 1},
+      chunks:
+        for x <- 0..1 do
+          %Voxel.ChunkOccupancy{
+            coord: {x, 0, 0},
+            n: 16,
+            scale_m: 1.0,
+            origin_m: {x * 16.0, 0.0, 0.0},
+            cells:
+              for(
+                _z <- 0..15,
+                y <- 0..15,
+                _x <- 0..15,
+                into: <<>>,
+                do: <<if(y == 0, do: 1, else: 0)>>
+              )
+          }
+        end,
+      regions: for(x <- -1..0, y <- -1..0, z <- -1..0, do: {{x, y, z}, <<>>})
+    }
+  end
+
+  defp tick(scene, clock) do
+    target = Scene.observe(scene).tick + 1
+    :atomics.put(clock, 1, div(target * 1_000_000 + 59, 60))
+    send(scene, :tick)
+    await(fn -> Scene.observe(scene).tick == target end)
+  end
+
+  defp await(fun, attempts \\ 1000)
+  defp await(_fun, 0), do: flunk("等待条件超时")
+
+  defp await(fun, attempts) do
+    if fun.() do
+      :ok
+    else
+      Process.sleep(1)
+      await(fun, attempts - 1)
+    end
+  end
+
+  defp join_and_anchor(scene, clock, identity, cid, kind) do
+    {:ok, player} = Scene.join(scene, identity, %{id: cid, kind: kind}, self())
+    await(fn -> Scene.observe(scene).queue_length > 0 end)
+    tick(scene, clock)
+    assert_receive {:mmo_reliable, ^identity, 1, %Session.SessionStart{} = start}, 2_000
+    {player, start}
+  end
+
+  setup tags do
+    pg_scope = :"scene_weather_pg_#{System.unique_integer([:positive])}"
+    start_supervised!(%{id: pg_scope, start: {:pg, :start_link, [pg_scope]}})
+
+    t0 = 1_792_972_800_000_000 + 3_600_000_000
+    wclock = :atomics.new(1, signed: true)
+    :atomics.put(wclock, 1, t0)
+    weather_name = :"scene_weather_srv_#{System.unique_integer([:positive])}"
+
+    {:ok, weather_sup} =
+      Supervisor.start_link(
+        [
+          {WeatherServer,
+           name: weather_name,
+           config: sample_weather_config(),
+           pg_scope: pg_scope,
+           now_us_fn: fn -> :atomics.get(wclock, 1) end,
+           auto_tick: false}
+        ],
+        strategy: :one_for_one
+      )
+
+    on_exit(fn -> if Process.alive?(weather_sup), do: Supervisor.stop(weather_sup) end)
+
+    cfg =
+      if tags[:transfer] do
+        scene_config(%{
+          "travel_max_exclusive_m" => [3.0, 30.0, 30.0],
+          "spawn_probes_m" => [[2.0, 10.0, 2.0]]
+        })
+      else
+        scene_config()
+      end
+
+    clock = :atomics.new(1, signed: true)
+    source = start_supervised!({TestSource, test_snapshot()})
+    store = start_supervised!({MmoTest.BodyStore, []})
+
+    scene =
+      start_supervised!(
+        Supervisor.child_spec(
+          {Scene,
+           [
+             scene_id: 1,
+             scene_epoch: 7,
+             world_ref: source,
+             world_api: TestSource,
+             weather_ref: weather_name,
+             weather_pg_scope: pg_scope,
+             config: cfg,
+             clock: {TestClock, clock},
+             body_store: {MmoTest.BodyStore, store: store}
+           ]},
+          id: :scene_1
+        )
+      )
+
+    await(fn -> Scene.observe(scene).initialized end)
+
+    %{
+      scene: scene,
+      clock: clock,
+      source: source,
+      store: store,
+      pg_scope: pg_scope,
+      weather_name: weather_name,
+      wclock: wclock,
+      t0: t0
+    }
+  end
+
+  test "玩家登录收到 WorldClock + WeatherFrame，NPC 不收控制流天气帧，在线推送时钟去重与重启自愈", ctx do
+    player_id = %Session.Identity{session_epoch: 1, scene_id: 1, scene_epoch: 7}
+    npc_id = %Session.Identity{session_epoch: 2, scene_id: 1, scene_epoch: 7}
+
+    {_player, _start} = join_and_anchor(ctx.scene, ctx.clock, player_id, 101, "player")
+
+    # 玩家锚定后紧随 SessionStart 收到 WorldClock、WeatherFrame（均带本玩家 identity）
+    assert_receive {:mmo_reliable, ^player_id, 1,
+                    %Session.WorldClock{identity: ^player_id, day_rate: 24}},
+                   2_000
+
+    assert_receive {:mmo_reliable, ^player_id, 1,
+                    %Session.WeatherFrame{identity: ^player_id, source: 0} = f1},
+                   2_000
+
+    assert f1.t0_us == ctx.t0
+
+    # NPC 加入只收 SessionStart，不收 WorldClock / WeatherFrame
+    {_npc, _npc_start} = join_and_anchor(ctx.scene, ctx.clock, npc_id, 202, "npc")
+    refute_receive {:mmo_reliable, ^npc_id, 1, %Session.WorldClock{}}, 50
+    refute_receive {:mmo_reliable, ^npc_id, 1, %Session.WeatherFrame{}}, 50
+
+    # 推进时间并触发 Weather 新帧：在线玩家收到新 WeatherFrame，时钟未变时不重发 WorldClock
+    t2 = ctx.t0 + 15_000_000
+    :atomics.put(ctx.wclock, 1, t2)
+    send(Process.whereis(ctx.weather_name), :weather_tick)
+
+    assert_receive {:mmo_reliable, ^player_id, 1,
+                    %Session.WeatherFrame{identity: ^player_id, t0_us: ^t2}},
+                   2_000
+
+    refute_receive {:mmo_reliable, ^player_id, 1, %Session.WorldClock{}}, 50
+
+    # 强杀 Weather 进程：监督树重启后经 :pg 自动广播到 Scene 并推送给在线玩家
+    old_pid = Process.whereis(ctx.weather_name)
+    t3 = ctx.t0 + 30_000_000
+    :atomics.put(ctx.wclock, 1, t3)
+    Process.exit(old_pid, :kill)
+
+    assert_receive {:mmo_reliable, ^player_id, 1,
+                    %Session.WeatherFrame{identity: ^player_id, t0_us: ^t3}},
+                   2_000
+  end
+
+  @tag :transfer
+  test "跨 Scene 移交：准备态不提前发新 identity 天气帧，激活后立即以新 identity 下发最新时钟与天气", ctx do
+    cfg2 =
+      scene_config(%{
+        "travel_min_m" => [3.0, -30.0, -30.0],
+        "spawn_probes_m" => [[5.0, 10.0, 2.0]]
+      })
+
+    scene2 =
+      start_supervised!(
+        Supervisor.child_spec(
+          {Scene,
+           [
+             scene_id: 2,
+             scene_epoch: 9,
+             world_ref: ctx.source,
+             world_api: TestSource,
+             weather_ref: ctx.weather_name,
+             weather_pg_scope: ctx.pg_scope,
+             config: cfg2,
+             clock: {TestClock, ctx.clock},
+             body_store: {MmoTest.BodyStore, store: ctx.store}
+           ]},
+          id: :scene_2
+        )
+      )
+
+    await(fn -> Scene.observe(scene2).initialized end)
+    {:ok, endpoint} = Scene.neighbour_endpoint(scene2)
+    :ok = Scene.connect_neighbour(ctx.scene, endpoint.pid, 0, endpoint)
+
+    old_id = %Session.Identity{session_epoch: 10, scene_id: 1, scene_epoch: 7}
+    new_id = %Session.Identity{session_epoch: 11, scene_id: 2, scene_epoch: 9}
+
+    {p1, start} = join_and_anchor(ctx.scene, ctx.clock, old_id, 301, "player")
+    assert_receive {:mmo_reliable, ^old_id, 1, %Session.WorldClock{}}, 2_000
+    assert_receive {:mmo_reliable, ^old_id, 1, %Session.WeatherFrame{}}, 2_000
+
+    Player.time_probe(p1, old_id, %Session.TimeProbe{request_id: 1, client_send_us: 0})
+    Player.ready(p1, old_id, start.baseline_transaction_seq, start.collision_revision)
+    Player.observe(p1)
+    tick(ctx.scene, ctx.clock)
+    assert_receive {:mmo_reliable, ^old_id, 1, %Session.InputStart{}}, 2_000
+
+    # 驱动真实移动越过 x = 3.0m 触发 Scene 1 -> Scene 2 移交请求
+    info = Player.observe(p1)
+
+    for _ <- (Scene.observe(ctx.scene).tick + 1)..(info.origin_tick - 1),
+        do: tick(ctx.scene, ctx.clock)
+
+    frames =
+      for seq <- 1..60 do
+        %Movement.InputFrame{input_seq: seq, axis_x: 32767, axis_z: 0, yaw: 0, action_flags: 0}
+      end
+
+    for batch <- Enum.chunk_every(frames, 6) do
+      Player.input(p1, old_id, %Movement.InputBatch{identity: old_id, frames: batch})
+    end
+
+    Player.observe(p1)
+    for _ <- 1..60, do: tick(ctx.scene, ctx.clock)
+    assert_receive {:mmo_transfer_request, ^old_id, ^p1, 2}, 2_000
+
+    {:ok, cut} = Player.seal(p1, old_id)
+    {:ok, _p2} = Scene.prepare_transfer(scene2, new_id, cut, self())
+
+    # 准备态期间更新天气：目标 Player 只缓存不提前向客户端泄漏新 identity 帧
+    assert {:ok, _} =
+             WeatherServer.set_override(ctx.weather_name, %{precipitation_mm_per_h: 9.0},
+               transition_s: 10
+             )
+
+    refute_receive {:mmo_reliable, ^new_id, 1, %Session.WeatherFrame{}}, 100
+
+    {:ok, observer} = Scene.detach_transfer(ctx.scene, old_id, new_id)
+    :ok = Scene.activate_transfer(scene2, new_id, observer)
+
+    # 激活后立即以新 identity 下发 WorldClock 与最新覆写 WeatherFrame
+    assert_receive {:mmo_reliable, ^new_id, 1, %Session.WorldClock{identity: ^new_id}}, 2_000
+
+    assert_receive {:mmo_reliable, ^new_id, 1,
+                    %Session.WeatherFrame{identity: ^new_id, source: 1} = transferred},
+                   2_000
+
+    assert_in_delta transferred.to.precipitation_mm_per_h, 9.0, 1.0e-9
+  end
+end

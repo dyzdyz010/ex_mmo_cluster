@@ -32,14 +32,16 @@ defmodule WorldServer.Topology do
     world = Process.whereis(VoxelRegion.World) || raise "VoxelRegion.World is not running"
     {local, peers} = Enum.split_with(topology["scenes"], &(&1["node"] == "local"))
 
+    weather_ref = if Process.whereis(VoxelRegion.Weather), do: {VoxelRegion.Weather, node()}
+
     # 所有 Scene 共用第一个 Scene 的时间线原点（跨 Scene 移交比较 origin_us）。
     {started, origin_us} =
       Enum.reduce(Enum.with_index(local), {[], nil}, fn {scene, index}, {acc, origin_us} ->
-        {id, route, info} = start_local(scene, world, index, origin_us)
+        {id, route, info} = start_local(scene, world, weather_ref, index, origin_us)
         {acc ++ [{id, route, info}], origin_us || ready!(route.scene_ref).origin_us}
       end)
 
-    started = started ++ Enum.map(peers, &start_peer(&1, world, origin_us))
+    started = started ++ Enum.map(peers, &start_peer(&1, world, weather_ref, origin_us))
 
     routes = Map.new(started, fn {id, route, _} -> {id, route} end)
     Application.put_env(:world_server, :movement_routes, routes)
@@ -60,7 +62,7 @@ defmodule WorldServer.Topology do
     {:ok, %{routes: routes, peers: for({_, _, %{peer: peer}} <- started, do: peer)}}
   end
 
-  defp start_local(scene, world, index, origin_us) do
+  defp start_local(scene, world, weather_ref, index, origin_us) do
     config = Scene.load_config!(scene["config"])
     {world_ref, world_api} = region(scene, world, config)
     name = if index == 0, do: Scene, else: :"voxim_scene#{scene["scene_id"]}"
@@ -75,6 +77,7 @@ defmodule WorldServer.Topology do
            scene_epoch: 1,
            world_ref: world_ref,
            world_api: world_api,
+           weather_ref: weather_ref,
            timeline_origin_us: origin_us,
            config_path: scene["config"]},
           id: name
@@ -101,7 +104,7 @@ defmodule WorldServer.Topology do
   defp region(_scene, world, _config), do: {world, VoxelRegion.World}
 
   # 另一个 BEAM 节点：同一份代码路径与应用配置，本地 Replica 消费 World；时间线原点与本地 Scene 对齐。
-  defp start_peer(scene, world, origin_us) do
+  defp start_peer(scene, world, weather_ref, origin_us) do
     config = Scene.load_config!(scene["config"])
     [_, host] = node() |> Atom.to_string() |> String.split("@")
 
@@ -140,6 +143,7 @@ defmodule WorldServer.Topology do
       ])
 
     {:ok, _} = :peer.call(peer, Application, :ensure_all_started, [:voxel_region], 300_000)
+    true = Node.connect(peer_node)
     replica = :peer.call(peer, Process, :whereis, [Replica])
 
     :ok =
@@ -152,13 +156,13 @@ defmodule WorldServer.Topology do
           scene_epoch: 1,
           world_ref: replica,
           world_api: Replica,
+          weather_ref: weather_ref,
           timeline_origin_us: origin_us,
           config_path: scene["config"]
         ]
       ])
 
     {:ok, _} = :peer.call(peer, Application, :ensure_all_started, [:scene_server], 300_000)
-    true = Node.connect(peer_node)
     info = %{peer: peer, os_pid: :peer.call(peer, System, :pid, [])}
     {scene["scene_id"], route({Scene, peer_node}, world), info}
   end

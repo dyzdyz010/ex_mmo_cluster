@@ -93,6 +93,9 @@ defmodule NpcServer.Runtime do
         # Test-only 世界钟偏移（微秒；`config/runtime.exs` 由 VOXIM_TEST_WORLD_CLOCK_OFFSET_S 解析，生产为 0），起来时读一次。
         world_clock_test_offset_us:
           Application.fetch_env!(:npc_server, :world_clock_test_offset_us),
+        # 可注入权威天气进程引用与时钟（默认读主节点 VoxelRegion.Weather 与墙钟，未启动 Weather 时观察中 weather 为 nil）。
+        weather_ref: Map.get(profile, :weather_ref, VoxelRegion.Weather),
+        now_ms_fn: Map.get(profile, :now_ms_fn, fn -> System.system_time(:millisecond) end),
         observation: nil,
         skill: nil,
         # 选择器状态（正在做的活动与最近几次选择）；在途的一次发问 `%{id: 命令号, ref: worker 的 monitor}`，
@@ -133,7 +136,7 @@ defmodule NpcServer.Runtime do
           state
 
         {:observation, observation} ->
-          now = System.system_time(:millisecond)
+          now = state.now_ms_fn.()
 
           observation =
             observation
@@ -143,6 +146,8 @@ defmodule NpcServer.Runtime do
               :world_time,
               MmoContracts.WorldTime.at(now * 1000 + state.world_clock_test_offset_us)
             )
+            # 权威天气只读快照（与客户端 WorldClock / WeatherFrame 共享同一偏移与权威样本；未启动 Weather 时为 nil）。
+            |> Map.put(:weather, sample_weather(state.weather_ref, observation, now * 1000))
 
           if state.life, do: NpcServer.Life.observation(state.life, observation)
 
@@ -1062,6 +1067,44 @@ defmodule NpcServer.Runtime do
       reason: reason,
       data: data
     })
+  end
+
+  # 从权威天气 owner（VoxelRegion.Weather）读取此刻与 NPC 位置对应的只读天气快照；未配置或未启动 Weather 时返回 nil。
+  defp sample_weather(nil, _observation, _t_us), do: nil
+
+  defp sample_weather(weather_ref, observation, t_us) do
+    if is_atom(weather_ref) and Process.whereis(weather_ref) == nil do
+      nil
+    else
+      pos =
+        case observation do
+          %{self: %{position: {x, y, z}}} -> {x, y, z}
+          %{position: {x, y, z}} -> {x, y, z}
+          _ -> {0.0, 0.0, 0.0}
+        end
+
+      case VoxelRegion.Weather.sample_at(weather_ref, pos, t_us) do
+        {:ok, sample} ->
+          Map.take(sample, [
+            :month,
+            :air_temperature_c,
+            :precipitation_mm_per_h,
+            :snow_share,
+            :wind_speed_mps,
+            :wind_direction_deg,
+            :cloud_coverage,
+            :fog,
+            :dust,
+            :thunder_lightning,
+            :relative_humidity
+          ])
+
+        _ ->
+          nil
+      end
+    end
+  catch
+    :exit, _ -> nil
   end
 
   defp exit_kind({%{__struct__: module}, _}), do: module
