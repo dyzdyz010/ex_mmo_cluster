@@ -32,6 +32,8 @@ Test-only 回归：本 app 的 `voxel_material_catalog_test.exs`，voxel_region 
 | `MmoContracts.WorldPackIndex` | 32km full-authority baseline pack/index 覆盖校验、payload shard grid / 线性全 shard 摘要 / 单 shard 计划与 radius 滑动窗口数学 | AUTH-2、PERS-5、VOXEL baseline gate |
 | `MmoContracts.WorldPackShard` | `.vxpack` payload shard footer-table 编码、按 local coord 读取、footer entry 覆盖摘要 | AUTH-2、VOXEL baseline payload |
 | `MmoContracts.Harm` | 角色来源作用的唯一许可判断（显式战斗范围 `{下界, 上界)`，`nil` = 本场禁伤）。纯值校验，无运行时状态。魔法 v2 切片 6 由 `SceneServer.Movement.Harm` 迁入：Scene 的工具候选、投射物采样与 Player 接纳，以及 World 的驱散脉冲（作用于他人结构与他人前摇）共用这一份规则，World 不调用 scene_server（铁律 6） | 落地稿 D6、决策稿 Q6-3、设计 §14.0 Q7 |
+| `MmoContracts.WorldTime` | 昼夜钟（floor 除模，根治纪元前负数缺陷）、天气分钟、三模式日历钟与运行时单一配置真相源 `configured/0`（`:mmo_contracts, :world_clock`） | [天气与世界钟设计稿](../../docs/10-active/cross-cutting/2026-11-26-server-authoritative-weather-and-clock-design.md) |
+| `MmoContracts.Weather` / `Weather.Config` | 全服权威 P1 7 型半马尔可夫天气生成器、Rymes–Myers 逐日曲线、四季呈现语义求值、区间插值（风向 360° / 季相 4.0 最短弧）与单次信任边界配置校验；离线标定/导出/Blake3（`Calibration`、`Blake3`、`mix voxim.weather.export`）位于 `tools_lib/`，`MIX_ENV=prod` 不编译 | 同上（Hello 56） |
 
 ## 纪律
 
@@ -45,6 +47,7 @@ Test-only 回归：本 app 的 `voxel_material_catalog_test.exs`，voxel_region 
 Hello 46 是魔法 v2 切片 3 的线协议：0x82 v2 删去偏移 125–136 的 12 B 拟态 id（127 + n B，程序为 IR v2）、0x83 v2 为 161 B（偏移 33 改报 Ω_eff `resolution_eff`、49 改报 S·P，73 起 11 个 f64 报价扩展）、施放记录 v2 加 `fail_step` 与每步 `part_index`；布局与位序见 [切片 3 决策稿 §3](../../docs/10-active/magic/2026-11-19-slice3-protocol.md)，冻结样本 `test/fixtures/wire-v2-samples.json` 与 Voxim 测试共读（`test/mmo_contracts/magic_wire_test.exs`）。
 切片 4a（仍为 Hello 46）一次定型结构字节：PropertyBatch 的 `semblances` 字段改名 `structures`，135 B 拟态记录换成 160 B 结构记录 v2（前 135 B 偏移不变，`flags` 第 0 位 `ends_on_contact`、第 1 位 `massless`，`live` 0 删除 / 1 存在 / 2–6 终止事件，≥ 7 拒绝），并在 `casts` 之后追加 `structure_states`（20 B 状态增量，只在增量批出现、与同批结构记录不重 id）；不保留旧记录的兼容解码。布局见 [切片 4 决策稿 §3](../../docs/10-active/magic/2026-11-26-p1-closure-slices4-8.md)，字段值样本 `voxel_region/test/fixtures/magic/structure-v2-samples.json` 由服务端产品函数产出，线字节仍在 `wire-v2-samples.json`。
 Hello 49（能量爆发）：PropertyBatch 在 `structure_states` 之后追加 `bursts`（u32 长度 + 每条 69 B，大端，按 (source, ref) 严格升序；`source` 1 = 结构终止，`ref` = 结构 id；`t0_us`、`center`、`radius_m > 0`、`energy_mj > 0`（整数 mJ）、`temperature_k ≥ 0`，浮点必须有限），只在增量批出现，完整批带爆发即拒绝；其余字节不变。编解码 `Voxel.Codec.encode_bursts/1`、`decode_bursts/1`，布局与规则见 [爆发决策稿](../../docs/10-active/magic/2026-11-29-burst-event-hello49.md)；golden 与反例在 `wire-v2-samples.json`（`burst_*`、`property_batch_bursts`）。
+Hello 56（全服权威天气与世界钟）：`Session.Wire` 新增 `:i64` 大端有符号 64 位整数；`Session.Codec` 预留 control kind 30..33 给经济 E4，新增 kind 34 `Session.WorldClock`（61 B）与 kind 35 `Session.WeatherFrame`（324 B，内嵌 137 B `WeatherSample`，入口一次校验物理有限上下界、循环角域与四季权重和），测试见 `test/mmo_contracts/weather_wire_test.exs`、`weather_test.exs`、`world_time_test.exs`。
 Hello 44 新增生产 action 6 徒手分选、7 取消（8 保留且拒绝），工具 24 `ore.sort`；Hello 42 追加公共生命字段，43 调整 g=6 区域战斗工具语义，见 [M1 唯一规范 §2.1](../../../Voxim/Docs/M1/plan.md#21-身份时间与-wire) 与 [交互设计 §6.3–6.4](../../../Voxim/Docs/Interaction-Targeting-Design.md)。
 
 R7-B6（Global system，Hello 9 时引入的增量字节）：`voxel_property_state` 在温度与可选电路后追加

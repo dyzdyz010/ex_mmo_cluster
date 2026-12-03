@@ -1219,8 +1219,6 @@ defmodule SceneServer.Movement.Player do
               profile: state.config.profile
             })
 
-            state = send_weather(state, true)
-
             reliable(
               state,
               :voxel,
@@ -1241,6 +1239,7 @@ defmodule SceneServer.Movement.Player do
               state
               |> publish_movement_scale(state.body)
               |> publish_body(Body.report(state.body, 1.0))
+              |> send_weather(true)
 
             schedule_body()
 
@@ -2372,7 +2371,7 @@ defmodule SceneServer.Movement.Player do
   defp teleport_ready_at(%{teleported_at_us: nil}), do: nil
 
   defp teleport_ready_at(%{teleported_at_us: at}),
-    do: at + ceil(@teleport_cooldown_game_us / MmoContracts.WorldTime.params().rate)
+    do: at + ceil(@teleport_cooldown_game_us / MmoContracts.WorldTime.configured().day_rate)
 
   defp clear_cast(state) do
     if state.action.timer, do: Process.cancel_timer(state.action.timer)
@@ -3439,9 +3438,15 @@ defmodule SceneServer.Movement.Player do
     state
   end
 
-  # 向人类玩家客户端在有序 :control 流下发权威世界钟与天气帧（Hello 55）；NPC（kind == 1）由 NpcServer.Runtime 直接只读采样，不走控制流。
+  # 向人类玩家客户端在有序 :control 流下发权威世界钟与天气帧（Hello 56）；NPC（kind == 1）由 NpcServer.Runtime 无锁直读 ETS。
+  # 世界钟与天气正交解耦：即使当前未配天气进程，登录与移交激活仍无条件下发 WorldClock，确保客户端昼夜一致。
   defp send_weather(%{kind: 1} = state, _force_clock?), do: state
-  defp send_weather(%{weather: nil} = state, _force_clock?), do: state
+
+  defp send_weather(%{weather: nil} = state, true) do
+    clock = MmoContracts.WorldTime.world_clock_msg(nil)
+    reliable(state, :control, %{clock | identity: state.identity})
+    %{state | last_weather_clock: clock}
+  end
 
   defp send_weather(%{weather: {clock, frame}} = state, force_clock?) do
     if force_clock? or clock != state.last_weather_clock do

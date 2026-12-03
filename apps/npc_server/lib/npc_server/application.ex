@@ -14,14 +14,14 @@ defmodule NpcServer.Application do
   @impl true
   def start(_type, _args) do
     # Test-only 世界钟偏移（`config/runtime.exs`）：非 0 时打一行，免得把开着偏移的部署当成正常部署。
-    case Application.fetch_env!(:npc_server, :world_clock_test_offset_us) do
-      0 ->
+    case MmoContracts.WorldTime.configured() do
+      %{offset_us: 0} ->
         :ok
 
-      offset_us ->
+      %{offset_us: offset_us, day_rate: day_rate} ->
         Logger.warning(
-          "world_clock_test_offset Test-only offset_s=#{div(offset_us, 1_000_000)} " <>
-            "（NPC 观察的游戏时间 = 墙钟 + 偏移，客户端昼夜不跟着偏移；生产不得设置 VOXIM_TEST_WORLD_CLOCK_OFFSET_S）"
+          "world_clock_test_offset Test-only offset_s=#{div(offset_us, 1_000_000)} day_rate=#{day_rate} " <>
+            "（客户端 WorldClock、权威天气与 NPC 观察共用同一份偏移与倍率；生产不得设置 VOXIM_TEST_WORLD_CLOCK_OFFSET_S）"
         )
     end
 

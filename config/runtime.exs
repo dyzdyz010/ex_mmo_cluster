@@ -168,65 +168,65 @@ for {env, key} <- [
 # VOXIM_GM_TOOLS=1 才开启；分发配置不设，默认关闭。
 config :voxel_region, :gm_tools, System.get_env("VOXIM_GM_TOOLS") == "1"
 
-# 只测试世界钟偏移（MmoContracts.WorldTime.test_offset_us!/1；世界钟设计页“Test-only 偏移”一节）：
-# VOXIM_TEST_WORLD_CLOCK_OFFSET_S=<整数秒，可为负> 时，权威天气、下发给客户端的 WorldClock 与 NPC 观察共享同一份偏移；
-# Scene / World 调度钟、花费额度的 UTC 高峰与 Life 的现实间隔都不跟着偏移。只在这里解析一次：格式不对即启动失败；
-# 未设为 0；非 0 时启动打 Test-only warning。生产 / 分发不得设置。
+# 全服世界钟单一事实源（Hello 56）：无论是否启用天气文件均无条件校验与生效，由客户端 WorldClock、
+# VoxelRegion.Weather、Player 冷却与 NpcServer 共同消费；生产 / 分发不得设置 Test-only 环境变量。
 world_clock_test_offset_us =
   MmoContracts.WorldTime.test_offset_us!(System.get_env("VOXIM_TEST_WORLD_CLOCK_OFFSET_S"))
 
+world_clock_defaults = MmoContracts.WorldTime.params()
+
+world_clock_day_rate =
+  MmoContracts.WorldTime.test_positive_int!(
+    "VOXIM_TEST_DAY_CLOCK_MULTIPLIER",
+    System.get_env("VOXIM_TEST_DAY_CLOCK_MULTIPLIER"),
+    world_clock_defaults.rate
+  )
+
+weather_rate_override =
+  case System.get_env("VOXIM_TEST_WEATHER_CLOCK_MULTIPLIER") do
+    nil ->
+      nil
+
+    raw ->
+      MmoContracts.WorldTime.test_positive_int!("VOXIM_TEST_WEATHER_CLOCK_MULTIPLIER", raw, 12)
+  end
+
+calendar_rate_override =
+  case System.get_env("VOXIM_TEST_CALENDAR_CLOCK_MULTIPLIER") do
+    nil ->
+      nil
+
+    raw ->
+      MmoContracts.WorldTime.test_non_neg_int!("VOXIM_TEST_CALENDAR_CLOCK_MULTIPLIER", raw, 1)
+  end
+
+config :mmo_contracts, :world_clock, %{
+  epoch_us: world_clock_defaults.epoch_us,
+  game0_us: world_clock_defaults.game0,
+  day_rate: world_clock_day_rate,
+  offset_us: world_clock_test_offset_us
+}
+
 config :npc_server, :world_clock_test_offset_us, world_clock_test_offset_us
 
-# 全服权威天气配置（Hello 55，决策稿 v2）：配置了 VOXIM_WEATHER_CLIMATE_PATH 时在主节点显式启动 VoxelRegion.Weather。
+# 全服权威天气配置（Hello 56）：配置了 VOXIM_WEATHER_CLIMATE_PATH 时在主节点显式启动 VoxelRegion.Weather。
 if weather_path = System.get_env("VOXIM_WEATHER_CLIMATE_PATH") do
   weather_opts =
     [config_path: weather_path, offset_us: world_clock_test_offset_us]
     |> then(fn opts ->
-      case System.get_env("VOXIM_TEST_DAY_CLOCK_MULTIPLIER") do
-        nil ->
-          opts
-
-        raw ->
-          Keyword.put(
-            opts,
-            :day_rate,
-            MmoContracts.WorldTime.test_positive_int!("VOXIM_TEST_DAY_CLOCK_MULTIPLIER", raw, 24)
-          )
-      end
+      if System.get_env("VOXIM_TEST_DAY_CLOCK_MULTIPLIER") != nil,
+        do: Keyword.put(opts, :day_rate, world_clock_day_rate),
+        else: opts
     end)
     |> then(fn opts ->
-      case System.get_env("VOXIM_TEST_WEATHER_CLOCK_MULTIPLIER") do
-        nil ->
-          opts
-
-        raw ->
-          Keyword.put(
-            opts,
-            :weather_rate,
-            MmoContracts.WorldTime.test_positive_int!(
-              "VOXIM_TEST_WEATHER_CLOCK_MULTIPLIER",
-              raw,
-              12
-            )
-          )
-      end
+      if weather_rate_override != nil,
+        do: Keyword.put(opts, :weather_rate, weather_rate_override),
+        else: opts
     end)
     |> then(fn opts ->
-      case System.get_env("VOXIM_TEST_CALENDAR_CLOCK_MULTIPLIER") do
-        nil ->
-          opts
-
-        raw ->
-          Keyword.put(
-            opts,
-            :calendar_rate,
-            MmoContracts.WorldTime.test_non_neg_int!(
-              "VOXIM_TEST_CALENDAR_CLOCK_MULTIPLIER",
-              raw,
-              1
-            )
-          )
-      end
+      if calendar_rate_override != nil,
+        do: Keyword.put(opts, :calendar_rate, calendar_rate_override),
+        else: opts
     end)
 
   config :voxel_region, :weather, weather_opts

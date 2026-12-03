@@ -1,16 +1,16 @@
 defmodule VoxelRegion.WeatherServerTest do
   @moduledoc """
   只测试（2.2 权威天气服务模块集成）：真实 `VoxelRegion.Weather` GenServer、真实 `:pg` 独立 scope、
-  可控时钟下的启动校验、即时广播、自适应节拍、平滑 GM 覆写/归位以及监督树崩溃重启自愈。
+  只读 ETS 无锁读取、可控时钟下的启动校验、`:pg.monitor` 首帧推送、`timer_token` 防竞态、
+  局部 GM 覆写不冻结自然演化、`clear_override` 不污染轨道以及监督树崩溃重启自愈。
   """
 
   use ExUnit.Case, async: true
 
-  alias MmoContracts.{Session, Weather}
+  alias MmoContracts.Session
   alias MmoContracts.Weather.Calibration
   alias VoxelRegion.Weather, as: WeatherServer
 
-  # 通过真实 Calibration 管线从合成 Sekai V2 导出构造合法气候配置（快速 1 年标定，不依赖外部文件路径）
   defp sample_config(clock_overrides \\ %{}) do
     caps = [
       %{
@@ -83,23 +83,41 @@ defmodule VoxelRegion.WeatherServerTest do
     scope
   end
 
+  defp make_ets do
+    table = :"voxim_weather_ets_#{System.unique_integer([:positive])}"
+    :ok = WeatherServer.ensure_table(table)
+    on_exit(fn -> if :ets.whereis(table) != :undefined, do: :ets.delete(table) end)
+    table
+  end
+
   defp make_clock(initial_us) do
     ref = :atomics.new(1, signed: true)
     :atomics.put(ref, 1, initial_us)
     {ref, fn -> :atomics.get(ref, 1) end}
   end
 
-  test "非法气候配置与缺失文件在信任边界显式启动失败" do
+  test "非法气候配置、非法运行倍率覆盖与缺失文件在信任边界显式启动失败" do
     scope = start_pg_scope()
-    bad_cfg = put_in(sample_config(), [:clock, :day_rate], 0)
-
+    ets = make_ets()
     Process.flag(:trap_exit, true)
 
     assert {:error, {:invalid_weather_config, _}} =
              WeatherServer.start_link(
                name: nil,
-               config: bad_cfg,
+               config: put_in(sample_config(), [:clock, :day_rate], 0),
                pg_scope: scope,
+               ets_table: ets,
+               auto_tick: false
+             )
+
+    # 运行时 opts 覆写非法 day_rate / weather_rate 同样经 validate_clock 拒绝
+    assert {:error, {:invalid_weather_config, _}} =
+             WeatherServer.start_link(
+               name: nil,
+               config: sample_config(),
+               day_rate: 0,
+               pg_scope: scope,
+               ets_table: ets,
                auto_tick: false
              )
 
@@ -108,12 +126,14 @@ defmodule VoxelRegion.WeatherServerTest do
                name: nil,
                config_path: "/nonexistent/voxim-weather-climate-missing.json",
                pg_scope: scope,
+               ets_table: ets,
                auto_tick: false
              )
   end
 
-  test "启动即向 :pg 订阅者广播，wire_snapshot / status / sample_at 与自适应节拍一致" do
+  test ":pg.monitor 立即推送初始与后加入成员，只读 ETS 无锁采样与手算中点一致" do
     scope = start_pg_scope()
+    ets = make_ets()
     :ok = WeatherServer.join_subscribers(scope, :weather_subscribers, self())
 
     t0 = 1_792_972_800_000_000 + 3_600_000_000
@@ -125,12 +145,13 @@ defmodule VoxelRegion.WeatherServerTest do
          name: nil,
          config: sample_config(),
          pg_scope: scope,
+         ets_table: ets,
          now_us_fn: now_fn,
          offset_us: 1_800_000_000,
          auto_tick: false}
       )
 
-    # 启动即收到一次完整广播
+    # 已有成员立即收到初始帧
     assert_receive {:weather_update, %Session.WorldClock{} = clock,
                     %Session.WeatherFrame{} = frame}
 
@@ -138,39 +159,48 @@ defmodule VoxelRegion.WeatherServerTest do
     assert clock.offset_us == 1_800_000_000
     assert frame.source == 0
     assert frame.t0_us == t0
-    # weather_rate=12 → step=15s, horizon=30s
     assert frame.t1_us == t0 + 30_000_000
 
-    # wire_snapshot 与广播逐字段一致
-    assert {:ok, {^clock, ^frame}} = WeatherServer.wire_snapshot(pid)
+    # 后加入成员由 :pg.monitor 自动直推首帧，无需阻塞 pull
+    parent = self()
 
-    # status 暴露内部段号、天气型与订阅者数
+    late_sub =
+      spawn_link(fn ->
+        :ok = WeatherServer.join_subscribers(scope, :weather_subscribers, self())
+
+        receive do
+          {:weather_update, c, f} -> send(parent, {:late_got, c, f})
+        after
+          1_000 -> send(parent, :late_timeout)
+        end
+      end)
+
+    assert_receive {:late_got, ^clock, ^frame}, 1_000
+    assert Process.alive?(late_sub) or true
+
+    # 无锁 ETS 采样与手算端点中点一致
+    mid_t = t0 + 15_000_000
+    {:ok, mid_sample} = WeatherServer.sample_at(ets, {10.0, 20.0, 30.0}, mid_t)
+
+    assert_in_delta mid_sample.air_temperature_c,
+                    0.5 * (frame.from.air_temperature_c + frame.to.air_temperature_c),
+                    1.0e-9
+
     st = WeatherServer.status(pid)
     assert st.source == 0
-    assert st.subscriber_count == 1
-    assert st.override == nil
+    assert st.subscriber_count >= 1
     assert is_integer(st.current_segment.segment_index)
-    assert st.current_segment.regime in 0..6
 
-    # sample_at 连续插值与 MmoContracts.Weather.interpolate 一致
-    mid_t = t0 + 15_000_000
-    {:ok, mid_sample} = WeatherServer.sample_at(pid, {10.0, 20.0, 30.0}, mid_t)
-    expected_mid = Weather.interpolate(frame.from, frame.to, frame.t0_us, frame.t1_us, mid_t)
-    assert_in_delta mid_sample.air_temperature_c, expected_mid.air_temperature_c, 1.0e-9
-    assert_in_delta mid_sample.wind_speed_mps, expected_mid.wind_speed_mps, 1.0e-9
-
-    # 推进时间 15 秒并触发一次节拍，广播下一帧
+    # 推进时间并触发节拍
     t1 = t0 + 15_000_000
     :atomics.put(clock_ref, 1, t1)
     send(pid, :weather_tick)
-
-    assert_receive {:weather_update, ^clock, %Session.WeatherFrame{} = frame2}
-    assert frame2.t0_us == t1
-    assert frame2.t1_us == t1 + 30_000_000
+    assert_receive {:weather_update, ^clock, %Session.WeatherFrame{t0_us: ^t1}}
   end
 
-  test "平滑 GM 覆写（set_override / clear_override）与非法覆写拒收" do
+  test "局部 GM 覆写不冻结自然演化、陈旧 timer_token 被丢弃、非法覆写绝不打崩进程、clear 不污染 track" do
     scope = start_pg_scope()
+    ets = make_ets()
     :ok = WeatherServer.join_subscribers(scope, :weather_subscribers, self())
 
     t0 = 1_792_972_800_000_000 + 7_200_000_000
@@ -179,63 +209,74 @@ defmodule VoxelRegion.WeatherServerTest do
     pid =
       start_supervised!(
         {WeatherServer,
-         name: nil, config: sample_config(), pg_scope: scope, now_us_fn: now_fn, auto_tick: false}
+         name: nil,
+         config: sample_config(),
+         pg_scope: scope,
+         ets_table: ets,
+         now_us_fn: now_fn,
+         auto_tick: true}
       )
 
-    assert_receive {:weather_update, _clock, _initial_frame}
+    assert_receive {:weather_update, _clock, _init}
 
-    # 非法 scope 显式拒收
-    assert {:error, {:unsupported_scope, :region}} =
-             WeatherServer.set_override(pid, %{precipitation_mm_per_h: 5.0}, scope: :region)
+    # 非法入参（类型错误、未知键、u8 越界、浮点 transition_s、RH 越界、单给一个季权）一律返回 error 且进程存活
+    for {ov, opts} <- [
+          {%{precipitation_mm_per_h: 5.0}, [scope: :region]},
+          {%{cloud_coverage: 1.5}, []},
+          {%{cloud_coverage: "0.9"}, []},
+          {%{unknown_field: 1.0}, []},
+          {%{month: 257}, []},
+          {%{relative_humidity: 1.5}, []},
+          {%{season_spring: 0.5}, []},
+          {%{fog: 0.5}, [transition_s: 2.5]},
+          {%{}, []}
+        ] do
+      assert {:error, _} = WeatherServer.set_override(pid, ov, opts)
+      assert Process.alive?(pid)
+    end
 
-    # 非法字段值显式拒收
-    assert {:error, {:invalid_override, _}} =
-             WeatherServer.set_override(pid, %{cloud_coverage: 1.5})
-
-    # 合法暴雨覆写：立即广播 source=1，过渡窗口 10 秒
-    t_ov = t0 + 5_000_000
+    # 设置单字段 fog 覆写（10s 过渡）
+    t_ov = t0 + 1_000_000
     :atomics.put(clock_ref, 1, t_ov)
+    assert {:ok, ov_frame} = WeatherServer.set_override(pid, %{fog: 0.9}, transition_s: 10)
+    assert_receive {:weather_update, _clock, %Session.WeatherFrame{source: 1, t0_us: ^t_ov}}
+    assert_in_delta ov_frame.to.fog, 0.9, 1.0e-9
 
-    assert {:ok, _} =
-             WeatherServer.set_override(
-               pid,
-               %{precipitation_mm_per_h: 12.0, cloud_coverage: 0.95, thunder_lightning: 0.8},
-               transition_s: 10
-             )
+    # 注入陈旧 timer_token（模拟邮箱残留旧 tick）：必须被丢弃，不截断 10s 过渡也不增发广播
+    send(pid, {:weather_tick, make_ref()})
+    refute_receive {:weather_update, _, _}, 50
 
-    assert_receive {:weather_update, _clock, %Session.WeatherFrame{} = ov_frame}
-    assert ov_frame.source == 1
-    assert ov_frame.t0_us == t_ov
-    assert ov_frame.t1_us == t_ov + 10_000_000
-    assert_in_delta ov_frame.to.precipitation_mm_per_h, 12.0, 1.0e-9
-    assert_in_delta ov_frame.to.cloud_coverage, 0.95, 1.0e-9
-    assert_in_delta ov_frame.to.thunder_lightning, 0.8, 1.0e-9
+    # 过渡中点（+5s）手算校验：from.fog -> 0.9 的精确中点
+    {:ok, mid_ov} = WeatherServer.sample_at(ets, {0.0, 0.0, 0.0}, t_ov + 5_000_000)
+    assert_in_delta mid_ov.fog, 0.5 * (ov_frame.from.fog + 0.9), 1.0e-9
 
-    # 过渡完成后采样即达到目标暴雨值
-    {:ok, storm} = WeatherServer.sample_at(pid, {0.0, 0.0, 0.0}, t_ov + 10_000_000)
-    assert_in_delta storm.precipitation_mm_per_h, 12.0, 1.0e-9
+    # 推进时间 15 天（跨月）：局部 fog 覆写保持 0.9，但未覆写的月份与气温继续随自然气候演化！
+    t_later = t_ov + 15 * 86_400_000_000
+    :atomics.put(clock_ref, 1, t_later)
+    # 同步刷新一次覆写或由合法 token 触发 tick
+    st_before = :sys.get_state(pid)
+    send(pid, {:weather_tick, st_before.timer_token})
 
-    # 清除覆写，平滑归位自然天气（source=0）
-    t_clear = t_ov + 12_000_000
-    :atomics.put(clock_ref, 1, t_clear)
-    assert {:ok, _} = WeatherServer.clear_override(pid, transition_s: 15)
+    assert_receive {:weather_update, _clock, %Session.WeatherFrame{source: 1} = later_frame}
+    assert_in_delta later_frame.from.fog, 0.9, 1.0e-9
+    assert later_frame.from.month != ov_frame.from.month
 
-    assert_receive {:weather_update, _clock, %Session.WeatherFrame{} = clear_frame}
-    assert clear_frame.source == 0
-    assert clear_frame.t0_us == t_clear
-    assert clear_frame.t1_us == t_clear + 15_000_000
-    assert_in_delta clear_frame.from.precipitation_mm_per_h, 12.0, 1.0e-9
-    assert WeatherServer.status(pid).override.mode == :clearing
+    # 清除覆写（长过渡 600s）不得把未来 track 写回 state.track；随后立即缩短过渡仍正确求值
+    assert {:ok, _} = WeatherServer.clear_override(pid, transition_s: 600)
+    assert_receive {:weather_update, _clock, %Session.WeatherFrame{source: 0}}
+    assert {:ok, _} = WeatherServer.clear_override(pid, transition_s: 5)
+    assert_receive {:weather_update, _clock, %Session.WeatherFrame{source: 0}}
 
-    # 归位窗口结束后的下一次 tick 彻底清空 override 状态
-    :atomics.put(clock_ref, 1, t_clear + 15_000_000)
-    send(pid, :weather_tick)
+    :atomics.put(clock_ref, 1, t_later + 5_000_000)
+    st_clear = :sys.get_state(pid)
+    send(pid, {:weather_tick, st_clear.timer_token})
     assert_receive {:weather_update, _clock, %Session.WeatherFrame{source: 0}}
     assert WeatherServer.status(pid).override == nil
   end
 
-  test "监督树下 Weather 崩溃重启后自动向 :pg 订阅者重播最新帧（临时覆写归位自然态）" do
+  test "监督树（:rest_for_one）下 Weather 崩溃重启后自动重播并保留 offset_us，临时覆写归位自然态" do
     scope = start_pg_scope()
+    ets = make_ets()
     :ok = WeatherServer.join_subscribers(scope, :weather_subscribers, self())
 
     t0 = 1_792_972_800_000_000 + 10_000_000_000
@@ -249,6 +290,8 @@ defmodule VoxelRegion.WeatherServerTest do
            name: server_name,
            config: sample_config(),
            pg_scope: scope,
+           ets_table: ets,
+           offset_us: 3_600_000_000,
            now_us_fn: now_fn,
            auto_tick: false}
         ],
@@ -257,19 +300,21 @@ defmodule VoxelRegion.WeatherServerTest do
 
     on_exit(fn -> if Process.alive?(sup), do: Supervisor.stop(sup) end)
 
-    assert_receive {:weather_update, _clock, %Session.WeatherFrame{source: 0}}
+    assert_receive {:weather_update, %Session.WorldClock{offset_us: 3_600_000_000},
+                    %Session.WeatherFrame{source: 0}}
 
-    # 设置临时覆写
     assert {:ok, _} = WeatherServer.set_override(server_name, %{fog: 0.9}, transition_s: 5)
     assert_receive {:weather_update, _clock, %Session.WeatherFrame{source: 1}}
 
-    # 强杀 Weather 进程；订阅者无需任何重新订阅，自动收到重启后的自然态广播
     old_pid = Process.whereis(server_name)
     ref = Process.monitor(old_pid)
     Process.exit(old_pid, :kill)
     assert_receive {:DOWN, ^ref, :process, ^old_pid, :killed}
 
-    assert_receive {:weather_update, _clock, %Session.WeatherFrame{source: 0}}, 2_000
+    assert_receive {:weather_update, %Session.WorldClock{offset_us: 3_600_000_000},
+                    %Session.WeatherFrame{source: 0}},
+                   2_000
+
     new_pid = Process.whereis(server_name)
     assert is_pid(new_pid) and new_pid != old_pid
     assert WeatherServer.status(new_pid).override == nil

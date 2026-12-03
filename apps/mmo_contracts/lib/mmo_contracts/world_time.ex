@@ -17,24 +17,78 @@ defmodule MmoContracts.WorldTime do
 
   派生量用向下取整除法，纪元之前也成立。月份与季节取天气日历，有调用方再接。
 
-  **Test-only 世界钟偏移**（设计页“Test-only 偏移”一节）：实跑想让一轮落在游戏日开头时，部署可设
-  `VOXIM_TEST_WORLD_CLOCK_OFFSET_S=<整数秒>`，`config/runtime.exs` 用 `test_offset_us!/1` 解析一次，写进
-  `:npc_server, :world_clock_test_offset_us`；NPC `Runtime` 换算观察里的 `world_time` 时用 `at(墙钟 + 偏移)`。
-  偏移只加在输入的墙钟上（同 Java `Clock.offset`），公式与 `params/0` 不变；两个时刻的游戏时间差与偏移无关。
-  客户端昼夜不跟着偏移，开偏移时两端天色对不上（第二阶段服务端下发参数后才能一致）。生产 / 分发不得设置。
+  **全服世界钟单一事实源（Hello 56）**：
+  - 服务端授时基准统一使用 `MmoContracts.ServerTime.server_us/0`（锚定单调时钟，避免 OS 墙钟长期漂移）。
+  - `config/runtime.exs` 在启动边界一次解析 `VOXIM_TEST_WORLD_CLOCK_OFFSET_S` 与 `VOXIM_TEST_DAY_CLOCK_MULTIPLIER`，
+    写入 `:mmo_contracts, :world_clock`；`configured/0` 为 `VoxelRegion.Weather`、`SceneServer.Movement.Player`（下发
+    `Session.WorldClock`）与 `NpcServer`（观察与冷却）的唯一共同来源，两端与 NPC 天色、昼夜与偏移完全一致。
+  - 生产 / 分发不得设置 Test-only 偏移与测试倍率环境变量。
   """
+
+  alias MmoContracts.Session
 
   @minute_us 60_000_000
   @day_us 24 * 60 * @minute_us
   @minutes_per_day 1440
   @days_per_year 365
+  @i64_min -9_223_372_036_854_775_808
+  @i64_max 9_223_372_036_854_775_807
+  @u32_max 4_294_967_295
   # 平年月界（Voxim Docs/Weather.md §4.7.2）：月 m（0..11）为满足 month_start[m] <= 年内日 的最大 m。
   @month_starts {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365}
 
   @params %{epoch_us: 1_792_972_800_000_000, game0: 6 * 60 * @minute_us, rate: 24}
 
-  @doc "参数三元组 `%{epoch_us:, game0:, rate:}`（微秒、微秒、倍率）。"
+  @doc "默认参数三元组 `%{epoch_us:, game0:, rate:}`（微秒、微秒、倍率）。"
   def params, do: @params
+
+  @doc """
+  全服生效的世界钟配置（单一事实源，读取 `:mmo_contracts, :world_clock`，未配置时回落默认基准与 0 偏移）。
+  """
+  @spec configured() :: %{
+          epoch_us: integer(),
+          game0_us: integer(),
+          day_rate: pos_integer(),
+          offset_us: integer()
+        }
+  def configured do
+    case Application.get_env(:mmo_contracts, :world_clock) do
+      %{epoch_us: e, game0_us: g, day_rate: r, offset_us: o} ->
+        %{epoch_us: e, game0_us: g, day_rate: r, offset_us: o}
+
+      nil ->
+        %{
+          epoch_us: @params.epoch_us,
+          game0_us: @params.game0,
+          day_rate: @params.rate,
+          offset_us: 0
+        }
+    end
+  end
+
+  @doc "将当前生效世界钟投影为 `at/2` / `game_us/2` / `hour_of_day/2` 所需参数三元组。"
+  def configured_params do
+    c = configured()
+    %{epoch_us: c.epoch_us, game0: c.game0_us, rate: c.day_rate}
+  end
+
+  @doc "按当前生效世界钟配置与 Test-only 偏移计算 `{day, minute_of_day, weekday}`。"
+  def at_configured(t_us) do
+    c = configured()
+    at(t_us + c.offset_us, %{epoch_us: c.epoch_us, game0: c.game0_us, rate: c.day_rate})
+  end
+
+  @doc "将生效世界钟包装为线协议 `%Session.WorldClock{}`（`identity` 可为 `nil` 供广播复用）。"
+  @spec world_clock_msg(Session.Identity.t() | nil, map()) :: Session.WorldClock.t()
+  def world_clock_msg(identity, clock \\ configured()) do
+    %Session.WorldClock{
+      identity: identity,
+      epoch_us: clock.epoch_us,
+      game0_us: clock.game0_us,
+      day_rate: clock.day_rate,
+      offset_us: clock.offset_us
+    }
+  end
 
   @doc "游戏时间（微秒，自游戏零点起，可为负）。"
   def game_us(t_us, %{epoch_us: epoch_us, game0: game0, rate: rate} \\ @params),
@@ -153,7 +207,14 @@ defmodule MmoContracts.WorldTime do
   def test_offset_us!(raw) when is_binary(raw) do
     case Integer.parse(raw) do
       {seconds, ""} ->
-        seconds * 1_000_000
+        us = seconds * 1_000_000
+
+        if us >= @i64_min and us <= @i64_max do
+          us
+        else
+          raise ArgumentError,
+                "VOXIM_TEST_WORLD_CLOCK_OFFSET_S 换算微秒后超出 64 位有符号整数范围，实际为 #{inspect(raw)}"
+        end
 
       _ ->
         raise ArgumentError,
@@ -161,31 +222,31 @@ defmodule MmoContracts.WorldTime do
     end
   end
 
-  @doc "只测试：解析正整数倍率环境变量；未设（`nil`）返回 `default`，非法原值 raise `ArgumentError`。"
+  @doc "只测试：解析正整数倍率环境变量（`:u32` 上界）；未设（`nil`）返回 `default`，非法原值 raise `ArgumentError`。"
   @spec test_positive_int!(String.t(), String.t() | nil, pos_integer()) :: pos_integer()
   def test_positive_int!(_env_name, nil, default), do: default
 
   def test_positive_int!(env_name, raw, _default) when is_binary(env_name) and is_binary(raw) do
     case Integer.parse(raw) do
-      {value, ""} when value > 0 ->
+      {value, ""} when value > 0 and value <= @u32_max ->
         value
 
       _ ->
-        raise ArgumentError, "#{env_name} 必须是正十进制整数，实际为 #{inspect(raw)}"
+        raise ArgumentError, "#{env_name} 必须是 1..#{@u32_max} 之间的十进制正整数，实际为 #{inspect(raw)}"
     end
   end
 
-  @doc "只测试：解析非负整数倍率环境变量（如日历倍率 `0 | 1 | >1`）；未设返回 `default`，非法 raise。"
+  @doc "只测试：解析非负整数倍率环境变量（如日历倍率 `0 | 1 | >1`，`:u32` 上界）；未设返回 `default`，非法 raise。"
   @spec test_non_neg_int!(String.t(), String.t() | nil, non_neg_integer()) :: non_neg_integer()
   def test_non_neg_int!(_env_name, nil, default), do: default
 
   def test_non_neg_int!(env_name, raw, _default) when is_binary(env_name) and is_binary(raw) do
     case Integer.parse(raw) do
-      {value, ""} when value >= 0 ->
+      {value, ""} when value >= 0 and value <= @u32_max ->
         value
 
       _ ->
-        raise ArgumentError, "#{env_name} 必须是非负十进制整数，实际为 #{inspect(raw)}"
+        raise ArgumentError, "#{env_name} 必须是 0..#{@u32_max} 之间的十进制非负整数，实际为 #{inspect(raw)}"
     end
   end
 

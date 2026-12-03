@@ -9,9 +9,11 @@ defmodule MmoContracts.Session.Codec do
   #           Voxel.CanonicalBootstrap 与 Voxel.CollisionWindow 末尾追加 `solids`（LE 60 B `SolidCollider` 数组）。
   # Hello 54：合并 master 云端法术书与 9 格战斗技能栏帧（control 流 kind 27..29：SpellBookState / SpellBookAction / SpellBookResult），
   #           与动量切片 Hello 50..53 全量线契约并存。
-  # Hello 55：全服权威天气与世界钟（control 流 kind 30..31：WorldClock / WeatherFrame；新增 `:i64` 线类型；
+  # Hello 55：保留给经济 E4（control 流 kind 30..33：ContractQuery / ContractView / ContractAction / ContractResult）。
+  # Hello 56：全服权威天气与世界钟（control 流 kind 34..35：WorldClock / WeatherFrame；新增 `:i64` 线类型；
   #           去除模型私有 `regime`/`segment_index` 与跨进程全局单调 `revision`，补齐四季呈现语义）。
-  @protocol_version 55
+  @protocol_version 56
+  @max_weather_frame_span_us 86_400_000_000
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
   def protocol_version, do: @protocol_version
@@ -372,8 +374,8 @@ defmodule MmoContracts.Session.Codec do
          spell_id: :u64,
          updated_at_ms: :u64
        ]},
-    # Hello 55：全服权威昼夜世界钟（kind 30）与天气语义关键帧区间（kind 31）。
-    30 =>
+    # Hello 56：全服权威昼夜世界钟（kind 34）与天气语义关键帧区间（kind 35）；kind 30..33 留给经济 E4（Hello 55）。
+    34 =>
       {Session.WorldClock,
        [
          identity: :identity,
@@ -382,7 +384,7 @@ defmodule MmoContracts.Session.Codec do
          day_rate: :u32,
          offset_us: :i64
        ]},
-    31 =>
+    35 =>
       {Session.WeatherFrame,
        [
          identity: :identity,
@@ -715,7 +717,7 @@ defmodule MmoContracts.Session.Codec do
          from: from,
          to: to
        }) do
-    true = source in [0, 1] and t1_us > t0_us
+    true = source in [0, 1] and t1_us > t0_us and t1_us - t0_us <= @max_weather_frame_span_us
     valid_weather_sample!(from)
     valid_weather_sample!(to)
     :ok
@@ -746,10 +748,10 @@ defmodule MmoContracts.Session.Codec do
     true =
       month in 1..12 and
         air_t >= -100.0 and air_t <= 100.0 and
-        precip >= 0.0 and
+        precip >= 0.0 and precip <= 10_000.0 and
         snow >= 0.0 and snow <= 1.0 and
         wind_dir >= 0.0 and wind_dir < 360.0 and
-        wind_speed >= 0.0 and
+        wind_speed >= 0.0 and wind_speed <= 500.0 and
         gust >= 0.0 and gust <= 1.0 and
         cloud >= 0.0 and cloud <= 1.0 and
         fog >= 0.0 and fog <= 1.0 and

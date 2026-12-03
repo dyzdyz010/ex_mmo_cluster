@@ -148,7 +148,10 @@ defmodule SceneServer.Movement.Scene do
 
     clock = Keyword.get(opts, :clock, {Clock, nil})
     {clock_module, clock_ref} = clock
+
+    # 单调钟与 ServerTime 原点必须紧邻成对采样，中间不得插入任何阻塞调用（防污染移动授时）。
     monotonic = clock_module.now(clock_ref)
+    time_origin = MmoContracts.ServerTime.server_us()
     initial_ref = make_ref()
 
     # temporary子项不保留启动参数；监督者空闲后休眠，回收交接遗留的垃圾二进制引用。
@@ -165,12 +168,18 @@ defmodule SceneServer.Movement.Scene do
     weather_pg_group =
       Keyword.get(opts, :weather_pg_group, VoxelRegion.Weather.default_pg_group())
 
-    # 全服权威天气订阅（Hello 55，决策稿 D3）：先加入 :pg 组再拉取当前态，避免与 Weather 启动广播竞态；
-    # Weather 进程重启后会自动向组重播当前态，无需额外租约或轮询。
-    initial_weather =
+    # 全服权威天气订阅（Hello 56，决策稿 D3）：非阻塞加入本节点 :pg 组并监视 scope 进程；
+    # 主节点 Weather 的 :pg.monitor 发现成员后立即以单一有序流直推首帧，scope 重启后自动重加并收新帧。
+    weather_pg_monitor =
       if weather_ref != nil do
-        :ok = VoxelRegion.Weather.join_subscribers(weather_pg_scope, weather_pg_group)
-        pull_initial_weather(weather_ref)
+        case join_and_monitor_weather_pg(weather_pg_scope, weather_pg_group) do
+          nil ->
+            Process.send_after(self(), :rejoin_weather_pg, 50)
+            nil
+
+          mon_ref ->
+            mon_ref
+        end
       else
         nil
       end
@@ -183,7 +192,10 @@ defmodule SceneServer.Movement.Scene do
       world_ref: Keyword.fetch!(opts, :world_ref),
       world_api: Keyword.get(opts, :world_api, VoxelRegion.World),
       weather_ref: weather_ref,
-      weather: initial_weather,
+      weather_pg_scope: weather_pg_scope,
+      weather_pg_group: weather_pg_group,
+      weather_pg_monitor: weather_pg_monitor,
+      weather: nil,
       sink: Keyword.get(opts, :sink, MmoContracts.Session.Outbound),
       body_store: Keyword.get(opts, :body_store, {DataService.BodyStore, []}),
       clock: clock,
@@ -207,7 +219,7 @@ defmodule SceneServer.Movement.Scene do
       tick: 0,
       mono_origin: monotonic,
       time_mono_origin: monotonic,
-      time_origin: MmoContracts.ServerTime.server_us(),
+      time_origin: time_origin,
       timeline_origin_us: Keyword.get(opts, :timeline_origin_us),
       world_monitor: Process.monitor(Keyword.fetch!(opts, :world_ref)),
       physics_steps: 0,
@@ -790,7 +802,7 @@ defmodule SceneServer.Movement.Scene do
 
   def handle_info({:timeout, _, :trade_expire}, state), do: {:noreply, state}
 
-  # 权威天气帧广播（Hello 55，来自 VoxelRegion.Weather 经 :pg）：更新 Scene 缓存并原样转交本 Scene 在线 Player。
+  # 权威天气帧广播（Hello 56，来自 VoxelRegion.Weather 经 :pg）：更新 Scene 缓存并原样转交本 Scene 在线 Player。
   def handle_info(
         {:weather_update, %Session.WorldClock{} = clock, %Session.WeatherFrame{} = frame},
         state
@@ -798,6 +810,38 @@ defmodule SceneServer.Movement.Scene do
     for {_, c} <- state.characters, do: send(c.player, {:weather_update, clock, frame})
     {:noreply, %{state | weather: {clock, frame}}}
   end
+
+  # 本地 :pg scope 重启会清空本地成员表：监视其退出后重新加入组，主节点 :pg.monitor 感知后自动补推当前帧。
+  def handle_info(
+        {:DOWN, ref, :process, _pid, reason},
+        %{weather_pg_monitor: ref} = state
+      )
+      when ref != nil do
+    Logger.warning(
+      "voxim_scene_weather_pg_down scene_id=#{state.scene_id} scope=#{state.weather_pg_scope} reason=#{inspect(reason)}"
+    )
+
+    Process.send_after(self(), :rejoin_weather_pg, 50)
+    {:noreply, %{state | weather_pg_monitor: nil}}
+  end
+
+  def handle_info(:rejoin_weather_pg, %{weather_ref: ref, weather_pg_monitor: nil} = state)
+      when ref != nil do
+    case join_and_monitor_weather_pg(state.weather_pg_scope, state.weather_pg_group) do
+      nil ->
+        Process.send_after(self(), :rejoin_weather_pg, 50)
+        {:noreply, state}
+
+      mon_ref ->
+        Logger.info(
+          "voxim_scene_weather_pg_rejoined scene_id=#{state.scene_id} scope=#{state.weather_pg_scope}"
+        )
+
+        {:noreply, %{state | weather_pg_monitor: mon_ref}}
+    end
+  end
+
+  def handle_info(:rejoin_weather_pg, state), do: {:noreply, state}
 
   def handle_info({:projectile_receipt, id, identity, life, hit, seq}, state) do
     case Map.get(state.characters, identity) do
@@ -1249,18 +1293,18 @@ defmodule SceneServer.Movement.Scene do
     end)
   end
 
-  defp pull_initial_weather(weather_ref) do
-    case VoxelRegion.Weather.wire_snapshot(weather_ref) do
-      {:ok, {clock, frame}} -> {clock, frame}
-      _ -> nil
+  defp join_and_monitor_weather_pg(scope, group) do
+    case Process.whereis(scope) do
+      pid when is_pid(pid) ->
+        mon_ref = Process.monitor(pid)
+        :ok = VoxelRegion.Weather.join_subscribers(scope, group)
+        mon_ref
+
+      nil ->
+        nil
     end
   catch
-    :exit, reason ->
-      Logger.warning(
-        "voxim_scene_weather_snapshot_unavailable ref=#{inspect(weather_ref)} reason=#{inspect(reason)}"
-      )
-
-      nil
+    :exit, _ -> nil
   end
 
   defp inside?(point, domain), do: SceneServer.Movement.Authority.contains?(point, domain)

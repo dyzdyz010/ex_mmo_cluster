@@ -1,8 +1,9 @@
 defmodule SceneServer.Movement.WeatherSyncTest do
   @moduledoc """
-  只测试（2.2 场景与玩家天气推送集成）：真实 `VoxelRegion.Weather` + 真实 `:pg` 独立 scope +
+  只测试（2.2 场景与玩家天气推送集成）：真实 `VoxelRegion.Weather` + 真实 `:pg`（`:rest_for_one` 监督）+
   真实 `SceneServer.Movement.Scene` + 真实 `SceneServer.Movement.Player`。
-  验证玩家登录下发、NPC 跳过控制流、在线推送时钟去重、`Weather` 崩溃重启自愈与真实移动跨 Scene 移交激活。
+  验证 `:pg.monitor` 非阻塞首帧推送、玩家登录下发、无天气时仍发 `WorldClock`、NPC 跳过控制流、
+  在线推送时钟去重、`Weather` 与 `:pg` scope 重启自愈、以及真实移动触发跨 Scene 移交。
   """
 
   use ExUnit.Case, async: false
@@ -192,24 +193,29 @@ defmodule SceneServer.Movement.WeatherSyncTest do
 
   setup tags do
     pg_scope = :"scene_weather_pg_#{System.unique_integer([:positive])}"
-    start_supervised!(%{id: pg_scope, start: {:pg, :start_link, [pg_scope]}})
+    ets_table = :"scene_weather_ets_#{System.unique_integer([:positive])}"
+    :ok = WeatherServer.ensure_table(ets_table)
+    on_exit(fn -> if :ets.whereis(ets_table) != :undefined, do: :ets.delete(ets_table) end)
 
     t0 = 1_792_972_800_000_000 + 3_600_000_000
     wclock = :atomics.new(1, signed: true)
     :atomics.put(wclock, 1, t0)
     weather_name = :"scene_weather_srv_#{System.unique_integer([:positive])}"
 
+    # 使用与生产一致的 :rest_for_one 监督策略（:pg scope 在前，Weather 在后）
     {:ok, weather_sup} =
       Supervisor.start_link(
         [
+          %{id: pg_scope, start: {:pg, :start_link, [pg_scope]}},
           {WeatherServer,
            name: weather_name,
            config: sample_weather_config(),
            pg_scope: pg_scope,
+           ets_table: ets_table,
            now_us_fn: fn -> :atomics.get(wclock, 1) end,
            auto_tick: false}
         ],
-        strategy: :one_for_one
+        strategy: :rest_for_one
       )
 
     on_exit(fn -> if Process.alive?(weather_sup), do: Supervisor.stop(weather_sup) end)
@@ -247,7 +253,7 @@ defmodule SceneServer.Movement.WeatherSyncTest do
         )
       )
 
-    await(fn -> Scene.observe(scene).initialized end)
+    await(fn -> Scene.observe(scene).initialized and :sys.get_state(scene).weather != nil end)
 
     %{
       scene: scene,
@@ -261,13 +267,12 @@ defmodule SceneServer.Movement.WeatherSyncTest do
     }
   end
 
-  test "玩家登录收到 WorldClock + WeatherFrame，NPC 不收控制流天气帧，在线推送时钟去重与重启自愈", ctx do
+  test "登录收 WorldClock+WeatherFrame、NPC 跳过、时钟去重、Weather 重启与 :pg scope 重启双自愈", ctx do
     player_id = %Session.Identity{session_epoch: 1, scene_id: 1, scene_epoch: 7}
     npc_id = %Session.Identity{session_epoch: 2, scene_id: 1, scene_epoch: 7}
 
     {_player, _start} = join_and_anchor(ctx.scene, ctx.clock, player_id, 101, "player")
 
-    # 玩家锚定后紧随 SessionStart 收到 WorldClock、WeatherFrame（均带本玩家 identity）
     assert_receive {:mmo_reliable, ^player_id, 1,
                     %Session.WorldClock{identity: ^player_id, day_rate: 24}},
                    2_000
@@ -278,12 +283,12 @@ defmodule SceneServer.Movement.WeatherSyncTest do
 
     assert f1.t0_us == ctx.t0
 
-    # NPC 加入只收 SessionStart，不收 WorldClock / WeatherFrame
+    # NPC 不收控制流 WorldClock / WeatherFrame
     {_npc, _npc_start} = join_and_anchor(ctx.scene, ctx.clock, npc_id, 202, "npc")
     refute_receive {:mmo_reliable, ^npc_id, 1, %Session.WorldClock{}}, 50
     refute_receive {:mmo_reliable, ^npc_id, 1, %Session.WeatherFrame{}}, 50
 
-    # 推进时间并触发 Weather 新帧：在线玩家收到新 WeatherFrame，时钟未变时不重发 WorldClock
+    # 在线推帧且时钟未变时不重发 WorldClock
     t2 = ctx.t0 + 15_000_000
     :atomics.put(ctx.wclock, 1, t2)
     send(Process.whereis(ctx.weather_name), :weather_tick)
@@ -294,14 +299,50 @@ defmodule SceneServer.Movement.WeatherSyncTest do
 
     refute_receive {:mmo_reliable, ^player_id, 1, %Session.WorldClock{}}, 50
 
-    # 强杀 Weather 进程：监督树重启后经 :pg 自动广播到 Scene 并推送给在线玩家
-    old_pid = Process.whereis(ctx.weather_name)
+    # 1) 强杀 Weather 进程：自动重启并向 :pg 广播
+    old_weather = Process.whereis(ctx.weather_name)
     t3 = ctx.t0 + 30_000_000
     :atomics.put(ctx.wclock, 1, t3)
-    Process.exit(old_pid, :kill)
+    Process.exit(old_weather, :kill)
 
     assert_receive {:mmo_reliable, ^player_id, 1,
                     %Session.WeatherFrame{identity: ^player_id, t0_us: ^t3}},
+                   2_000
+
+    # 2) 强杀 :pg scope 进程（清空成员表 + :rest_for_one 重启 Weather）：Scene 监视恢复重加组并自动收到最新帧！
+    pg_pid = Process.whereis(ctx.pg_scope)
+    t4 = ctx.t0 + 45_000_000
+    :atomics.put(ctx.wclock, 1, t4)
+    Process.exit(pg_pid, :kill)
+
+    assert_receive {:mmo_reliable, ^player_id, 1,
+                    %Session.WeatherFrame{identity: ^player_id, t0_us: ^t4}},
+                   2_000
+  end
+
+  test "未启用天气进程的 Scene 仍向人类玩家无条件下发 WorldClock（与天气正交解耦）", ctx do
+    no_weather_scene =
+      start_supervised!(
+        Supervisor.child_spec(
+          {Scene,
+           [
+             scene_id: 3,
+             scene_epoch: 1,
+             world_ref: ctx.source,
+             world_api: TestSource,
+             config: scene_config(),
+             clock: {TestClock, ctx.clock},
+             body_store: {MmoTest.BodyStore, store: ctx.store}
+           ]},
+          id: :scene_no_weather
+        )
+      )
+
+    await(fn -> Scene.observe(no_weather_scene).initialized end)
+    pid = %Session.Identity{session_epoch: 99, scene_id: 3, scene_epoch: 1}
+    {_p, _start} = join_and_anchor(no_weather_scene, ctx.clock, pid, 909, "player")
+
+    assert_receive {:mmo_reliable, ^pid, 1, %Session.WorldClock{identity: ^pid, day_rate: 24}},
                    2_000
   end
 
@@ -332,7 +373,7 @@ defmodule SceneServer.Movement.WeatherSyncTest do
         )
       )
 
-    await(fn -> Scene.observe(scene2).initialized end)
+    await(fn -> Scene.observe(scene2).initialized and :sys.get_state(scene2).weather != nil end)
     {:ok, endpoint} = Scene.neighbour_endpoint(scene2)
     :ok = Scene.connect_neighbour(ctx.scene, endpoint.pid, 0, endpoint)
 
@@ -349,7 +390,6 @@ defmodule SceneServer.Movement.WeatherSyncTest do
     tick(ctx.scene, ctx.clock)
     assert_receive {:mmo_reliable, ^old_id, 1, %Session.InputStart{}}, 2_000
 
-    # 驱动真实移动越过 x = 3.0m 触发 Scene 1 -> Scene 2 移交请求
     info = Player.observe(p1)
 
     for _ <- (Scene.observe(ctx.scene).tick + 1)..(info.origin_tick - 1),
@@ -371,7 +411,6 @@ defmodule SceneServer.Movement.WeatherSyncTest do
     {:ok, cut} = Player.seal(p1, old_id)
     {:ok, _p2} = Scene.prepare_transfer(scene2, new_id, cut, self())
 
-    # 准备态期间更新天气：目标 Player 只缓存不提前向客户端泄漏新 identity 帧
     assert {:ok, _} =
              WeatherServer.set_override(ctx.weather_name, %{precipitation_mm_per_h: 9.0},
                transition_s: 10
@@ -382,7 +421,6 @@ defmodule SceneServer.Movement.WeatherSyncTest do
     {:ok, observer} = Scene.detach_transfer(ctx.scene, old_id, new_id)
     :ok = Scene.activate_transfer(scene2, new_id, observer)
 
-    # 激活后立即以新 identity 下发 WorldClock 与最新覆写 WeatherFrame
     assert_receive {:mmo_reliable, ^new_id, 1, %Session.WorldClock{identity: ^new_id}}, 2_000
 
     assert_receive {:mmo_reliable, ^new_id, 1,

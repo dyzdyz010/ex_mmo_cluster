@@ -159,11 +159,11 @@ defmodule MmoContracts.AnimaWireTest do
   end
 
   test "5. Hello 54 通过，Hello 45 / 46 / 47 / 48 / 49 / 53 在线边界拒绝" do
-    assert Session.Codec.protocol_version() == 55
-    hello = %Session.Hello{protocol_version: 55, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+    assert Session.Codec.protocol_version() == 56
+    hello = %Session.Hello{protocol_version: 56, kernel_id: <<1::256>>, profile_id: <<2::256>>}
     {:ok, packet} = Session.Codec.encode(hello)
     bytes = IO.iodata_to_binary(packet)
-    <<prefix::binary-size(9), 55::16, tail::binary>> = bytes
+    <<prefix::binary-size(9), 56::16, tail::binary>> = bytes
 
     assert {:ok, ^hello} = Session.Codec.decode(bytes)
 

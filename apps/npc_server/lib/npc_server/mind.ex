@@ -399,7 +399,8 @@ defmodule NpcServer.Mind do
   # 句首的“多久以前”（S1-K 的 words_ago）：真实时刻换成游戏时间再相减，整数微秒运算，不经浮点。
   # 不足 0.25 游戏小时 → Just now；不足 48 小时 → 四舍五入到 0.5 小时；否则四舍五入到天。
   defp ago(at_ms, now_ms) do
-    elapsed = WorldTime.game_us(now_ms * 1000) - WorldTime.game_us(at_ms * 1000)
+    params = WorldTime.configured_params()
+    elapsed = WorldTime.game_us(now_ms * 1000, params) - WorldTime.game_us(at_ms * 1000, params)
 
     cond do
       4 * elapsed < @hour_us ->

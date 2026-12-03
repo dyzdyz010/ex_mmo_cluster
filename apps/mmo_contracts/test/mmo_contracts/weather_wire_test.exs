@@ -1,7 +1,7 @@
 defmodule MmoContracts.WeatherWireTest do
   @moduledoc """
-  只测试（2.1 协议层）：Hello 55、`:i64`、`Session.WorldClock`（kind 30）与 `Session.WeatherFrame`（kind 31）
-  的往返编解码、确定性手算字节布局（供客户端 Voxim C++ 对拍）及信任边界拒收反例。
+  只测试（2.1 协议层）：Hello 56、`:i64`、`Session.WorldClock`（kind 34，61 B）与
+  `Session.WeatherFrame`（kind 35，324 B）的独立手算逐字节布局（防同型字段互换假绿）及信任边界拒收反例。
   """
 
   use ExUnit.Case, async: true
@@ -12,6 +12,7 @@ defmodule MmoContracts.WeatherWireTest do
     %Session.Identity{session_epoch: 7, scene_id: 1, scene_epoch: 2}
   end
 
+  # 所有字段取值互不相同，任何字段线序错位都会立即被逐字节布局断言抓出。
   defp sample(overrides \\ %{}) do
     struct!(
       Session.WeatherSample,
@@ -20,21 +21,21 @@ defmodule MmoContracts.WeatherWireTest do
           month: 4,
           air_temperature_c: 12.5,
           precipitation_mm_per_h: 1.25,
-          snow_share: 0.0,
+          snow_share: 0.125,
           wind_direction_deg: 270.0,
           wind_speed_mps: 6.5,
           wind_gust_intensity: 0.25,
-          cloud_coverage: 0.4,
-          fog: 0.1,
-          dust: 0.0,
-          thunder_lightning: 0.05,
-          season_phase: 0.25,
-          season_spring: 0.6,
-          season_summer: 0.4,
-          season_autumn: 0.0,
-          season_winter: 0.0,
-          season_frost: 0.0,
-          season_aridity: 0.1
+          cloud_coverage: 0.375,
+          fog: 0.0625,
+          dust: 0.03125,
+          thunder_lightning: 0.5,
+          season_phase: 0.75,
+          season_spring: 0.5,
+          season_summer: 0.25,
+          season_autumn: 0.125,
+          season_winter: 0.125,
+          season_frost: 0.1875,
+          season_aridity: 0.3125
         },
         overrides
       )
@@ -46,17 +47,32 @@ defmodule MmoContracts.WeatherWireTest do
     IO.iodata_to_binary(iodata)
   end
 
-  test "Hello 55 接纳，Hello 54 及更旧版本拒绝" do
-    assert Codec.protocol_version() == 55
-    hello = %Session.Hello{protocol_version: 55, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+  defp manual_sample_bytes(s) do
+    <<s.month::8, s.air_temperature_c::float-big-64, s.precipitation_mm_per_h::float-big-64,
+      s.snow_share::float-big-64, s.wind_direction_deg::float-big-64,
+      s.wind_speed_mps::float-big-64, s.wind_gust_intensity::float-big-64,
+      s.cloud_coverage::float-big-64, s.fog::float-big-64, s.dust::float-big-64,
+      s.thunder_lightning::float-big-64, s.season_phase::float-big-64,
+      s.season_spring::float-big-64, s.season_summer::float-big-64, s.season_autumn::float-big-64,
+      s.season_winter::float-big-64, s.season_frost::float-big-64,
+      s.season_aridity::float-big-64>>
+  end
+
+  test "Hello 56 接纳，Hello 55 及更旧版本拒绝" do
+    assert Codec.protocol_version() == 56
+    hello = %Session.Hello{protocol_version: 56, kernel_id: <<1::256>>, profile_id: <<2::256>>}
     packet = encode_bin(hello)
     assert {:ok, ^hello} = Codec.decode(packet)
 
-    <<prefix::binary-size(9), 55::16, tail::binary>> = packet
-    assert {:error, :invalid_m1_message} = Codec.decode(<<prefix::binary, 54::16, tail::binary>>)
+    <<prefix::binary-size(9), 56::16, tail::binary>> = packet
+
+    for old <- [55, 54, 53] do
+      assert {:error, :invalid_m1_message} =
+               Codec.decode(<<prefix::binary, old::16, tail::binary>>)
+    end
   end
 
-  test "WorldClock (kind 30) 精确字节布局（61 B）与负 i64 偏移往返" do
+  test "WorldClock (kind 34) 精确字节布局（61 B）与负 i64 偏移往返" do
     msg = %Session.WorldClock{
       identity: id(),
       epoch_us: 1_792_972_800_000_000,
@@ -71,16 +87,24 @@ defmodule MmoContracts.WeatherWireTest do
     assert byte_size(packet) == 61
 
     expected =
-      <<255, 1::16, 1, 30, 52::32, 7::64, 1::64, 2::64, 1_792_972_800_000_000::signed-big-64,
+      <<255, 1::16, 1, 34, 52::32, 7::64, 1::64, 2::64, 1_792_972_800_000_000::signed-big-64,
         21_600_000_000::signed-big-64, 24::unsigned-big-32, -3_600_000_000::signed-big-64>>
 
     assert packet == expected
     assert {:ok, ^msg} = Codec.decode(packet)
   end
 
-  test "WeatherFrame (kind 31) 精确字节布局（324 B）与往返" do
+  test "WeatherFrame (kind 35) 完整 324 B 手算二进制布局（全字段非对称区分）与往返" do
     from = sample()
-    to = sample(%{month: 5, wind_direction_deg: 15.0, season_phase: 0.5})
+
+    to =
+      sample(%{
+        month: 5,
+        air_temperature_c: 14.25,
+        precipitation_mm_per_h: 2.5,
+        wind_direction_deg: 15.0,
+        season_phase: 1.25
+      })
 
     msg = %Session.WeatherFrame{
       identity: id(),
@@ -94,7 +118,13 @@ defmodule MmoContracts.WeatherWireTest do
     packet = encode_bin(msg)
     # 9 B envelope + 24 B identity + 1 B source + 16 B t0/t1 + 2 * 137 B sample = 324 B
     assert byte_size(packet) == 324
-    assert <<255, 1::16, 1, 31, 315::32, _::binary>> = packet
+
+    expected =
+      <<255, 1::16, 1, 35, 315::32, 7::64, 1::64, 2::64, 0::8,
+        1_793_000_000_000_000::signed-big-64, 1_793_000_030_000_000::signed-big-64,
+        manual_sample_bytes(from)::binary, manual_sample_bytes(to)::binary>>
+
+    assert packet == expected
     assert {:ok, ^msg} = Codec.decode(packet)
   end
 
@@ -107,19 +137,16 @@ defmodule MmoContracts.WeatherWireTest do
       offset_us: 0
     }
 
-    bad_cases = [
-      %{base | day_rate: 0},
-      %{base | game0_us: -1},
-      %{base | game0_us: 86_400_000_000}
-    ]
-
-    for bad <- bad_cases do
-      packet = encode_bin(bad)
-      assert {:error, :invalid_m1_message} = Codec.decode(packet)
+    for bad <- [
+          %{base | day_rate: 0},
+          %{base | game0_us: -1},
+          %{base | game0_us: 86_400_000_000}
+        ] do
+      assert {:error, :invalid_m1_message} = bad |> encode_bin() |> Codec.decode()
     end
   end
 
-  test "WeatherFrame 非法边界、NaN/Inf、四季权重和偏离、截断与尾字节全部拒收" do
+  test "WeatherFrame 非法边界、物理上界、帧跨度上限、NaN/Inf、截断与尾字节全部拒收" do
     base = %Session.WeatherFrame{
       identity: id(),
       source: 0,
@@ -133,16 +160,20 @@ defmodule MmoContracts.WeatherWireTest do
       %{base | source: 2},
       %{base | t1_us: 1_000},
       %{base | t1_us: 999},
+      # 单帧跨度超 24 小时拒收（防 C++ 差值溢出）
+      %{base | t1_us: 1_000 + 86_400_000_001},
       %{base | from: sample(%{month: 0})},
       %{base | from: sample(%{month: 13})},
       %{base | from: sample(%{air_temperature_c: -100.1})},
       %{base | from: sample(%{air_temperature_c: 100.1})},
       %{base | from: sample(%{precipitation_mm_per_h: -0.01})},
+      %{base | from: sample(%{precipitation_mm_per_h: 10_000.1})},
       %{base | from: sample(%{snow_share: -0.01})},
       %{base | from: sample(%{snow_share: 1.01})},
       %{base | from: sample(%{wind_direction_deg: -0.01})},
       %{base | from: sample(%{wind_direction_deg: 360.0})},
       %{base | from: sample(%{wind_speed_mps: -0.1})},
+      %{base | from: sample(%{wind_speed_mps: 500.1})},
       %{base | from: sample(%{wind_gust_intensity: 1.1})},
       %{base | from: sample(%{cloud_coverage: 1.1})},
       %{base | from: sample(%{fog: -0.1})},
@@ -165,11 +196,9 @@ defmodule MmoContracts.WeatherWireTest do
     ]
 
     for bad <- bad_frames do
-      packet = encode_bin(bad)
-      assert {:error, :invalid_m1_message} = Codec.decode(packet)
+      assert {:error, :invalid_m1_message} = bad |> encode_bin() |> Codec.decode()
     end
 
-    # 截断与多余尾字节
     ok_packet = encode_bin(base)
 
     assert {:error, :invalid_m1_message} =
@@ -177,11 +206,13 @@ defmodule MmoContracts.WeatherWireTest do
 
     assert {:error, :invalid_m1_message} = Codec.decode(ok_packet <> <<0>>)
 
-    # 注入 IEEE 754 NaN 到 from.air_temperature_c（偏移 9 + 24 + 1 + 16 + 1 = 51）
+    # 注入 IEEE 754 NaN / +Inf 到 from.air_temperature_c（偏移 9 + 24 + 1 + 16 + 1 = 51）
     <<head::binary-size(51), _::64, rest::binary>> = ok_packet
-    nan_packet = <<head::binary, 0x7FF8000000000000::64, rest::binary>>
-    inf_packet = <<head::binary, 0x7FF0000000000000::64, rest::binary>>
-    assert {:error, :invalid_m1_message} = Codec.decode(nan_packet)
-    assert {:error, :invalid_m1_message} = Codec.decode(inf_packet)
+
+    assert {:error, :invalid_m1_message} =
+             Codec.decode(<<head::binary, 0x7FF8000000000000::64, rest::binary>>)
+
+    assert {:error, :invalid_m1_message} =
+             Codec.decode(<<head::binary, 0x7FF0000000000000::64, rest::binary>>)
   end
 end

@@ -1,31 +1,71 @@
 defmodule VoxelRegion.Weather do
   @moduledoc """
-  分类：全局系统功能（全服权威天气与世界钟唯一运行时 Owner，决策稿 v2 Hello 55）。
+  分类：全局系统功能（全服权威天气运行时唯一 Owner，Hello 56 决策稿 v2）。
 
-  挂在主节点 `VoxelRegion.Application` 监督树下，与 `VoxelRegion.World` 平级运行，不占用体素热路径：
-  - 启动时在信任边界一次校验气候配置（不合法即显式失败，不静默兜底）；
-  - 通过 OTP `:pg` 进程组（默认 scope `:voxim_weather_pg`，主节点与 M4a peer 节点均启动同名 scope）向所有在线 `Scene` 广播 `{:weather_update, clock, frame}`；
-  - 启动或崩溃重启后立即向组内全部成员主动广播当前帧，由 owner 自维护活性不变量；
-  - 对外暴露空间前向接口 `sample_at/3`（一期忽略位置，供 `NpcServer.Runtime` 与未来 P2/P3 统一调用）及只读观测 `status/1`；
-  - 支持 `scope: :world` 的平滑 GM／事件覆写层（`set_override/3`、`clear_override/2`），不破坏底层自然气候轨道；进程重启丢弃临时覆写并记日志。
+  挂在主节点 `VoxelRegion.WeatherSupervisor`（`:rest_for_one`，紧随 `:pg` scope）下，与 `VoxelRegion.World` 平级运行：
+  - 统一消费 `MmoContracts.ServerTime.server_us/0` 与 `MmoContracts.WorldTime.configured/0`（单一时间线与世界钟 SSOT）；
+  - 通过 OTP `:pg.monitor/2` 监听初始及新加入的所有本节点/跨节点 `Scene` 成员，以单一发送者有序流直推 `{:weather_update, clock, frame}`，消除 `Scene.init` 阻塞拉取与跨节点 `join + pull` 空窗；
+  - 将最新不可变 `{clock, frame}` 原子写入常驻只读 ETS 表（`read_concurrency: true`），供本节点 NPC 20 Hz 观察无锁插值采样，避免同步打穿单进程；
+  - 定时消息携带唯一 `timer_token`，杜绝陈旧 `:weather_tick` 截断覆写过渡或裂变定时器链；
+  - GM 局部覆写只保存已校验的字段子集并叠加在持续自然演化的底帧之上，不冻结未覆写通道与日历；`clear_override` 不污染 `state.track`。
   """
 
   use GenServer
   require Logger
 
-  alias MmoContracts.Session
-  alias MmoContracts.Weather
+  alias MmoContracts.{ServerTime, Session, Weather, WorldTime}
 
   @default_pg_scope :voxim_weather_pg
   @default_pg_group :weather_subscribers
+  @default_ets_table :voxim_weather_state
 
-  @doc "默认 `:pg` 进程组 scope（主节点与 `:replica` peer 节点均须启动）。"
+  @season_weight_keys [:season_spring, :season_summer, :season_autumn, :season_winter]
+  @unit_float_keys [
+    :snow_share,
+    :wind_gust_intensity,
+    :cloud_coverage,
+    :fog,
+    :dust,
+    :thunder_lightning,
+    :season_frost,
+    :season_aridity,
+    :relative_humidity
+  ]
+  @allowed_override_keys [
+    :month,
+    :air_temperature_c,
+    :precipitation_mm_per_h,
+    :wind_direction_deg,
+    :wind_speed_mps,
+    :season_phase
+    | @unit_float_keys ++ @season_weight_keys
+  ]
+
+  @doc "全服统一的 `:pg` 进程组 scope（读取 `:voxel_region, :weather_pg_scope` 单一配置源）。"
   @spec default_pg_scope() :: atom()
-  def default_pg_scope, do: @default_pg_scope
+  def default_pg_scope,
+    do: Application.get_env(:voxel_region, :weather_pg_scope, @default_pg_scope)
 
   @doc "默认 `:pg` 订阅者组名。"
   @spec default_pg_group() :: atom()
   def default_pg_group, do: @default_pg_group
+
+  @doc "默认常驻只读 ETS 表名（供本节点无锁采样）。"
+  @spec default_ets_table() :: atom()
+  def default_ets_table, do: @default_ets_table
+
+  @doc "由 `VoxelRegion.Application` 在启动期建好常驻只读 ETS 表（幂等）。"
+  @spec ensure_table(atom()) :: :ok
+  def ensure_table(table \\ @default_ets_table) when is_atom(table) do
+    case :ets.whereis(table) do
+      :undefined ->
+        :ets.new(table, [:named_table, :set, :public, read_concurrency: true])
+        :ok
+
+      _ref ->
+        :ok
+    end
+  end
 
   @doc "启动权威天气服务进程。"
   def start_link(opts) do
@@ -39,40 +79,56 @@ defmodule VoxelRegion.Weather do
     GenServer.start_link(__MODULE__, opts, name_opt)
   end
 
-  @doc "供 `Scene` 在 `init/1` 中加入 `:pg` 天气订阅组。"
+  @doc "供 `Scene` 加入 `:pg` 天气订阅组（非阻塞，主节点 `:pg.monitor` 感知后立即推送当前帧）。"
   @spec join_subscribers(atom(), atom(), pid()) :: :ok
   def join_subscribers(
-        pg_scope \\ @default_pg_scope,
+        pg_scope \\ default_pg_scope(),
         pg_group \\ @default_pg_group,
         pid \\ self()
       ) do
     :ok = :pg.join(pg_scope, pg_group, pid)
   end
 
-  @doc "同步拉取当前权威 `{clock, frame, sample, meta}`（新启或重启的 `Scene` 在 join `:pg` 后调用，避免漏接启动广播）。"
+  @doc "同步拉取当前权威 `{clock, frame, sample, meta}`（供调试与测试核验）。"
   @spec snapshot(GenServer.server()) :: {:ok, map()}
   def snapshot(server \\ __MODULE__), do: GenServer.call(server, :snapshot)
 
-  @doc "同步拉取线协议格式的 `{WorldClock, WeatherFrame}` 元组（`identity: nil`，供 Scene 与 :pg 广播共用同一形状）。"
+  @doc "同步拉取线协议格式的 `{WorldClock, WeatherFrame}` 元组（`identity: nil`）。"
   @spec wire_snapshot(GenServer.server()) ::
           {:ok, {Session.WorldClock.t(), Session.WeatherFrame.t()}}
   def wire_snapshot(server \\ __MODULE__), do: GenServer.call(server, :wire_snapshot)
 
-  @doc "空间前向只读天气采样（D5）：返回 `{:ok, sample}`（含内部 `relative_humidity`），一期忽略 `position`。"
-  @spec sample_at(GenServer.server(), {number(), number(), number()}, integer() | nil) ::
-          {:ok, map()}
-  def sample_at(server \\ __MODULE__, position \\ {0.0, 0.0, 0.0}, t_us \\ nil) do
-    GenServer.call(server, {:sample_at, position, t_us})
+  @doc """
+  本节点无锁天气采样（优先直读只读 ETS，传 `pid` 时退回进程调用以便隔离单测）。
+  一期忽略 `position`；仅支持当前活跃帧插值（表为空或未启动时显式返回 `:unavailable`）。
+  """
+  @spec sample_at(atom() | pid(), {number(), number(), number()}, integer() | nil) ::
+          {:ok, map()} | :unavailable
+  def sample_at(target \\ @default_ets_table, position \\ {0.0, 0.0, 0.0}, t_us \\ nil)
+
+  def sample_at(table, _position, t_us) when is_atom(table) do
+    case lookup_ets(table) do
+      {:ok, _clock, frame} ->
+        t = t_us || ServerTime.server_us()
+        {:ok, Weather.interpolate(frame.from, frame.to, frame.t0_us, frame.t1_us, t)}
+
+      :unavailable ->
+        :unavailable
+    end
   end
 
-  @doc "只读可观测快照（`AGENTS.md §3.2`）：返回内部段号、天气型、订阅者数量、气候指纹与覆写状态。"
+  def sample_at(pid, position, t_us) when is_pid(pid) do
+    GenServer.call(pid, {:sample_at, position, t_us})
+  end
+
+  @doc "只读可观测快照（`AGENTS.md §3.2`）：返回内部段号、天气型、订阅者数、气候指纹与覆写状态。"
   @spec status(GenServer.server()) :: map()
   def status(server \\ __MODULE__), do: GenServer.call(server, :status)
 
   @doc """
-  设置平滑 GM／事件覆写层（`source = 1`），立即向全部订阅者广播。
-  `overrides` 为要覆写的语义字段子集（如 `%{precipitation_mm_per_h: 8.0, cloud_coverage: 0.95, wind_speed_mps: 18.0}`）。
-  选项：`scope: :world`、`transition_s: 10`（正整数秒，或 0 表示 1 秒快速切换）。
+  设置平滑局部 GM／事件覆写层（`source = 1`），立即向全部订阅者广播。
+  仅覆写 `overrides` 指定的通道子集，未指定字段（含月份、季相、日循环温度等）继续随自然气候演化。
+  选项：`scope: :world`、`transition_s: 10`（非负整数秒，0 按 1 秒快速切换）。
   """
   @spec set_override(GenServer.server(), map(), keyword()) :: {:ok, map()} | {:error, term()}
   def set_override(server \\ __MODULE__, overrides, opts \\ []) when is_map(overrides) do
@@ -80,22 +136,14 @@ defmodule VoxelRegion.Weather do
   end
 
   @doc "平滑清除覆写层并归位自然气候（`source = 0`），立即广播。"
-  @spec clear_override(GenServer.server(), keyword()) :: {:ok, map()}
+  @spec clear_override(GenServer.server(), keyword()) :: {:ok, map()} | {:error, term()}
   def clear_override(server \\ __MODULE__, opts \\ []) do
     GenServer.call(server, {:clear_override, opts})
   end
 
   @doc "将内部 `clock` 映射包装为线协议 `%Session.WorldClock{}`。"
   @spec world_clock_msg(Session.Identity.t() | nil, map()) :: Session.WorldClock.t()
-  def world_clock_msg(identity, clock) do
-    %Session.WorldClock{
-      identity: identity,
-      epoch_us: clock.epoch_us,
-      game0_us: clock.game0_us,
-      day_rate: clock.day_rate,
-      offset_us: clock.offset_us
-    }
-  end
+  def world_clock_msg(identity, clock), do: WorldTime.world_clock_msg(identity, clock)
 
   @doc "将内部 `frame` 映射包装为线协议 `%Session.WeatherFrame{}`（自动剔除仅服务端内部字段）。"
   @spec weather_frame_msg(Session.Identity.t() | nil, map()) :: Session.WeatherFrame.t()
@@ -114,14 +162,16 @@ defmodule VoxelRegion.Weather do
 
   @impl true
   def init(opts) do
-    with {:ok, raw_config} <- load_config(opts),
-         {:ok, config} <- apply_test_overrides(raw_config, opts) do
-      pg_scope = Keyword.get(opts, :pg_scope, @default_pg_scope)
+    with {:ok, base_config} <- load_config(opts),
+         {:ok, config, offset_us} <- apply_clock_overrides(base_config, opts) do
+      pg_scope = Keyword.get(opts, :pg_scope, default_pg_scope())
       pg_group = Keyword.get(opts, :pg_group, @default_pg_group)
-      now_us_fn = Keyword.get(opts, :now_us_fn, fn -> System.system_time(:microsecond) end)
-      offset_us = Keyword.get(opts, :offset_us, 0)
+      ets_table = Keyword.get(opts, :ets_table, @default_ets_table)
+      now_us_fn = Keyword.get(opts, :now_us_fn, &ServerTime.server_us/0)
       auto_tick = Keyword.get(opts, :auto_tick, true)
       {step_s, horizon_s} = Weather.frame_cadence(config.clock.weather_rate)
+
+      if ets_table != nil, do: ensure_table(ets_table)
 
       clock_view = %{
         epoch_us: config.clock.epoch_us,
@@ -130,36 +180,41 @@ defmodule VoxelRegion.Weather do
         offset_us: offset_us
       }
 
-      now_us = now_us_fn.()
-      {track, frame, sample, meta} = build_natural_frame(config, [], now_us, offset_us, horizon_s)
+      {pg_mon_ref, initial_members} = :pg.monitor(pg_scope, pg_group)
 
       state = %{
         config: config,
-        track: track,
+        track: [],
         pg_scope: pg_scope,
         pg_group: pg_group,
+        pg_mon_ref: pg_mon_ref,
+        ets_table: ets_table,
         now_us_fn: now_us_fn,
         offset_us: offset_us,
         step_s: step_s,
         horizon_s: horizon_s,
         auto_tick: auto_tick,
         clock: clock_view,
-        frame: frame,
-        current_sample: sample,
-        current_meta: meta,
+        frame: nil,
+        current_sample: nil,
+        current_meta: nil,
         override: nil,
-        timer_ref: nil
+        timer_ref: nil,
+        timer_token: nil
       }
 
-      subscribers = broadcast_update(state)
+      now_us = now_us_fn.()
+      state = state |> advance_frame(now_us, horizon_s) |> publish_ets()
+      send_wire_to(state, initial_members)
 
       Logger.info(
         "voxim_weather_started climate_profile=#{config.source.climate_profile} " <>
           "blake3=#{config.source.export_blake3} generator=#{config.generator_fingerprint} " <>
           "day_rate=#{config.clock.day_rate} weather_rate=#{config.clock.weather_rate} " <>
           "calendar_rate=#{config.clock.calendar_rate} offset_us=#{offset_us} " <>
-          "step_s=#{step_s} horizon_s=#{horizon_s} subscribers=#{subscribers} " <>
-          "segment=#{meta.segment_index} regime=#{meta.regime} month=#{sample.month}"
+          "step_s=#{step_s} horizon_s=#{horizon_s} subscribers=#{length(initial_members)} " <>
+          "segment=#{state.current_meta.segment_index} regime=#{state.current_meta.regime} " <>
+          "month=#{state.current_sample.month} override_reset=true"
       )
 
       {:ok, schedule_tick(state, step_s * 1_000)}
@@ -200,18 +255,18 @@ defmodule VoxelRegion.Weather do
   end
 
   def handle_call(:status, _from, state) do
-    subscribers = length(pg_members(state.pg_scope, state.pg_group))
+    subscribers = length(:pg.get_members(state.pg_scope, state.pg_group))
 
     {:reply,
      %{
        source: state.frame.source,
        clock: state.clock,
-       current_segment: state.current_meta,
-       current_sample: state.current_sample,
        frame: state.frame,
+       current_sample: state.current_sample,
+       current_segment: state.current_meta,
        subscriber_count: subscribers,
-       climate_blake3: state.config.source.export_blake3,
        climate_profile: state.config.source.climate_profile,
+       climate_blake3: state.config.source.export_blake3,
        generator_fingerprint: state.config.generator_fingerprint,
        reference_elevation_m: state.config.region.reference_elevation_m,
        override: state.override
@@ -219,12 +274,9 @@ defmodule VoxelRegion.Weather do
   end
 
   def handle_call({:set_override, overrides, opts}, _from, state) do
-    scope = Keyword.get(opts, :scope, :world)
-
-    if scope != :world do
-      {:reply, {:error, {:unsupported_scope, scope}}, state}
-    else
-      transition_s = max(Keyword.get(opts, :transition_s, 10), 1)
+    with :ok <- validate_scope(Keyword.get(opts, :scope, :world)),
+         {:ok, transition_s} <- validate_transition_s(Keyword.get(opts, :transition_s, 10)),
+         {:ok, fields} <- validate_overrides(overrides) do
       now_us = state.now_us_fn.()
 
       current =
@@ -236,127 +288,229 @@ defmodule VoxelRegion.Weather do
           now_us
         )
 
-      target = merge_override_sample(current, overrides)
+      eff_s = max(transition_s, 1)
+      ov_t1_us = now_us + eff_s * 1_000_000
+      from_values = Map.take(current, Map.keys(fields))
 
-      case validate_override_sample(target) do
-        :ok ->
-          t1_us = now_us + transition_s * 1_000_000
-          frame = %{source: 1, t0_us: now_us, t1_us: t1_us, from: current, to: target}
-          override = %{scope: scope, mode: :active, t0_us: now_us, t1_us: t1_us, target: target}
+      override = %{
+        scope: :world,
+        mode: :active,
+        fields: fields,
+        from_values: from_values,
+        t0_us: now_us,
+        t1_us: ov_t1_us
+      }
 
-          state =
-            %{state | frame: frame, current_sample: current, override: override}
-            |> cancel_timer()
-            |> schedule_tick(transition_s * 1_000)
+      horizon_s = min(state.horizon_s, eff_s)
 
-          subscribers = broadcast_update(state)
+      state =
+        %{state | override: override}
+        |> advance_frame(now_us, horizon_s)
+        |> publish_ets()
+        |> cancel_timer()
+        |> schedule_next_tick(now_us)
 
-          Logger.info(
-            "voxim_weather_override_set scope=#{scope} transition_s=#{transition_s} " <>
-              "subscribers=#{subscribers} keys=#{inspect(Map.keys(overrides))}"
-          )
+      subscribers = broadcast_update(state)
 
-          {:reply, {:ok, frame}, state}
+      Logger.info(
+        "voxim_weather_override_set scope=world transition_s=#{eff_s} " <>
+          "subscribers=#{subscribers} keys=#{inspect(Map.keys(fields))}"
+      )
 
-        {:error, reason} ->
-          {:reply, {:error, reason}, state}
-      end
+      {:reply, {:ok, state.frame}, state}
+    else
+      {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
 
   def handle_call({:clear_override, opts}, _from, state) do
-    transition_s = max(Keyword.get(opts, :transition_s, 10), 1)
-    now_us = state.now_us_fn.()
+    with :ok <- validate_scope(Keyword.get(opts, :scope, :world)),
+         {:ok, transition_s} <- validate_transition_s(Keyword.get(opts, :transition_s, 10)) do
+      now_us = state.now_us_fn.()
 
-    current =
-      Weather.interpolate(
-        state.frame.from,
-        state.frame.to,
-        state.frame.t0_us,
-        state.frame.t1_us,
-        now_us
-      )
+      current =
+        Weather.interpolate(
+          state.frame.from,
+          state.frame.to,
+          state.frame.t0_us,
+          state.frame.t1_us,
+          now_us
+        )
 
-    t1_us = now_us + transition_s * 1_000_000
+      eff_s = max(transition_s, 1)
 
-    {track, target_natural, meta} =
-      Weather.evaluate_at(state.config, state.track, t1_us + state.offset_us)
+      {override, horizon_s} =
+        case state.override do
+          %{fields: fields} when map_size(fields) > 0 ->
+            {%{
+               scope: :world,
+               mode: :clearing,
+               fields: fields,
+               from_values: Map.take(current, Map.keys(fields)),
+               t0_us: now_us,
+               t1_us: now_us + eff_s * 1_000_000
+             }, min(state.horizon_s, eff_s)}
 
-    frame = %{source: 0, t0_us: now_us, t1_us: t1_us, from: current, to: target_natural}
-
-    override = %{
-      scope: :world,
-      mode: :clearing,
-      t0_us: now_us,
-      t1_us: t1_us,
-      target: target_natural
-    }
-
-    state =
-      %{
-        state
-        | track: track,
-          frame: frame,
-          current_sample: current,
-          current_meta: meta,
-          override: override
-      }
-      |> cancel_timer()
-      |> schedule_tick(transition_s * 1_000)
-
-    subscribers = broadcast_update(state)
-
-    Logger.info(
-      "voxim_weather_override_cleared transition_s=#{transition_s} subscribers=#{subscribers}"
-    )
-
-    {:reply, {:ok, frame}, state}
-  end
-
-  @impl true
-  def handle_info(:weather_tick, state) do
-    now_us = state.now_us_fn.()
-    state = %{state | timer_ref: nil}
-
-    case state.override do
-      %{mode: :active, target: target} = ov ->
-        # 覆写过渡完成后维持静态目标帧，直到显式 clear_override。
-        t1_us = now_us + state.horizon_s * 1_000_000
-        frame = %{source: 1, t0_us: now_us, t1_us: t1_us, from: target, to: target}
-        state = %{state | frame: frame, current_sample: target, override: ov}
-        broadcast_update(state)
-        {:noreply, schedule_tick(state, state.step_s * 1_000)}
-
-      _ ->
-        # 正常自然演化（或清除覆写归位后恢复自然推帧）。
-        prev_seg = state.current_meta.segment_index
-
-        {track, frame, sample, meta} =
-          build_natural_frame(state.config, state.track, now_us, state.offset_us, state.horizon_s)
-
-        if meta.segment_index != prev_seg do
-          Logger.info(
-            "voxim_weather_segment index=#{meta.segment_index} regime=#{meta.regime} " <>
-              "month=#{sample.month} air_c=#{Float.round(sample.air_temperature_c, 2)} " <>
-              "precip_mm_h=#{Float.round(sample.precipitation_mm_per_h, 3)}"
-          )
+          _ ->
+            {nil, state.horizon_s}
         end
 
-        state = %{
-          state
-          | track: track,
-            frame: frame,
-            current_sample: sample,
-            current_meta: meta,
-            override: nil
-        }
+      state =
+        %{state | override: override}
+        |> advance_frame(now_us, horizon_s)
+        |> publish_ets()
+        |> cancel_timer()
+        |> schedule_next_tick(now_us)
 
-        broadcast_update(state)
-        {:noreply, schedule_tick(state, state.step_s * 1_000)}
+      subscribers = broadcast_update(state)
+
+      Logger.info(
+        "voxim_weather_override_cleared transition_s=#{eff_s} subscribers=#{subscribers}"
+      )
+
+      {:reply, {:ok, state.frame}, state}
+    else
+      {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
 
-  # ---- 内部助手 ----
+  @impl true
+  # 仅消费匹配当前 timer_token 的定时消息；已取消但残留在邮箱的陈旧 tick 一律丢弃，杜绝截断过渡与定时链裂变。
+  def handle_info({:weather_tick, token}, %{timer_token: token} = state) do
+    now_us = state.now_us_fn.()
+    prev_seg = state.current_meta.segment_index
+
+    state =
+      %{state | timer_ref: nil, timer_token: nil}
+      |> maybe_finish_clearing(now_us)
+      |> then(fn s -> advance_frame(s, now_us, next_horizon_s(s, now_us)) end)
+      |> publish_ets()
+      |> schedule_next_tick(now_us)
+
+    if state.current_meta.segment_index != prev_seg do
+      Logger.info(
+        "voxim_weather_segment index=#{state.current_meta.segment_index} " <>
+          "regime=#{state.current_meta.regime} month=#{state.current_sample.month} " <>
+          "air_c=#{Float.round(state.current_sample.air_temperature_c, 2)} " <>
+          "precip_mm_h=#{Float.round(state.current_sample.precipitation_mm_per_h, 3)}"
+      )
+    end
+
+    broadcast_update(state)
+    {:noreply, state}
+  end
+
+  def handle_info({:weather_tick, _stale_token}, state), do: {:noreply, state}
+
+  # `:pg.monitor` 感知到新加入（或跨节点重连恢复）的 Scene 成员，立即在单一发送者有序流上直推当前态。
+  def handle_info({ref, :join, _group, pids}, %{pg_mon_ref: ref} = state) do
+    send_wire_to(state, pids)
+    {:noreply, state}
+  end
+
+  def handle_info({ref, :leave, _group, _pids}, %{pg_mon_ref: ref} = state),
+    do: {:noreply, state}
+
+  # 兼容测试中未开启 auto_tick 时直接发 `:weather_tick` 推进一拍。
+  def handle_info(:weather_tick, %{auto_tick: false} = state) do
+    handle_info({:weather_tick, state.timer_token}, state)
+  end
+
+  def handle_info(:weather_tick, state), do: {:noreply, state}
+
+  # ---- 内部帧构建与覆写叠加 ----
+
+  defp advance_frame(state, now_us, horizon_s) do
+    t1_us = now_us + horizon_s * 1_000_000
+
+    # 仅保留当前时刻 `now_us` 的自然轨道，未来端点 `_future_track` 绝不写回 state.track，避免回退错段。
+    {track, nat_from, meta} =
+      Weather.evaluate_at(state.config, state.track, now_us + state.offset_us)
+
+    {_future_track, nat_to, _} =
+      Weather.evaluate_at(state.config, track, t1_us + state.offset_us)
+
+    {source, from_sample, to_sample} =
+      apply_override_layer(state.override, nat_from, nat_to, now_us, t1_us)
+
+    frame = %{
+      source: source,
+      t0_us: now_us,
+      t1_us: t1_us,
+      from: from_sample,
+      to: to_sample
+    }
+
+    %{state | track: track, frame: frame, current_sample: from_sample, current_meta: meta}
+  end
+
+  defp apply_override_layer(nil, nat_from, nat_to, _now_us, _t1_us), do: {0, nat_from, nat_to}
+
+  defp apply_override_layer(%{mode: :active} = ov, nat_from, nat_to, now_us, t1_us) do
+    from_s = overlay_active(nat_from, ov, now_us)
+    to_s = overlay_active(nat_to, ov, t1_us)
+    {1, from_s, to_s}
+  end
+
+  defp apply_override_layer(%{mode: :clearing} = ov, nat_from, nat_to, now_us, t1_us) do
+    from_s = overlay_clearing(nat_from, ov, now_us)
+    to_s = overlay_clearing(nat_to, ov, t1_us)
+    {0, from_s, to_s}
+  end
+
+  defp overlay_active(nat, ov, t_us) do
+    a = ramp_alpha(ov.t0_us, ov.t1_us, t_us)
+
+    Enum.reduce(ov.fields, nat, fn {k, target_v}, acc ->
+      from_v = Map.fetch!(ov.from_values, k)
+      Map.put(acc, k, blend_field(k, from_v, target_v, a))
+    end)
+  end
+
+  defp overlay_clearing(nat, ov, t_us) do
+    a = ramp_alpha(ov.t0_us, ov.t1_us, t_us)
+
+    Enum.reduce(ov.fields, nat, fn {k, _target_v}, acc ->
+      from_v = Map.fetch!(ov.from_values, k)
+      nat_v = Map.fetch!(nat, k)
+      Map.put(acc, k, blend_field(k, from_v, nat_v, a))
+    end)
+  end
+
+  defp blend_field(:month, from_v, to_v, a), do: if(a < 0.5, do: from_v, else: to_v)
+
+  defp blend_field(:wind_direction_deg, from_v, to_v, a),
+    do: lerp_circular(from_v, to_v, a, 360.0)
+
+  defp blend_field(:season_phase, from_v, to_v, a), do: lerp_circular(from_v, to_v, a, 4.0)
+  defp blend_field(_k, from_v, to_v, a), do: from_v + (to_v - from_v) * a
+
+  defp ramp_alpha(t0, _t1, t) when t <= t0, do: 0.0
+  defp ramp_alpha(_t0, t1, t) when t >= t1, do: 1.0
+  defp ramp_alpha(t0, t1, t), do: (t - t0) / (t1 - t0)
+
+  defp maybe_finish_clearing(%{override: %{mode: :clearing, t1_us: t1_us}} = state, now_us)
+       when now_us >= t1_us do
+    %{state | override: nil}
+  end
+
+  defp maybe_finish_clearing(state, _now_us), do: state
+
+  defp next_horizon_s(%{override: %{t1_us: t1_us}} = state, now_us) when now_us < t1_us do
+    rem_s = max(ceil((t1_us - now_us) / 1_000_000), 1)
+    min(state.horizon_s, rem_s)
+  end
+
+  defp next_horizon_s(state, _now_us), do: state.horizon_s
+
+  defp schedule_next_tick(%{override: %{t1_us: t1_us}} = state, now_us) when now_us < t1_us do
+    rem_ms = max(ceil((t1_us - now_us) / 1_000), 1)
+    schedule_tick(state, min(state.step_s * 1_000, rem_ms))
+  end
+
+  defp schedule_next_tick(state, _now_us), do: schedule_tick(state, state.step_s * 1_000)
+
+  # ---- 配置与覆写信任边界一次校验 ----
 
   defp load_config(opts) do
     case Keyword.fetch(opts, :config) do
@@ -366,109 +520,189 @@ defmodule VoxelRegion.Weather do
       :error ->
         case Keyword.fetch(opts, :config_path) do
           {:ok, path} -> Weather.load_file(path)
-          :error -> {:error, :missing_config_or_config_path}
+          :error -> {:error, :missing_weather_config}
         end
     end
   end
 
-  defp apply_test_overrides(config, opts) do
-    day_rate = Keyword.get(opts, :day_rate, config.clock.day_rate)
-    weather_rate = Keyword.get(opts, :weather_rate, config.clock.weather_rate)
-    calendar_rate = Keyword.get(opts, :calendar_rate, config.clock.calendar_rate)
-    offset_us = Keyword.get(opts, :offset_us, 0)
+  defp apply_clock_overrides(config, opts) do
+    world_clock = WorldTime.configured()
+    offset_us = Keyword.get(opts, :offset_us, world_clock.offset_us)
 
-    if day_rate != config.clock.day_rate or weather_rate != config.clock.weather_rate or
-         calendar_rate != config.clock.calendar_rate or offset_us != 0 do
-      Logger.warning(
-        "voxim_weather_test_override offset_us=#{offset_us} day_rate=#{day_rate} " <>
-          "weather_rate=#{weather_rate} calendar_rate=#{calendar_rate}"
-      )
+    # 昼夜钟以 WorldTime.configured() 为全服唯一基准（测试可通过 opts 显式覆盖），合并后再经 validate_clock 一次校验。
+    clk =
+      config.clock
+      |> Map.put(:epoch_us, Keyword.get(opts, :epoch_us, world_clock.epoch_us))
+      |> Map.put(:game0_us, Keyword.get(opts, :game0_us, world_clock.game0_us))
+      |> Map.put(:day_rate, Keyword.get(opts, :day_rate, world_clock.day_rate))
+      |> maybe_put_opt(opts, :weather_rate)
+      |> maybe_put_opt(opts, :calendar_rate)
+
+    with true <- is_integer(offset_us) || {:error, {:invalid_offset_us, offset_us}},
+         {:ok, valid_clk} <- Weather.validate_clock(clk) do
+      if offset_us != 0 or valid_clk.day_rate != config.clock.day_rate or
+           valid_clk.weather_rate != config.clock.weather_rate or
+           valid_clk.calendar_rate != config.clock.calendar_rate do
+        Logger.warning(
+          "voxim_weather_test_override offset_us=#{offset_us} day_rate=#{valid_clk.day_rate} " <>
+            "weather_rate=#{valid_clk.weather_rate} calendar_rate=#{valid_clk.calendar_rate}"
+        )
+      end
+
+      {:ok, %{config | clock: valid_clk}, offset_us}
+    else
+      {:error, _} = err -> err
     end
-
-    updated = %{
-      config
-      | clock: %{
-          config.clock
-          | day_rate: day_rate,
-            weather_rate: weather_rate,
-            calendar_rate: calendar_rate
-        }
-    }
-
-    {:ok, updated}
   end
 
-  defp build_natural_frame(config, track, now_us, offset_us, horizon_s) do
-    t0_us = now_us
-    t1_us = now_us + horizon_s * 1_000_000
-    {track, from_sample, meta} = Weather.evaluate_at(config, track, t0_us + offset_us)
-    {_track2, to_sample, _meta2} = Weather.evaluate_at(config, track, t1_us + offset_us)
-    frame = %{source: 0, t0_us: t0_us, t1_us: t1_us, from: from_sample, to: to_sample}
-    {track, frame, from_sample, meta}
+  defp maybe_put_opt(map, opts, key) do
+    case Keyword.fetch(opts, key) do
+      {:ok, value} -> Map.put(map, key, value)
+      :error -> map
+    end
+  end
+
+  defp validate_scope(:world), do: :ok
+  defp validate_scope(other), do: {:error, {:unsupported_scope, other}}
+
+  defp validate_transition_s(s) when is_integer(s) and s >= 0 and s <= 86_400, do: {:ok, s}
+  defp validate_transition_s(other), do: {:error, {:invalid_transition_s, other}}
+
+  defp validate_overrides(overrides) when map_size(overrides) == 0,
+    do: {:error, {:invalid_override, :empty_overrides}}
+
+  defp validate_overrides(overrides) do
+    unknown = Map.keys(overrides) -- @allowed_override_keys
+
+    if unknown != [] do
+      {:error, {:unknown_override_keys, unknown}}
+    else
+      with {:ok, normalized} <- validate_override_entries(Map.to_list(overrides), %{}),
+           :ok <- validate_season_weight_group(normalized) do
+        {:ok, normalized}
+      end
+    end
+  end
+
+  defp validate_override_entries([], acc), do: {:ok, acc}
+
+  defp validate_override_entries([{k, v} | rest], acc) do
+    case validate_one_override(k, v) do
+      {:ok, norm_v} -> validate_override_entries(rest, Map.put(acc, k, norm_v))
+      {:error, reason} -> {:error, {:invalid_override, {k, reason}}}
+    end
+  end
+
+  defp validate_one_override(:month, v) when is_integer(v) and v in 1..12, do: {:ok, v}
+
+  defp validate_one_override(:air_temperature_c, v)
+       when is_number(v) and v >= -100.0 and v <= 100.0,
+       do: {:ok, v * 1.0}
+
+  defp validate_one_override(:precipitation_mm_per_h, v)
+       when is_number(v) and v >= 0.0 and v <= 10_000.0,
+       do: {:ok, v * 1.0}
+
+  defp validate_one_override(:wind_direction_deg, v) when is_number(v) and v >= 0.0 and v < 360.0,
+    do: {:ok, v * 1.0}
+
+  defp validate_one_override(:wind_speed_mps, v) when is_number(v) and v >= 0.0 and v <= 500.0,
+    do: {:ok, v * 1.0}
+
+  defp validate_one_override(:season_phase, v) when is_number(v) and v >= 0.0 and v < 4.0,
+    do: {:ok, v * 1.0}
+
+  defp validate_one_override(k, v)
+       when (k in @unit_float_keys or k in @season_weight_keys) and is_number(v) and v >= 0.0 and
+              v <= 1.0,
+       do: {:ok, v * 1.0}
+
+  defp validate_one_override(_k, _v), do: {:error, :out_of_range_or_type}
+
+  defp validate_season_weight_group(fields) do
+    present = Enum.filter(@season_weight_keys, &Map.has_key?(fields, &1))
+
+    cond do
+      present == [] ->
+        :ok
+
+      length(present) != 4 ->
+        {:error, {:invalid_override, :season_weights_must_all_be_provided}}
+
+      abs(
+        fields.season_spring + fields.season_summer + fields.season_autumn + fields.season_winter -
+            1.0
+      ) <= 1.0e-6 ->
+        :ok
+
+      true ->
+        {:error, {:invalid_override, :season_weights_sum_not_one}}
+    end
+  end
+
+  # ---- ETS、广播与定时器助手 ----
+
+  defp publish_ets(%{ets_table: nil} = state), do: state
+
+  defp publish_ets(%{ets_table: table} = state) do
+    :ets.insert(table, {:current, state.clock, state.frame})
+    state
+  end
+
+  defp lookup_ets(table) do
+    case :ets.whereis(table) do
+      :undefined ->
+        :unavailable
+
+      _ref ->
+        case :ets.lookup(table, :current) do
+          [{:current, clock, frame}] -> {:ok, clock, frame}
+          [] -> :unavailable
+        end
+    end
   end
 
   defp wire_tuple(state) do
     {world_clock_msg(nil, state.clock), weather_frame_msg(nil, state.frame)}
   end
 
-  defp broadcast_update(state) do
-    members = pg_members(state.pg_scope, state.pg_group)
+  defp send_wire_to(_state, []), do: 0
+
+  defp send_wire_to(state, pids) do
     {clock_msg, frame_msg} = wire_tuple(state)
     msg = {:weather_update, clock_msg, frame_msg}
-    Enum.each(members, &send(&1, msg))
-    length(members)
+    Enum.each(pids, &send(&1, msg))
+    length(pids)
   end
 
-  defp pg_members(pg_scope, pg_group) do
-    :pg.get_members(pg_scope, pg_group)
-  catch
-    :exit, _ -> []
+  defp broadcast_update(state) do
+    members = :pg.get_members(state.pg_scope, state.pg_group)
+    send_wire_to(state, members)
   end
 
   defp schedule_tick(%{auto_tick: false} = state, _ms), do: state
 
   defp schedule_tick(state, ms) do
-    ref = Process.send_after(self(), :weather_tick, ms)
-    %{state | timer_ref: ref}
+    token = make_ref()
+    ref = Process.send_after(self(), {:weather_tick, token}, ms)
+    %{state | timer_ref: ref, timer_token: token}
   end
 
-  defp cancel_timer(%{timer_ref: nil} = state), do: state
+  defp cancel_timer(%{timer_ref: nil} = state), do: %{state | timer_token: nil}
 
   defp cancel_timer(%{timer_ref: ref} = state) do
     Process.cancel_timer(ref)
-    %{state | timer_ref: nil}
+    %{state | timer_ref: nil, timer_token: nil}
   end
 
-  defp merge_override_sample(current, overrides) do
-    allowed = Map.keys(current)
-
-    Enum.reduce(overrides, current, fn {k, v}, acc ->
-      if k in allowed, do: Map.put(acc, k, v), else: acc
-    end)
+  defp lerp_circular(a, b, t, period) do
+    half = period * 0.5
+    diff = fmod_pos(b - a + half, period) - half
+    fmod_pos(a + diff * t, period)
   end
 
-  defp validate_override_sample(sample) do
-    wire = struct!(Session.WeatherSample, Weather.to_wire_sample(sample))
-    dummy_id = %Session.Identity{session_epoch: 1, scene_id: 1, scene_epoch: 1}
-
-    frame = %Session.WeatherFrame{
-      identity: dummy_id,
-      source: 1,
-      t0_us: 0,
-      t1_us: 1,
-      from: wire,
-      to: wire
-    }
-
-    case Session.Codec.encode(frame) do
-      {:ok, iodata} ->
-        case Session.Codec.decode(IO.iodata_to_binary(iodata)) do
-          {:ok, _} -> :ok
-          {:error, _} -> {:error, {:invalid_override, :out_of_range}}
-        end
-
-      _ ->
-        {:error, {:invalid_override, :encode_failed}}
-    end
+  defp fmod_pos(x, period) do
+    r = x - Float.floor(x / period) * period
+    if r >= period or r < 0.0, do: 0.0, else: r
   end
 end

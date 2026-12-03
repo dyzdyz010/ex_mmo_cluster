@@ -1,10 +1,10 @@
-# 全服权威天气与世界钟统一设计（决策稿 v2，Hello 55）
+# 全服权威天气与世界钟统一设计（决策稿 v2，Hello 56）
 
-> 分类：全局系统功能（世界基础设施与协议契约）；Test-only 时钟偏移／倍速、离线导出与验证工具为只测试（不进分发）。
+> 分类：全局系统功能（世界基础设施与协议契约）；Test-only 时钟偏移／倍速、离线导出与验证工具（`apps/mmo_contracts/tools_lib/`）为只测试／离线工具（`MIX_ENV=prod` 不编译、不进分发）。
 >
-> 状态：**设计定稿 v2（2026-12-02，已与 `sekai` 代理、Claude Opus 5.5 high 收敛达成一致，经用户授权在新分支 `dyzdyz010/weather-authority-hello55` 实施）。**
+> 状态：**S1 + S2 已实现并通过三模型对抗审查与 WSL Linux 全套验收（2026-12-03，分支 `dyzdyz010/weather-authority-hello55`；协议号因主工作树未合入经济 E4 占用 Hello 55 kind 30..33 而顺延至 Hello 56 kind 34 / 35）。**
 > 关联真相源：
-> - 现行协议基线（Hello 54，control kind 1..29）：[`apps/mmo_contracts/lib/mmo_contracts/session/codec.ex`](../../../apps/mmo_contracts/lib/mmo_contracts/session/codec.ex)
+> - 现行协议基线（本分支升至 Hello 56，control kind 34/35；预留 30..33 给经济 E4）：[`apps/mmo_contracts/lib/mmo_contracts/session/codec.ex`](../../../apps/mmo_contracts/lib/mmo_contracts/session/codec.ex)
 > - 世界钟第一阶段实现：[`apps/mmo_contracts/lib/mmo_contracts/world_time.ex`](../../../apps/mmo_contracts/lib/mmo_contracts/world_time.ex) 与 [`2026-11-13-world-clock-design.md`](2026-11-13-world-clock-design.md)
 > - 服务端热模拟气候查询与 5 条契约：[`apps/voxel_region/lib/voxel_region/climate.ex`](../../../apps/voxel_region/lib/voxel_region/climate.ex) 与 [`parameter_evolution.ex`](../../../apps/voxel_region/lib/voxel_region/parameter_evolution.ex)
 > - 现行客户端 P0/P1 天气与四季材质实现：[`Voxim/Docs/Weather.md`](../../../../Voxim/Docs/Weather.md)、[`Voxim/Docs/Materials/TreeSeasons.md`](../../../../Voxim/Docs/Materials/TreeSeasons.md)、`Voxim/Source/Voxim/Weather/{VoxelWeather,VoximEnvironmentSubsystem}.{h,cpp}`
@@ -28,8 +28,8 @@
 **一期目标（先权威化 + 切耦合，两步切换新气候）：**
 
 1. **全服唯一权威（含 2026-11-29 `CalendarClockMultiplier` 与 `TreeSeasons` 对齐）**：将 P1 7 型半马尔可夫生成器、三时钟日历（`day_rate`、`weather_rate`、`calendar_rate`）、语义求值器及 `EvaluateSeasonAppearance`（四季权重／霜冻／干旱／季节相位）全部迁至服务端，客户端零气候算法。
-2. **协议升至 Hello 55（kind 30 / 31）且零模型耦合**：`Session.WorldClock`（kind 30）与 `Session.WeatherFrame`（kind 31）彻底去除 7 型 `regime`／`segment_index` 与冗余全局 `revision`，保证二期重构多气候带模型无需破坏线协议。
-3. **自维护活性与单源标定**：使用 OTP `:pg` 进程组 + `Weather` 启动／重启主动广播取代订阅方定时重连；使用 `mix voxim.weather.export` 直接复用权威 `MmoContracts.Weather` 做 200 年模拟标定并记录 `generator_fingerprint`，彻底消灭第三份生成器实现。
+2. **协议升至 Hello 56（kind 34 / 35）且零模型耦合**：`Session.WorldClock`（kind 34）与 `Session.WeatherFrame`（kind 35）预留 kind 30..33 避免与经济 E4 冲突，彻底去除 7 型 `regime`／`segment_index` 与冗余全局 `revision`，保证二期重构多气候带模型无需破坏线协议。
+3. **自维护活性与单源标定**：使用 `:rest_for_one` `VoxelRegion.WeatherSupervisor`（包裹 OTP `:pg` 与 `VoxelRegion.Weather`）+ `:pg.monitor` 主动推送取代订阅方同步阻塞拉取与定时重连；使用 `mix voxim.weather.export`（位于 `tools_lib/`，不入 prod）直接复用权威 `MmoContracts.Weather` 做单轮 200 年模拟标定并记录 `generator_fingerprint`，彻底消灭第三份生成器实现。
 4. **两步切换 Sekai `DiagnosticSeasonalV1`**：先用冻结 `48b3028f` 夹具验证 Elixir 移植与 `GoldenP0`／`GoldenMonths` 及新增 `calendar=1` 金样逐字节一致；移植闭环后立刻用新 Atlas `DiagnosticSeasonalV1` 现有 V2 导出重导青岚并复验，不阻塞等待 Sekai V3。
 5. **同源 NPC 与运维控制**：`NpcServer.Runtime` 消费同源 `sample_at` 天气与带偏移 `world_time`；提供服务端 GM 覆写层（`scope: :world`）与 Test-only 偏移／倍速开关，淘汰客户端 `DA_WeatherClimate_TestOnly`。
 
@@ -64,26 +64,27 @@ flowchart TB
 
   subgraph Contracts["apps/mmo_contracts（无状态纯契约）"]
     WT["MmoContracts.WorldTime<br/>昼夜钟（floor）· 天气钟 · 日历钟"]
-    MW["MmoContracts.Weather<br/>一次校验 · SplitMix64 · 段表 · Rymes–Myers<br/>气候映射 · 语义与四季求值 · 标定 · 区间插值"]
-    SC["MmoContracts.Session.Codec / Wire<br/>Hello 55 · :i64 · WorldClock (30) · WeatherFrame (31)"]
+    MW["MmoContracts.Weather / Weather.Config<br/>一次校验 · SplitMix64 · 段表 · Rymes–Myers<br/>气候映射 · 语义与四季求值 · 区间插值"]
+    SC["MmoContracts.Session.Codec / Wire<br/>Hello 56 · :i64 · WorldClock (34) · WeatherFrame (35)"]
   end
 
   subgraph Master["主节点（VoxelRegion.Application）"]
-    PG1[":pg scope（:voxim_weather_pg）"]
-    Json --> VW["VoxelRegion.Weather（独立 GenServer）<br/>与 World 平级，启动/重启主动向 :pg 广播"]
+    ETS[":voxim_weather_state ETS<br/>read_concurrency，应用进程持有"]
+    PG1[":pg scope（:voxim_weather_pg）<br/>与 Weather 同属 :rest_for_one 子树"]
+    Json --> VW["VoxelRegion.Weather（独立 GenServer）<br/>:pg.monitor 自动对现存与新入成员推首帧"]
     WT --> VW
     MW --> VW
-    VW -->|只读 sample_at| NPC["NpcServer.Runtime"]
-    VW -->|向 :pg 组成员广播| PG1
+    VW -->|原子写入最新帧| ETS
+    ETS -->|无锁直读 sample_at| NPC["NpcServer.Runtime"]
+    VW -->|向 :pg 组成员有序推送| PG1
   end
 
   subgraph Peer["local / M4a peer 节点（均启同名 :pg scope）"]
     PG2[":pg scope（:voxim_weather_pg）"]
-    Scene["SceneServer.Movement.Scene<br/>init 时 join :pg + 同步拉取 snapshot"]
+    Scene["SceneServer.Movement.Scene<br/>非阻塞 join :pg + 监视 pg_scope 重启重入"]
     Player["SceneServer.Movement.Player"]
     PG1 <-->|OTP 分布式同步| PG2
     PG2 --> Scene
-    VW -.->|init 同步 snapshot| Scene
     Scene --> Player
   end
 
@@ -100,14 +101,14 @@ flowchart TB
 
 ---
 
-## 3. 协议与数据契约（Hello 55）
+## 3. 协议与数据契约（Hello 56）
 
 ### 3.1 基线与基础类型
 
-- 基线：由当前 **Hello 54**（`MmoContracts.Session.Codec`，control kind 1..29 已占）升级为 **Hello 55**（精确版本匹配，无向后兼容协商）。
+- 基线：升级为 **Hello 56**（精确版本匹配，无向后兼容协商）；control kind 30..33 预留给未合入的经济 E4，本特性使用 **kind 34 / 35**（稀疏映射，合入无编号冲突）。
 - 新增线类型：`MmoContracts.Session.Wire` 与 Voxim `MmoWire` 新增有符号 64 位大端整数 `:i64`（`<<value::signed-big-64>>` / `int64`）。
 
-### 3.2 Kind 30：`Session.WorldClock`
+### 3.2 Kind 34：`Session.WorldClock`
 
 经核查 `Voxim/Source/Voxim/Weather/`，客户端不再计算天气段表或日历年历，仅需用 `WorldClock` 推导 UDS `Time of Day`（无其他日期消费者），因此线协议精简为 5 字段（共 61 B 含信封头）：
 
@@ -128,7 +129,7 @@ day_mod_us   = ((game_us % 86_400_000_000) + 86_400_000_000) % 86_400_000_000
 time_of_day  = (day_mod_us / 3_600_000_000.0) * 100.0    // [0.0, 2400.0)
 ```
 
-### 3.3 Kind 31：`Session.WeatherFrame`
+### 3.3 Kind 35：`Session.WeatherFrame`
 
 语义声明：本帧承载**参考海拔 `z_ref` 的宏观背景天气与四季呈现语义（未做 P2 局地空间调制）**。
 
@@ -136,8 +137,8 @@ time_of_day  = (day_mod_us / 3_600_000_000.0) * 100.0    // [0.0, 2400.0)
 |---|---|---|
 | `identity` | `:identity` | 会话身份 |
 | `source` | `:u8` | `0 = natural`（自然气候演化），`1 = override`（GM／事件覆写）；其余拒绝 |
-| `t0_us` | `:i64` | 区间起点真实服务端墙钟 Unix 微秒（对应客户端 `ServerTimeUs`，不叠加 `offset_us`） |
-| `t1_us` | `:i64` | 区间终点真实服务端墙钟 Unix 微秒，必须满足 `t1_us > t0_us` |
+| `t0_us` | `:i64` | 区间起点权威服务器时间微秒（统一取自 `MmoContracts.ServerTime.server_us/0`，与 `SessionStart.server_time_us` / 客户端 `ServerTimeUs` 同一条时间线，不叠加 `offset_us`） |
+| `t1_us` | `:i64` | 区间终点权威服务器时间微秒，必须满足 `0 < t1_us - t0_us <= 86_400_000_000`（≤ 24 h） |
 | `from` | `:weather_sample` | `t0_us` 时刻权威语义状态 |
 | `to` | `:weather_sample` | `t1_us` 时刻权威语义状态 |
 
@@ -147,10 +148,10 @@ time_of_day  = (day_mod_us / 3_600_000_000.0) * 100.0    // [0.0, 2400.0)
 |---|---|---|---|
 | `month` | `:u8` | `1..12` | 日志／HUD 通用日历月 |
 | `air_temperature_c` | `:f64` | 有限数，`-100.0 <= t <= 100.0` | 气温语义（°C） |
-| `precipitation_mm_per_h` | `:f64` | 有限数且 `>= 0.0` | 查 `PrecipitationLevelByMmPerHour` → 按 `snow_share` 拆 UDW Rain/Snow |
+| `precipitation_mm_per_h` | `:f64` | 有限数，`0.0 <= p <= 10_000.0` | 查 `PrecipitationLevelByMmPerHour` → 按 `snow_share` 拆 UDW Rain/Snow |
 | `snow_share` | `:f64` | 有限数，`0.0 <= s <= 1.0` | 降水相态份额 |
 | `wind_direction_deg` | `:f64` | 有限数，`0.0 <= d < 360.0` | 最短弧插值（mod 360）→ UDW `Change Wind Direction` & `AWindDirectionalSource` |
-| `wind_speed_mps` | `:f64` | 有限数且 `>= 0.0` | 查 `WindIntensityByMps` → UDW Wind Intensity；直供 `FVoxelWindField` / Cloth |
+| `wind_speed_mps` | `:f64` | 有限数，`0.0 <= w <= 500.0` | 查 `WindIntensityByMps` → UDW Wind Intensity；直供 `FVoxelWindField` / Cloth |
 | `wind_gust_intensity` | `:f64` | 有限数，`0.0 <= g <= 1.0` | UDW `Wind Gust Intensity` & `AWindDirectionalSource` |
 | `cloud_coverage` | `:f64` | 有限数，`0.0 <= v <= 1.0` | `× 10` → UDW Cloud Coverage |
 | `fog` | `:f64` | 有限数，`0.0 <= v <= 1.0` | `× 10` → UDW Fog（语义强度） |
@@ -205,25 +206,27 @@ time_of_day  = (day_mod_us / 3_600_000_000.0) * 100.0    // [0.0, 2400.0)
 ### 5.2 运行时 Owner、`:pg` 活性与空间前向接口
 
 - **进程与组合根**：
-  - `VoxelRegion.Application` 在 **master 与 `:replica` peer 节点均启动** `:pg` scope（默认 `:voxim_weather_pg`，测试可注入独立 scope 名实现完全隔离）。
-  - `VoxelRegion.Weather` 仅在主节点由组合根显式配置启动（`:voxel_region, :weather` 显式开关／配置路径），与 `VoxelRegion.World` 平级，绝不阻塞体素热路径，也不隐藏在 `:replica` 条件分支里。
+  - `VoxelRegion.Application` 启动时创建由应用进程持有的长寿命只读缓存表 `:voxim_weather_state`（ETS，`read_concurrency: true`），并在 **master 与 `:replica` peer 节点均以 `:rest_for_one` 的 `VoxelRegion.WeatherSupervisor`** 监管 `:pg` scope（默认 `:voxim_weather_pg`）及主节点可选的 `VoxelRegion.Weather`。`:pg` 重启时自动联动重启 `Weather` 而不影响 `VoxelRegion.World`。
+  - `VoxelRegion.Weather` 仅在主节点由组合根显式配置启动（`:voxel_region, :weather`），与 `VoxelRegion.World` 平级，绝不阻塞体素热路径。
+  - `config/runtime.exs` 无条件解析 Test-only 时钟偏移／倍速并写入唯一配置真相源 `:mmo_contracts, :world_clock`（`WorldTime.configured/0`）；`WorldServer.Topology` 将 `:mmo_contracts` 配置透传至 `:peer` 节点，确保世界钟与是否启用天气正交解耦。
 - **活性与同步不变量**：
-  - `VoxelRegion.Weather` 在 `init/1` 完成加载与首帧生成后，立即向 `:pg.get_members(pg_scope, group)` 广播 `{:weather_update, clock, frame}`（重启自愈由 owner 主动完成）。
-  - `SceneServer.Movement.Scene` 在 `init/1` 时先 `:pg.join(pg_scope, group, self())`，再同步调用 `VoxelRegion.Weather.snapshot(weather_ref)` 拉取当前 `{clock, frame}`（确保新启或重启的 Scene 不会漏接 Weather 的启动广播）。同一发送方消息有序，后到覆盖前到。
-  - `Scene` 持有当前 `{clock, frame}`；玩家登录（`SessionStart` 后）与跨 Scene 移交（`Transfer` 后）立即经有序 `:control` 流发送 `WorldClock` + `WeatherFrame`；收到广播时转发在线 Player（`WorldClock` 仅在变更时重发）。
-- **自适应关键帧步长**：
+  - `VoxelRegion.Weather` 在 `init/1` 经 `:pg.monitor(pg_scope, group)` 一次性拿到既有成员并持续订阅成员加入事件，对现存成员与每个新加入成员在同一条有序消息流上直接推送 `{:weather_update, clock, frame}`，同时原子写入 ETS 表 `:voxim_weather_state`（退出时清空 `{:current}`）。
+  - `SceneServer.Movement.Scene` 在 `init/1` 先紧邻采样移动时钟锚点（`monotonic` + `ServerTime.server_us/0`），再非阻塞加入本地 `:pg` 组并 `Process.monitor(pg_scope)`；若 `:pg` scope 重启则延迟自愈重入。无阻塞跨节点 RPC，彻底消除移动时钟锚点污染与双通道竞态。
+  - `Scene` 持有当前 `{clock, frame}`；玩家登录（`SessionStart` → `CanonicalBootstrap` → `TimelineFence` → `BodyState` 之后）与跨 Scene 移交激活时，经有序 `:control` 流下发 `WorldClock`（即使未启用天气也必发）与 `WeatherFrame`；收到广播时转发在线人类玩家（`kind == 0`，`WorldClock` 仅在变更时重发）。
+- **自适应关键帧步长与定时器防分裂**：
   - `step_s = clamp(round(180 / weather_rate), 1, 15)`，`horizon_s = 2 * step_s`（正式 `×12` 为 `15s / 30s`；Test-only `×240` 为 `1s / 2s`）。
-  - `t0_us = now_us`、`t1_us = now_us + horizon_s * 1_000_000`；求值输入 `effective_us = t_us + offset_us`。
+  - `t0_us = ServerTime.server_us()`、`t1_us = t0_us + horizon_s * 1_000_000`；求值输入 `effective_us = t_us + offset_us`。
+  - 每次 `Process.send_after` 携带唯一 `make_ref()` 令牌 `{:weather_tick, token}`，过期 tick 静默丢弃，杜绝 GM 覆写或时间跳转导致定时器链分裂。
 - **空间前向抽象（D5）**：
   - `MmoContracts.Weather.sample_climatology(climate, x_m, z_m, day_of_year)`（一期忽略 `x_m, z_m` 返回单站点气候）
-  - `VoxelRegion.Weather.sample_at(server, position, t_us)`（一期忽略 `position`，供 `NpcServer.Runtime` 与未来 P2/P3 统一调用）
-- **GM 覆写层与 Test-only 开关**：
-  - `set_override(server, overrides, scope: :world, transition_s: 10)` 与 `clear_override(server, scope: :world, transition_s: 10)`，覆写作为独立层叠加在自然演化之上，不破坏自然轨道状态。
-  - `config/runtime.exs` 解析 `VOXIM_TEST_WORLD_CLOCK_OFFSET_S`、`VOXIM_TEST_DAY_CLOCK_MULTIPLIER`、`VOXIM_TEST_WEATHER_CLOCK_MULTIPLIER`、`VOXIM_TEST_CALENDAR_CLOCK_MULTIPLIER`（非默认即打 warning 日志，生产禁设）。
+  - `VoxelRegion.Weather.sample_at(table_or_server, position, t_us)`（一期忽略 `position`，生产直读 `:voxim_weather_state` ETS，无锁、零 GenServer 阻塞，供 `NpcServer.Runtime` 与未来 P2/P3 统一调用）
+- **GM 覆写层（不冻结未覆写字段）与 Test-only 开关**：
+  - `set_override(server, overrides, scope: :world, transition_s: 10)` 与 `clear_override(server, scope: :world, transition_s: 10)` 在入口按白名单校验字段名、类型与合法域；局部覆写仅覆写指定字段，其余字段（如气温、月份、季相、风速）在每拍继续沿自然轨道演化；`clear_override` 过渡终点求值绝不把未来裁剪后的段表写回 `state.track`。
+  - `config/runtime.exs` 解析 `VOXIM_TEST_WORLD_CLOCK_OFFSET_S`、`VOXIM_TEST_DAY_CLOCK_MULTIPLIER`、`VOXIM_TEST_WEATHER_CLOCK_MULTIPLIER`、`VOXIM_TEST_CALENDAR_CLOCK_MULTIPLIER`（含 `:i64`/`:u32` 边界校验，非默认即打 warning 日志，生产禁设）。
 - **可观测面（`AGENTS.md §3.2`）**：
   - `VoxelRegion.Weather.status/1` 返回 `source`、`clock`、`current_segment`（含内部 `index`、`regime`、`variant`）、`current_sample`、`frame`、`subscriber_count`、`climate_blake3`、`generator_fingerprint`、`override`。
   - 结构化日志覆盖：启动气候身份与指纹、段切换（记 `index`、`regime`、`month`）、GM 覆写设置/清除、Weather 重启广播、Test-only 开关告警。
-  - `NpcServer.Runtime` 观察增加 `weather`（含 `month`、`air_temperature_c`、`precipitation_mm_per_h`、`snow_share`、`wind_speed_mps`、`wind_direction_deg`、`cloud_coverage`、`fog`、`thunder_lightning`、`relative_humidity`），并与 `WorldClock` 共享同一份 `offset_us`。
+  - `NpcServer.Runtime` 观察增加 `weather`（经 ETS 无锁 `sample_at` 读取，含 `month`、`air_temperature_c`、`precipitation_mm_per_h`、`snow_share`、`wind_speed_mps`、`wind_direction_deg`、`cloud_coverage`、`fog`、`thunder_lightning`、`relative_humidity`），并与 `WorldClock` 共享 `WorldTime.configured()` 与 `ServerTime.server_us/0`。
 
 ---
 
@@ -232,8 +235,8 @@ time_of_day  = (day_mod_us / 3_600_000_000.0) * 100.0    // [0.0, 2400.0)
 | 切片 | 仓库与范围 | 完成判据 |
 |---|---|---|
 | **S1：纯算法、金样对拍与 `mix` 标定工具** | `ex_mmo_cluster` (`mmo_contracts` + `mix voxim.weather.export`) | `MmoContracts.WorldTime` 补齐天气/日历/向下取整昼夜；`MmoContracts.Weather` 通过 `GoldenP0`、`GoldenMonths`、`calendar=1`（含闰年）金样、四季外观、Rymes–Myers 与短弧插值单测；`mix voxim.weather.export` 复现旧冻结导出标定并能导入新 Atlas `DiagnosticSeasonalV1` V2 导出 |
-| **S2：Hello 55 协议、`:pg` Owner 与 Scene/NPC 接线** | `ex_mmo_cluster` (`mmo_contracts`, `voxel_region`, `scene_server`, `world_server`, `npc_server`, `config`) | Hello 54 → 55（`:i64`、kind 30/31，产出跨语言 golden 字节）；`:pg` + `VoxelRegion.Weather` + Scene 订阅/重启自愈/移交 + Player 下发 + GM 覆写 + NPC 观察全绿 |
-| **S3：客户端协议消费与去算法瘦身** | `Voxim` (`Net`, `Movement`, `Weather`, `VoximEnvironmentSubsystem`, `BP_WeatherDriver`, `DA_WeatherClimate`) | 升 Hello 55 并对拍 golden 字节；移除客户端生成器与 `DA_WeatherClimate_TestOnly`；`UVoximEnvironmentSubsystem` 纯消费插值（含风向 360° & 季相 4.0 最短弧）驱动 UDS/UDW/Cloth/`MPC_VoxelWorld` |
+| **S2：Hello 56 协议、`:pg` Owner 与 Scene/NPC 接线** | `ex_mmo_cluster` (`mmo_contracts`, `voxel_region`, `scene_server`, `world_server`, `npc_server`, `config`) | Hello 54 → 56（`:i64`、kind 34/35，产出 324 B 逐字段字节验证）；`:rest_for_one` + `:pg.monitor` + ETS + `VoxelRegion.Weather` + Scene 订阅/自愈/移交 + Player 下发 + GM 覆写 + NPC 无锁观察全绿 |
+| **S3：客户端协议消费与去算法瘦身** | `Voxim` (`Net`, `Movement`, `Weather`, `VoximEnvironmentSubsystem`, `BP_WeatherDriver`, `DA_WeatherClimate`) | 升 Hello 56 并对拍 golden 字节；移除客户端生成器与 `DA_WeatherClimate_TestOnly`；`UVoximEnvironmentSubsystem` 纯消费插值（含风向 360° & 季相 4.0 最短弧）驱动 UDS/UDW/Cloth/`MPC_VoxelWorld` |
 | **S4：真实双端与新 Atlas 青岚验收** | 双仓联调（WSL 原生服 + UE 5.8 双客户端） | 先旧夹具验证、后切新 Atlas `DiagnosticSeasonalV1` 导出；覆盖双端一致、重连、GM 覆写、NPC 同源、`TreeSeasons` 四季材质、A3 control mask 与 A6 零 Test-only 依赖 |
 
 ### 测试矩阵（按 `Testing.md §2` 三层）
@@ -253,4 +256,5 @@ time_of_day  = (day_mod_us / 3_600_000_000.0) * 100.0    // [0.0, 2400.0)
 ## 7. 进度日志
 
 - **2026-11-26**：首版权威天气与世界钟设计稿（Hello 45→46）。
-- **2026-12-02**：结合 Sekai `DiagnosticSeasonalV1` 现状与 Voxim `CalendarClockMultiplier`/`TreeSeasons`/`UVoximEnvironmentSubsystem`，经与 `sekai` 代理、Claude Opus 5.5 (high) 多轮收敛后修订为 **Hello 55 最终可执行稿（v2）**，落定 D1–D5 与 5 个边界陷阱，切独立分支 `dyzdyz010/weather-authority-hello55` 启动实施。
+- **2026-12-02**：结合 Sekai `DiagnosticSeasonalV1` 现状与 Voxim `CalendarClockMultiplier`/`TreeSeasons`/`UVoximEnvironmentSubsystem`，经与 `sekai` 代理、Claude Opus 5.5 (high) 多轮收敛后修订为最终可执行稿（v2），落定 D1–D5 与 5 个边界陷阱，在独立分支 `dyzdyz010/weather-authority-hello55` 完成 S1 + S2 初版（`9bbade2a`）。
+- **2026-12-03**：经 Antigravity + Claude Opus 5.5 (`high`) + GPT-6.2 Astra (`xhigh`) 两轮三模型对抗审查后，完成全部 P0/P1/P2 修复与收口：① 协议顺延至 **Hello 56（kind 34/35）** 避让主工作树未合入经济 E4（Hello 55 kind 30..33）；② 时间基准全线收敛至 `MmoContracts.ServerTime` 与 `WorldTime.configured()`（含 `runtime.exs` 与 `Topology` peer 透传）；③ `Weather.Config` 拆出单次信任边界校验，离线标定/导出/Blake3 移入 `apps/mmo_contracts/tools_lib/` 并经 `MIX_ENV=prod` 证实不入生产；④ `VoxelRegion.WeatherSupervisor`（`:rest_for_one`）+ `:pg.monitor` + `:voxim_weather_state` ETS 无锁读 + `timer_token` 防分裂 + 不冻结未覆写字段的局部 GM 覆写 + `Scene` 非阻塞 `:pg` 订阅与锚点修复；⑤ 在 WSL Linux 原生 OTP 29.1.2 / Elixir 1.20.5 下通过 `--warnings-as-errors` 编译、全套单测/集成/QUIC Hello 56 握手与青岚 200 年单轮 `--auto-k` 导出冒烟。待下一步推进 **S3（Voxim 客户端消费与去算法瘦身）**。

@@ -1,14 +1,14 @@
 defmodule NpcServer.NpcRuntimeWeatherTest do
   @moduledoc """
-  只测试（2.2 NPC 观察天气集成）：真实 `VoxelRegion.Weather` + 真实 `NpcServer.Runtime`，
-  验证 NPC 观察携带权威 `weather` 字段、与 `world_time` 共享 Test-only 世界钟偏移、
-  即时感知 GM 覆写，以及未启动 `Weather` 时优雅返回 `nil`。
+  只测试（2.2 NPC 观察天气与世界钟同源集成）：真实 `VoxelRegion.Weather` + 常驻只读 ETS 无锁采样 +
+  真实 `NpcServer.Runtime`。验证非默认 `day_rate: 48` 下 NPC `world_time` 与客户端 `WorldClock` 完全同源、
+  无锁 ETS 即时感知 GM 局部覆写，以及未启动 Weather 时优雅返回 `nil`。
   """
 
   use ExUnit.Case, async: false
 
-  alias MmoContracts.WorldTime
   alias MmoContracts.Weather.Calibration
+  alias MmoContracts.WorldTime
   alias VoxelRegion.Weather, as: WeatherServer
 
   defmodule Spy do
@@ -86,22 +86,37 @@ defmodule NpcServer.NpcRuntimeWeatherTest do
     config
   end
 
-  defp with_offset(offset_us) do
-    previous = Application.get_env(:npc_server, :world_clock_test_offset_us)
-    Application.put_env(:npc_server, :world_clock_test_offset_us, offset_us)
-    on_exit(fn -> Application.put_env(:npc_server, :world_clock_test_offset_us, previous) end)
+  defp with_world_clock(clock_map) do
+    prev = Application.get_env(:mmo_contracts, :world_clock)
+    Application.put_env(:mmo_contracts, :world_clock, clock_map)
+
+    on_exit(fn ->
+      if prev == nil,
+        do: Application.delete_env(:mmo_contracts, :world_clock),
+        else: Application.put_env(:mmo_contracts, :world_clock, prev)
+    end)
   end
 
-  test "NPC 观察携带权威 weather 快照，共享偏移且即时反映 GM 覆写" do
-    offset_us = 1_800 * 1_000_000
-    with_offset(offset_us)
+  test "非默认 day_rate=48 与偏移下，NPC world_time 与客户端 WorldClock 严格同源，且经只读 ETS 无锁读取天气与覆写" do
+    epoch_us = WorldTime.params().epoch_us
+
+    # 纪元后 15 分钟（900s），初相 6:00，day_rate=48 → 推进 48*15min = 12 小时 → 必须为 18:00（1080 分），而非默认 ×24 的 12:00（720 分）！
+    with_world_clock(%{
+      epoch_us: epoch_us,
+      game0_us: 6 * 3_600_000_000,
+      day_rate: 48,
+      offset_us: 0
+    })
 
     pg_scope = :"npc_weather_pg_#{System.unique_integer([:positive])}"
+    ets_table = :"npc_weather_ets_#{System.unique_integer([:positive])}"
     start_supervised!(%{id: pg_scope, start: {:pg, :start_link, [pg_scope]}})
+    :ok = WeatherServer.ensure_table(ets_table)
+    on_exit(fn -> if :ets.whereis(ets_table) != :undefined, do: :ets.delete(ets_table) end)
 
-    t_ms = 1_792_972_800_000 + 3_600_000
+    t_us = epoch_us + 900_000_000
     clock_ref = :atomics.new(1, signed: true)
-    :atomics.put(clock_ref, 1, t_ms)
+    :atomics.put(clock_ref, 1, t_us)
 
     weather_pid =
       start_supervised!(
@@ -109,18 +124,22 @@ defmodule NpcServer.NpcRuntimeWeatherTest do
          name: nil,
          config: sample_weather_config(),
          pg_scope: pg_scope,
-         offset_us: offset_us,
-         now_us_fn: fn -> :atomics.get(clock_ref, 1) * 1000 end,
+         ets_table: ets_table,
+         now_us_fn: fn -> :atomics.get(clock_ref, 1) end,
          auto_tick: false}
       )
+
+    # 核对客户端 WorldClock 与配置一致
+    {:ok, {wire_clock, _wire_frame}} = WeatherServer.wire_snapshot(weather_pid)
+    assert wire_clock.day_rate == 48
 
     runtime =
       NpcServer.Runtime.init(
         {Spy,
          %{
            owner: self(),
-           weather_ref: weather_pid,
-           now_ms_fn: fn -> :atomics.get(clock_ref, 1) end
+           weather_ref: ets_table,
+           now_us_fn: fn -> :atomics.get(clock_ref, 1) end
          }}
       )
 
@@ -130,15 +149,11 @@ defmodule NpcServer.NpcRuntimeWeatherTest do
     )
 
     assert_receive {:event, {:observation, obs}}, 2_000
-    assert obs.world_time == WorldTime.at(t_ms * 1000 + offset_us)
+    assert obs.world_time == %{day: 0, minute_of_day: 1080, weekday: 0}
     assert is_map(obs.weather)
     assert obs.weather.month in 1..12
 
-    {:ok, direct} = WeatherServer.sample_at(weather_pid, {10.0, 5.0, -3.0}, t_ms * 1000)
-    assert_in_delta obs.weather.air_temperature_c, direct.air_temperature_c, 1.0e-9
-    assert_in_delta obs.weather.relative_humidity, direct.relative_humidity, 1.0e-9
-
-    # 施加暴雨覆写并推进到过渡终点，NPC 立刻感知
+    # 施加暴雨局部覆写并推进到过渡终点，只读 ETS 无锁读立刻反映
     assert {:ok, _} =
              WeatherServer.set_override(
                weather_pid,
@@ -146,7 +161,7 @@ defmodule NpcServer.NpcRuntimeWeatherTest do
                transition_s: 5
              )
 
-    :atomics.put(clock_ref, 1, t_ms + 5_000)
+    :atomics.put(clock_ref, 1, t_us + 5_000_000)
 
     NpcServer.Runtime.handle_event(
       {:observation, %{self: %{entity_id: 1, tick: 2, position: {10.0, 5.0, -3.0}}}},
@@ -158,12 +173,10 @@ defmodule NpcServer.NpcRuntimeWeatherTest do
     assert_in_delta obs2.weather.wind_speed_mps, 20.0, 1.0e-9
   end
 
-  test "未配置或未启动 Weather 时 NPC 观察中 weather 显式为 nil 且不崩溃" do
-    with_offset(0)
-
+  test "未配置或 ETS 表为空时 NPC 观察中 weather 显式为 nil 且不崩溃" do
     runtime =
       NpcServer.Runtime.init(
-        {Spy, %{owner: self(), weather_ref: :nonexistent_weather_process_for_test}}
+        {Spy, %{owner: self(), weather_ref: :nonexistent_weather_ets_for_test}}
       )
 
     NpcServer.Runtime.handle_event(

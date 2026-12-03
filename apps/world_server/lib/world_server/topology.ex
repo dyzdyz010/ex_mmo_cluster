@@ -32,7 +32,12 @@ defmodule WorldServer.Topology do
     world = Process.whereis(VoxelRegion.World) || raise "VoxelRegion.World is not running"
     {local, peers} = Enum.split_with(topology["scenes"], &(&1["node"] == "local"))
 
-    weather_ref = if Process.whereis(VoxelRegion.Weather), do: {VoxelRegion.Weather, node()}
+    # 按显式配置而非瞬态 Process.whereis 决定是否启用天气订阅，避免 Weather 重启瞬间导致全服 Scene 永久固化 nil。
+    weather_ref =
+      case Application.get_env(:voxel_region, :weather) do
+        opts when is_list(opts) and opts != [] -> {VoxelRegion.Weather, node()}
+        _ -> nil
+      end
 
     # 所有 Scene 共用第一个 Scene 的时间线原点（跨 Scene 移交比较 origin_us）。
     {started, origin_us} =
@@ -131,7 +136,7 @@ defmodule WorldServer.Topology do
 
     :ok = :peer.call(peer, Logger, :configure, [[level: Logger.level()]])
 
-    for app <- [:data_service, :voxel_region, :scene_server],
+    for app <- [:mmo_contracts, :data_service, :voxel_region, :scene_server],
         {key, value} <- Application.get_all_env(app),
         do: :ok = :peer.call(peer, Application, :put_env, [app, key, value])
 

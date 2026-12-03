@@ -1585,14 +1585,14 @@ defmodule NpcServer.Body do
 
   defp finish_landing(state), do: state
 
-  # 冷却拒绝的 data：可再用时刻换成游戏钟（与 Runtime 观察里的 world_time 同一函数、同一份 Test-only 偏移）与还要等的游戏分钟。
+  # 冷却拒绝的 data：可再用时刻换成游戏钟（与客户端 WorldClock / Runtime 观察共用同一份生效世界钟参数）与还要等的游戏分钟。
   defp cooldown(ready_ms) do
-    offset = Application.fetch_env!(:npc_server, :world_clock_test_offset_us)
-    wait_ms = max(0, ready_ms - System.system_time(:millisecond))
+    clock = WorldTime.configured()
+    wait_ms = max(0, ready_ms - div(MmoContracts.ServerTime.server_us(), 1_000))
 
     %{
-      ready_at: WorldTime.at(ready_ms * 1000 + offset),
-      wait_game_minutes: ceil(wait_ms * WorldTime.params().rate / 60_000)
+      ready_at: WorldTime.at_configured(ready_ms * 1000),
+      wait_game_minutes: ceil(wait_ms * clock.day_rate / 60_000)
     }
   end
 

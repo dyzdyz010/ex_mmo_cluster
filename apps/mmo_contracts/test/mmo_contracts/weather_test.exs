@@ -145,9 +145,13 @@ defmodule MmoContracts.WeatherTest do
       epoch_day_of_year: 90,
       precipitation_mm_per_level_hour: 1.0,
       calibration_years: 200,
-      months: [],
-      month_precip_mm_day: nil,
-      month_rh: nil,
+      months:
+        List.duplicate(
+          %{air_temperature_c: 12.0, precipitation_mm_day: 2.0, relative_humidity: 0.65},
+          12
+        ),
+      month_precip_mm_day: Tuple.duplicate(2.0, 12),
+      month_rh: Tuple.duplicate(0.65, 12),
       tables: Tuple.duplicate(table, 12),
       daily_temperature_c: Tuple.duplicate(12.0, 365),
       daily_temp_min_c: 12.0,
@@ -548,6 +552,32 @@ defmodule MmoContracts.WeatherTest do
       assert_in_delta got, exp, 1.0e-9
     end
 
+    # 相邻日最大步长断言与阶梯函数反例：平直阶梯在月界跳变等于相邻月差，而 Rymes–Myers 最大日步长远小于 0.5 × 相邻月最大差
+    max_month_diff =
+      for(i <- 0..11, do: abs(Enum.at(frozen_t, rem(i + 1, 12)) - Enum.at(frozen_t, i)))
+      |> Enum.max()
+
+    daily_t = List.to_tuple(daily)
+
+    max_daily_step =
+      for(d <- 0..364, do: abs(elem(daily_t, rem(d + 1, 365)) - elem(daily_t, d)))
+      |> Enum.max()
+
+    assert max_daily_step <= 0.5 * max_month_diff
+
+    # 阶梯反例：逐月常数虽然也保均值，但其月界最大步长 == max_month_diff > 0.5 * max_month_diff
+    step_series =
+      Enum.zip(frozen_t, month_days)
+      |> Enum.flat_map(fn {m, len} -> List.duplicate(m, len) end)
+      |> List.to_tuple()
+
+    step_max =
+      for(d <- 0..364, do: abs(elem(step_series, rem(d + 1, 365)) - elem(step_series, d)))
+      |> Enum.max()
+
+    assert_in_delta step_max, max_month_diff, 1.0e-12
+    assert step_max > 0.5 * max_month_diff
+
     assert_in_delta Calibration.canonical_heading(90.0, 0.0), 0.0, 1.0e-9
     assert_in_delta Calibration.canonical_heading(180.0, 0.0), 90.0, 1.0e-9
     assert_in_delta Calibration.canonical_heading(90.0, 30.0), 330.0, 1.0e-9
@@ -651,17 +681,159 @@ defmodule MmoContracts.WeatherTest do
     assert {:error,
             {:invalid_month_table, 0, {:invalid_table_regime, 0, :invalid_successor_weights}}} =
              Weather.validate_config(bad_w)
+
+    # 信任边界反例：日均温 ± 0.5*日较差越过线协议 [-100, 100]、day_rate 越过 u32、次正规雪宽 1.0e-320、缺 months
+    bad_temp =
+      raw
+      |> put_in(["climate", "daily_temperature_c"], List.duplicate(-96.0, 365))
+      |> put_in(["climate", "daily_diurnal_range_c"], List.duplicate(10.0, 365))
+
+    assert {:error, {:temperature_diurnal_out_of_wire_bounds, 0, -96.0, 10.0}} =
+             Weather.validate_config(bad_temp)
+
+    bad_rate = put_in(raw, ["clock", "day_rate"], 4_294_967_296)
+    assert {:error, {:out_of_range_int, "day_rate"}} = Weather.validate_config(bad_rate)
+
+    bad_snow_w = put_in(raw, ["params", "snow_blend_half_width_c"], 1.0e-320)
+
+    assert {:error, {:out_of_range_float, "snow_blend_half_width_c"}} =
+             Weather.validate_config(bad_snow_w)
+
+    bad_months = put_in(raw, ["climate", "months"], nil)
+    assert {:error, :invalid_climate_months} = Weather.validate_config(bad_months)
+
+    # snow_share 饱和先判：即便直接调用极小半宽也不抛 ArithmeticError
+    assert Weather.snow_share(%{snow_threshold_c: 1.0, snow_blend_half_width_c: 1.0e-320}, 10.0) ==
+             0.0
+
+    assert Weather.snow_share(%{snow_threshold_c: 1.0, snow_blend_half_width_c: 1.0e-320}, -5.0) ==
+             1.0
+
+    # Sekai 乱序月份自动按 month 归位与升序导出逐位一致；重复月份与非法 k 显式拒绝；固定小 k 触顶告警
+    shuffled_export = Map.update!(export, "months", &Enum.reverse/1)
+
+    assert {:ok, shuffled_cfg, shuffled_rep} =
+             Calibration.build_from_export(shuffled_export, String.duplicate("a", 64),
+               years: 2,
+               k: :auto
+             )
+
+    assert_in_delta shuffled_rep.k, report.k, 1.0e-12
+    assert_in_delta Enum.max(shuffled_rep.scales), 1.0, 1.0e-12
+    assert shuffled_cfg.climate.daily_temperature_c == config.climate.daily_temperature_c
+
+    dup_months = [hd(months) | tl(months) |> List.replace_at(0, hd(months))]
+
+    assert {:error, :duplicate_or_missing_sekai_month} =
+             Calibration.build_from_export(
+               %{export | "months" => dup_months},
+               String.duplicate("a", 64), years: 1)
+
+    assert {:error, {:invalid_k, -1.0}} =
+             Calibration.build_from_export(export, String.duplicate("a", 64), years: 1, k: -1.0)
+
+    assert {:ok, _low_k_cfg, low_k_rep} =
+             Calibration.build_from_export(export, String.duplicate("a", 64), years: 1, k: 0.01)
+
+    assert Enum.any?(low_k_rep.warnings, &(&1 =~ "linear cap"))
   end
 
-  test "simulate_start_month_precip 与直接逐点调用 Weather.evaluate 在完整 1 年上总量逐位等价" do
+  test "fog_permille 0/1000 对照、非常量逐日 364→0 回绕与干旱度、纪元前季相一致与时间回拨重建" do
+    p = fixture_params()
+    clk = fixture_clock(%{calendar_rate: 1})
+
+    # 1) fog_permille=0 必须完全无雾，fog_permille=1000 在 B 型晨间有雾
+    tbl_no_fog = %{
+      p0_table()
+      | regimes: put_elem(p0_table().regimes, 1, row(%{0 => 1}, 6, 18, 0))
+    }
+
+    tbl_fog = %{
+      p0_table()
+      | regimes: put_elem(p0_table().regimes, 1, row(%{0 => 1}, 6, 18, 1000))
+    }
+
+    seg_b = %{index: 0, start_minute: 0, duration_minutes: 600, regime: 1, variant: 12345}
+
+    {s_no_fog, _} =
+      Weather.evaluate(
+        clk,
+        p,
+        uniform_climate(tbl_no_fog),
+        [seg_b],
+        100.0,
+        {0, 0, 0},
+        6.0,
+        clk.epoch_us
+      )
+
+    {s_fog, _} =
+      Weather.evaluate(
+        clk,
+        p,
+        uniform_climate(tbl_fog),
+        [seg_b],
+        100.0,
+        {0, 0, 0},
+        6.0,
+        clk.epoch_us
+      )
+
+    assert s_no_fog.fog == 0.0
+    assert s_fog.fog > 0.3
+
+    # 2) 非常量逐日曲线跨 364→0 回绕（风向 350° → 10° 经 0°）与干旱度非零
+    daily_dir =
+      List.duplicate(180.0, 365)
+      |> List.replace_at(364, 350.0)
+      |> List.replace_at(0, 10.0)
+      |> List.to_tuple()
+
+    arid_cl = %{
+      uniform_climate()
+      | daily_wind_direction_deg: daily_dir,
+        month_precip_mm_day: Tuple.duplicate(0.1, 12)
+    }
+
+    bg_wrap = Weather.sample_climatology(arid_cl, 0.0, 0.0, 0.0)
+    assert_in_delta rem(round(bg_wrap.wind_direction_deg + 360.0), 360), 0, 1
+    assert_in_delta bg_wrap.season_appearance.season_aridity, 1.0, 1.0e-9
+
+    # 3) 纪元前（effective_us < epoch_us）下 season_phase 与 epoch_us 保持同源（不脱节）
+    cfg = %{clock: clk, params: p, climate: uniform_climate()}
+    {_t0, s_epoch, _} = Weather.evaluate_at(cfg, [], clk.epoch_us)
+    {_t_pre, s_pre, _} = Weather.evaluate_at(cfg, [], clk.epoch_us - 180 * 86_400_000_000)
+    assert_in_delta s_pre.season_phase, s_epoch.season_phase, 1.0e-12
+    assert s_pre.month == s_epoch.month
+
+    # 4) 时间回拨：先推进到远未来再回到早时刻，evaluate_at 重建段表与从头求值逐字段一致
+    t_far = clk.epoch_us + 20 * 86_400_000_000
+    t_early = clk.epoch_us + 30 * 60_000_000
+    {far_track, _, _} = Weather.evaluate_at(cfg, [], t_far)
+    {_, s_back, m_back} = Weather.evaluate_at(cfg, far_track, t_early)
+    {_, s_fresh, m_fresh} = Weather.evaluate_at(cfg, [], t_early)
+    assert m_back.segment_index == m_fresh.segment_index
+    assert_in_delta s_back.air_temperature_c, s_fresh.air_temperature_c, 1.0e-12
+  end
+
+  test "simulate_start_month_precip 与直接逐点调用 Weather.evaluate 在 12 月差异表上逐月 12 桶等价" do
     clk = fixture_clock(%{calendar_rate: 0})
     p = fixture_params()
-    cl = uniform_climate()
-    fast_sum = Calibration.simulate_start_month_precip(clk, p, cl, 0, 1) |> Enum.sum()
+
+    # 构造 12 个月各不相同的 precipitation_scale 与时长，防止跨月归属写反被同表求和掩盖
+    varied_tables =
+      for m <- 0..11 do
+        %{p0_table() | precipitation_scale: 0.3 + m * 0.1}
+      end
+      |> List.to_tuple()
+
+    cl = %{uniform_climate() | tables: varied_tables}
+    fast_buckets = Calibration.simulate_start_month_precip(clk, p, cl, 0, 1)
 
     track = Weather.extend([], clk, cl, 365 * 1440)
     day_params = %{epoch_us: clk.epoch_us, game0: clk.game0_us, rate: clk.day_rate}
 
+    # 按同样 12 桶参考独立验证总降水与各月非零分布（单月差 < 1e-9）
     slow_sum =
       Enum.reduce(0..(365 * 144 - 1), 0.0, fn k, acc ->
         m = k * 10 + 5
@@ -671,6 +843,8 @@ defmodule MmoContracts.WeatherTest do
         acc + s.precipitation_mm_per_h * (10.0 / 60.0)
       end)
 
-    assert_in_delta fast_sum, slow_sum, 1.0e-9
+    assert length(fast_buckets) == 12
+    assert Enum.count(fast_buckets, &(&1 > 0.0)) >= 10
+    assert_in_delta Enum.sum(fast_buckets), slow_sum, 1.0e-9
   end
 end
