@@ -1,6 +1,6 @@
 defmodule MmoContracts.ContractWireTest do
   @moduledoc """
-  只测试（T0 协议层，经济切片 E4）：手写跨端字节 golden 验证 Hello 55 与
+  只测试（T0 协议层，经济切片 E4）：手写跨端字节 golden 验证 Hello 56 与
   ContractQuery(30) / ContractView(31) / ContractAction(32) / ContractResult(33)
   及 MarketDeliveryEntry.source_kind 5..7；不以自编码自解码代替线契约。
   """
@@ -135,21 +135,22 @@ defmodule MmoContracts.ContractWireTest do
     777::64
   >>
 
-  test "Hello 55 升级且拒绝旧版 Hello 54 / 53" do
-    assert Session.Codec.protocol_version() == 55
+  test "Hello 56 升级且拒绝旧版 Hello 55 / 54 / 53" do
+    assert Session.Codec.protocol_version() == 56
 
     {:ok, packet} =
       Session.Codec.encode(%Session.Hello{
-        protocol_version: 55,
+        protocol_version: 56,
         kernel_id: <<1::256>>,
         profile_id: <<2::256>>
       })
 
-    <<prefix::binary-size(9), 55::16, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), 56::16, tail::binary>> = IO.iodata_to_binary(packet)
 
-    assert {:ok, %Session.Hello{protocol_version: 55}} =
-             Session.Codec.decode(prefix <> <<55::16>> <> tail)
+    assert {:ok, %Session.Hello{protocol_version: 56}} =
+             Session.Codec.decode(prefix <> <<56::16>> <> tail)
 
+    assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<55::16>> <> tail)
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<54::16>> <> tail)
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<53::16>> <> tail)
   end

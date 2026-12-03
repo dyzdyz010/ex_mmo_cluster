@@ -240,6 +240,8 @@ defmodule VoxelRegion.Magic.Structure do
     # 动量切片 3b（C3）：接触层〈层〉配置与累计承载（%{load_cap_mj, thickness_mm, enabled, absorbed_mj}）及最弱处失效段数（0..4）
     contact_layer: nil,
     failed_segments: 0,
+    # 动量切片 4b（C5）：〈铰〉geo.hinge 确定性分段运动状态
+    hinge: nil,
     # 欠账（1e-6 相干度）与其中来自干预剂量的部分
     debt_micro: 0,
     debt_int_micro: 0,
@@ -256,7 +258,8 @@ defmodule VoxelRegion.Magic.Structure do
     :release_heat_mj,
     :release_radiation_mj,
     :release_thermal_mj,
-    :kinetic_mj
+    :kinetic_mj,
+    :structure_mech_work_mj
   ]
 
   @doc "热提交拍长（毫秒）。结构的一切计时都按拍号乘以它（D4）；World 的热提交节拍也取这个值（R9）。"
@@ -293,7 +296,8 @@ defmodule VoxelRegion.Magic.Structure do
     :status
   ]
   @v6_record_keys @v5_record_keys ++ [:rate_mods, :knob_cooldowns, :thermal_enabled]
-  @record_keys @v6_record_keys ++ [:contact_layer, :failed_segments]
+  @v6_contact_record_keys @v6_record_keys ++ [:contact_layer, :failed_segments]
+  @record_keys @v6_contact_record_keys ++ [:hinge]
   @rate_blocks [:thermal_transport, :combustion_chem, :mech_dissipation]
   @signal_ops [:trigger, :gt, :lt, :eq, :rise, :fall]
 
@@ -334,6 +338,7 @@ defmodule VoxelRegion.Magic.Structure do
     with :ok <-
            check(
              sorted_keys == Enum.sort(@record_keys) or
+               sorted_keys == Enum.sort(@v6_contact_record_keys) or
                sorted_keys == Enum.sort(@v6_record_keys) or
                sorted_keys == Enum.sort(@v5_record_keys),
              :keys
@@ -345,7 +350,8 @@ defmodule VoxelRegion.Magic.Structure do
                knob_cooldowns: %{},
                thermal_enabled: true,
                contact_layer: nil,
-               failed_segments: 0
+               failed_segments: 0,
+               hinge: nil
              },
              record
            ),
@@ -386,6 +392,7 @@ defmodule VoxelRegion.Magic.Structure do
              is_integer(record.failed_segments) and record.failed_segments in 0..255,
              :failed_segments
            ),
+         :ok <- check(hinge?(record.hinge), :hinge),
          :ok <-
            check(
              is_integer(record.debt_micro) and record.debt_micro >= 0 and
@@ -434,6 +441,38 @@ defmodule VoxelRegion.Magic.Structure do
   end
 
   defp contact_layer?(_), do: false
+
+  defp hinge?(nil), do: true
+
+  defp hinge?(
+         %{
+           motion_kind: mk,
+           axis: ax,
+           axis_vec: {ax_x, ax_y, ax_z},
+           pivot_m: {px, py, pz},
+           arm_m: {rx, ry, rz},
+           travel_cdeg: travel,
+           speed_cdeg_s: speed,
+           angle0_cdeg: a0,
+           target_cdeg: target,
+           t0_us: t0,
+           t1_us: t1
+         } = h
+       )
+       when map_size(h) == 11 do
+    mk in [:revolute, :slider] and
+      ax in [:yaw, :pitch, :roll] and
+      Enum.all?([ax_x, ax_y, ax_z, px, py, pz, rx, ry, rz], &is_number/1) and
+      abs(:math.sqrt(ax_x * ax_x + ax_y * ax_y + ax_z * ax_z) - 1.0) <= 1.0e-3 and
+      is_integer(travel) and travel > 0 and
+      is_integer(speed) and speed > 0 and
+      is_number(a0) and a0 >= 0 and
+      is_number(target) and target >= 0 and
+      is_integer(t0) and t0 >= 0 and
+      is_integer(t1) and t1 >= t0
+  end
+
+  defp hinge?(_), do: false
 
   defp rate_mods?(mods) when is_map(mods) do
     Enum.all?(mods, fn {block, bp} ->
@@ -578,8 +617,87 @@ defmodule VoxelRegion.Magic.Structure do
       activity: activity(group.quality, e_op, e_min),
       rate_mods: rate_mods(group.quality),
       contact_layer: contact_layer(group.quality),
+      hinge: hinge(group.shape),
       rules: Enum.map(group.rules, &rule(&1, born_tick))
     }
+  end
+
+  @doc "为带〈铰〉geo.hinge 的结构绑定世界空间枢轴、臂向量、单位轴与起始时间戳。"
+  @spec bind_hinge(t(), map()) :: t()
+  def bind_hinge(%__MODULE__{hinge: nil} = s, _geom), do: s
+
+  def bind_hinge(
+        %__MODULE__{hinge: %{} = h} = s,
+        %{axis_vec: axis_vec, pivot_m: pivot_m, arm_m: arm_m, t0_us: t0_us}
+      ) do
+    %{
+      s
+      | hinge: %{
+          h
+          | axis_vec: axis_vec,
+            pivot_m: pivot_m,
+            arm_m: arm_m,
+            t0_us: t0_us,
+            t1_us: t0_us
+        }
+    }
+  end
+
+  @doc "在整数微秒时刻 `now_us` 解析求值〈铰〉的当前角度/行程（cdeg；滑轨按 1000 cdeg = 1.0 m）。"
+  @spec hinge_angle_cdeg(t(), non_neg_integer()) :: float()
+  def hinge_angle_cdeg(%__MODULE__{hinge: nil}, _now_us), do: 0.0
+
+  def hinge_angle_cdeg(%__MODULE__{hinge: h}, now_us) do
+    cond do
+      h.t1_us <= h.t0_us or now_us >= h.t1_us ->
+        h.target_cdeg * 1.0
+
+      now_us <= h.t0_us ->
+        h.angle0_cdeg * 1.0
+
+      true ->
+        frac = (now_us - h.t0_us) / (h.t1_us - h.t0_us)
+        h.angle0_cdeg + (h.target_cdeg - h.angle0_cdeg) * frac
+    end
+  end
+
+  defp hinge(shape) do
+    case Enum.find(shape, &(&1.id == "geo.hinge")) do
+      %Glyph{
+        params: %{
+          "motion_kind" => mk,
+          "axis" => ax,
+          "travel_cdeg" => travel,
+          "speed_cdeg_s" => speed
+        }
+      } ->
+        motion_kind = Map.fetch!(%{"revolute" => :revolute, "slider" => :slider}, mk)
+        axis = Map.fetch!(%{"yaw" => :yaw, "pitch" => :pitch, "roll" => :roll}, ax)
+
+        axis_vec =
+          case axis do
+            :yaw -> {0.0, 1.0, 0.0}
+            :pitch -> {1.0, 0.0, 0.0}
+            :roll -> {0.0, 0.0, 1.0}
+          end
+
+        %{
+          motion_kind: motion_kind,
+          axis: axis,
+          axis_vec: axis_vec,
+          pivot_m: {0.0, 0.0, 0.0},
+          arm_m: {0.0, 0.0, 0.0},
+          travel_cdeg: travel,
+          speed_cdeg_s: speed,
+          angle0_cdeg: 0.0,
+          target_cdeg: 0.0,
+          t0_us: 0,
+          t1_us: 0
+        }
+
+      nil ->
+        nil
+    end
   end
 
   defp rate_mods(quality) do
@@ -810,7 +928,8 @@ defmodule VoxelRegion.Magic.Structure do
           obs = %{
             contact: contact,
             contact_hit: Map.get(inputs, :contact_hit, contact),
-            contact_pressure: Map.get(inputs, :contact_pressure, 0)
+            contact_pressure: Map.get(inputs, :contact_pressure, 0),
+            now_us: Map.get(inputs, :now_us, tick * @tick_ms * 1000)
           }
 
           {s, triggered} = evaluate_rules(s, obs, tick, catalog)
@@ -949,8 +1068,10 @@ defmodule VoxelRegion.Magic.Structure do
   执行一个已触发的响应（World 按触发预算调度后调用）。P1 只有〈散〉：主动终止并释放（§5.4“〈散〉直接进入终止”），
   不收调整耗散（§5.3.3 R7①）。返回值与 `step/4` 同形；`metrics` 为空。
   """
-  @spec respond(t(), Glyph.t(), Catalog.t()) :: {t(), outputs()}
-  def respond(%__MODULE__{status: :running} = s, %Glyph{id: "resp.release"}, %Catalog{runtime: rt}) do
+  @spec respond(t(), Glyph.t(), Catalog.t(), non_neg_integer() | nil) :: {t(), outputs()}
+  def respond(s, glyph, catalog, now_us \\ nil)
+
+  def respond(%__MODULE__{status: :running} = s, %Glyph{id: "resp.release"}, %Catalog{runtime: rt}, _now_us) do
     before = stored_mj(s)
     {s, requests, out, event} = terminate(s, :released, rt)
 
@@ -971,10 +1092,12 @@ defmodule VoxelRegion.Magic.Structure do
   def respond(
         %__MODULE__{status: :running, last_tick: tick} = s,
         %Glyph{id: "resp.adjust", params: %{"knob_id" => knob_id, "value_raw" => value}},
-        %Catalog{} = catalog
+        %Catalog{} = catalog,
+        now_us
       ) do
     knob = Map.fetch!(catalog.knobs, knob_id)
     before = stored_mj(s)
+    effective_now_us = now_us || tick * @tick_ms * 1000
 
     s =
       if tick < Map.get(s.knob_cooldowns, knob.id, 0) do
@@ -990,7 +1113,7 @@ defmodule VoxelRegion.Magic.Structure do
             pending_leak_mj: s.pending_leak_mj + paid_mj,
             knob_cooldowns: Map.put(s.knob_cooldowns, knob.id, tick + cooldown_ticks)
         }
-        |> apply_knob(knob.id, value, catalog)
+        |> apply_knob(knob.id, value, catalog, effective_now_us)
       end
 
     {s,
@@ -1003,21 +1126,47 @@ defmodule VoxelRegion.Magic.Structure do
      }}
   end
 
-  defp apply_knob(s, "glow.power", value, _catalog),
+  defp apply_knob(s, "glow.power", value, _catalog, _now_us),
     do: %{s | glow_w: min(value, trunc(s.phi_cap_w))}
 
-  defp apply_knob(s, "rate.k", value, %Catalog{rate_modulation: rm}) do
+  defp apply_knob(s, "rate.k", value, %Catalog{rate_modulation: rm}, _now_us) do
     clamped = value |> max(rm.rate_k_bp_min) |> min(rm.rate_k_bp_max)
     %{s | rate_mods: Map.new(s.rate_mods, fn {block, _} -> {block, clamped} end)}
   end
 
-  defp apply_knob(s, "thermal.enabled", value, _catalog),
+  defp apply_knob(s, "thermal.enabled", value, _catalog, _now_us),
     do: %{s | thermal_enabled: value != 0}
 
-  defp apply_knob(%__MODULE__{contact_layer: %{} = layer} = s, "contact.enabled", value, _catalog),
+  defp apply_knob(%__MODULE__{contact_layer: %{} = layer} = s, "contact.enabled", value, _catalog, _now_us),
     do: %{s | contact_layer: %{layer | enabled: value != 0}}
 
-  defp apply_knob(s, "contact.enabled", _value, _catalog), do: s
+  defp apply_knob(s, "contact.enabled", _value, _catalog, _now_us), do: s
+
+  defp apply_knob(%__MODULE__{hinge: %{} = h} = s, "hinge.target_angle", value, _catalog, now_us) do
+    target = value |> max(0) |> min(h.travel_cdeg) |> Kernel.*(1.0)
+    cur = hinge_angle_cdeg(s, now_us)
+    delta = abs(target - cur)
+
+    duration_us =
+      if delta < 1.0e-6 do
+        0
+      else
+        max(1, round(delta / h.speed_cdeg_s * 1_000_000))
+      end
+
+    %{
+      s
+      | hinge: %{
+          h
+          | angle0_cdeg: cur,
+            target_cdeg: target,
+            t0_us: now_us,
+            t1_us: now_us + duration_us
+        }
+    }
+  end
+
+  defp apply_knob(s, "hinge.target_angle", _value, _catalog, _now_us), do: s
 
   @doc "结构是否带有开启状态的接触层〈层〉（C3 护盾/硬墙阻挡判定）。"
   @spec contact_enabled?(t()) :: boolean()
@@ -1083,6 +1232,74 @@ defmodule VoxelRegion.Magic.Structure do
        triggered: [],
        ledger: ledger(before, s, %{}, %{}),
        metrics: %{load_mj: 0, failed_segments: s.failed_segments, collapsed: false}
+     }}
+  end
+
+  @doc """
+  动量切片 4b（C5 `mgh` 抬升与推挡机械做功出账）：
+  从结构运转储能 `e_op_mj` 扣除 `paid = min(work_mj, s.e_op_mj)` 并记入 `structure_mech_work_mj`；
+  若余额跌破 `e_min_mj`，以 `:exhausted` 退场（传入 `%Catalog{}` 时同时执行释放形态清空储能池，
+  全账严格满足 `Σ in == Σ out + Δstored`）。
+  """
+  @spec apply_mech_work(t(), non_neg_integer(), Catalog.t() | nil) :: {t(), outputs()}
+  def apply_mech_work(s, work_mj, catalog \\ nil)
+
+  def apply_mech_work(%__MODULE__{status: :running} = s, work_mj, catalog)
+      when is_integer(work_mj) and work_mj > 0 do
+    before = stored_mj(s)
+    paid = min(work_mj, s.e_op_mj)
+    next_s = %{s | e_op_mj: s.e_op_mj - paid}
+    work_out = %{structure_mech_work_mj: paid}
+
+    if next_s.e_op_mj < next_s.e_min_mj do
+      case catalog do
+        %Catalog{runtime: rt} ->
+          {ended, requests, rel_out, event} = terminate(next_s, :exhausted, rt)
+
+          {ended,
+           %{
+             requests: requests,
+             events: [event],
+             triggered: [],
+             ledger: ledger(before, ended, %{}, add_out(work_out, rel_out)),
+             metrics: %{mech_work_mj: paid, exhausted: true}
+           }}
+
+        nil ->
+          ended = %{next_s | status: {:terminated, :exhausted}}
+          event = {:terminated, :exhausted, %{released_mj: next_s.e_op_mj + abs(next_s.e_th_mj)}}
+
+          {ended,
+           %{
+             requests: [],
+             events: [event],
+             triggered: [],
+             ledger: ledger(before, ended, %{}, work_out),
+             metrics: %{mech_work_mj: paid, exhausted: true}
+           }}
+      end
+    else
+      {next_s,
+       %{
+         requests: [],
+         events: [],
+         triggered: [],
+         ledger: ledger(before, next_s, %{}, work_out),
+         metrics: %{mech_work_mj: paid, exhausted: false}
+       }}
+    end
+  end
+
+  def apply_mech_work(%__MODULE__{} = s, _work_mj, _catalog) do
+    before = stored_mj(s)
+
+    {s,
+     %{
+       requests: [],
+       events: [],
+       triggered: [],
+       ledger: ledger(before, s, %{}, %{}),
+       metrics: %{mech_work_mj: 0, exhausted: false}
      }}
   end
 
@@ -1384,7 +1601,8 @@ defmodule VoxelRegion.Magic.Structure do
     obs_ctx = %{
       contact: contact,
       contact_hit: contact_hit,
-      contact_pressure: Map.get(obs, :contact_pressure, 0)
+      contact_pressure: Map.get(obs, :contact_pressure, 0),
+      now_us: Map.get(obs, :now_us, tick * @tick_ms * 1000)
     }
 
     lost = reading_lost?(s, tick, rt)
@@ -1558,6 +1776,7 @@ defmodule VoxelRegion.Magic.Structure do
   end
 
   defp read_signal("contact.pressure", _s, obs, _rt), do: Map.get(obs, :contact_pressure, 0)
+  defp read_signal("hinge.angle", s, obs, _rt), do: round(hinge_angle_cdeg(s, obs.now_us))
 
   defp compare_signal(:gt, val, threshold), do: val > threshold
   defp compare_signal(:lt, val, threshold), do: val < threshold

@@ -21,7 +21,9 @@ defmodule SceneServer.Movement.VoximInstrumentationTest do
     defdelegate new_world(), to: P1
     defdelegate world_stats(world), to: P1
     defdelegate set_chunks(world, operations), to: P1
+    defdelegate kinematic_dv_bound(world), to: P1
     defdelegate query_bounds(profile, state, impulse_dv_bound), to: P1
+    defdelegate query_bounds(profile, state, impulse_dv_bound, kinematic_dv_bound), to: P1
     defdelegate constrain_travel(previous, next, bounds), to: P1
     defdelegate find_spawn(world, profile, probe, min_y), to: P1
 
@@ -489,7 +491,10 @@ defmodule SceneServer.Movement.VoximInstrumentationTest do
     assert distance <= start.profile.speed * ((after_us - before_us) / 1_000_000 + 1 / 60)
 
     steps = native_steps([])
-    jumps = for {arguments, result} <- steps, {10, _, {_, _, 1}, _, _, _} <- arguments, do: result
+
+    jumps =
+      for {arguments, result} <- steps, {10, _, {_, _, 1}, _, _, _, _} <- arguments, do: result
+
     assert length(jumps) == 1
     assert [{10, {_, {_, jump_speed, _}, 0}, _, _}] = hd(jumps)
     assert jump_speed > 0.0

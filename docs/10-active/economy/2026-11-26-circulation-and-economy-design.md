@@ -1,7 +1,7 @@
 # 流通与经济系统设计决策稿（货币账本、面对面交易、EVE 式订单簿市场）
 
 日期：2026-11-26。分类：**Global system 设计**；验收夹具、Demo 市场种子配置与测试驱动属于 Test-only。
-状态：**切片 E1（货币账本 + 钱包）、切片 E2（面对面安全交易 + 给予）、切片 E3（EVE 式区域订单簿市集 + NPC 种子单 + 待领交付箱）已合入双仓主分支（`ex_mmo_cluster` `master` / `Voxim` `main`），完成同镜像双端冒烟并随 `20261130-qinglan-r2` 线上热切上线；切片 E4（E4a 阵营声望账本/阶梯费率/敌对拒入/枢纽与公会分润 + E4b 多物料打包合约，Hello 55）双端代码、跨端 `movement-wire-v55` 黄金字节与自动化/隔离 PG 集成测试已实现并实跑通过**（详见 [E4 设计决策稿](2026-12-02-economy-e4-reputation-and-contracts-design.md)）。剩余项为运行 `author_market_panel.py --only-ui` 落盘第四页签蓝图节点、真机双端 QUIC 联调与后续 E4c 实体摊位。
+状态：**切片 E1（货币账本 + 钱包）、切片 E2（面对面安全交易 + 给予）、切片 E3（EVE 式区域订单簿市集 + NPC 种子单 + 待领交付箱）已合入双仓主分支（`ex_mmo_cluster` `master` / `Voxim` `main`），完成同镜像双端冒烟并随 `20261130-qinglan-r2` 线上热切上线；切片 E4（E4a 阵营声望账本/阶梯费率/敌对拒入/枢纽与公会分润 + E4b 多物料打包合约，合流 Hello 55 动量切片 4b 后顺延为 Hello 56）双端代码、防谍隔离、`WBP_MarketPanel`/`WBP_MarketRow` 蓝图落盘与实机四态截图、跨端 `movement-wire-v56` 黄金字节与自动化/隔离 PG 集成测试均已完成并实跑通过**（详见 [E4 设计决策稿](2026-12-02-economy-e4-reputation-and-contracts-design.md)）。剩余项为真机双端 QUIC 联调与后续 E4c 实体摊位。
 
 相关真相源与设计前提：
 - [Voxim 运行时边界](../../00-current-truth/design/server/voxim-runtime.md)
@@ -160,7 +160,7 @@ sequenceDiagram
 
 ## 6. 线协议扩展规划
 
-- 现行版本：[Session.Codec](file:///D:/hemifuture/ex_mmo_cluster/apps/mmo_contracts/lib/mmo_contracts/session/codec.ex#L2) 的经济消息随切片 E1→E2→E3 逐次升至 Hello 48（E1=46、E2=47、E3=48，kind 18..26 定型）；后续主线已随动量与云端法术书（kind 27..29）演进至 **Hello 54**，经济帧保持字节稳定，E4 如需新增控制流消息将从 **kind 30+ / Hello 55** 起顺序追加。
+- 现行版本：[Session.Codec](file:///D:/hemifuture/ex_mmo_cluster/apps/mmo_contracts/lib/mmo_contracts/session/codec.ex#L2) 的经济消息随切片 E1→E2→E3 逐次升至 Hello 48（E1=46、E2=47、E3=48，kind 18..26 定型）；后续主线随动量与云端法术书演进至 Hello 54、动量切片 4b 演进至 Hello 55，经济 E4 顺序追加控制流 **kind 30..33 / Hello 56**。
 - **原则**：严格只追加新消息 kind，不修改既有 1..17 字段，不重捕获 G0 31 个冻结字节样本。
 - 建议按切片逐次升版本，或按以下编号预留：
   - **切片 E1（钱包）**：

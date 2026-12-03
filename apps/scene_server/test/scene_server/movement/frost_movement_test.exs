@@ -26,7 +26,9 @@ defmodule SceneServer.Movement.FrostMovementTest do
   defmodule Native do
     defdelegate new_world(), to: Physics
     defdelegate set_chunks(world, operations), to: Physics
+    defdelegate kinematic_dv_bound(world), to: Physics
     defdelegate query_bounds(profile, state, impulse_dv_bound), to: Physics
+    defdelegate query_bounds(profile, state, impulse_dv_bound, kinematic_dv_bound), to: Physics
     defdelegate constrain_travel(previous, next, travel), to: Physics
 
     def step_characters(world, profile, inputs) do
@@ -160,7 +162,7 @@ defmodule SceneServer.Movement.FrostMovementTest do
     state = input(state, [9, 10])
 
     for _ <- 1..2 do
-      assert_receive {:stepped, profile, [{20, _, {1.0, +0.0, 0}, 1.0, 1.0, []}]}
+      assert_receive {:stepped, profile, [{20, _, {1.0, +0.0, 0}, 1.0, 1.0, [], _}]}
       assert profile == state.config.profile_tuple
     end
 
@@ -168,7 +170,7 @@ defmodule SceneServer.Movement.FrostMovementTest do
     {:noreply, state} = Player.handle_info({:timeline, 12, 0, 1, [], []}, state)
 
     for _ <- 1..2 do
-      assert_receive {:stepped, profile, [{20, _, {1.0, +0.0, 0}, 0.65, 1.0, []}]}
+      assert_receive {:stepped, profile, [{20, _, {1.0, +0.0, 0}, 0.65, 1.0, [], _}]}
       assert profile == state.config.profile_tuple
     end
 
@@ -298,7 +300,7 @@ defmodule SceneServer.Movement.FrostMovementTest do
     {:noreply, state} = Player.handle_info({:timeline, 70, 0, 1, [], []}, state)
 
     for _ <- 11..70 do
-      assert_receive {:stepped, profile, [{20, _, {1.0, +0.0, 1}, 0.65, 0.35, []}]}
+      assert_receive {:stepped, profile, [{20, _, {1.0, +0.0, 1}, 0.65, 0.35, [], _}]}
       assert profile == state.config.profile_tuple
     end
 

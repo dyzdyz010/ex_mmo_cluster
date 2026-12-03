@@ -322,7 +322,7 @@ defmodule GateServer.Session.Dispatch do
     {:ok, state}
   end
 
-  # 经济 E4（Hello 55）：阵营声望/费率/金库摘要与多物料打包合约查询。
+  # 经济 E4（Hello 56）：阵营声望/费率/金库摘要与多物料打包合约查询。
   def handle({:contract_query, request}, %{status: :in_scene, cid: cid} = state) do
     contracts_mod = Map.get(state, :contracts_mod, WorldServer.Contracts)
     {gate, _} = state.sink.ref
@@ -353,7 +353,7 @@ defmodule GateServer.Session.Dispatch do
     {:ok, state}
   end
 
-  # 经济 E4（Hello 55）：多物料打包合约动作（创建 / 承接 / 撤销）。
+  # 经济 E4（Hello 56）：多物料打包合约动作（创建 / 承接 / 撤销）。
   def handle({:contract_action, request}, %{status: :in_scene, cid: cid} = state) do
     contracts_mod = Map.get(state, :contracts_mod, WorldServer.Contracts)
     {gate, _} = state.sink.ref

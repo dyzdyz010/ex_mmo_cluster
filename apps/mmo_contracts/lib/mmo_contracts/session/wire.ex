@@ -7,6 +7,12 @@ defmodule MmoContracts.Session.Wire do
   @profile Enum.map(@profile_fields, &{&1, :profile_f64}) ++ [fixed_hz: {:constant, :u16, 60}]
   @identity [session_epoch: :u64, scene_id: :u64, scene_epoch: :u64]
   @state [position: :vec3, velocity: :vec3, grounded: :bool, yaw: :u16]
+  @u32_max 0xFFFF_FFFF
+  @u64_max 0xFFFF_FFFF_FFFF_FFFF
+  @max_linear_vel_mps 60.0
+  @max_revolute_omega_rad_s 20.0
+  @max_revolute_angle0_rad 100.0
+  @unit_axis_tol 1.0e-3
 
   @doc "Profile 浮点区字节数（不含末尾 2 字节 fixed_hz），供配置加载与测试推导，不写死数字。"
   def profile_float_bytes, do: length(@profile_fields) * 8
@@ -80,7 +86,10 @@ defmodule MmoContracts.Session.Wire do
   defp write(:u8, value), do: <<value::unsigned-big-8>>
   defp write(:u16, value), do: <<value::unsigned-big-16>>
   defp write(:u32, value), do: <<value::unsigned-big-32>>
-  defp write(:u64, value), do: <<value::unsigned-big-64>>
+
+  defp write(:u64, value) when is_integer(value) and value >= 0 and value <= @u64_max,
+    do: <<value::unsigned-big-64>>
+
   defp write(:i32, value), do: <<value::signed-big-32>>
   defp write(:f64, value), do: <<value::float-big-64>>
   defp write(:profile_f64, value), do: write(:f64, if(value == 0, do: 0.0, else: value))
@@ -100,31 +109,35 @@ defmodule MmoContracts.Session.Wire do
   defp write(:profile, value), do: write_fields(@profile, value)
   defp write(:region, {coord, bytes}), do: [write(:coord, coord), write(:bytes, bytes)]
 
-  # Hello 53（动量切片 3c）：静止结构运动学碰撞体（60 B 小端）与增量操作（remove 13 B / set 61 B 小端）。
-  defp write(:solid, %MmoContracts.Voxel.SolidCollider{
-         seq: seq,
-         n: n,
-         center_m: {cx, cy, cz},
-         half_m: {hx, hy, hz}
-       }) do
-    <<seq::unsigned-little-64, n::unsigned-little-32, cx::float-little-64, cy::float-little-64,
-      cz::float-little-64, hx::float-little-64, hy::float-little-64, hz::float-little-64>>
-  end
+  # Hello 55（动量切片 4b）：结构运动学碰撞体（小端，61 / 101 / 141 B）与增量操作（remove 13 B / set 62 / 102 / 142 B）。
+  defp write(:solid, %MmoContracts.Voxel.SolidCollider{} = solid),
+    do: encode_solid_payload!(solid)
 
-  defp write(:solid_op, %MmoContracts.Voxel.SolidOp{op: :remove, seq: seq, n: n}) do
+  defp write(:solid, other),
+    do: raise(ArgumentError, "非法 SolidCollider：#{inspect(other)}")
+
+  defp write(:solid_op, %MmoContracts.Voxel.SolidOp{op: :remove, seq: seq, n: n} = op) do
+    unless valid_solid_id?(seq, n) do
+      raise ArgumentError, "非法 SolidOp(:remove)：#{inspect(op)}"
+    end
+
     <<0::8, seq::unsigned-little-64, n::unsigned-little-32>>
   end
 
-  defp write(:solid_op, %MmoContracts.Voxel.SolidOp{
-         op: :set,
-         seq: seq,
-         n: n,
-         center_m: {cx, cy, cz},
-         half_m: {hx, hy, hz}
-       }) do
-    <<1::8, seq::unsigned-little-64, n::unsigned-little-32, cx::float-little-64,
-      cy::float-little-64, cz::float-little-64, hx::float-little-64, hy::float-little-64,
-      hz::float-little-64>>
+  defp write(:solid_op, %MmoContracts.Voxel.SolidOp{op: :set} = op),
+    do: <<1::8, encode_solid_payload!(op)::binary>>
+
+  defp write(:solid_op, other),
+    do: raise(ArgumentError, "非法 SolidOp：#{inspect(other)}")
+
+  defp write({:array, count_type, type}, values) when type in [:solid, :solid_op] do
+    encoded = Enum.map(values, &write(type, &1))
+
+    unless strictly_ascending?(Enum.map(values, &{&1.seq, &1.n})) do
+      raise ArgumentError, "solid 序列未按 {seq, n} 严格升序排列"
+    end
+
+    [write(count_type, length(values)), encoded]
   end
 
   defp write({:array, count_type, type}, values),
@@ -185,20 +198,11 @@ defmodule MmoContracts.Session.Wire do
     {{coord, payload}, rest}
   end
 
-  # Hello 53：小端解出静止结构碰撞体与增量操作；float-little-64 自动拒绝 NaN/±Inf，并校 seq >= 1 与 half > 0。
-  defp read(
-         :solid,
-         <<seq::unsigned-little-64, n::unsigned-little-32, cx::float-little-64,
-           cy::float-little-64, cz::float-little-64, hx::float-little-64, hy::float-little-64,
-           hz::float-little-64, rest::binary>>
-       )
-       when seq >= 1 and hx > 0.0 and hy > 0.0 and hz > 0.0 do
-    {%MmoContracts.Voxel.SolidCollider{
-       seq: seq,
-       n: n,
-       center_m: {cx, cy, cz},
-       half_m: {hx, hy, hz}
-     }, rest}
+  # Hello 55（动量切片 4b）：小端解出运动学结构碰撞体（61 / 101 / 141 B）与增量操作（13 / 62 / 102 / 142 B）。
+  # float-little-64 自动拒绝 NaN/±Inf，并校 seq >= 1、half > 0、motion_kind ∈ 0..2 与运动学物理域。
+  defp read(:solid, bytes) do
+    {fields, rest} = decode_solid_payload(bytes)
+    {struct!(MmoContracts.Voxel.SolidCollider, fields), rest}
   end
 
   defp read(
@@ -209,20 +213,9 @@ defmodule MmoContracts.Session.Wire do
     {%MmoContracts.Voxel.SolidOp{op: :remove, seq: seq, n: n}, rest}
   end
 
-  defp read(
-         :solid_op,
-         <<1::8, seq::unsigned-little-64, n::unsigned-little-32, cx::float-little-64,
-           cy::float-little-64, cz::float-little-64, hx::float-little-64, hy::float-little-64,
-           hz::float-little-64, rest::binary>>
-       )
-       when seq >= 1 and hx > 0.0 and hy > 0.0 and hz > 0.0 do
-    {%MmoContracts.Voxel.SolidOp{
-       op: :set,
-       seq: seq,
-       n: n,
-       center_m: {cx, cy, cz},
-       half_m: {hx, hy, hz}
-     }, rest}
+  defp read(:solid_op, <<1::8, bytes::binary>>) do
+    {fields, rest} = decode_solid_payload(bytes)
+    {struct!(MmoContracts.Voxel.SolidOp, Map.put(fields, :op, :set)), rest}
   end
 
   defp read({:array, count_type, type}, bytes) do
@@ -237,7 +230,169 @@ defmodule MmoContracts.Session.Wire do
     read_array(count - 1, type, rest, [value | acc])
   end
 
+  defp encode_solid_payload!(
+         %{
+           seq: seq,
+           n: n,
+           center_m: {cx, cy, cz},
+           half_m: {hx, hy, hz},
+           motion_kind: motion_kind
+         } = solid
+       ) do
+    unless valid_solid_id?(seq, n) and valid_vec3?({cx, cy, cz}) and
+             valid_positive_vec3?({hx, hy, hz}) do
+      raise ArgumentError, "非法 SolidCollider/SolidOp 前缀：#{inspect(solid)}"
+    end
+
+    prefix =
+      <<seq::unsigned-little-64, n::unsigned-little-32, cx::float-little-64, cy::float-little-64,
+        cz::float-little-64, hx::float-little-64, hy::float-little-64, hz::float-little-64>>
+
+    case motion_kind do
+      :static ->
+        <<prefix::binary, 0::8>>
+
+      :linear ->
+        vel = solid.vel_mps
+        t0_us = solid.t0_us
+        t1_us = solid.t1_us
+
+        unless valid_linear_vel?(vel) and valid_time_interval?(t0_us, t1_us) do
+          raise ArgumentError, "非法 linear SolidCollider/SolidOp：#{inspect(solid)}"
+        end
+
+        {vx, vy, vz} = vel
+
+        <<prefix::binary, 1::8, vx::float-little-64, vy::float-little-64, vz::float-little-64,
+          t0_us::unsigned-little-64, t1_us::unsigned-little-64>>
+
+      :revolute ->
+        arm = solid.arm_m
+        axis = solid.axis
+        angle0 = solid.angle0_rad
+        omega = solid.omega_rad_s
+        t0_us = solid.t0_us
+        t1_us = solid.t1_us
+
+        unless valid_vec3?(arm) and valid_unit_axis?(axis) and
+                 is_number(angle0) and abs(angle0) <= @max_revolute_angle0_rad and
+                 is_number(omega) and abs(omega) <= @max_revolute_omega_rad_s and
+                 valid_time_interval?(t0_us, t1_us) do
+          raise ArgumentError, "非法 revolute SolidCollider/SolidOp：#{inspect(solid)}"
+        end
+
+        {rx, ry, rz} = arm
+        {ax, ay, az} = axis
+
+        <<prefix::binary, 2::8, rx::float-little-64, ry::float-little-64, rz::float-little-64,
+          ax::float-little-64, ay::float-little-64, az::float-little-64, angle0::float-little-64,
+          omega::float-little-64, t0_us::unsigned-little-64, t1_us::unsigned-little-64>>
+
+      _ ->
+        raise ArgumentError, "未知 SolidCollider/SolidOp motion_kind：#{inspect(solid)}"
+    end
+  end
+
+  defp encode_solid_payload!(other),
+    do: raise(ArgumentError, "非法 SolidCollider/SolidOp：#{inspect(other)}")
+
+  defp decode_solid_payload(
+         <<seq::unsigned-little-64, n::unsigned-little-32, cx::float-little-64,
+           cy::float-little-64, cz::float-little-64, hx::float-little-64, hy::float-little-64,
+           hz::float-little-64, motion_kind::8, rest::binary>>
+       )
+       when seq >= 1 and hx > 0.0 and hy > 0.0 and hz > 0.0 do
+    base = %{
+      seq: seq,
+      n: n,
+      center_m: {cx, cy, cz},
+      half_m: {hx, hy, hz},
+      motion_kind: :static
+    }
+
+    decode_solid_motion(motion_kind, base, rest)
+  end
+
+  defp decode_solid_motion(0, base, rest), do: {base, rest}
+
+  defp decode_solid_motion(
+         1,
+         base,
+         <<vx::float-little-64, vy::float-little-64, vz::float-little-64,
+           t0_us::unsigned-little-64, t1_us::unsigned-little-64, rest::binary>>
+       ) do
+    true = t1_us >= t0_us and valid_linear_vel?({vx, vy, vz})
+
+    {Map.merge(base, %{
+       motion_kind: :linear,
+       vel_mps: {vx, vy, vz},
+       t0_us: t0_us,
+       t1_us: t1_us
+     }), rest}
+  end
+
+  defp decode_solid_motion(
+         2,
+         base,
+         <<rx::float-little-64, ry::float-little-64, rz::float-little-64, ax::float-little-64,
+           ay::float-little-64, az::float-little-64, angle0_rad::float-little-64,
+           omega_rad_s::float-little-64, t0_us::unsigned-little-64, t1_us::unsigned-little-64,
+           rest::binary>>
+       ) do
+    true =
+      t1_us >= t0_us and
+        valid_unit_axis?({ax, ay, az}) and
+        abs(angle0_rad) <= @max_revolute_angle0_rad and
+        abs(omega_rad_s) <= @max_revolute_omega_rad_s
+
+    {Map.merge(base, %{
+       motion_kind: :revolute,
+       arm_m: {rx, ry, rz},
+       axis: {ax, ay, az},
+       angle0_rad: angle0_rad,
+       omega_rad_s: omega_rad_s,
+       t0_us: t0_us,
+       t1_us: t1_us
+     }), rest}
+  end
+
+  defp valid_solid_id?(seq, n),
+    do:
+      is_integer(seq) and seq >= 1 and seq <= @u64_max and is_integer(n) and n >= 0 and
+        n <= @u32_max
+
+  defp valid_vec3?({x, y, z}), do: is_number(x) and is_number(y) and is_number(z)
+  defp valid_vec3?(_), do: false
+
+  defp valid_positive_vec3?({x, y, z}),
+    do: is_number(x) and is_number(y) and is_number(z) and x > 0.0 and y > 0.0 and z > 0.0
+
+  defp valid_time_interval?(t0_us, t1_us),
+    do:
+      is_integer(t0_us) and t0_us >= 0 and t0_us <= @u64_max and
+        is_integer(t1_us) and t1_us >= t0_us and t1_us <= @u64_max
+
+  defp valid_linear_vel?({vx, vy, vz})
+       when is_number(vx) and is_number(vy) and is_number(vz) do
+    abs(vx) <= @max_linear_vel_mps and
+      abs(vy) <= @max_linear_vel_mps and
+      abs(vz) <= @max_linear_vel_mps and
+      :math.sqrt(vx * vx + vy * vy + vz * vz) <= @max_linear_vel_mps
+  end
+
+  defp valid_linear_vel?(_), do: false
+
+  defp valid_unit_axis?({ax, ay, az})
+       when is_number(ax) and is_number(ay) and is_number(az) do
+    abs(ax) <= 2.0 and abs(ay) <= 2.0 and abs(az) <= 2.0 and
+      abs(:math.sqrt(ax * ax + ay * ay + az * az) - 1.0) <= @unit_axis_tol
+  end
+
+  defp valid_unit_axis?(_), do: false
+
+  defp strictly_ascending?(values),
+    do: Enum.chunk_every(values, 2, 1, :discard) |> Enum.all?(fn [a, b] -> a < b end)
+
   @doc "校验序列严格递增（无重复、无乱序）；供线协议解码边界断言，不满足时抛出 MatchError。"
-  def ordered!(values),
-    do: true = Enum.chunk_every(values, 2, 1, :discard) |> Enum.all?(fn [a, b] -> a < b end)
+  def ordered!(values), do: true = strictly_ascending?(values)
 end

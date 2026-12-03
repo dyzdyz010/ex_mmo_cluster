@@ -1,7 +1,7 @@
 # 流通与经济系统切片 E4 设计决策稿（阵营声望费率、公会分润与多物料打包合约）
 
 日期：2026-12-02。分类：**Global system 设计**；验收夹具、Demo 配置与测试驱动属于 Test-only。
-状态：**E4a + E4b 双端代码、防谍与成员金库边界、Hello 55 跨端黄金字节（`movement-wire-v55`）、`WBP_MarketPanel.uasset` / `WBP_MarketRow.uasset` 正式落盘、实机四态截图核对与双端自动化/隔离 PG 集成测试均已完成并实跑通过**（紧接已完成并上线青岚的 E1–E3 见 [流通与经济系统设计决策稿](2026-11-26-circulation-and-economy-design.md)）；剩余项为真机双客户端 QUIC 联调与青岚发布。
+状态：**E4a + E4b 双端代码、防谍与成员金库边界、Hello 56（合流 Hello 55 动量切片 4b）跨端黄金字节（`movement-wire-v56`）、`WBP_MarketPanel.uasset` / `WBP_MarketRow.uasset` 正式落盘、实机四态截图核对与双端自动化/隔离 PG 集成测试均已完成并实跑通过**（紧接已完成并上线青岚的 E1–E3 见 [流通与经济系统设计决策稿](2026-11-26-circulation-and-economy-design.md)）；剩余项为真机双客户端 QUIC 联调与青岚发布。
 
 相关真相源：
 - [流通与经济系统设计决策稿（E1–E3）](2026-11-26-circulation-and-economy-design.md)
@@ -28,9 +28,9 @@
    - 一张不可变合约同时支持打包最多 16 项材料（复用 `TradeAsset` 与 `MmoContracts.Economy.validate_transfers`）与货币双向/单向组合，自然覆盖「打包出售」「打包求购/委托」「打包以物易物」「定向私密交付」，并支持公开合约（`assignee_cid = 0`）与定向私密合约（`assignee_cid > 0`）。
    - 跨 World 交割复用既有幂等 `World.settle_trade` 与 `market_deliveries` 待领交付箱（扩展 `source_kind` 5..7：`contract_offer` / `contract_ask` / `contract_refund`），彻底支持离线承接与取货，不造第二套待领箱。
    - `WorldServer.Market.Maintainer` 周期自动清扫过期合约并退回托管货币与材料；`DataService.Economy.audit_zero_sum/0` 纳入活跃合约 Escrow 检查，维持全局零和不变量。
-3. **双端线协议与交互（Hello 55）**
-   - `MmoContracts.Session.Codec` 升至 **Hello 55**，既有 kind 1..29 与 G0 31 个冻结样本保持逐字节不变，追加控制流 kind 30..33：`ContractQuery(30)` / `ContractView(31)` / `ContractAction(32)` / `ContractResult(33)`；`MarketDeliveryEntry.source_kind` 开放 `1..7`。
-   - Voxim 客户端同步升级 Hello 55 编解码、合约与声望费率运行时、等价 CLI（`Voxel.Contract.*`）以及在既有 `WBP_MarketPanel` 内正交集成「声望/费率/金库栏」与「打包合约」页签。
+3. **双端线协议与交互（Hello 56，合流 Hello 55 动量切片 4b）**
+   - `MmoContracts.Session.Codec` 升至 **Hello 56**，既有 kind 1..29、Hello 55 动量切片 4b（`SessionStart`/`Transfer` `timeline_origin_us` 与运动学 `SolidCollider`/`SolidOp`）与 G0 31 个冻结样本保持逐字节不变，追加控制流 kind 30..33：`ContractQuery(30)` / `ContractView(31)` / `ContractAction(32)` / `ContractResult(33)`；`MarketDeliveryEntry.source_kind` 开放 `1..7`。
+   - Voxim 客户端同步升级 Hello 56 编解码、合约与声望费率运行时、等价 CLI（`Voxel.Contract.*`）以及在既有 `WBP_MarketPanel` 内正交集成「声望/费率/金库栏」与「打包合约」页签。
 
 ### 明确不做（留待后续）
 - 不做 **E4c 玩家/公会自建体素实体摊位**（涉及体素设施核心、领地审批与动态枢纽，与本轮正交）。
@@ -54,7 +54,7 @@
 
 ```mermaid
 flowchart LR
-  Client[Voxim 客户端<br/>MarketPanel 订单簿 + 合约页签] <-->|QUIC Hello 55| Gate[Gate 鉴权与分发]
+  Client[Voxim 客户端<br/>MarketPanel 订单簿 + 合约页签] <-->|QUIC Hello 56| Gate[Gate 鉴权与分发]
   Gate --> Market[WorldServer.Market<br/>枢纽准入/费率/订单簿]
   Gate --> Contracts[WorldServer.Contracts<br/>多物料打包合约编排]
   Market --> Policy[WorldServer.Economy.HubPolicy<br/>唯一准入与费率裁决]
@@ -100,7 +100,7 @@ flowchart LR
 
 ---
 
-## 4. Hello 55 线协议定义（仅追加 kind 30..33）
+## 4. Hello 56 线协议定义（仅追加 kind 30..33）
 
 - `@protocol_version`：`54 → 55`。既有 kind 1..29 与 G0 31 个冻结字节样本不做任何字段修改。
 - `MarketDeliveryEntry.source_kind` 范围扩展为 `1..7`：`1=buy_fill, 2=sell_cancel, 3=sell_expired, 4=sell_refund, 5=contract_offer, 6=contract_ask, 7=contract_refund`。
@@ -132,13 +132,13 @@ flowchart LR
 
 1. **算法与协议测试（T0，无 DB / 无网络）**：
    - `reputation_and_fee_math_test.exs`：声望档位边界（-2000 / -500 / 500 / 2000 / 6000）、敌对拒入、50% 折扣封顶、枢纽分润与公会税整数守恒（`org_share + sink_share == fee`）。
-   - `contract_wire_test.exs`：Hello 55 与 kind 30..33 手写字节 golden、截断/非法枚举/超 16 项/未排序资产拒绝、验证 G0 31 个冻结字节原样通过。
+   - `contract_wire_test.exs`：Hello 56 与 kind 30..33 手写字节 golden、截断/非法枚举/超 16 项/未排序资产拒绝、验证 G0 31 个冻结字节原样通过。
 2. **真实模块集成测试（隔离 PG14 + 真实 `VoxelRegion.World` + `Maintainer`）**：
    - `economy_e4_reputation_test.exs`：`DataService.Reputation` 幂等记账、并发累加、声望敌对拒入市集、友好/同国折扣生效、枢纽税流入 `{:org, hub_org_id}` 与公会税流入 `{:org, guild_id}`、`audit_zero_sum/0` 严格零和。
    - `economy_e4_contracts_test.exs`：公开多物料打包出售/求购/以物易物、定向私密合约拦截非指定人、自承接拒绝、并发抢单退料防吞料、撤单退 Escrow 与待领箱、`Maintainer` 过期清扫、领取复用 `market_deliveries` 幂等入 World 包、`audit_zero_sum/0` 严格零和。
    - `contract_dispatch_test.exs`：Gate `Dispatch` 分发 `ContractQuery` / `ContractAction`、回推 `WalletState` 与材料余额、敌对拒入透传 `hub_hostile_access_denied`。
 3. **Voxim 客户端回归（Automation）**：
-   - Hello 55 手写字节编解码测试 + `movement-wire-v55` 双端字节一致性；
+   - Hello 56 手写字节编解码测试 + `movement-wire-v56` 双端字节一致性；
    - `Voxim.Economy.*` 合约运行时、CLI 与 UI 资产接线回归全绿。
 
 ---
@@ -147,27 +147,27 @@ flowchart LR
 
 ### 已实现
 - **服务端（`ex_mmo_cluster`）**：
-  - `MmoContracts.Reputation`（声望档位、敌对拒入、50% 封顶折扣、枢纽分润与公会税纯算术）、`MmoContracts.StateRegistry` 登记 `DataService.Reputation` / `DataService.Contracts`、`MmoContracts.Session.{Types,Codec}` 升 **Hello 55**（追加 kind 30..33、`MarketDeliveryEntry.source_kind` 开放 `1..7`）；
+  - `MmoContracts.Reputation`（声望档位、敌对拒入、50% 封顶折扣、枢纽分润与公会税纯算术）、`MmoContracts.StateRegistry` 登记 `DataService.Reputation` / `DataService.Contracts`、`MmoContracts.Session.{Types,Codec}` 升 **Hello 56**（追加 kind 30..33、`MarketDeliveryEntry.source_kind` 开放 `1..7`）；
   - 迁移 `20261202000001_create_economy_e4_tables.exs`（`orgs.tax_bps`、`character_reputations`、`reputation_entries`、`economy_contracts`、`market_deliveries.source_contract_id`）；
   - `DataService.Reputation`、`DataService.Contracts`、`DataService.Orgs`（`set_tax_bps` / `character_hub_context` / `withdraw_org_funds` / `character_names`）、`DataService.Market`（枢纽分润、卖家公会税、成交声望与合约待领箱复用）、`DataService.Economy.audit_zero_sum/0` 纳入活跃合约 Escrow；
   - `WorldServer.Economy.HubPolicy`（唯一距离/声望准入与费率裁决）、`WorldServer.Market`（接入 `HubPolicy` 与青岚默认 20% 枢纽分润）、`WorldServer.Contracts`、`WorldServer.Market.Maintainer`（到期清扫覆盖合约）、`GateServer.Session.{QuicConnection,Dispatch}`（分发 kind 30..33 与 `source_kind` 5..7）。
 - **客户端（`Voxim`）**：
-  - `MmoSessionCodec.{h,cpp}` 升 **Hello 55**（kind 30..33 与 `source_kind` 5..7）、`VoxelGateConnection.cpp` 加入 C2S 拦截白名单；
+  - `MmoSessionCodec.{h,cpp}` 升 **Hello 56**（kind 30..33 与 `source_kind` 5..7）、`VoxelGateConnection.cpp` 加入 C2S 拦截白名单；
   - `FVoxelM1Client`（`FMmoContractReadout`、`QueryContracts`、`ContractCreate/Accept/Cancel`、`OnContractView/Result`）、`AVoxelWorldActor` 绑定、`UVoxelInteractionComponent` + 5 条 `Voxel.Contract.*` CLI 命令；
   - `VoxelPlayerReadout.{h,cpp}` 补齐声望档位、百分比税率、敌对拒入与合约反馈纯中文文案；`UVoximMarketPanel.{h,cpp}` 接入第四页签「打包合约」与实时声望/费率显示；`Docs/UI/tools/author_market_panel.py` 同步新增第四页签作者脚本。
 
 ### 已实跑验证
 - **服务端（WSL Linux + 隔离 PostgreSQL 16）**：
-  - `apps/mmo_contracts` 全套：**255/255 passed**（含 `ReputationAndFeeMathTest`、`ContractWireTest` 与 `VoximM1ContractTest` 对 `movement-wire-v55` 双向 79 份样本逐字节对拍 19/19 passed）；
-  - `apps/data_service`（`state_class_declaration_test` + `orgs_test` + `economy_ledger_test`）：全部通过；
+  - `apps/mmo_contracts` 全套：**256/256 passed**（含 `ReputationAndFeeMathTest`、`ContractWireTest` 与 `VoximM1ContractTest` 对 `movement-wire-v56` 双向 79 份样本逐字节对拍）；
+  - `apps/data_service`（`state_class_declaration_test` + `orgs_test` + `economy_ledger_test`）：**18/18 passed**；
   - `apps/world_server`（`economy_settlement` + `p2p_trade` + `market_order_book` + `economy_e4_reputation` + `economy_e4_contracts`）：**11/11 passed**（零和审计与零孤儿托管全部通过）；
   - `apps/gate_server`（`wallet` + `trade` + `market` + `contract` dispatch）：**9/9 passed**；
+  - Slice 4b 合流回归（`voxel_region/test/momentum_slice4b_test.exs` 5/5 + `scene_server/test/movement/kinematic_structure_test.exs` 5/5）：全部通过；
   - `mix format` 检查零差异。
 - **客户端（Windows UE 5.8）**：
-  - `VoximEditor Win64 Development` 编译通过（60/60 动作、`Result: Succeeded`）；
-  - 捕获 `Docs/M1/fixtures/movement-wire-v55` 双方 79 份黄金字节；
-  - `python Docs/R5/tools/run_tests.py filter=Voxim.Economy.+Voxim.M1.Codec.+Voxim.Net.Hello50SpellBookCodec+Voxim.Dialogue.Wire out=Saved/Automation/economy-e4.txt`：**selected=32 completed=32 failed=0 missing=0 unexpected=0 rc=0**（日志 `Voxim/Saved/Logs/Automation_20261202_183208_b0.log`）。
+  - Rust 移动内核 `cargo test` 全量通过 + `VoximEditor Win64 Development` 编译通过；
+  - 捕获 `Docs/M1/fixtures/movement-wire-v56` 双方 79 份黄金字节；
+  - `python Docs/R5/tools/run_tests.py filter=Voxim.Economy.+Voxim.M1.Codec.+Voxim.M1.CollisionTimeline+Voxim.M1.Native+Voxim.Net.Hello50SpellBookCodec+Voxim.Dialogue.Wire out=Saved/Automation/economy-e4-hello56.txt`：**selected=41 completed=41 failed=0 missing=0 unexpected=0 rc=0**（日志 `Voxim/Saved/Logs/Automation_20261203_074754_b0.log`）。
 
 ### 剩余项（未验收部分）
-1. 开启 Unreal Editor MCP 后执行 `python Docs/UI/tools/author_market_panel.py --only-ui`，将 `WBP_MarketPanel.uasset` 更新落盘第四页签「打包合约」与 `StandingFeeText` 蓝图控件（当前 C++ 均为 `BindWidgetOptional`，旧蓝图可零崩溃兼容且 `FeeNoteText` 与 `Voxel.Contract.*` CLI 均已直接可用）。
-2. 真机双客户端 QUIC 在线联调与青岚发布包集成（需同步服务端与客户端至 Hello 55）。
+1. 真机双客户端 QUIC 在线联调与青岚发布包集成（需同步服务端与客户端至 Hello 56）。

@@ -285,7 +285,8 @@ defmodule GateServer.Session.QuicConnection do
         processed_input_seq: pending.processed_input_seq,
         transaction_seq: pending.transaction_seq,
         collision_revision: pending.collision_revision,
-        state: artifact.state
+        state: artifact.state,
+        timeline_origin_us: Map.get(artifact, :timeline_origin_us, 0)
       }
 
       # Player 在 seal 回复前已把最后的倍率与 fence 发入本邮箱；排到其后，不能直接越过邮箱写流。

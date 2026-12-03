@@ -155,7 +155,8 @@ defmodule VoxelRegion.World.Structures do
     :anima_radiated_mj,
     :structure_leak_heat_mj,
     :structure_released_mj,
-    :structure_body_mj
+    :structure_body_mj,
+    :structure_mech_work_mj
   ]
 
   @doc "账目科目（整数 mJ），观察快照与热提交日志按这张表列出；另有浮点 `structure_rounding_mj`。"
@@ -553,11 +554,127 @@ defmodule VoxelRegion.World.Structures do
 
   def sampled(body, _actor), do: body
 
-  @doc "物理体此刻的中心：飞行中取已推进到的飞行时长处的弹道位置，否则取落点。"
+  @doc "按施法者水平方向取主轴朝向 `(fx, fz) ∈ {(±1, 0), (0, ±1)}`。"
+  def primary_facing({dx, _dy, dz}) do
+    if abs(dz) > abs(dx) do
+      {0.0, if(dz >= 0.0, do: 1.0, else: -1.0)}
+    else
+      {if(dx >= 0.0, do: 1.0, else: -1.0), 0.0}
+    end
+  end
+
+  @doc """
+  为带〈铰〉`geo.hinge` 的结构绑定世界空间枢轴、臂向量、轴方向与起始时间戳（动量切片 4b）：
+  - `:revolute`：枢轴放在施法者左侧边沿，`arm_m` 由枢轴指向初始盒心，正角旋转沿朝向前扫；
+  - `:slider`：`yaw` 沿 `+Y`（升降平台）、`pitch` 沿朝向 `{fx, 0, fz}`（冲刺滑板）、`roll` 沿右侧 `{-fz, 0, fx}`。
+  """
+  def bind_hinge(%Structure{hinge: nil} = s, _body, _launch), do: s
+
+  def bind_hinge(%Structure{hinge: h} = s, body, launch) do
+    direction = Map.get(launch, :direction, {1.0, 0.0, 0.0})
+    {fx, fz} = primary_facing(direction)
+    {sx, sz} = {-fz, fx}
+    {cx, cy, cz} = body.rest
+    {hx, _hy, hz} = body.half
+    t0_us = body.t0_us
+
+    case h.motion_kind do
+      :revolute ->
+        axis_vec =
+          case h.axis do
+            :yaw -> {0.0, 1.0, 0.0}
+            :pitch -> {sx, 0.0, sz}
+            :roll -> {fx, 0.0, fz}
+          end
+
+        half_wide = abs(sx) * hx + abs(sz) * hz
+        pivot_m = {cx - sx * half_wide, cy * 1.0, cz - sz * half_wide}
+        arm_m = {sx * half_wide, 0.0, sz * half_wide}
+
+        Structure.bind_hinge(s, %{
+          axis_vec: axis_vec,
+          pivot_m: pivot_m,
+          arm_m: arm_m,
+          t0_us: t0_us
+        })
+
+      :slider ->
+        axis_vec =
+          case h.axis do
+            :yaw -> {0.0, 1.0, 0.0}
+            :pitch -> {fx, 0.0, fz}
+            :roll -> {sx, 0.0, sz}
+          end
+
+        Structure.bind_hinge(s, %{
+          axis_vec: axis_vec,
+          pivot_m: {cx * 1.0, cy * 1.0, cz * 1.0},
+          arm_m: {0.0, 0.0, 0.0},
+          t0_us: t0_us
+        })
+    end
+  end
+
+  @doc "物理体或结构条目此刻的中心：飞行中取弹道位置，〈铰〉结构按 `now_us` 解析求值，否则取落点。"
+  def position(%{structure: %Structure{hinge: %{} = h} = s, body: %{flight: nil}}),
+    do: hinge_center(s, h.t1_us)
+
+  def position(%{body: body}), do: position(body)
+
   def position(%{flight: %{age_s: age}} = body),
     do: Semblance.position(body.origin, body.velocity, age, body.massless)
 
   def position(%{rest: rest}), do: rest
+
+  @doc "在指定服务器时间 `now_us` 求值结构条目中心（带〈铰〉时返回当前位姿中心）。"
+  def position(%{structure: %Structure{hinge: %{}} = s, body: %{flight: nil}}, now_us),
+    do: hinge_center(s, now_us)
+
+  def position(%{body: body}, _now_us), do: position(body)
+  def position(body, _now_us), do: position(body)
+
+  defp hinge_center(%Structure{hinge: %{motion_kind: :slider} = h} = s, now_us) do
+    dist_m = Structure.hinge_angle_cdeg(s, now_us) / 1000.0
+    {px, py, pz} = h.pivot_m
+    {ax, ay, az} = h.axis_vec
+    {px + ax * dist_m, py + ay * dist_m, pz + az * dist_m}
+  end
+
+  defp hinge_center(%Structure{hinge: %{motion_kind: :revolute} = h} = s, now_us) do
+    theta = Structure.hinge_angle_cdeg(s, now_us) * :math.pi() / 18_000.0
+    {px, py, pz} = h.pivot_m
+    {rx, ry, rz} = rotate_vec(h.arm_m, h.axis_vec, theta)
+    {px + rx, py + ry, pz + rz}
+  end
+
+  # Rodrigues 旋转公式：绕单位轴 k 旋转角度 theta（弧度）。
+  defp rotate_vec({vx, vy, vz}, {kx, ky, kz}, theta) do
+    c = :math.cos(theta)
+    s = :math.sin(theta)
+    one_minus_c = 1.0 - c
+    dot = kx * vx + ky * vy + kz * vz
+    cx = ky * vz - kz * vy
+    cy = kz * vx - kx * vz
+    cz = kx * vy - ky * vx
+
+    {
+      vx * c + cx * s + kx * dot * one_minus_c,
+      vy * c + cy * s + ky * dot * one_minus_c,
+      vz * c + cz * s + kz * dot * one_minus_c
+    }
+  end
+
+  defp rotated_half({hx, hy, hz}, axis_vec, theta) do
+    {exx, exy, exz} = rotate_vec({1.0, 0.0, 0.0}, axis_vec, theta)
+    {eyx, eyy, eyz} = rotate_vec({0.0, 1.0, 0.0}, axis_vec, theta)
+    {ezx, ezy, ezz} = rotate_vec({0.0, 0.0, 1.0}, axis_vec, theta)
+
+    {
+      abs(exx) * hx + abs(eyx) * hy + abs(ezx) * hz,
+      abs(exy) * hx + abs(eyy) * hy + abs(ezy) * hz,
+      abs(exz) * hx + abs(eyz) * hy + abs(ezz) * hz
+    }
+  end
 
   @doc "飞行中的结构（不含已冻结人物命中交付的），按 id 升序。"
   def flights(state),
@@ -643,35 +760,113 @@ defmodule VoxelRegion.World.Structures do
   def records(state), do: Map.new(all(state), fn {id, e} -> {id, record(e.body, e.wire, 1)} end)
 
   @doc """
-  动量切片 3c（C4）：返回全部可作为角色运动学碰撞体的静止 `cpl.contact` 结构列表，
-  按 `{seq, n}` 严格升序排列（过滤飞行中、冻结交付、`contact.enabled == false` 及非正半尺寸）。
+  动量切片 3c / 4b（C4 / C5）：返回全部可作为角色运动学碰撞体的非飞行 `cpl.contact` 结构列表
+  （含静止 `:static` 与〈铰〉`:linear` / `:revolute`），按 `{seq, n}` 严格升序排列
+  （过滤飞行中、冻结交付、`contact.enabled == false` 及非正半尺寸）。
   """
-  def stationary_contact_solids(%{thermal: nil}), do: []
+  def contact_solids(%{thermal: nil}), do: []
 
-  def stationary_contact_solids(%{thermal: thermal}),
-    do: stationary_contact_solids(Map.get(thermal, :structures, %{}))
+  def contact_solids(%{thermal: thermal}),
+    do: contact_solids(Map.get(thermal, :structures, %{}))
 
-  def stationary_contact_solids(structures) when is_map(structures) do
+  def contact_solids(structures) when is_map(structures) do
     for {{seq, n}, %{structure: s, body: body} = entry} <- Enum.sort(structures),
         is_integer(seq) and seq >= 1 and is_integer(n) and n >= 0,
         not Map.has_key?(entry, :delivery),
         Structure.contact_enabled?(s),
         body.flight == nil and zero_velocity?(body.velocity),
         {hx, hy, hz} = body.half,
-        hx > 0 and hy > 0 and hz > 0,
-        {cx, cy, cz} = body.rest do
-      %SolidCollider{
-        seq: seq,
-        n: n,
-        center_m: {cx / 1, cy / 1, cz / 1},
-        half_m: {hx / 1, hy / 1, hz / 1}
-      }
+        hx > 0 and hy > 0 and hz > 0 do
+      build_solid_collider(seq, n, s, body)
     end
   end
 
-  @doc "同 `stationary_contact_solids/1`，返回 `%{{seq, n} => %SolidCollider{}}` 供 World 差异追踪。"
-  def stationary_contact_solids_map(state_or_structures),
-    do: Map.new(stationary_contact_solids(state_or_structures), fn s -> {{s.seq, s.n}, s} end)
+  @doc "同 `contact_solids/1`，返回 `%{{seq, n} => %SolidCollider{}}` 供 World 差异追踪。"
+  def contact_solids_map(state_or_structures),
+    do: Map.new(contact_solids(state_or_structures), fn s -> {{s.seq, s.n}, s} end)
+
+  @doc "兼容别名，指向 `contact_solids/1`。"
+  def stationary_contact_solids(state_or_structures), do: contact_solids(state_or_structures)
+
+  @doc "兼容别名，指向 `contact_solids_map/1`。"
+  def stationary_contact_solids_map(state_or_structures), do: contact_solids_map(state_or_structures)
+
+  defp build_solid_collider(seq, n, %Structure{hinge: nil}, %{rest: {cx, cy, cz}, half: {hx, hy, hz}}) do
+    %SolidCollider{
+      seq: seq,
+      n: n,
+      center_m: {cx / 1, cy / 1, cz / 1},
+      half_m: {hx / 1, hy / 1, hz / 1},
+      motion_kind: :static
+    }
+  end
+
+  defp build_solid_collider(
+         seq,
+         n,
+         %Structure{hinge: %{motion_kind: :slider} = h},
+         %{half: {hx, hy, hz}}
+       ) do
+    {px, py, pz} = h.pivot_m
+    {ax, ay, az} = h.axis_vec
+    offset0_m = h.angle0_cdeg / 1000.0
+    dt_us = max(0, h.t1_us - h.t0_us)
+
+    vel_scalar =
+      if dt_us > 0 do
+        raw = (h.target_cdeg - h.angle0_cdeg) / 1000.0 / (dt_us / 1_000_000.0)
+        raw |> max(-60.0) |> min(60.0)
+      else
+        0.0
+      end
+
+    %SolidCollider{
+      seq: seq,
+      n: n,
+      center_m: {(px + ax * offset0_m) / 1, (py + ay * offset0_m) / 1, (pz + az * offset0_m) / 1},
+      half_m: {hx / 1, hy / 1, hz / 1},
+      motion_kind: :linear,
+      vel_mps: {ax * vel_scalar, ay * vel_scalar, az * vel_scalar},
+      t0_us: h.t0_us,
+      t1_us: h.t1_us
+    }
+  end
+
+  defp build_solid_collider(
+         seq,
+         n,
+         %Structure{hinge: %{motion_kind: :revolute} = h},
+         %{half: {hx, hy, hz}}
+       ) do
+    {px, py, pz} = h.pivot_m
+    {rx, ry, rz} = h.arm_m
+    {ax, ay, az} = h.axis_vec
+    cdeg_to_rad = :math.pi() / 18_000.0
+    angle0_rad = h.angle0_cdeg * cdeg_to_rad
+    dt_us = max(0, h.t1_us - h.t0_us)
+
+    omega_rad_s =
+      if dt_us > 0 do
+        raw = (h.target_cdeg - h.angle0_cdeg) * cdeg_to_rad / (dt_us / 1_000_000.0)
+        raw |> max(-20.0) |> min(20.0)
+      else
+        0.0
+      end
+
+    %SolidCollider{
+      seq: seq,
+      n: n,
+      center_m: {px / 1, py / 1, pz / 1},
+      half_m: {hx / 1, hy / 1, hz / 1},
+      motion_kind: :revolute,
+      arm_m: {rx / 1, ry / 1, rz / 1},
+      axis: {ax / 1, ay / 1, az / 1},
+      angle0_rad: angle0_rad,
+      omega_rad_s: omega_rad_s,
+      t0_us: h.t0_us,
+      t1_us: h.t1_us
+    }
+  end
 
   defp zero_velocity?({vx, vy, vz}), do: vx == 0 and vy == 0 and vz == 0
   defp zero_velocity?(_), do: false
@@ -703,7 +898,8 @@ defmodule VoxelRegion.World.Structures do
                       non_neg_float(Map.get(load, :max_approach_mps, 0.0))
                     ),
                   hit_count: prev.hit_count + non_neg_int(Map.get(load, :hit_count, 0)),
-                  weight_n: max(prev.weight_n, non_neg_float(Map.get(load, :weight_n, 0.0)))
+                  weight_n: max(prev.weight_n, non_neg_float(Map.get(load, :weight_n, 0.0))),
+                  work_mj: prev.work_mj + non_neg_int(Map.get(load, :work_mj, 0))
                 }
               end)
 
@@ -727,7 +923,8 @@ defmodule VoxelRegion.World.Structures do
       support_ticks: non_neg_int(Map.get(load, :support_ticks, 0)),
       max_approach_mps: non_neg_float(Map.get(load, :max_approach_mps, 0.0)),
       hit_count: non_neg_int(Map.get(load, :hit_count, 0)),
-      weight_n: non_neg_float(Map.get(load, :weight_n, 0.0))
+      weight_n: non_neg_float(Map.get(load, :weight_n, 0.0)),
+      work_mj: non_neg_int(Map.get(load, :work_mj, 0))
     }
   end
 
@@ -1093,6 +1290,7 @@ defmodule VoxelRegion.World.Structures do
       {state, %{}}
     else
       started = System.monotonic_time(:microsecond)
+      now_us = MmoContracts.ServerTime.server_us(state.server_clock)
       catalog = state.magic
 
       # 已冻结人物命中交付的结构不步进（不出账、不计时、不触发），等目标接纳结果在投射物提交点终止（沿 v1 合同）；
@@ -1100,7 +1298,7 @@ defmodule VoxelRegion.World.Structures do
       ordered =
         structures |> Enum.reject(fn {_, e} -> Map.has_key?(e, :delivery) end) |> Enum.sort()
 
-      neighbors = neighbor_index(ordered, catalog)
+      neighbors = neighbor_index(ordered, catalog, now_us)
 
       # 第 0′ 步（设计 §5.3、§7.3）：任何结构步进之前，用拍首状态为全部目标取齐干预场，并给前摇中的施法者累计扰乱量。
       emitters = emitters(ordered, neighbors, tick, catalog)
@@ -1156,7 +1354,8 @@ defmodule VoxelRegion.World.Structures do
               Map.get(edges, id),
               neighbors,
               imposed,
-              catalog
+              catalog,
+              now_us
             )
 
           %{acc | step_us: [System.monotonic_time(:microsecond) - step_started | acc.step_us]}
@@ -1205,10 +1404,10 @@ defmodule VoxelRegion.World.Structures do
 
   # `peers`：本拍该结构连上过的导热边对端种类（没有为 nil）。`imposed`：拍首为它取齐的外来扰乱——干预场 `fields` 与
   # 邻近终止释放剂量 `release_doses`（都只依赖拍首状态与上一拍以来的释放，与处理顺序无关）。
-  defp step_one(acc, id, entry, tick, heat_j, peers, neighbors, imposed, catalog) do
+  defp step_one(acc, id, entry, tick, heat_j, peers, neighbors, imposed, catalog, now_us) do
     %{structure: s, body: body} = entry
     state = acc.state
-    site = site(state, entry, tick)
+    site = site(state, entry, tick, now_us)
 
     # 〈遇〉（设计 §5.4“热拍中本节点首次出现导热边”，决策稿 §11.3 #16）：一生只有一次，出生时就贴着的边在第 1 拍算首次
     # （用户 2026-11-26 裁定 ②）；投射物命中 / 落地是另一个求值点，之后的首次导热边照样再算一次（裁定 ③）。读数丢失时
@@ -1222,24 +1421,35 @@ defmodule VoxelRegion.World.Structures do
             "woke=#{MagicAdmission.asleep?(entry)}"
         )
 
-    # 动量切片 3c（C4）：汇总本热拍（0.5 s）内角色对本结构的单向接触载荷，求出 contact.pressure（N，lin16）
-    # 与机械冲击载荷；静立支撑不触发冲量破坏，高速撞击按 cpl.contact 既有承载曲线扣减分段。
-    {pressure_n, mech_hit?, impact_load_mj} =
+    # 动量切片 3c / 4b（C4 / C5）：汇总本热拍（0.5 s）内角色对本结构的单向接触载荷，求出 contact.pressure（N，lin16）、
+    # 机械冲击载荷与平台抬升/推挡正机械功 work_mj（整数 mJ）；静立支撑不触发冲量破坏，高速撞击按 cpl.contact 承载扣段，
+    # work_mj 从 e_op_mj 单向扣减并严格记入 structure_mech_work_mj。
+    {pressure_n, mech_hit?, impact_load_mj, total_work_mj} =
       summarize_contact_loads(Map.get(imposed, :contact_loads, %{}), s)
 
-    {s, state, collapsed_out} =
+    {s, state, early_end} =
       if impact_load_mj > 0 do
         {s_loaded, load_out} = Structure.apply_contact_load(s, impact_load_mj, catalog)
         {state, load_deposit} = execute(state, site, load_out.requests)
         state = account(state, [load_out.ledger], load_deposit)
-        {s_loaded, state, {load_out, load_deposit}}
+        {s_loaded, state, if(s_loaded.status != :running, do: {load_out, load_deposit, "hit=character_load"})}
       else
         {s, state, nil}
       end
 
+    {s, state, early_end} =
+      if s.status == :running and total_work_mj > 0 do
+        {s_worked, work_out} = Structure.apply_mech_work(s, total_work_mj, catalog)
+        {state, work_deposit} = execute(state, site, work_out.requests)
+        state = account(state, [work_out.ledger], work_deposit)
+        {s_worked, state, if(s_worked.status != :running, do: {work_out, work_deposit, "cause=mech_work"})}
+      else
+        {s, state, early_end}
+      end
+
     if s.status != :running do
       {:terminated, ending} = s.status
-      {load_out, load_deposit} = collapsed_out
+      {end_out, end_deposit, reason_tag} = early_end
       claimed = Map.get(acc.claimed, id, [])
 
       budget =
@@ -1248,13 +1458,13 @@ defmodule VoxelRegion.World.Structures do
         end)
 
       released_mj =
-        Enum.sum(for {:terminated, _, %{released_mj: mj}} <- load_out.events, do: mj)
+        Enum.sum(for {:terminated, _, %{released_mj: mj}} <- end_out.events, do: mj)
 
       wire = Structure.refresh_wire(s, entry.wire, catalog)
       state = %{state | thermal: Map.update!(state.thermal, :structures, &Map.delete(&1, id))}
       {state, bursts} = release(state, id, site.position, released_mj, body, wire.temperature_k)
       {body, _flight} = settle_flight(body)
-      log_end(state, id, body, ending, tick, released_mj, load_deposit, site, "hit=character_load")
+      log_end(state, id, body, ending, tick, released_mj, end_deposit, site, reason_tag)
 
       %{
         acc
@@ -1284,7 +1494,8 @@ defmodule VoxelRegion.World.Structures do
         contact: first_edge,
         contact_hit: first_edge or mech_hit?,
         contact_pressure: pressure_n,
-        rate_env: rate_env
+        rate_env: rate_env,
+        now_us: now_us
       }
 
       {stepped, out} = Structure.step(s, inputs, tick, catalog)
@@ -1297,7 +1508,7 @@ defmodule VoxelRegion.World.Structures do
       {final, responses_out, contact?, budget, queue, fired} =
         if stepped.status == :running do
           candidates = Enum.map(claimed, &{:paid, &1}) ++ Enum.map(out.triggered, &{:new, &1})
-          run_triggers(stepped, candidates, acc.budget, queue, body.caster, tick, catalog, 0, [])
+          run_triggers(stepped, candidates, acc.budget, queue, body.caster, tick, catalog, now_us, 0, [])
         else
           # 本拍先行终止（衰竭等）：预占的预算退回给其后的结构，推迟队列随结构消失。
           {stepped, [], false,
@@ -1519,10 +1730,17 @@ defmodule VoxelRegion.World.Structures do
       extra = with_bursts(%{structures: %{target_id => record(shield_entry.body, wire, Codec.structure_end_live(ending))}}, bursts)
       {state, extra, true, shield_s.failed_segments}
     else
-      {shield_s, triggered} =
-        Structure.evaluate_rules(shield_s, %{contact: false, contact_hit: true}, shield_s.last_tick + 1, state.magic)
+      now_us = MmoContracts.ServerTime.server_us(state.server_clock)
 
-      {final_s, resp_outs, ending} = apply_contact_triggers(shield_s, triggered, state.magic)
+      {shield_s, triggered} =
+        Structure.evaluate_rules(
+          shield_s,
+          %{contact: false, contact_hit: true, now_us: now_us},
+          shield_s.last_tick + 1,
+          state.magic
+        )
+
+      {final_s, resp_outs, ending} = apply_contact_triggers(shield_s, triggered, state.magic, now_us)
       {state, resp_deposit} = execute(state, shield_site, Enum.flat_map(resp_outs, & &1.requests))
       state = account(state, Enum.map(resp_outs, & &1.ledger), resp_deposit)
       wire = Structure.refresh_wire(final_s, shield_entry.wire, state.magic)
@@ -1641,13 +1859,26 @@ defmodule VoxelRegion.World.Structures do
     end
   end
 
-  @doc "返回所有当前开启 `cpl.contact` 且未冻结交付的运行中结构（排除 `exclude_id`），供 C3 结构求交。"
+  @doc "返回所有当前开启 `cpl.contact` 且未冻结交付的运行中结构（排除 `exclude_id`），供 C3/C5 投射物求交（〈铰〉按当前时刻求值位姿与保守包围盒）。"
   def contact_targets(state, exclude_id) do
+    now_us = MmoContracts.ServerTime.server_us(state.server_clock)
+
     for {id, %{structure: s, body: body} = entry} <- all(state),
         id != exclude_id,
         not Map.has_key?(entry, :delivery),
-        Structure.contact_enabled?(s),
-        do: {id, body}
+        Structure.contact_enabled?(s) do
+      case s.hinge do
+        nil ->
+          {id, body}
+
+        %{motion_kind: :slider} ->
+          {id, %{body | rest: hinge_center(s, now_us)}}
+
+        %{motion_kind: :revolute} = h ->
+          theta = Structure.hinge_angle_cdeg(s, now_us) * :math.pi() / 18_000.0
+          {id, %{body | rest: hinge_center(s, now_us), half: rotated_half(body.half, h.axis_vec, theta)}}
+      end
+    end
   end
 
   # C3-A 石弹砸体素机械扣血：仅对可写、非保护、非液体的实占用格按防御扣血；HP 归零标记销毁。
@@ -1944,10 +2175,10 @@ defmodule VoxelRegion.World.Structures do
   # 新触发向预算取一份，取不到就推迟（`%{since, rule, outcome, contact}`，同一规则在队列里至多一项）。
   # 非终止响应（resp.adjust）执行后继续推进其余触发；一旦某响应终止结构（resp.release），退回剩余已预占预算并结束。
   # 返回 {结构, [respond 输出], 是否接触触发, 预算, 推迟队列, 本结构执行的触发数}。
-  defp run_triggers(s, [], budget, queue, _caster, _tick, _catalog, fired, outs),
+  defp run_triggers(s, [], budget, queue, _caster, _tick, _catalog, _now_us, fired, outs),
     do: {s, Enum.reverse(outs), false, budget, queue, fired}
 
-  defp run_triggers(s, [{kind, item} | rest], budget, queue, caster, tick, catalog, fired, outs) do
+  defp run_triggers(s, [{kind, item} | rest], budget, queue, caster, tick, catalog, now_us, fired, outs) do
     paid = if kind == :paid, do: {:ok, budget}, else: MagicAdmission.take_trigger(budget, caster)
 
     case paid do
@@ -1956,7 +2187,7 @@ defmodule VoxelRegion.World.Structures do
 
         {next_s, next_outs} =
           Enum.reduce_while(responses, {s, outs}, fn resp, {curr_s, acc_outs} ->
-            {updated_s, resp_out} = Structure.respond(curr_s, resp, catalog)
+            {updated_s, resp_out} = Structure.respond(curr_s, resp, catalog, now_us)
 
             if updated_s.status == :running do
               {:cont, {updated_s, [resp_out | acc_outs]}}
@@ -1973,7 +2204,7 @@ defmodule VoxelRegion.World.Structures do
 
           {next_s, Enum.reverse(next_outs), item.contact, budget, [], fired + 1}
         else
-          run_triggers(next_s, rest, budget, queue, caster, tick, catalog, fired + 1, next_outs)
+          run_triggers(next_s, rest, budget, queue, caster, tick, catalog, now_us, fired + 1, next_outs)
         end
 
       :exhausted ->
@@ -1984,7 +2215,7 @@ defmodule VoxelRegion.World.Structures do
               queue ++
                 [%{since: tick, rule: item.rule, outcome: item.outcome, contact: item.contact}]
 
-        run_triggers(s, rest, budget, queue, caster, tick, catalog, fired, outs)
+        run_triggers(s, rest, budget, queue, caster, tick, catalog, now_us, fired, outs)
     end
   end
 
@@ -2012,12 +2243,12 @@ defmodule VoxelRegion.World.Structures do
 
   defp rate_disturbance_env(_state, _s, _body, _catalog), do: 0.0
 
-  # 接触事件即时触发执行（C3）：按优先级依次执行各触发中的响应（如 contact.hit → resp.adjust），遇 resp.release 立即终止。
-  defp apply_contact_triggers(s, triggered, catalog) do
+  # 接触事件即时触发执行（C3/C5）：按优先级依次执行各触发中的响应（如 contact.hit → resp.adjust），遇 resp.release 立即终止。
+  defp apply_contact_triggers(s, triggered, catalog, now_us \\ nil) do
     Enum.reduce_while(triggered, {s, [], nil}, fn trigger, {curr_s, outs, _ending} ->
       {next_s, resp_outs} =
         Enum.reduce_while(trigger.responses, {curr_s, outs}, fn resp, {st, acc} ->
-          {updated, out} = Structure.respond(st, resp, catalog)
+          {updated, out} = Structure.respond(st, resp, catalog, now_us)
 
           if updated.status == :running do
             {:cont, {updated, acc ++ [out]}}
@@ -2079,13 +2310,23 @@ defmodule VoxelRegion.World.Structures do
   defp put_entry(state, id, entry),
     do: %{state | thermal: Map.update!(state.thermal, :structures, &Map.put(&1, id, entry))}
 
-  # 本拍读数的位置：落地后取落点；飞行中取飞行驱动已推进到的位置（墙钟飞行，设计 §5.8）。沉积格（接触格）只在落地后
+  # 本拍读数的位置：落地后取落点（〈铰〉按当前时刻求值）；飞行中取飞行驱动已推进到的位置（墙钟飞行，设计 §5.8）。沉积格（接触格）只在落地后
   # 存在，并按执行时复核。
-  defp site(state, %{body: body}, _tick), do: elem(site_at(state, body), 0)
+  defp site(state, entry, _tick, now_us), do: elem(site_at(state, entry, now_us), 0)
+
+  defp site_at(state, %{body: body} = entry, now_us) do
+    landed = body.flight == nil
+    position = position(entry, now_us)
+    site_at_pos(state, body, landed, position)
+  end
 
   defp site_at(state, body) do
     landed = body.flight == nil
     position = position(body)
+    site_at_pos(state, body, landed, position)
+  end
+
+  defp site_at_pos(state, body, landed, position) do
     cell = Semblance.macro(position)
     {own, state} = target_at(micro(position), state)
 
@@ -2319,6 +2560,7 @@ defmodule VoxelRegion.World.Structures do
           anima_radiated_mj: radiated,
           structure_leak_heat_mj: deposit.leak_mj,
           structure_released_mj: deposit.heat_mj + deposit.thermal_mj,
+          structure_mech_work_mj: sum.(:structure_mech_work_mj),
           structure_rounding_mj: rounding
         ],
         state.thermal,
@@ -2335,10 +2577,10 @@ defmodule VoxelRegion.World.Structures do
   P_leak 取拍首的运行损耗（已定：实现决策，见决策稿 §11.3 #5），`bucket` 是边长 #{@grid_m} m 的网格桶。`sites` 供干预场按 id 取位置，
   `buckets` 供 `neighbors_of/4` 只看相邻 27 个桶，使每拍邻居查找的工作量与结构数成线性而不是平方。
   """
-  def neighbor_index(ordered, catalog) do
+  def neighbor_index(ordered, catalog, now_us \\ nil) do
     sites =
-      for {id, %{structure: s, body: body}} <- ordered, into: %{} do
-        position = position(body)
+      for {id, %{structure: s} = entry} <- ordered, into: %{} do
+        position = if now_us != nil, do: position(entry, now_us), else: position(entry)
         leak_w = Structure.running_loss_w(s, s.e_op_mj + abs(s.e_th_mj), catalog)
         {id, %{position: position, leak_w: leak_w, bucket: bucket(position)}}
       end
@@ -2581,18 +2823,19 @@ defmodule VoxelRegion.World.Structures do
   # - `mech_hit?`：本拍是否发生法向接触冲击
   # - `impact_load_mj`：仅对明显撞击（max_approach_mps >= 1.5 m/s 且 impulse_ns > 0）换算机械冲击能量，
   #   避免角色静立或轻步行走在桥面上消耗护盾/桥板承载分段。
-  defp summarize_contact_loads(by_cid, _s) when map_size(by_cid) == 0, do: {0, false, 0}
+  defp summarize_contact_loads(by_cid, _s) when map_size(by_cid) == 0, do: {0, false, 0, 0}
 
   defp summarize_contact_loads(by_cid, s) do
     dt_s = Structure.tick_ms() / 1000.0
 
-    {total_impulse_ns, total_hits, max_approach, support_force_n} =
-      Enum.reduce(by_cid, {0.0, 0, 0.0, 0.0}, fn {_cid, l}, {imp, hits, app, sup} ->
+    {total_impulse_ns, total_hits, max_approach, support_force_n, total_work_mj} =
+      Enum.reduce(by_cid, {0.0, 0, 0.0, 0.0, 0}, fn {_cid, l}, {imp, hits, app, sup, work} ->
         {
           imp + l.impulse_ns,
           hits + l.hit_count,
           max(app, l.max_approach_mps),
-          sup + min(l.support_ticks / 30.0, 1.0) * l.weight_n
+          sup + min(l.support_ticks / 30.0, 1.0) * l.weight_n,
+          work + Map.get(l, :work_mj, 0)
         }
       end)
 
@@ -2605,7 +2848,7 @@ defmodule VoxelRegion.World.Structures do
         do: round(0.5 * total_impulse_ns * max_approach * 1000),
         else: 0
 
-    {pressure_n, mech_hit?, impact_load_mj}
+    {pressure_n, mech_hit?, impact_load_mj, total_work_mj}
   end
 
   # 第 6 步的剂量输入（`Structure.step/4` 的 `release_doses`）：`releases` 是上一热拍以来的全部释放事件（按终止先后），

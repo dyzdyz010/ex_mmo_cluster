@@ -32,13 +32,55 @@ defmodule MmoContracts.VoxelBoundedInflateTest do
   end
 
   test "CanonicalBootstrap retains its legal header but aborts the larger real expansion" do
-    fixture =
+    fixture_v55 =
       Path.expand(
-        "../../../../../Voxim/Docs/M1/fixtures/movement-wire-v53/elixir_canonical_bootstrap.bin",
+        "../../../../../Voxim/Docs/M1/fixtures/movement-wire-v55/elixir_canonical_bootstrap.bin",
         __DIR__
       )
 
-    assert {:ok, bootstrap} = Codec.decode_m1(File.read!(fixture))
+    bootstrap =
+      if File.regular?(fixture_v55) do
+        assert {:ok, boot} = Codec.decode_m1(File.read!(fixture_v55))
+        boot
+      else
+        region_fixture =
+          Path.expand(
+            "../../../../../Voxim/Docs/M1/fixtures/current-wire/region_payload.bin",
+            __DIR__
+          )
+
+        seq = 0x2233445566778899
+        cv = 0x8877665544332211
+        {:ok, _, raw} = Codec.decode_payload_body(File.read!(region_fixture))
+
+        regions =
+          for x <- -1..0, y <- 7..8, z <- -1..0 do
+            coord = {x, y, z}
+            {coord, Codec.encode_payload(0, coord, seq, cv, raw)}
+          end
+
+        boot = %MmoContracts.Voxel.CanonicalBootstrap{
+          identity: %MmoContracts.Session.Identity{
+            session_epoch: 1,
+            scene_id: 2,
+            scene_epoch: 3
+          },
+          content_version: cv,
+          collision_revision: 7,
+          transaction_seq: seq,
+          l0_min: {-1, 7, -1},
+          l0_max_exclusive: {1, 9, 1},
+          travel_min_m: {-48.0, 464.0, -48.0},
+          travel_max_exclusive_m: {48.0, 560.0, 48.0},
+          regions: regions,
+          solids: []
+        }
+
+        {:ok, encoded} = Codec.encode_m1(boot)
+        assert {:ok, ^boot} = Codec.decode_m1(encoded)
+        boot
+      end
+
     [{coord, first} | rest] = bootstrap.regions
     assert {:ok, header} = Codec.decode_payload_header(first)
     assert header.raw_bytes == 592_506

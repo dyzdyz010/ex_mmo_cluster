@@ -9,9 +9,11 @@ defmodule MmoContracts.Session.Codec do
   #           Voxel.CanonicalBootstrap 与 Voxel.CollisionWindow 末尾追加 `solids`（LE 60 B `SolidCollider` 数组）。
   # Hello 54：合并 master 云端法术书与 9 格战斗技能栏帧（control 流 kind 27..29：SpellBookState / SpellBookAction / SpellBookResult），
   #           与动量切片 Hello 50..53 全量线契约并存。
-  # Hello 55：经济切片 E4——新增 control 流 kind 30..33（ContractQuery / ContractView / ContractAction / ContractResult）
+  # Hello 55：动量切片 4b（C5）——SessionStart 与 Transfer 尾部追加 timeline_origin_us:u64（+8 B BE）；
+  #           SolidCollider / SolidOp（LE）扩展 motion_kind:u8（0=static 61 B / 1=linear 101 B / 2=revolute 141 B）。
+  # Hello 56：经济切片 E4——新增 control 流 kind 30..33（ContractQuery / ContractView / ContractAction / ContractResult）
   #           承载阵营声望/费率/金库摘要与 EVE 式多物料打包合约；MarketDeliveryEntry.source_kind 开放 5..7 承载合约交割与退货。
-  @protocol_version 55
+  @protocol_version 56
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
   def protocol_version, do: @protocol_version
@@ -91,7 +93,8 @@ defmodule MmoContracts.Session.Codec do
          collision_revision: :u64,
          baseline_transaction_seq: :u64,
          state: :state,
-         profile: :profile
+         profile: :profile,
+         timeline_origin_us: :u64
        ]},
     4 =>
       {Session.Ready,
@@ -156,7 +159,8 @@ defmodule MmoContracts.Session.Codec do
          processed_input_seq: :u32,
          transaction_seq: :u64,
          collision_revision: :u64,
-         state: :state
+         state: :state,
+         timeline_origin_us: :u64
        ]},
     # 魔法增量 4（Hello 26）：本人身体的推导视图，有变化才发（Voxim Docs/Magic.md §6）。
     # 生命 0..100、状态 0 存活 / 1 濒死 / 2 死亡、核心与皮肤温度 K、伤病 [标签 utf8, 严重度 u8, 愈合进度 u8 0..100 %]、
@@ -363,7 +367,7 @@ defmodule MmoContracts.Session.Codec do
          spell_id: :u64,
          updated_at_ms: :u64
        ]},
-    # 经济 E4（Hello 55）：阵营声望/费率/金库摘要与多物料打包合约（公开/定向、创建/承接/撤销）。
+    # 经济 E4（Hello 56）：阵营声望/费率/金库摘要与多物料打包合约（公开/定向、创建/承接/撤销）。
     30 =>
       {Session.ContractQuery,
        [
