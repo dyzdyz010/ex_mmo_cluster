@@ -56,7 +56,7 @@ defmodule MmoContracts.Session.Join do
 end
 
 defmodule MmoContracts.Session.SessionStart do
-  @moduledoc "M1 SessionStart 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2。"
+  @moduledoc "M1 SessionStart 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2；Hello 55 尾部追加 timeline_origin_us。"
   @enforce_keys [
     :identity,
     :entity_id,
@@ -69,7 +69,7 @@ defmodule MmoContracts.Session.SessionStart do
     :state,
     :profile
   ]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [timeline_origin_us: 0]
 end
 
 defmodule MmoContracts.Session.Ready do
@@ -138,7 +138,7 @@ defmodule MmoContracts.Session.EntityLeave do
 end
 
 defmodule MmoContracts.Session.Transfer do
-  @moduledoc "同一角色在公共时间线上移交的不可变切点。"
+  @moduledoc "同一角色在公共时间线上移交的不可变切点；Hello 55 尾部追加 timeline_origin_us。"
   @enforce_keys [
     :identity,
     :next_identity,
@@ -148,7 +148,7 @@ defmodule MmoContracts.Session.Transfer do
     :collision_revision,
     :state
   ]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [timeline_origin_us: 0]
 end
 
 defmodule MmoContracts.Session.SessionEnd do

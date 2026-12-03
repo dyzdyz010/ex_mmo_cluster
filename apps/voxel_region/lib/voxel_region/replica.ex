@@ -205,8 +205,21 @@ defmodule VoxelRegion.Replica do
         %SolidOp{op: :remove, seq: seq, n: n}, acc ->
           Map.delete(acc, {seq, n})
 
-        %SolidOp{op: :set, seq: seq, n: n, center_m: c, half_m: h}, acc ->
-          Map.put(acc, {seq, n}, %SolidCollider{seq: seq, n: n, center_m: c, half_m: h})
+        %SolidOp{op: :set} = op, acc ->
+          Map.put(acc, {op.seq, op.n}, %SolidCollider{
+            seq: op.seq,
+            n: op.n,
+            center_m: op.center_m,
+            half_m: op.half_m,
+            motion_kind: op.motion_kind,
+            vel_mps: op.vel_mps,
+            arm_m: op.arm_m,
+            axis: op.axis,
+            angle0_rad: op.angle0_rad,
+            omega_rad_s: op.omega_rad_s,
+            t0_us: op.t0_us,
+            t1_us: op.t1_us
+          })
       end)
 
     state = %{state | solids: solids, damage: damage, protection: protection, structures: structures, casts: casts, epochs: Map.merge(state.epochs, Map.get(delta.transaction,:epochs,%{})),

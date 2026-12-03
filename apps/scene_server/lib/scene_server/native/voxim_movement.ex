@@ -14,21 +14,30 @@ defmodule SceneServer.Native.VoximMovement do
   def world_stats(_world), do: :erlang.nif_error(:nif_not_loaded)
   @doc "按唯一 coord 升序构建新只读版本，返回新句柄；原句柄不变，BVH 仅刷新一次。"
   def set_chunks(_world, _operations), do: :erlang.nif_error(:nif_not_loaded)
-  @doc "按唯一 (seq, n) 升序批量设置或移除静止结构碰撞体，返回新只读句柄；原句柄不变，BVH 仅刷新一次。"
+  @doc "按唯一 (seq, n) 升序批量设置或移除结构碰撞体（支持 :static / :linear / :revolute），返回新只读句柄；原句柄不变，BVH 仅刷新一次。"
   def set_structures(_world, _operations), do: :erlang.nif_error(:nif_not_loaded)
-  @doc "单次克隆并原子应用有序 chunk 与静止结构碰撞体变更，返回新只读句柄，BVH 仅刷新一次。"
+  @doc "单次克隆并原子应用有序 chunk 与结构碰撞体变更，返回新只读句柄，BVH 仅刷新一次。"
   def apply_updates(_world, _chunk_operations, _solid_operations),
     do: :erlang.nif_error(:nif_not_loaded)
 
   @doc "设置或替换单个静止结构长方体碰撞体，返回新只读句柄；原句柄不变。"
   def set_structure(_world, _seq, _n, _center_m, _half_m), do: :erlang.nif_error(:nif_not_loaded)
-  @doc "移除单个静止结构碰撞体（不存在时幂等），返回新只读句柄；原句柄不变。"
+  @doc "移除单个结构碰撞体（静止或运动学，不存在时幂等），返回新只读句柄；原句柄不变。"
   def remove_structure(_world, _seq, _n), do: :erlang.nif_error(:nif_not_loaded)
 
-  @doc "按 entity_id 升序以 1/60 秒各推进一次（输入项为 {id, state, {x, z, action_flags}, movement_factor, input_limit, impulses}，每笔冲量为 {{jx, jy, jz}, source_kind}），返回同序 {id, state, contacts, energy}。"
+  @doc "返回当前世界所有活跃运动学结构的最大表面速度上界（m/s）；无运动结构时为 0.0。"
+  def kinematic_dv_bound(_world), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc "按 entity_id 升序以 1/60 秒各推进一次（输入项为 {id, state, {x, z, action_flags}, movement_factor, input_limit, impulses, step_time_us}，亦兼容省略 step_time_us 的 6-tuple），返回同序 {id, state, contacts, energy}（8-tuple 含 support_work_j）。"
   def step_characters(_world, _profile, _characters), do: :erlang.nif_error(:nif_not_loaded)
-  @doc "返回共享内核本步查询的保守米制 AABB（impulse_dv_bound 为本步外力冲量 Δv 上界）。"
-  def query_bounds(_profile, _state, _impulse_dv_bound), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc "返回共享内核本步查询的保守米制 AABB（impulse_dv_bound 为本步外力冲量 Δv 上界，kinematic_dv_bound 为活跃运动学结构最大表面速度上界）。"
+  def query_bounds(profile, state, impulse_dv_bound),
+    do: query_bounds(profile, state, impulse_dv_bound, 0.0)
+
+  def query_bounds(_profile, _state, _impulse_dv_bound, _kinematic_dv_bound),
+    do: :erlang.nif_error(:nif_not_loaded)
+
   @doc "越界固定步停在上一合法状态，复用两端共享的活动范围接纳规则。"
   def constrain_travel(_previous, _next, _bounds), do: :erlang.nif_error(:nif_not_loaded)
   @doc "沿 probe 下扫至 min_center_y，首个接触合法才返回出生状态。"

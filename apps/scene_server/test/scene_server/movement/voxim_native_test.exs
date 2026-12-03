@@ -189,7 +189,7 @@ defmodule SceneServer.Movement.VoximNativeTest do
 
     stand = {{4.0, 5.15 + 0.9 + 0.01, 4.0}, {0.0, 0.0, 0.0}, 1}
 
-    assert [{1, {_, _, 1}, _contacts, {_v_pre, _, _, _, _, 9001, 7}}] =
+    assert [{1, {_, _, 1}, _contacts, {_v_pre, _, _, _, _, 9001, 7, _}}] =
              Native.step_characters(bridge_world, p, [{1, stand, {0.0, 0.0, 0}, 1.0, 1.0, []}])
 
     # 在桥上再加一堵竖直薄盾，角色朝 +X 撞上后 ContactTuple 必须带出 (9002, 1)。
@@ -217,10 +217,10 @@ defmodule SceneServer.Movement.VoximNativeTest do
     removed_world = Native.remove_structure(bridge_world, 9001, 7)
     assert {0, 0, 0} == Native.world_stats(removed_world)
 
-    assert [{1, {_, _, 0} = ungrounded, _, {_, _, _, _, _, 0, 0}}] =
+    assert [{1, {_, _, 0} = ungrounded, _, {_, _, _, _, _, 0, 0, _}}] =
              Native.step_characters(removed_world, p, [{1, stand, {0.0, 0.0, 0}, 1.0, 1.0, []}])
 
-    assert [{1, {_, {_, vy, _}, 0}, _, {_, _, _, _, _, 0, 0}}] =
+    assert [{1, {_, {_, vy, _}, 0}, _, {_, _, _, _, _, 0, 0, _}}] =
              Native.step_characters(removed_world, p, [
                {1, ungrounded, {0.0, 0.0, 0}, 1.0, 1.0, []}
              ])

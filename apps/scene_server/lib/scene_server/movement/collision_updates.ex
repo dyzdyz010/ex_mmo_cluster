@@ -402,8 +402,21 @@ defmodule SceneServer.Movement.CollisionUpdates do
       %SolidOp{op: :remove, seq: seq, n: n}, acc ->
         Map.delete(acc, {seq, n})
 
-      %SolidOp{op: :set, seq: seq, n: n, center_m: c, half_m: h}, acc ->
-        Map.put(acc, {seq, n}, %SolidCollider{seq: seq, n: n, center_m: c, half_m: h})
+      %SolidOp{op: :set} = op, acc ->
+        Map.put(acc, {op.seq, op.n}, %SolidCollider{
+          seq: op.seq,
+          n: op.n,
+          center_m: op.center_m,
+          half_m: op.half_m,
+          motion_kind: op.motion_kind,
+          vel_mps: op.vel_mps,
+          arm_m: op.arm_m,
+          axis: op.axis,
+          angle0_rad: op.angle0_rad,
+          omega_rad_s: op.omega_rad_s,
+          t0_us: op.t0_us,
+          t1_us: op.t1_us
+        })
     end)
   end
 
@@ -417,8 +430,24 @@ defmodule SceneServer.Movement.CollisionUpdates do
         {same, same} ->
           []
 
-        {_, %SolidCollider{center_m: c, half_m: h}} ->
-          [%SolidOp{op: :set, seq: seq, n: n, center_m: c, half_m: h}]
+        {_, %SolidCollider{} = s} ->
+          [
+            %SolidOp{
+              op: :set,
+              seq: s.seq,
+              n: s.n,
+              center_m: s.center_m,
+              half_m: s.half_m,
+              motion_kind: s.motion_kind,
+              vel_mps: s.vel_mps,
+              arm_m: s.arm_m,
+              axis: s.axis,
+              angle0_rad: s.angle0_rad,
+              omega_rad_s: s.omega_rad_s,
+              t0_us: s.t0_us,
+              t1_us: s.t1_us
+            }
+          ]
 
         {%SolidCollider{}, nil} ->
           [%SolidOp{op: :remove, seq: seq, n: n}]
@@ -434,9 +463,27 @@ defmodule SceneServer.Movement.CollisionUpdates do
   @doc "把有序 `SolidCollider` / `SolidOp` 列表转换为共享运动核 NIF 接受的 POD tuple。"
   def solid_operations(ops) do
     Enum.map(ops, fn
-      %SolidOp{op: :remove, seq: seq, n: n} -> {:remove, seq, n}
-      %SolidOp{op: :set, seq: seq, n: n, center_m: c, half_m: h} -> {:set, seq, n, c, h}
-      %SolidCollider{seq: seq, n: n, center_m: c, half_m: h} -> {:set, seq, n, c, h}
+      %SolidOp{op: :remove, seq: seq, n: n} ->
+        {:remove, seq, n}
+
+      %SolidOp{op: :set, motion_kind: :static, seq: seq, n: n, center_m: c, half_m: h} ->
+        {:set, seq, n, c, h}
+
+      %SolidCollider{motion_kind: :static, seq: seq, n: n, center_m: c, half_m: h} ->
+        {:set, seq, n, c, h}
+
+      %SolidOp{op: :set} = s ->
+        kinematic_solid_op(s)
+
+      %SolidCollider{} = s ->
+        kinematic_solid_op(s)
     end)
+  end
+
+  defp kinematic_solid_op(s) do
+    vel_or_arm = if s.motion_kind == :linear, do: s.vel_mps, else: s.arm_m
+
+    {:set, s.seq, s.n, s.motion_kind, s.center_m, s.half_m, vel_or_arm, s.axis, s.angle0_rad / 1,
+     s.omega_rad_s / 1, s.t0_us, s.t1_us}
   end
 end

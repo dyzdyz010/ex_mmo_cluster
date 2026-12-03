@@ -1195,7 +1195,8 @@ defmodule SceneServer.Movement.Player do
               collision_revision: updates.revision,
               baseline_transaction_seq: snapshot.transaction_seq,
               state: spawned,
-              profile: state.config.profile
+              profile: state.config.profile,
+              timeline_origin_us: Clock.origin_us(state)
             })
 
             reliable(
@@ -1470,6 +1471,7 @@ defmodule SceneServer.Movement.Player do
       |> Map.merge(%{
         transaction_seq: state.updates.transaction_seq,
         published_tick: state.tick,
+        timeline_origin_us: Clock.origin_us(state),
         collision_checkpoint: checkpoint
       })
 
@@ -2046,10 +2048,12 @@ defmodule SceneServer.Movement.Player do
           |> Enum.sort_by(& &1.impulse_seq)
           |> Enum.map(&{&1.impulse_ns, &1.source_kind})
 
+        step_time_us = Clock.step_time_us(state, tick)
+
         [{_, result, _contacts, _energy}] =
           state.updates.native.step_characters(world, profile, [
             {state.id, pod(current), {ax, az, action_flags}, movement_factor, input_limit,
-             due_impulses}
+             due_impulses, step_time_us}
           ])
 
         from_pod(state.updates.native.constrain_travel(pod(current), result, travel), yaw)
@@ -2632,7 +2636,8 @@ defmodule SceneServer.Movement.Player do
           state.pending_impulses,
           state.simulation_tick + 1,
           elem(state.config.profile_tuple, 15)
-        )
+        ),
+        kinematic_dv_bound_at(state, state.simulation_tick + 1)
       ) ->
         fail(state, 4)
 
@@ -2687,10 +2692,13 @@ defmodule SceneServer.Movement.Player do
             lag_ticks: state.tick - tick
           })
 
+          step_time_us = Clock.step_time_us(state, tick)
+
           {us, [{_, result, contacts, energy}]} =
             :timer.tc(fn ->
               state.updates.native.step_characters(world, profile, [
-                {state.id, pod(state.state), input, movement_factor, input_limit, nif_impulses}
+                {state.id, pod(state.state), input, movement_factor, input_limit, nif_impulses,
+                 step_time_us}
               ])
             end)
 
@@ -2712,7 +2720,9 @@ defmodule SceneServer.Movement.Player do
             )
 
           next = from_pod(constrained, yaw)
-          {_v_pre, impulse_dk, _fric_j, _cap_j, _dropped, _support_seq, _support_n} = energy
+
+          {_v_pre, impulse_dk, _fric_j, _cap_j, _dropped, _support_seq, _support_n,
+           _support_work_j} = energy
 
           state = %{
             state
@@ -2762,8 +2772,8 @@ defmodule SceneServer.Movement.Player do
   # 动量切片 1b（设计 §7、§13.2）：消费运动核的分类接触事实，只对 NewImpact 映射部位、同部位合并后经唯一
   # Body.mechanical_wound/1 产伤；受伤或蓄势缓冲收势当拍立即发布 SpeedScale（I5、I4），不等 1 Hz body_tick。
   defp apply_movement_contacts(state, tick, revision, action_flags, result, contacts, energy) do
-    {v_pre, _impulse_dk, _fric_j, safety_cap_removed_j, _dropped, _support_seq, _support_n} =
-      energy
+    {v_pre, _impulse_dk, _fric_j, safety_cap_removed_j, _dropped, _support_seq, _support_n,
+     _support_work_j} = energy
 
     {_pos, v_post, _grounded} = result
     pt = state.config.profile_tuple
@@ -2907,26 +2917,32 @@ defmodule SceneServer.Movement.Player do
     end
   end
 
-  # 动量切片 3c（C4）：从固定步接触与支撑事实聚合静止结构接触载荷；
+  # 动量切片 3c/4b（C4/C5）：从固定步接触、支撑与运动学正机械功事实聚合结构接触载荷；
   # 存在新鲜法向冲量或距上次汇报满 @structure_load_flush_interval_ticks（15 拍 / ~250 ms）即单向刷新到 World。
   defp accumulate_structure_loads(state, tick, contacts, energy) do
-    {_v_pre, _impulse_dk, _fric_j, _cap_j, _dropped, support_seq, support_n} = energy
+    {_v_pre, _impulse_dk, _fric_j, _cap_j, _dropped, support_seq, support_n, support_work_j} =
+      energy
 
-    {loads, fresh_impact?} =
-      Enum.reduce(contacts, {state.pending_structure_loads, false}, fn
-        {_p, _n, _ly, approach_mps, _t, impulse_n_ns, _dj, _kind, _walkable, seq, n}, {acc, hit?}
+    work_mj = round(max(0.0, support_work_j * 1.0) * 1000.0)
+
+    default_entry = %{
+      impulse_ns: 0.0,
+      support_ticks: 0,
+      max_approach_mps: 0.0,
+      hit_count: 0,
+      work_mj: 0
+    }
+
+    {loads, fresh_impact?, best_contact} =
+      Enum.reduce(contacts, {state.pending_structure_loads, false, nil}, fn
+        {_p, _n, _ly, approach_mps, _t, impulse_n_ns, _dj, _kind, _walkable, seq, n},
+        {acc, hit?, best}
         when seq > 0 ->
           key = {seq, n}
           imp = max(impulse_n_ns * 1.0, 0.0)
           app = max(approach_mps * 1.0, 0.0)
 
-          entry =
-            Map.get(acc, key, %{
-              impulse_ns: 0.0,
-              support_ticks: 0,
-              max_approach_mps: 0.0,
-              hit_count: 0
-            })
+          entry = Map.get(acc, key, default_entry)
 
           updated = %{
             entry
@@ -2935,7 +2951,14 @@ defmodule SceneServer.Movement.Player do
               hit_count: entry.hit_count + if(imp > 0.0, do: 1, else: 0)
           }
 
-          {Map.put(acc, key, updated), hit? or imp > 0.0}
+          best =
+            case best do
+              nil -> {key, imp}
+              {_prev_key, prev_imp} when imp > prev_imp -> {key, imp}
+              _ -> best
+            end
+
+          {Map.put(acc, key, updated), hit? or imp > 0.0, best}
 
         _, acc ->
           acc
@@ -2944,16 +2967,24 @@ defmodule SceneServer.Movement.Player do
     loads =
       if support_seq > 0 do
         key = {support_seq, support_n}
-
-        entry =
-          Map.get(loads, key, %{
-            impulse_ns: 0.0,
-            support_ticks: 0,
-            max_approach_mps: 0.0,
-            hit_count: 0
-          })
-
+        entry = Map.get(loads, key, default_entry)
         Map.put(loads, key, %{entry | support_ticks: entry.support_ticks + 1})
+      else
+        loads
+      end
+
+    work_target =
+      cond do
+        work_mj <= 0 -> nil
+        support_seq > 0 -> {support_seq, support_n}
+        best_contact != nil -> elem(best_contact, 0)
+        true -> nil
+      end
+
+    loads =
+      if work_target != nil do
+        entry = Map.get(loads, work_target, default_entry)
+        Map.put(loads, work_target, %{entry | work_mj: entry.work_mj + work_mj})
       else
         loads
       end
@@ -3305,12 +3336,24 @@ defmodule SceneServer.Movement.Player do
     end)
   end
 
-  defp query_allowed?(state, value, domain \\ nil, impulse_dv_bound \\ 0.0) do
+  defp kinematic_dv_bound_at(state, tick) do
+    {world, _revision} = CollisionUpdates.at_tick(state.updates, tick)
+    state.updates.native.kinematic_dv_bound(world)
+  end
+
+  defp query_allowed?(
+         state,
+         value,
+         domain \\ nil,
+         impulse_dv_bound \\ 0.0,
+         kinematic_dv_bound \\ 0.0
+       ) do
     {lo, hi} =
       state.updates.native.query_bounds(
         state.config.profile_tuple,
         pod(value),
-        impulse_dv_bound
+        impulse_dv_bound,
+        kinematic_dv_bound
       )
 
     domain = domain || domain_at(state, state.simulation_tick + 1)

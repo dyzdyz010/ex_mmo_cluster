@@ -1,20 +1,37 @@
 //! 已发布碰撞版本的只读 BEAM 边界；事务在私有副本中构建完成后发布。
 use rustler::{Atom, Binary, Encoder, Env, Error, NifResult, ResourceArc, Term};
 use voxim_movement::{
-    movement::{ContactFact, ImpulseInput, Input, Profile, State, StepOutput},
-    online::{self, ChunkCoord, Vec3, World},
+    movement::{
+        ContactFact, ImpulseInput, Input, Profile, State, StepOutput, MOTION_LINEAR,
+        MOTION_REVOLUTE,
+    },
+    online::{self, ChunkCoord, KinematicSpec, Vec3, World},
 };
 
 #[cfg(feature = "concurrency-test")]
 #[path = "../test-support/concurrency.rs"]
 mod concurrency;
 
-mod atoms { rustler::atoms! { ok, not_found, set, remove } }
+mod atoms {
+    rustler::atoms! {
+        ok,
+        not_found,
+        set,
+        remove,
+        static_motion = "static",
+        linear,
+        revolute
+    }
+}
 struct WorldResource(World);
 #[rustler::resource_impl]
 impl rustler::Resource for WorldResource {}
 type Triple = (f64,f64,f64);
 type StateTuple = (Triple,Triple,u32);
+
+const MAX_LINEAR_SPEED_MPS: f64 = 60.0;
+const MAX_REVOLUTE_OMEGA_RAD_S: f64 = 20.0;
+const AXIS_UNIT_TOL: f64 = 1.0e-3;
 
 /// 接触事实精确 11-tuple（对应 ContactFact 字段顺序，末尾附带命中结构身份）。
 #[derive(rustler::NifTuple)]
@@ -32,8 +49,18 @@ struct ContactTuple {
     structure_n: u32,
 }
 
-/// 步进能量与脚下支撑结构精确 7-tuple。
-type EnergyTuple = (Triple,f64,f64,f64,u32,u64,u32);
+/// 步进能量、脚下支撑结构与运动学结构正机械功精确 8-tuple。
+#[derive(rustler::NifTuple)]
+struct EnergyTuple {
+    pre_contact_velocity: Triple,
+    impulse_delta_k_j: f64,
+    friction_dissipated_j: f64,
+    safety_cap_removed_j: f64,
+    contacts_dropped: u32,
+    support_structure_seq: u64,
+    support_structure_n: u32,
+    support_work_j: f64,
+}
 
 fn finite(x:f64)->NifResult<f64> { if x.is_finite() {Ok(x)} else {Err(Error::BadArg)} }
 fn positive(x:f64)->NifResult<f64> { let v=finite(x)?; if v>0.0 {Ok(v)} else {Err(Error::BadArg)} }
@@ -67,15 +94,16 @@ fn contact_tuple(c:ContactFact)->ContactTuple {
 fn output_tuple(out:StepOutput)->(StateTuple,Vec<ContactTuple>,EnergyTuple) {
     let count=(out.contact_count as usize).min(out.contacts.len());
     let contacts=out.contacts[..count].iter().copied().map(contact_tuple).collect();
-    let energy=(
-        (out.pre_contact_velocity[0],out.pre_contact_velocity[1],out.pre_contact_velocity[2]),
-        out.impulse_delta_k_j,
-        out.friction_dissipated_j,
-        out.safety_cap_removed_j,
-        out.contacts_dropped,
-        out.support_structure_seq,
-        out.support_structure_n,
-    );
+    let energy=EnergyTuple {
+        pre_contact_velocity: (out.pre_contact_velocity[0],out.pre_contact_velocity[1],out.pre_contact_velocity[2]),
+        impulse_delta_k_j: out.impulse_delta_k_j,
+        friction_dissipated_j: out.friction_dissipated_j,
+        safety_cap_removed_j: out.safety_cap_removed_j,
+        contacts_dropped: out.contacts_dropped,
+        support_structure_seq: out.support_structure_seq,
+        support_structure_n: out.support_structure_n,
+        support_work_j: out.support_work_j,
+    };
     (tuple(out.state),contacts,energy)
 }
 fn profile(term:Term)->NifResult<Profile> {
@@ -111,8 +139,12 @@ fn operation(term:Term<'_>)->NifResult<Operation<'_>> {
 }
 
 enum SolidOperation {
-    Set(u64, u32, Vec3, Vec3),
+    SetStatic(u64, u32, Vec3, Vec3),
+    SetKinematic(u64, u32, KinematicSpec),
     Remove(u64, u32),
+}
+fn vec3_length(v: Vec3) -> f64 {
+    (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
 }
 fn solid_operation(term:Term<'_>)->NifResult<SolidOperation> {
     let fields=rustler::types::tuple::get_tuple(term)?;
@@ -121,14 +153,87 @@ fn solid_operation(term:Term<'_>)->NifResult<SolidOperation> {
             Ok(SolidOperation::Remove(structure_seq(seq.decode()?)?,n.decode()?))
         },
         [tag,seq,n,center,half] if tag.decode::<Atom>()?==atoms::set() => {
-            Ok(SolidOperation::Set(
+            Ok(SolidOperation::SetStatic(
                 structure_seq(seq.decode()?)?,
                 n.decode()?,
                 vector(center.decode()?)?,
                 positive_vector(half.decode()?)?,
             ))
         },
+        [tag,seq,n,motion_kind,center,half,vel_or_arm,axis,angle0_rad,omega_rad_s,t0_us,t1_us]
+            if tag.decode::<Atom>()?==atoms::set() =>
+        {
+            let seq=structure_seq(seq.decode()?)?;
+            let n:u32=n.decode()?;
+            let kind:Atom=motion_kind.decode()?;
+            let center_m=vector(center.decode()?)?;
+            let half_m=positive_vector(half.decode()?)?;
+            let vel_or_arm_m=vector(vel_or_arm.decode()?)?;
+            let axis_v=vector(axis.decode()?)?;
+            let angle0=finite(angle0_rad.decode()?)?;
+            let omega=finite(omega_rad_s.decode()?)?;
+            let t0:u64=t0_us.decode()?;
+            let t1:u64=t1_us.decode()?;
+            if kind==atoms::static_motion() {
+                Ok(SolidOperation::SetStatic(seq,n,center_m,half_m))
+            } else if kind==atoms::linear() {
+                let speed=vec3_length(vel_or_arm_m);
+                if t1<t0 || !speed.is_finite() || speed>MAX_LINEAR_SPEED_MPS {
+                    return Err(Error::BadArg);
+                }
+                Ok(SolidOperation::SetKinematic(
+                    seq,
+                    n,
+                    KinematicSpec {
+                        motion_kind: MOTION_LINEAR,
+                        _pad: [0; 7],
+                        center_m,
+                        half_m,
+                        vel_or_arm_m,
+                        axis: Vec3::default(),
+                        angle0_rad: 0.0,
+                        omega_rad_s: 0.0,
+                        t0_us: t0,
+                        t1_us: t1,
+                    },
+                ))
+            } else if kind==atoms::revolute() {
+                let axis_len=vec3_length(axis_v);
+                if t1<t0
+                    || omega.abs()>MAX_REVOLUTE_OMEGA_RAD_S
+                    || !axis_len.is_finite()
+                    || (axis_len-1.0).abs()>AXIS_UNIT_TOL
+                {
+                    return Err(Error::BadArg);
+                }
+                Ok(SolidOperation::SetKinematic(
+                    seq,
+                    n,
+                    KinematicSpec {
+                        motion_kind: MOTION_REVOLUTE,
+                        _pad: [0; 7],
+                        center_m,
+                        half_m,
+                        vel_or_arm_m,
+                        axis: axis_v,
+                        angle0_rad: angle0,
+                        omega_rad_s: omega,
+                        t0_us: t0,
+                        t1_us: t1,
+                    },
+                ))
+            } else {
+                Err(Error::BadArg)
+            }
+        },
         _=>Err(Error::BadArg),
+    }
+}
+fn apply_solid_operation(world: &mut World, operation: SolidOperation) {
+    match operation {
+        SolidOperation::SetStatic(seq, n, center, half) => world.set_structure(seq, n, center, half),
+        SolidOperation::SetKinematic(seq, n, spec) => world.set_kinematic_structure(seq, n, spec),
+        SolidOperation::Remove(seq, n) => world.remove_structure(seq, n),
     }
 }
 fn decode_chunk_operations<'a>(operations:Vec<Term<'a>>)->NifResult<Vec<Operation<'a>>> {
@@ -145,7 +250,11 @@ fn decode_solid_operations(operations:Vec<Term<'_>>)->NifResult<Vec<SolidOperati
     let operations=operations.into_iter().map(solid_operation).collect::<NifResult<Vec<_>>>()?;
     let mut previous:Option<(u64,u32)>=None;
     for operation in &operations {
-        let key=match operation { SolidOperation::Set(seq,n,..)|SolidOperation::Remove(seq,n)=>(*seq,*n) };
+        let key=match operation {
+            SolidOperation::SetStatic(seq,n,..)
+            | SolidOperation::SetKinematic(seq,n,..)
+            | SolidOperation::Remove(seq,n) => (*seq,*n),
+        };
         if previous.is_some_and(|p|p>=key) {return Err(Error::BadArg);}
         previous=Some(key);
     }
@@ -181,10 +290,7 @@ fn set_structures<'a>(env:Env<'a>, resource:ResourceArc<WorldResource>, operatio
     let operations=decode_solid_operations(operations)?;
     let mut world=resource.0.clone();
     for operation in operations {
-        match operation {
-            SolidOperation::Set(seq,n,center,half)=>world.set_structure(seq,n,center,half),
-            SolidOperation::Remove(seq,n)=>world.remove_structure(seq,n),
-        }
+        apply_solid_operation(&mut world, operation);
     }
     world.refresh();
     Ok(ResourceArc::new(WorldResource(world)).encode(env))
@@ -207,10 +313,7 @@ fn apply_updates<'a>(
         }
     }
     for operation in solid_operations {
-        match operation {
-            SolidOperation::Set(seq,n,center,half)=>world.set_structure(seq,n,center,half),
-            SolidOperation::Remove(seq,n)=>world.remove_structure(seq,n),
-        }
+        apply_solid_operation(&mut world, operation);
     }
     world.refresh();
     Ok(ResourceArc::new(WorldResource(world)).encode(env))
@@ -254,41 +357,76 @@ fn impulse_input((j, source_kind): (Triple, u8)) -> NifResult<ImpulseInput> {
     Ok(ImpulseInput { impulse_ns: [v.x, v.y, v.z], source_kind, _pad: [0; 7] })
 }
 
+fn decode_character(term: Term<'_>) -> NifResult<(u64, State, Input, f64, f64, Vec<ImpulseInput>, u64)> {
+    let fields = rustler::types::tuple::get_tuple(term)?;
+    let (id_t, s_t, inp_t, mf_t, il_t, imp_t, step_time_us) = match fields.as_slice() {
+        [id, s, inp, mf, il, imp] => (*id, *s, *inp, *mf, *il, *imp, 0u64),
+        [id, s, inp, mf, il, imp, time_us] => (*id, *s, *inp, *mf, *il, *imp, time_us.decode::<u64>()?),
+        _ => return Err(Error::BadArg),
+    };
+    let id: u64 = id_t.decode()?;
+    let s = state(s_t.decode::<StateTuple>()?)?;
+    let (x, z, flags) = inp_t.decode::<(f64, f64, u32)>()?;
+    let mf = unit_factor(mf_t.decode()?)?;
+    let il = unit_factor(il_t.decode()?)?;
+    let raw_impulses = imp_t.decode::<Vec<(Triple, u8)>>()?;
+    let impulses = raw_impulses
+        .into_iter()
+        .map(impulse_input)
+        .collect::<NifResult<Vec<_>>>()?;
+    Ok((
+        id,
+        s,
+        Input {
+            x: finite(x)?,
+            z: finite(z)?,
+            action_flags: action_flags(flags)?,
+        },
+        mf,
+        il,
+        impulses,
+        step_time_us,
+    ))
+}
+
+#[rustler::nif]
+fn kinematic_dv_bound(resource: ResourceArc<WorldResource>) -> f64 {
+    resource.0.kinematic_dv_bound()
+}
+
 #[rustler::nif(schedule = "DirtyCpu")]
 fn step_characters(
     env:Env<'_>,
     resource:ResourceArc<WorldResource>,
     p:Term,
-    characters:Vec<(u64,StateTuple,(f64,f64,u32),f64,f64,Vec<(Triple,u8)>)>
+    characters:Vec<Term<'_>>
 )->NifResult<Vec<(u64,StateTuple,Vec<ContactTuple>,EnergyTuple)>> {
     let _ = env;
     let p=profile(p)?;
     let mut previous=None;
-    let characters=characters.into_iter().map(|(id,s,(x,z,flags),movement_factor,input_limit,impulses)| {
-        if previous.is_some_and(|p|p>=id) {return Err(Error::BadArg);}
-        previous=Some(id);
-        let impulses=impulses.into_iter().map(impulse_input).collect::<NifResult<Vec<_>>>()?;
-        Ok((
-            id,
-            state(s)?,
-            Input{x:finite(x)?,z:finite(z)?,action_flags:action_flags(flags)?},
-            unit_factor(movement_factor)?,
-            unit_factor(input_limit)?,
-            impulses,
-        ))
+    let characters=characters.into_iter().map(|item| {
+        let decoded=decode_character(item)?;
+        if previous.is_some_and(|prev|prev>=decoded.0) {return Err(Error::BadArg);}
+        previous=Some(decoded.0);
+        Ok(decoded)
     }).collect::<NifResult<Vec<_>>>()?;
     let world=&resource.0;
     #[cfg(feature = "concurrency-test")]
     concurrency::meet(env);
-    Ok(characters.into_iter().map(|(id,s,i,mf,il,impulses)| {
-        let (next,contacts,energy)=output_tuple(world.step(&p,s,i,mf,il,&impulses));
+    Ok(characters.into_iter().map(|(id,s,i,mf,il,impulses,step_time_us)| {
+        let (next,contacts,energy)=output_tuple(world.step(&p,s,i,mf,il,&impulses,step_time_us));
         (id,next,contacts,energy)
     }).collect())
 }
 
 #[rustler::nif]
-fn query_bounds(p:Term,s:StateTuple,impulse_dv_bound:f64)->NifResult<(Triple,Triple)> {
-    let b=online::query_bounds(&profile(p)?,state(s)?,non_negative(impulse_dv_bound)?);
+fn query_bounds(p:Term,s:StateTuple,impulse_dv_bound:f64,kinematic_dv_bound:f64)->NifResult<(Triple,Triple)> {
+    let b=online::query_bounds(
+        &profile(p)?,
+        state(s)?,
+        non_negative(impulse_dv_bound)?,
+        non_negative(kinematic_dv_bound)?,
+    );
     Ok(((b.min.x,b.min.y,b.min.z),(b.max.x,b.max.y,b.max.z)))
 }
 
