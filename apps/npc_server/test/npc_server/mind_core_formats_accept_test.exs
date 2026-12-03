@@ -934,6 +934,48 @@ defmodule NpcServer.MindCoreFormatsAcceptTest do
                )
 
       assert has_code?(e8, :after_ancestor)
+
+      # 自然终态父节点（全部子目标已 completed，虽未调用 close_plan_item）不得再挂子目标（守 F-2 #3）
+      {:ok, store, %{id: proj_id}} =
+        Accept.accept(
+          store,
+          :outer,
+          "add_plan_item",
+          %{base | "what" => "phase1 project", "how" => nil},
+          @day1_1000,
+          @basic_profile
+        )
+
+      {:ok, store, %{id: step1_id}} =
+        Accept.accept(
+          store,
+          :outer,
+          "add_plan_item",
+          %{base | "what" => "step 1", "parent" => proj_id},
+          @day1_1000,
+          @basic_profile
+        )
+
+      store =
+        Store.commit!(store, :slot, :set_last_run, %{
+          node_id: step1_id,
+          frame_id: "f_step1",
+          status: :completed,
+          reason: nil,
+          at: @day1_1000
+        })
+
+      assert {:error, e9} =
+               Accept.accept(
+                 store,
+                 :outer,
+                 "add_plan_item",
+                 %{base | "what" => "step 2 after done", "parent" => proj_id},
+                 @day1_1000,
+                 @basic_profile
+               )
+
+      assert has_code?(e9, :parent_terminal)
     end
 
     test "带 not_before 的 add_plan_item 原子写入 TREE 与 NOT_BEFORE_PLANNED" do
@@ -1470,6 +1512,162 @@ defmodule NpcServer.MindCoreFormatsAcceptTest do
              )
 
       assert byte_size(@hex64) == 64
+    end
+  end
+
+  describe "9. P0-3: concerns 工具 strict 模式与 Accept 单写者/不可关岗位/for: 归属校验" do
+    test "C-2: outer_tools 含 add_concern/update_concern 且 for_api strict 0 违例；Accept 守单写者、拒绝关闭 boot.roles 与非法 for:" do
+      tools = Formats.outer_tools(@full_profile)
+      names = Enum.map(tools, &get_in(&1, ["function", "name"]))
+      assert "add_concern" in names
+      assert "update_concern" in names
+      assert Formats.strict_problems(Formats.for_api(tools)) == []
+
+      store =
+        Store.new(experiences: G0.experiences())
+        |> Store.commit!(:boot, :set_boot, %{
+          known: "Terrace",
+          designs: [],
+          needs: %{},
+          scene_id: "s1",
+          regions: [],
+          roles: [
+            %{id: "east_watch", title: "East watchman", description: "Watch the east path."}
+          ]
+        })
+
+      # 1. 里思考严禁调用 add_concern / update_concern（守 U-17）
+      assert {:error, [:unauthorized_origin]} =
+               Accept.accept(
+                 store,
+                 :inner,
+                 "add_concern",
+                 %{"title" => "Build shrine", "note" => "someday"},
+                 @day1_1000,
+                 @full_profile
+               )
+
+      assert {:error, [:unauthorized_origin]} =
+               Accept.accept(
+                 store,
+                 :inner,
+                 "update_concern",
+                 %{"id" => "k1", "status" => "resolved", "note" => "done"},
+                 @day1_1000,
+                 @full_profile
+               )
+
+      # 2. 表思考添加 concern 拒绝夹带 steps / window / how 等执行字段
+      assert {:error, errs_bad_keys} =
+               Accept.accept(
+                 store,
+                 :outer,
+                 "add_concern",
+                 %{
+                   "title" => "Bad concern",
+                   "note" => "with steps",
+                   "steps" => ["walk"],
+                   "how" => %{"way" => "stay_a_while"}
+                 },
+                 @day1_1000,
+                 @full_profile
+               )
+
+      assert has_code?(errs_bad_keys, :concern_forbids_execution_fields)
+
+      # 3. 表思考合法添加 concern -> 返回 k1
+      assert {:ok, store, %{id: "k1"}} =
+               Accept.accept(
+                 store,
+                 :outer,
+                 "add_concern",
+                 %{"title" => "Upgrade west workshop", "note" => "Gathering stone first."},
+                 @day1_1000,
+                 @full_profile
+               )
+
+      # 4. 表思考尝试关闭 boot.roles 里的固定岗位 -> 显式拒绝
+      assert {:error, role_errs} =
+               Accept.accept(
+                 store,
+                 :outer,
+                 "update_concern",
+                 %{"id" => "east_watch", "status" => "dropped", "note" => "stop patrolling"},
+                 @day1_1000,
+                 @full_profile
+               )
+
+      assert has_code?(role_errs, :cannot_modify_boot_role)
+
+      # 5. add_plan_item 的 for: 接受 boot role 和活跃 concern，拒绝未知 id 与已关闭 concern
+      base_item = %{
+        "what" => "Patrol east path",
+        "why" => "Keep perimeter safe",
+        "how" => %{"way" => "stay_a_while"},
+        "bindings" => [],
+        "window" => nil,
+        "not_before" => nil,
+        "parent" => nil,
+        "after" => []
+      }
+
+      assert {:ok, store, %{id: id1}} =
+               Accept.accept(
+                 store,
+                 :outer,
+                 "add_plan_item",
+                 Map.put(base_item, "for", "east_watch"),
+                 @day1_1000,
+                 @full_profile
+               )
+
+      assert store.tree[id1].for == "east_watch"
+
+      assert {:ok, store, %{id: id2}} =
+               Accept.accept(
+                 store,
+                 :outer,
+                 "add_plan_item",
+                 Map.put(base_item, "for", "k1"),
+                 @day1_1000,
+                 @full_profile
+               )
+
+      assert store.tree[id2].for == "k1"
+
+      assert {:error, unknown_for} =
+               Accept.accept(
+                 store,
+                 :outer,
+                 "add_plan_item",
+                 Map.put(base_item, "for", "nonexistent_role"),
+                 @day1_1000,
+                 @full_profile
+               )
+
+      assert has_code?(unknown_for, :for_target_not_found)
+
+      {:ok, store, _} =
+        Accept.accept(
+          store,
+          :outer,
+          "update_concern",
+          %{"id" => "k1", "status" => "resolved", "note" => "done"},
+          @day1_1000,
+          @full_profile
+        )
+
+      assert {:error, closed_for} =
+               Accept.accept(
+                 store,
+                 :outer,
+                 "add_plan_item",
+                 Map.put(base_item, "for", "k1"),
+                 @day1_1000,
+                 @full_profile
+               )
+
+      assert has_code?(closed_for, :for_concern_closed)
     end
   end
 end

@@ -554,10 +554,16 @@ defmodule NpcServer.MindCore.Formats do
       tool_def(
         "add_plan_item",
         "Add a plan item (todo when window is null, schedule entry when window is given, or subgoal when parent is given). " <>
-          "Use bindings [] to bind at run time or [{param, value}, ...] to pre-bind non-handle slots. Window and not_before are mutually exclusive.",
+          "Use bindings [] to bind at run time or [{param, value}, ...] to pre-bind non-handle slots. Window and not_before are mutually exclusive. " <>
+          "Optionally set for to a duty/role id or active concern id that this item serves.",
         strict_obj(%{
           "what" => %{"type" => "string"},
           "why" => %{"type" => "string"},
+          "for" => %{
+            "type" => ["string", "null"],
+            "description" =>
+              "Optional duty/role id or active concern id (e.g. east_watch or k1) this item serves, or null."
+          },
           "how" => how_schema(),
           "bindings" => bindings_schema(),
           "window" => window_schema(),
@@ -615,12 +621,43 @@ defmodule NpcServer.MindCore.Formats do
         strict_obj(%{
           "what" => %{"type" => "string"},
           "why" => %{"type" => "string"},
+          "for" => %{
+            "type" => ["string", "null"],
+            "description" =>
+              "Optional duty/role id or active concern id this command serves, or null."
+          },
           "calls" => %{
             "type" => "array",
             "items" => %{"anyOf" => atom_step_branches(atoms, false, false)},
             "description" => "Ordered literal atomic action calls."
           },
           "after" => %{"type" => "array", "items" => %{"type" => "string"}}
+        })
+      ),
+      tool_def(
+        "add_concern",
+        "Record a self-chosen long-term direction, promise, or ongoing concern (title and brief phase/context only — no steps, windows, or how; at most #{Store.max_active_concerns()} active).",
+        strict_obj(%{
+          "title" => %{
+            "type" => "string",
+            "description" => "Short direction, commitment, or ongoing project title."
+          },
+          "note" => %{
+            "type" => "string",
+            "description" => "Current phase or brief context (no step lists or schedule times)."
+          }
+        })
+      ),
+      tool_def(
+        "update_concern",
+        "Update the status (active, paused, resolved, dropped) or phase note of one of my own concerns (k1..). Fixed boot duties/roles cannot be modified or closed.",
+        strict_obj(%{
+          "id" => %{"type" => "string", "description" => "Concern id, e.g. k1."},
+          "status" => %{
+            "type" => "string",
+            "enum" => ["active", "paused", "resolved", "dropped"]
+          },
+          "note" => %{"type" => "string", "description" => "Updated phase or closing note."}
         })
       ),
       tool_def(

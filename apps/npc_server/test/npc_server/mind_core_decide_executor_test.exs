@@ -703,7 +703,14 @@ defmodule NpcServer.MindCoreDecideExecutorTest do
 
   describe "7. P2-1 & P2-2 回归：still_empty? 与 :said 不交 Jev" do
     test "存在未来 :waits_for_time 节点时 still_empty? 返回 false，且 :said 事实从不触发 ask_jev" do
-      store = base_store()
+      store =
+        base_store()
+        |> Store.commit!(:decide, :append_fact, %{
+          kind: :review,
+          text: "Cold start review done.",
+          at: @day1_0800,
+          data: %{"cause" => "cold_start", "day" => 1}
+        })
 
       {:ok, store, _} =
         Accept.accept(
@@ -1177,6 +1184,215 @@ defmodule NpcServer.MindCoreDecideExecutorTest do
         })
 
       assert Enum.all?(d_res.listed, &(&1.args["seconds"] <= 120))
+    end
+  end
+
+  describe "10. P0-2 自然回顾请求（:review）与 P0-3 合并渲染/派生履职事实" do
+    test "R-2a: 冷启动首次触发 1 次 :review（即使仅有未来日程），完成后同日不重复触发" do
+      store =
+        base_store()
+        |> Store.commit!(:accept, :add_node, %{
+          id: "s1",
+          kind: :schedule,
+          what: "Evening plaza",
+          why: "relax",
+          how: %{way: "stay_a_while"},
+          window: %{day: 1, from: 18 * 60, to: 20 * 60},
+          created_at: @day1_0800
+        })
+        |> Store.commit!(:importance, :set_tier, %{node_id: "s1", tier: 2})
+
+      # 存在未来日程，plan_empty? == false，但冷启动首次必须触发 1 次 :review（不经 Jev）
+      {store1, [{:request_outer, :review, %{cause: :cold_start, day: 1}}]} =
+        Decide.step(store, @day1_0800, %{profile: @profile})
+
+      assert store1.awaiting_thought.reason == :review
+      assert Enum.any?(store1.facts, &(&1.kind == :review and &1.judged == true))
+      assert Store.unjudged_facts(store1) == []
+
+      # 完成后当日不再重复触发 cold_start（也不触发 plan_empty，因为有未来日程）
+      {store2, []} = Decide.apply_outer_finished(store1, :ok, @day1_0810)
+      assert {^store2, []} = Decide.step(store2, @day1_0900, %{profile: @profile})
+    end
+
+    test "R-2b: 醒来 woke_up 直达 :review（不经 Jev），每睡眠周期最多 1 次" do
+      store =
+        base_store()
+        |> Store.commit!(:decide, :append_fact, %{
+          kind: :review,
+          text: "Cold start review.",
+          at: @day1_0800,
+          data: %{"cause" => "cold_start", "day" => 1}
+        })
+        |> Store.commit!(:accept, :add_node, %{
+          id: "s1",
+          kind: :schedule,
+          what: "Evening plaza",
+          why: "relax",
+          how: %{way: "stay_a_while"},
+          window: %{day: 2, from: 18 * 60, to: 20 * 60},
+          created_at: @day1_0800
+        })
+        |> Store.commit!(:importance, :set_tier, %{node_id: "s1", tier: 2})
+        |> Store.commit!(:slot, :append_fact, %{
+          kind: :fell_asleep,
+          text: "Fell asleep.",
+          at: %{day: 1, minute: 22 * 60},
+          data: %{"frame_id" => "f1"}
+        })
+        |> Store.commit!(:slot, :append_fact, %{
+          kind: :woke_up,
+          text: "Woke up.",
+          at: %{day: 2, minute: 6 * 60},
+          data: %{"frame_id" => "f1", "status" => "completed"}
+        })
+
+      day2_0600 = %{day: 2, minute: 6 * 60}
+      woke_id = Enum.find(store.facts, &(&1.kind == :woke_up)).id
+
+      # 不经 Jev，直接触发 :review(woke_up)
+      {store1, [{:request_outer, :review, %{cause: :woke_up, woke_up_fact_id: ^woke_id, day: 2}}]} =
+        Decide.step(store, day2_0600, %{profile: @profile})
+
+      {store2, []} = Decide.apply_outer_finished(store1, :ok, day2_0600)
+
+      # 同一睡眠周期内再次步进不再触发第二次 :review
+      assert {^store2, []} = Decide.step(store2, %{day: 2, minute: 7 * 60}, %{profile: @profile})
+
+      # 第二个睡眠周期产生新的 woke_up 后，再触发 1 次（先关闭已过期的 Day 2 日程以免触发 stuck 抢占）
+      store3 =
+        store2
+        |> Store.commit!(:accept, :close_node, %{
+          node_id: "s1",
+          outcome: :done,
+          at: %{day: 2, minute: 20 * 60}
+        })
+        |> Store.commit!(:slot, :append_fact, %{
+          kind: :woke_up,
+          text: "Woke up again.",
+          at: %{day: 3, minute: 6 * 60},
+          data: %{"frame_id" => "f2", "status" => "completed"}
+        })
+
+      woke2_id =
+        store3.facts |> Enum.reverse() |> Enum.find(&(&1.kind == :woke_up)) |> Map.fetch!(:id)
+
+      assert {_store4,
+              [{:request_outer, :review, %{cause: :woke_up, woke_up_fact_id: ^woke2_id, day: 3}}]} =
+               Decide.step(store3, %{day: 3, minute: 6 * 60}, %{profile: @profile})
+    end
+
+    test "R-2c: 不眠日界兜底在现有节拍现算 now.day，前日无睡眠且未睡时触发 <= 1 次；前日睡过则不触发" do
+      # 1. 第 1 天无 fell_asleep/woke_up，跨入第 2 天 -> 触发 1 次 :day_rollover
+      store_awake =
+        base_store()
+        |> Store.commit!(:decide, :append_fact, %{
+          kind: :review,
+          text: "Cold start review.",
+          at: @day1_0800,
+          data: %{"cause" => "cold_start", "day" => 1}
+        })
+        |> Store.commit!(:accept, :add_node, %{
+          id: "s1",
+          kind: :schedule,
+          what: "Evening plaza",
+          why: "relax",
+          how: %{way: "stay_a_while"},
+          window: %{day: 2, from: 18 * 60, to: 20 * 60},
+          created_at: @day1_0800
+        })
+        |> Store.commit!(:importance, :set_tier, %{node_id: "s1", tier: 2})
+
+      day2_0005 = %{day: 2, minute: 5}
+
+      {store1, [{:request_outer, :review, %{cause: :day_rollover, day: 2, prev_day: 1}}]} =
+        Decide.step(store_awake, day2_0005, %{profile: @profile})
+
+      {store2, []} = Decide.apply_outer_finished(store1, :ok, day2_0005)
+      # 同日后续节拍不再重复触发
+      assert {^store2, []} = Decide.step(store2, %{day: 2, minute: 120}, %{profile: @profile})
+
+      # 2. 第 1 天有 fell_asleep 事实 -> 跨入第 2 天不触发 day_rollover
+      store_slept =
+        store_awake
+        |> Store.commit!(:slot, :append_fact, %{
+          kind: :fell_asleep,
+          text: "Fell asleep.",
+          at: %{day: 1, minute: 23 * 60},
+          data: %{"frame_id" => "f1"}
+        })
+
+      assert {^store_slept, []} = Decide.step(store_slept, day2_0005, %{profile: @profile})
+    end
+
+    test "C-3: Render.mind 与 Render.inner_view 合并渲染 # My duties & ongoing concerns 并纯派生 last acted on" do
+      store =
+        Store.new(experiences: G0.experiences())
+        |> Store.commit!(:boot, :set_boot, %{
+          known: "Terrace village.",
+          designs: [],
+          needs: %{},
+          scene_id: "s1",
+          regions: [],
+          roles: [
+            %{
+              id: "east_watch",
+              title: "Terrace watchman",
+              description: "Patrol the east path and central plaza."
+            }
+          ]
+        })
+        |> Store.commit!(:accept, :add_concern, %{
+          title: "Improve west workshop",
+          note: "Gathering stone blocks.",
+          at: @day1_0800
+        })
+
+      obs = %{cid: 1001, position: {0.0, 64.0, 0.0}}
+      before_mind = Render.mind(store, obs, @day1_0800, profile: @profile)
+
+      assert before_mind =~ "# My duties & ongoing concerns"
+      assert before_mind =~ "[duty: east_watch] Terrace watchman"
+      assert before_mind =~ "[concern: k1, active] Improve west workshop"
+      assert before_mind =~ "last acted on: never"
+
+      # 添加关联父节点（for: "east_watch"）及其子目标，并让子目标完成运行 -> 无需新栏即派生 last acted on
+      store2 =
+        store
+        |> Store.commit!(:accept, :add_node, %{
+          id: "t1",
+          kind: :todo,
+          what: "Morning watch",
+          why: "duty",
+          for: "east_watch",
+          created_at: @day1_0800
+        })
+        |> Store.commit!(:accept, :add_node, %{
+          id: "g1",
+          kind: :subgoal,
+          parent: "t1",
+          what: "Walk east path",
+          why: "patrol",
+          how: %{way: "stay_a_while"},
+          created_at: @day1_0800
+        })
+        |> Store.commit!(:slot, :set_last_run, %{
+          node_id: "g1",
+          frame_id: "f1",
+          status: :completed,
+          reason: nil,
+          at: @day1_0900
+        })
+
+      after_mind = Render.mind(store2, obs, @day1_1000, profile: @profile)
+      assert after_mind =~ "last acted on: Day 1 09:00 (completed: \"Walk east path\")"
+      assert after_mind =~ "for=east_watch"
+
+      # 里思考同样只读可见 duties & ongoing concerns
+      inner = Render.inner_view(store2, obs, @day1_1000)
+      assert inner =~ "# My duties & ongoing concerns"
+      assert inner =~ "[duty: east_watch] Terrace watchman"
+      assert inner =~ "[concern: k1, active] Improve west workshop"
     end
   end
 end

@@ -37,6 +37,7 @@ defmodule NpcServer.MindCore.Render do
     sections =
       [
         render_who_i_am(store, observe, opts),
+        render_directions(store),
         render_right_now(observe, norm_now),
         render_known_place(store),
         render_regions(store),
@@ -72,6 +73,7 @@ defmodule NpcServer.MindCore.Render do
 
     [
       render_right_now(observe, norm_now),
+      render_directions(store),
       render_recalled(Keyword.get(opts, :recalled)),
       render_recent_facts(recent_facts),
       render_ways(store, %{}),
@@ -207,6 +209,39 @@ defmodule NpcServer.MindCore.Render do
 
     body = if lines == [], do: "(resident)", else: Enum.join(lines, "\n")
     "# Who I am\n" <> body
+  end
+
+  # P0-3：将 boot.roles（写者 :boot，不可关闭）与 store.concerns（写者 :accept，自生牵挂）合并渲染，
+  # 并从 L2 计划树与 last_run 纯派生履职事实（last acted on）。
+  defp render_directions(store) do
+    items = Store.directions(store)
+
+    body =
+      case items do
+        [] ->
+          "(none)"
+
+        list ->
+          Enum.map_join(list, "\n", fn d ->
+            tag =
+              case d.source do
+                :boot -> "[duty: #{d.id}]"
+                :concern -> "[concern: #{d.id}, #{d.status}]"
+              end
+
+            note_str = if is_binary(d.note) and d.note != "", do: " — #{d.note}", else: ""
+            acted_str = format_last_acted_on(Store.last_acted_on(store, d.id))
+            "- #{tag} #{d.title}#{note_str} | #{acted_str}"
+          end)
+      end
+
+    "# My duties & ongoing concerns\n" <> body
+  end
+
+  defp format_last_acted_on(nil), do: "last acted on: never"
+
+  defp format_last_acted_on(%{at: at, status: status, what: what}) do
+    "last acted on: #{format_time(at)} (#{status}: \"#{what}\")"
   end
 
   # P0-2 核心修复：完整渲染坐标、生存态、施法者状态、受击回执、近期对话、附近人物与非零余额。
@@ -537,6 +572,7 @@ defmodule NpcServer.MindCore.Render do
 
             extras =
               []
+              |> maybe_add(Map.get(n, :for) != nil, "for=#{Map.get(n, :for)}")
               |> maybe_add(n.parent != nil, "parent=#{n.parent}")
               |> maybe_add(how_str != nil, "how=#{how_str}")
               |> maybe_add(

@@ -55,7 +55,7 @@ defmodule NpcServer.Registry do
   require Logger
   alias DataService.NpcSpecs
   alias NpcServer.{Abilities, Body, Brain, Offers, Persona, Secret, Trees}
-  alias NpcServer.MindCore.Formats
+  alias NpcServer.MindCore.{Formats, Store}
 
   @names NpcServer.Names
   # 注册表可登记的技能：build / gather / expand / travel 无配置；design_house 的配置只有会话预算（params 的 `design_budget`，缺省同
@@ -343,6 +343,8 @@ defmodule NpcServer.Registry do
     unless is_list(designs),
       do: raise(ArgumentError, "designs 必须是列表，收到 #{inspect(designs)}")
 
+    roles = parse_mind_core_roles(Map.get(params, "roles", []))
+
     skills =
       case Map.fetch(params, "skills") do
         :error ->
@@ -373,11 +375,14 @@ defmodule NpcServer.Registry do
       genesis: flag(Map.get(params, "genesis", false)),
       known: known,
       designs: designs,
+      roles: roles,
       groups: nil,
       jev: jev_endpoint(),
       endpoint: outer_ep,
       outer_endpoint: outer_ep,
       inner_endpoint: mind_core_endpoint(:background),
+      check_spend: true,
+      spend_fn: &NpcServer.SpendBudget.background/0,
       hindsight: hindsight
     }
 
@@ -401,6 +406,33 @@ defmodule NpcServer.Registry do
     end
 
     {Brain.MindCore, profile}
+  end
+
+  defp parse_mind_core_roles(list) when is_list(list) do
+    if length(list) > Store.max_boot_roles() do
+      raise ArgumentError, "roles 条数超过上限 #{Store.max_boot_roles()}，收到 #{length(list)}"
+    end
+
+    {roles, _seen} =
+      Enum.reduce(list, {[], MapSet.new()}, fn item, {acc, seen} ->
+        case Store.validate_boot_role(item) do
+          {:ok, role} ->
+            if MapSet.member?(seen, role.id) do
+              raise ArgumentError, "roles 中存在重复的 id：#{inspect(role.id)}"
+            end
+
+            {[role | acc], MapSet.put(seen, role.id)}
+
+          {:error, reason} ->
+            raise ArgumentError, "roles 条目不合法：#{inspect(reason)}"
+        end
+      end)
+
+    Enum.reverse(roles)
+  end
+
+  defp parse_mind_core_roles(other) do
+    raise ArgumentError, "roles 必须是列表，收到 #{inspect(other)}"
   end
 
   defp cadence("automatic"), do: :automatic

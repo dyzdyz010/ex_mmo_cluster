@@ -24,7 +24,7 @@ defmodule NpcServer.MindCore.Decide do
           {:ask_jev, :fact_stop, map()}
           | {:ask_jev, :slot, String.t(), map(), Candidates.listing()}
           | {:request_tier, String.t()}
-          | {:request_outer, :stop_and_think | :stuck | :slot_open | :plan_empty, map()}
+          | {:request_outer, :stop_and_think | :stuck | :slot_open | :plan_empty | :review, map()}
           | {:answer_while_working, pos_integer()}
           | {:cancel_outer, atom()}
           | {:request_inner, :sleep}
@@ -44,6 +44,19 @@ defmodule NpcServer.MindCore.Decide do
     norm_now = Store.normalize_time(now)
     qv = QueueView.compute(store, norm_now)
     outer_blocked? = Map.get(ctx, :outer_blocked?, false)
+    stuck_suppressed_fn = Map.get(ctx, :stuck_suppressed_fn)
+
+    eligible_stuck =
+      if is_function(stuck_suppressed_fn, 1),
+        do: Enum.reject(qv.stuck_roots, stuck_suppressed_fn),
+        else: qv.stuck_roots
+
+    # 若存在未关的卡住根且全部被“无新外部事实的同一阻碍键”门禁抑制，不得滑落到优先级 5 触发冗余 :plan_empty；
+    # 仍允许优先级 4 执行其它就绪计划项（如对话、挖掘、传送）或自然回顾。
+    step_ctx =
+      if qv.stuck_roots != [] and eligible_stuck == [],
+        do: Map.put(ctx, :plan_empty_suppressed?, true),
+        else: ctx
 
     cond do
       # 优先级 1：未判事实（:said / :stuck 恒 judged: true，已自动跳过）
@@ -54,13 +67,13 @@ defmodule NpcServer.MindCore.Decide do
       (unrated = first_unrated_root(store, qv)) != nil ->
         {store, [{:request_tier, unrated}]}
 
-      # 优先级 3：F-8 卡住根（仅在未占用 awaiting_thought 且未处于外思考退避期时发起，且 root != nil 不阻塞他根）
-      qv.stuck_roots != [] and store.awaiting_thought == nil and not outer_blocked? ->
-        handle_stuck_root(store, hd(qv.stuck_roots), norm_now)
+      # 优先级 3：F-8 卡住根（仅在未占用 awaiting_thought、未退避且阻碍键未被抑制时发起，root != nil 不阻塞他根）
+      eligible_stuck != [] and store.awaiting_thought == nil and not outer_blocked? ->
+        handle_stuck_root(store, hd(eligible_stuck), norm_now)
 
       # 优先级 4：抢占与就绪计划项（受全局 awaiting_thought 门禁保护）
       not global_thinking?(store) ->
-        step_ready_or_binding(store, qv, norm_now, ctx)
+        step_ready_or_binding(store, qv, norm_now, step_ctx)
 
       # 全局思考期中，无未判事实/未评档根时保持静默等待
       true ->
@@ -334,16 +347,31 @@ defmodule NpcServer.MindCore.Decide do
         end
 
     at_boundary? = Map.get(ctx, :at_step_boundary?, true)
+    outer_blocked? = Map.get(ctx, :outer_blocked?, false)
+
+    urgent_review =
+      if running_fid == nil and not outer_blocked?,
+        do: pending_wakeup_or_rollover_review(store, norm_now),
+        else: nil
 
     cond do
       running_fid != nil ->
         maybe_preempt(store, qv, running_fid, at_boundary?, norm_now, ctx)
 
+      # P0-2 自然回顾（① 醒来 woke_up、② 不眠日界兜底 day_rollover）：直达表思考，不经 Jev、不增新栏、不增新定时器
+      urgent_review != nil ->
+        trigger_review(store, urgent_review, norm_now)
+
       qv.ready_items != [] ->
         start_or_resume_item(store, hd(qv.ready_items), norm_now, ctx)
 
-      # 优先级 5：计划表空（M-3f D-4；处于表思考失败/无进展退避期时暂停触发，防止重试风暴）
-      qv.plan_empty? and not Map.get(ctx, :outer_blocked?, false) ->
+      # P0-2 自然回顾（③ 冷启动首次 1 次）：空树或仅含未来日程且从未回顾过时发起
+      not outer_blocked? and not has_any_review?(store) ->
+        trigger_review(store, %{cause: :cold_start, day: norm_now.day}, norm_now)
+
+      # 优先级 5：计划表空（M-3f D-4；退避期或主动停笔抑制期不重复触发，防无界空转）
+      qv.plan_empty? and not outer_blocked? and
+          not Map.get(ctx, :plan_empty_suppressed?, false) ->
         store1 =
           Store.commit!(store, :decide, :set_awaiting_thought, %{
             reason: :stop_and_think,
@@ -357,6 +385,123 @@ defmodule NpcServer.MindCore.Decide do
       true ->
         {store, []}
     end
+  end
+
+  # P0-2：完全从既有 store.facts 与当前 now.day 现算自然回顾触发，零新栏、零新定时器。
+  defp pending_wakeup_or_rollover_review(store, norm_now) do
+    pending_woke_up_review(store, norm_now) || pending_day_rollover_review(store, norm_now)
+  end
+
+  defp pending_woke_up_review(store, norm_now) do
+    latest_woke =
+      store.facts
+      |> Enum.reverse()
+      |> Enum.find(fn f ->
+        f.kind == :woke_up and Map.get(f.data, "status", "completed") == "completed"
+      end)
+
+    case latest_woke do
+      nil ->
+        nil
+
+      wf ->
+        already_reviewed? =
+          Enum.any?(store.facts, fn f ->
+            f.kind == :review and
+              (f.data["woke_up_fact_id"] == wf.id or f.id > wf.id)
+          end)
+
+        if already_reviewed?,
+          do: nil,
+          else: %{cause: :woke_up, woke_up_fact_id: wf.id, day: norm_now.day}
+    end
+  end
+
+  defp pending_day_rollover_review(store, norm_now) do
+    today = norm_now.day
+    prev_day = today - 1
+
+    reviewed_today? =
+      Enum.any?(store.facts, fn f ->
+        f.kind == :review and (f.at.day == today or f.data["day"] == today)
+      end)
+
+    woke_today? =
+      Enum.any?(store.facts, fn f ->
+        f.kind == :woke_up and f.at.day == today
+      end)
+
+    slept_prev_day? =
+      Enum.any?(store.facts, fn f ->
+        f.kind in [:fell_asleep, :woke_up] and f.at.day == prev_day
+      end)
+
+    if not reviewed_today? and not woke_today? and not slept_prev_day? and
+         has_activity_before_day?(store, today) do
+      %{cause: :day_rollover, day: today, prev_day: prev_day}
+    else
+      nil
+    end
+  end
+
+  defp has_activity_before_day?(store, day) do
+    Enum.any?(store.facts, &(&1.at.day < day)) or
+      Enum.any?(store.tree, fn {_id, n} -> n.created_at.day < day end) or
+      Enum.any?(store.diary, &(&1.at.day < day))
+  end
+
+  defp has_any_review?(store) do
+    Enum.any?(store.facts, &(&1.kind == :review))
+  end
+
+  defp trigger_review(store, meta, norm_now) do
+    cause_str = Atom.to_string(meta.cause)
+
+    data =
+      %{"cause" => cause_str, "day" => meta.day}
+      |> then(fn d ->
+        case Map.get(meta, :woke_up_fact_id) do
+          id when is_integer(id) -> Map.put(d, "woke_up_fact_id", id)
+          _ -> d
+        end
+      end)
+      |> then(fn d ->
+        case Map.get(meta, :prev_day) do
+          p when is_integer(p) -> Map.put(d, "prev_day", p)
+          _ -> d
+        end
+      end)
+
+    text =
+      case meta.cause do
+        :woke_up ->
+          "Woke up; reviewing duties, ongoing concerns, and plans for Day #{meta.day}."
+
+        :day_rollover ->
+          "New day (Day #{meta.day}) without sleeping on Day #{meta.prev_day}; reviewing plans."
+
+        :cold_start ->
+          "Starting fresh on Day #{meta.day}; reviewing duties, concerns, and plans."
+      end
+
+    store1 =
+      Store.commit!(store, :decide, :append_fact, %{
+        kind: :review,
+        text: text,
+        at: norm_now,
+        judged: true,
+        data: data
+      })
+
+    store2 =
+      Store.commit!(store1, :decide, :set_awaiting_thought, %{
+        reason: :review,
+        root: nil,
+        frame_id: nil,
+        requested_at: norm_now
+      })
+
+    {store2, [{:request_outer, :review, meta}]}
   end
 
   defp maybe_preempt(store, qv, running_fid, true, norm_now, ctx) do

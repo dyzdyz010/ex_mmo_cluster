@@ -217,9 +217,9 @@ defmodule NpcServer.MindCoreLiveWiringTest do
         world_time: %{day: 1, minute_of_day: 480}
       }
 
-      # 1) 写入一条未判 :heard 事实，应触发真实 Jev fact_stop 并以 confidence=0.60 判 :stop_and_think
+      # 1) 首次冷启动触发 :review(cold_start)
       {_cmds, state} = Brain.MindCore.handle_event({:observation, obs}, state)
-      assert_receive {:outer_triggered, :plan_empty}, 2_000
+      assert_receive {:outer_triggered, :review}, 2_000
       assert_receive {:mind_core, _, {:outer_done, _}} = outer_msg, 2_000
       {_cmds, state} = Brain.MindCore.handle_event(outer_msg, state)
 
@@ -720,9 +720,9 @@ defmodule NpcServer.MindCoreLiveWiringTest do
         world_time: %{day: 1, minute_of_day: 480}
       }
 
-      # 1. 首次 plan_empty 触发 outer #1 并返回错误
+      # 1. 首次冷启动触发 outer #1 (:review) 并返回错误
       {_cmds, state} = Brain.MindCore.handle_event({:observation, obs}, state)
-      assert_receive {:outer_attempt, 1, :plan_empty}, 1_000
+      assert_receive {:outer_attempt, 1, :review}, 1_000
 
       assert_receive {:mind_core, _, {:outer_done, {:error, :malformed_response, _, _}}} = err1,
                      1_000
@@ -1585,6 +1585,793 @@ defmodule NpcServer.MindCoreLiveWiringTest do
       assert use_cmd.tool_id == 7
       assert use_cmd.target.material == 41
       assert use_cmd.target.micro == {184, 4144, 184}
+    end
+  end
+
+  # ---------------------------------------------------------------- 9. P0-1 安全护栏（SpendBudget 自发车道闸门 + 树进展判据 + 结构再请）
+
+  describe "9. P0-1 安全护栏：自发表思考花费闸门、写日记不清退避与结构再请" do
+    test "T-2: DeepSeek.run_session(:outer) 仅闸控自发触发（plan_empty/stuck/review），绝不挡 stop_and_think 与 slot_open" do
+      owner = self()
+      calls = :counters.new(1, [:atomics])
+
+      request_stub = fn _ep, _body ->
+        :counters.add(calls, 1, 1)
+        send(owner, :http_called)
+        ok_chat_response("done")
+      end
+
+      paused_spend = fn -> {:paused, %{day: ~D[2026-12-02], reason: :limit}} end
+      store = Store.new(experiences: G0.experiences())
+
+      ep = %{
+        url: "http://127.0.0.1:9999/beta/chat/completions",
+        key: Secret.wrap("k"),
+        model: "deepseek-chat"
+      }
+
+      for trig <- [:plan_empty, :stuck, :review, :idle_gap] do
+        assert {:error, {:spend_paused, %{reason: :limit}}, ^store, _stats} =
+                 DeepSeek.run_session(store, :outer, ep, "sys", "user", [],
+                   trigger: trig,
+                   check_spend: true,
+                   spend_fn: paused_spend,
+                   request: request_stub
+                 )
+      end
+
+      assert :counters.get(calls, 1) == 0
+
+      for trig <- [:stop_and_think, :slot_open] do
+        assert {:ok, ^store, _stats} =
+                 DeepSeek.run_session(store, :outer, ep, "sys", "user", [],
+                   trigger: trig,
+                   check_spend: true,
+                   spend_fn: paused_spend,
+                   request: request_stub
+                 )
+      end
+
+      assert :counters.get(calls, 1) == 2
+    end
+
+    test "T-3a: plan_empty 会话只写日记主动停笔时进入 plan_empty_suppressed，不再每 30s 空转；新来话仍立即触发且不被 paused 闸门阻断" do
+      test_pid = self()
+      calls = :counters.new(1, [:atomics])
+
+      request_stub = fn _ep, payload ->
+        :counters.add(calls, 1, 1)
+        n = :counters.get(calls, 1)
+        send(test_pid, {:outer_http_call, n})
+
+        # 第 1 轮写一条日记，第 2 轮主动停笔（不写计划项）
+        tool_replies = Enum.count(payload.messages, &(&1["role"] == "tool"))
+
+        if tool_replies == 0 do
+          {:ok,
+           %{
+             "choices" => [
+               %{
+                 "finish_reason" => "tool_calls",
+                 "message" => %{
+                   "role" => "assistant",
+                   "content" => nil,
+                   "tool_calls" => [
+                     %{
+                       "id" => "j1",
+                       "type" => "function",
+                       "function" => %{
+                         "name" => "write_journal",
+                         "arguments" => Jason.encode!(%{"text" => "Quiet morning."})
+                       }
+                     }
+                   ]
+                 }
+               }
+             ]
+           }}
+        else
+          ok_chat_response("Nothing to schedule right now.")
+        end
+      end
+
+      profile =
+        base_profile(%{
+          cid: 9621,
+          outer_retry_base_ms: 40,
+          outer_endpoint: %{
+            url: "http://127.0.0.1:9999/beta/chat/completions",
+            key: Secret.wrap("k"),
+            model: "deepseek-chat"
+          },
+          request: request_stub,
+          jev_fn: fn :fact_stop, _ctx -> :stop_and_think end
+        })
+
+      state = Brain.MindCore.init(profile)
+
+      obs = %{
+        self: %{entity_id: 9621, scene_id: 1, position: {0.0, 65.0, 0.0}},
+        entities: [],
+        balances: [],
+        world_time: %{day: 1, minute_of_day: 480}
+      }
+
+      # 1. 首次 plan_empty：写日记后主动停笔（max_rounds_reached: false，无计划树进展）
+      {_cmds, state} = Brain.MindCore.handle_event({:observation, obs}, state)
+      assert_receive {:outer_http_call, 1}, 1_000
+      assert_receive {:outer_http_call, 2}, 1_000
+      assert_receive {:mind_core, _, {:outer_done, {:ok, _, _}}} = done1, 1_000
+
+      {_cmds, state} = Brain.MindCore.handle_event(done1, state)
+      assert length(state.store.diary) == 1
+      assert Brain.MindCore.observe(state).plan_empty_suppressed? == true
+
+      # 2. 持续喂入观测且等待退避窗过去，不得再次发起 plan_empty 空转
+      state =
+        Enum.reduce(1..5, state, fn _, acc ->
+          {_c, next} = Brain.MindCore.handle_event({:observation, obs}, acc)
+          next
+        end)
+
+      refute_receive {:outer_http_call, 3}, 120
+      assert :counters.get(calls, 1) == 2
+
+      # 3. 此时即使 SpendBudget 已 paused，新玩家来话仍立即打破沉默触发 :stop_and_think
+      paused_profile =
+        Map.merge(state.profile, %{
+          check_spend: true,
+          spend_fn: fn -> {:paused, %{day: ~D[2026-12-02], reason: :limit}} end
+        })
+
+      state = %{state | profile: paused_profile}
+
+      {_cmds, state} =
+        Brain.MindCore.handle_event(
+          {:heard,
+           %{
+             speaker_id: 700,
+             speaker_name: "Alice",
+             conversation_id: 101,
+             target_id: 9621,
+             turn: 1,
+             text: "Hello there!"
+           }},
+          state
+        )
+
+      assert_receive {:mind_core, _, {:jev, :fact_stop, _, :stop_and_think}} = jev_msg, 1_000
+      {_cmds, _state} = Brain.MindCore.handle_event(jev_msg, state)
+      assert_receive {:outer_http_call, 3}, 1_000
+    end
+
+    test "T-3b: plan_empty 因 max_rounds_reached 截断且无计划进展时，不永久抑制而是退避后允许续写" do
+      test_pid = self()
+      attempts = :counters.new(1, [:atomics])
+
+      profile =
+        base_profile(%{
+          cid: 9622,
+          outer_retry_base_ms: 40,
+          outer_fn: fn store, reason, _meta, _ctx ->
+            :counters.add(attempts, 1, 1)
+            n = :counters.get(attempts, 1)
+            send(test_pid, {:plan_empty_attempt, n, reason})
+            {:ok, store, %{max_rounds_reached: true}}
+          end
+        })
+
+      state = Brain.MindCore.init(profile)
+
+      obs = %{
+        self: %{entity_id: 9622, scene_id: 1, position: {0.0, 65.0, 0.0}},
+        entities: [],
+        balances: [],
+        world_time: %{day: 1, minute_of_day: 480}
+      }
+
+      {_cmds, state} = Brain.MindCore.handle_event({:observation, obs}, state)
+      assert_receive {:plan_empty_attempt, 1, :review}, 1_000
+      assert_receive {:mind_core, _, {:outer_done, {:ok, _, _}}} = done1, 1_000
+
+      {_cmds, state} = Brain.MindCore.handle_event(done1, state)
+      assert Brain.MindCore.observe(state).plan_empty_suppressed? == false
+      assert is_integer(Brain.MindCore.observe(state).outer_backoff_ms)
+
+      assert_receive {:mind_core_timer, {:outer_retry, _}} = retry_msg, 500
+      {_cmds, _state} = Brain.MindCore.handle_event(retry_msg, state)
+      assert_receive {:plan_empty_attempt, 2, :plan_empty}, 1_000
+    end
+
+    test "T-4: Registry.brain(\"mind_core\", _) 生产边界默认注入 SpendBudget.background/0" do
+      env = %{
+        "TYPESAFE_API_URL" => "https://jev.example/v1/systemone",
+        "TYPESAFE_API_KEY" => "jev-key",
+        "TYPESAFE_MODEL" => "jev-test",
+        "NPC_LLM_URL" => "https://api.deepseek.com/beta/chat/completions",
+        "NPC_LLM_KEY" => "ds-key",
+        "NPC_LLM_MODEL" => "deepseek-chat"
+      }
+
+      previous = Map.new(env, fn {k, _} -> {k, System.get_env(k)} end)
+      for {k, v} <- env, do: System.put_env(k, v)
+
+      try do
+        {Brain.MindCore, profile} =
+          NpcServer.Registry.brain("mind_core", %{
+            "who" => "Lin, a calm mason",
+            "persona" => %{"traits" => %{"hardworking" => 7}, "personal" => "Values craft."},
+            "tools" => %{"1" => "Pickaxe"}
+          })
+
+        assert profile.spend_fn == (&NpcServer.SpendBudget.background/0)
+        assert profile.check_spend == true
+      after
+        for {k, old} <- previous do
+          if old, do: System.put_env(k, old), else: System.delete_env(k)
+        end
+      end
+    end
+  end
+
+  # ---------------------------------------------------------------- 10. P0-2 自然回顾 + P0-3 boot.roles & concerns 端到端接线
+
+  describe "10. P0-2 自然回顾（sleep -> woke_up -> review）与 P0-3 Registry boot.roles / merge concerns" do
+    test "R-3: 睡眠帧启动写 fell_asleep、到点写 woke_up（全 judged: true 不问 Jev）并直达 :review；冷启动停笔不紧接着再发 plan_empty" do
+      test_pid = self()
+      jev_calls = :counters.new(1, [:atomics])
+
+      profile =
+        base_profile(%{
+          cid: 9631,
+          tier_fn: fn _root, _ctx -> 2 end,
+          jev_fn: fn kind, _ctx ->
+            :counters.add(jev_calls, 1, 1)
+            send(test_pid, {:unexpected_jev, kind})
+            :carry_on
+          end,
+          outer_fn: fn store, reason, meta, ctx ->
+            send(test_pid, {:outer_called, reason, meta})
+
+            case {reason, Map.get(meta, :cause)} do
+              {:review, :cold_start} ->
+                # 冷启动安排今晚睡觉（10:00 -> 11:00）与明晚日程（18:00-19:00），令醒来时 plan_empty? == false
+                {:ok, s1, _} =
+                  Accept.accept(
+                    store,
+                    :outer,
+                    "add_plan_item",
+                    %{
+                      "what" => "Take a nap",
+                      "why" => "rest",
+                      "how" => %{"sleep_until" => %{"day" => "today", "time" => "11:00"}},
+                      "bindings" => [],
+                      "window" => nil,
+                      "not_before" => nil,
+                      "parent" => nil,
+                      "after" => []
+                    },
+                    ctx.now,
+                    ctx.profile
+                  )
+
+                {:ok, s2, _} =
+                  Accept.accept(
+                    s1,
+                    :outer,
+                    "add_plan_item",
+                    %{
+                      "what" => "Evening walk",
+                      "why" => "evening",
+                      "how" => %{"way" => "stay_a_while"},
+                      "bindings" => [],
+                      "window" => %{"day" => "today", "from" => "18:00", "to" => "19:00"},
+                      "not_before" => nil,
+                      "parent" => nil,
+                      "after" => []
+                    },
+                    ctx.now,
+                    ctx.profile
+                  )
+
+                {:ok, s2}
+
+              _ ->
+                {:ok, store}
+            end
+          end,
+          inner_fn: fn store, _reason, _ctx -> {:ok, store} end
+        })
+
+      state = Brain.MindCore.init(profile)
+
+      obs_at = fn minute ->
+        %{
+          self: %{entity_id: 9631, scene_id: 1, position: {0.0, 65.0, 0.0}},
+          entities: [],
+          balances: [],
+          world_time: %{day: 1, minute_of_day: minute}
+        }
+      end
+
+      # 1. 冷启动触发 :review(cold_start)
+      {_cmds, state} = Brain.MindCore.handle_event({:observation, obs_at.(600)}, state)
+      assert_receive {:outer_called, :review, %{cause: :cold_start}}, 1_000
+      assert_receive {:mind_core, _, {:outer_done, _}} = done_cold, 1_000
+      {_cmds, state} = Brain.MindCore.handle_event(done_cold, state)
+
+      # 评档两条计划项，随后开启睡眠帧并写入 fell_asleep
+      assert_receive {:mind_core, _, {:tier, _, _}} = t1, 1_000
+      {_cmds, state} = Brain.MindCore.handle_event(t1, state)
+      assert_receive {:mind_core, _, {:tier, _, _}} = t2, 1_000
+      {_cmds, state} = Brain.MindCore.handle_event(t2, state)
+
+      assert Enum.any?(state.store.facts, &(&1.kind == :fell_asleep and &1.judged == true))
+      assert Brain.MindCore.observe(state).active_frame.way == "sleep_until"
+
+      # 消费掉入睡触发的 inner_done
+      assert_receive {:mind_core, _, {:inner_done, _}} = inner_done, 1_000
+      {_cmds, state} = Brain.MindCore.handle_event(inner_done, state)
+
+      # 2. 游戏钟推进到 11:00 睡醒 -> 自动写 woke_up 并直达 :review(woke_up)，全程 0 次 Jev 调用
+      {_cmds, state} = Brain.MindCore.handle_event({:observation, obs_at.(660)}, state)
+      assert Enum.any?(state.store.facts, &(&1.kind == :woke_up and &1.judged == true))
+      assert_receive {:outer_called, :review, %{cause: :woke_up}}, 1_000
+      assert :counters.get(jev_calls, 1) == 0
+
+      assert_receive {:mind_core, _, {:outer_done, _}} = done_woke, 1_000
+      {_cmds, state} = Brain.MindCore.handle_event(done_woke, state)
+
+      # 3. 同睡眠周期内再喂观测不再触发第二次 :review
+      {_cmds, _state} = Brain.MindCore.handle_event({:observation, obs_at.(670)}, state)
+      refute_receive {:outer_called, _, _}, 100
+    end
+
+    test "C-4: Registry.brain(\"mind_core\", _) 校验并注入 roles，Brain.MindCore 合并 outer 新增的 concerns" do
+      env = %{
+        "TYPESAFE_API_URL" => "https://jev.example/v1/systemone",
+        "TYPESAFE_API_KEY" => "jev-key",
+        "TYPESAFE_MODEL" => "jev-test",
+        "NPC_LLM_URL" => "https://api.deepseek.com/beta/chat/completions",
+        "NPC_LLM_KEY" => "ds-key",
+        "NPC_LLM_MODEL" => "deepseek-chat"
+      }
+
+      previous = Map.new(env, fn {k, _} -> {k, System.get_env(k)} end)
+      for {k, v} <- env, do: System.put_env(k, v)
+
+      try do
+        base = %{
+          "who" => "Lin Tiao, terrace watchman",
+          "persona" => %{"traits" => %{"responsible" => 9}, "personal" => "Steady watchman."},
+          "tools" => %{"1" => "Pickaxe"}
+        }
+
+        # 非法角色字段（带 how/window）与重复 id 在登记边界被拒绝
+        assert_raise ArgumentError, fn ->
+          NpcServer.Registry.brain(
+            "mind_core",
+            Map.put(base, "roles", [
+              %{"id" => "watch", "title" => "Watch", "how" => "patrol"}
+            ])
+          )
+        end
+
+        assert_raise ArgumentError, fn ->
+          NpcServer.Registry.brain(
+            "mind_core",
+            Map.put(base, "roles", [
+              %{"id" => "watch", "title" => "A"},
+              %{"id" => "watch", "title" => "B"}
+            ])
+          )
+        end
+
+        {Brain.MindCore, profile} =
+          NpcServer.Registry.brain(
+            "mind_core",
+            Map.put(base, "roles", [
+              %{
+                "id" => "east_watch",
+                "title" => "Terrace watchman",
+                "description" => "Keep east path and central plaza safe."
+              }
+            ])
+          )
+
+        assert [%{id: "east_watch", title: "Terrace watchman"}] =
+                 Enum.map(profile.roles, &Map.take(&1, [:id, :title]))
+
+        # Brain.MindCore.init 写入 boot.roles，且 outer_done 正确合并新写入的 concerns
+        state =
+          profile
+          |> Map.merge(%{
+            cid: 9632,
+            outer_fn: fn store, _reason, _meta, ctx ->
+              {:ok, next, _} =
+                Accept.accept(
+                  store,
+                  :outer,
+                  "add_concern",
+                  %{"title" => "Check north timber", "note" => "saw low stock"},
+                  ctx.now,
+                  ctx.profile
+                )
+
+              {:ok, next}
+            end
+          })
+          |> Brain.MindCore.init()
+
+        assert [%{id: "east_watch"}] = Store.boot_roles(state.store)
+
+        obs = %{
+          self: %{entity_id: 9632, scene_id: 1, position: {0.0, 65.0, 0.0}},
+          entities: [],
+          balances: [],
+          world_time: %{day: 1, minute_of_day: 480}
+        }
+
+        {_cmds, state} = Brain.MindCore.handle_event({:observation, obs}, state)
+        assert_receive {:mind_core, _, {:outer_done, _}} = outer_msg, 1_000
+        {_cmds, state} = Brain.MindCore.handle_event(outer_msg, state)
+
+        assert Map.has_key?(state.store.concerns, "k1")
+        assert state.store.concerns["k1"].title == "Check north timber"
+        assert Brain.MindCore.observe(state).store.roles == 1
+        assert Brain.MindCore.observe(state).store.concerns == 1
+      after
+        for {k, old} <- previous do
+          if old, do: System.put_env(k, old), else: System.delete_env(k)
+        end
+      end
+    end
+  end
+
+  describe "2c 外部事实进展不变量（同一阻碍键无新外部事实不重唤付费 outer）" do
+    defp seed_failed_move_command(store, id, target, reason, now) do
+      {:ok, s1, %{id: nid}} =
+        Accept.accept(
+          store,
+          :outer,
+          "add_command",
+          %{
+            "what" => "Walk #{id}",
+            "why" => "test",
+            "calls" => [
+              %{
+                "atom" => "move_to",
+                "args" => %{"x" => elem(target, 0), "z" => elem(target, 1), "tolerance" => 0.5}
+              }
+            ]
+          },
+          now,
+          %{}
+        )
+
+      s2 = Store.commit!(s1, :importance, :set_tier, %{node_id: nid, tier: 2})
+
+      s3 =
+        Store.commit!(s2, :slot, :set_last_run, %{
+          node_id: nid,
+          frame_id: "f_#{id}",
+          status: :failed,
+          reason: reason,
+          at: now
+        })
+
+      {s3, nid}
+    end
+
+    test "S-1 & S-2: 改树新建同类失败节点且无新外部事实 -> outer 只唤醒 1 次；注入外部事实（位姿/seq/heard）后才再唤醒 1 次" do
+      test_pid = self()
+      attempts = :counters.new(1, [:atomics])
+      now = %{day: 1, minute: 480}
+
+      profile =
+        base_profile(%{
+          cid: 9640,
+          tier_fn: fn _root, _ctx -> 2 end,
+          jev_fn: fn :fact_stop, _ctx -> :carry_on end,
+          outer_fn: fn store, reason, meta, ctx ->
+            :counters.add(attempts, 1, 1)
+            n = :counters.get(attempts, 1)
+            send(test_pid, {:stuck_outer, n, reason, meta})
+
+            # 模拟石砚风暴：关闭旧的卡住节点，换目标新建另一条同动词命令节点
+            store1 =
+              case meta do
+                %{root: root_id} when is_binary(root_id) ->
+                  {:ok, s, _} =
+                    Accept.accept(
+                      store,
+                      :outer,
+                      "close_plan_item",
+                      %{"item" => root_id, "outcome" => "given_up", "note" => "retry elsewhere"},
+                      ctx.now,
+                      ctx.profile
+                    )
+
+                  s
+
+                _ ->
+                  store
+              end
+
+            {:ok, store2, _} =
+              Accept.accept(
+                store1,
+                :outer,
+                "add_command",
+                %{
+                  "what" => "Try another walk #{n}",
+                  "why" => "replan",
+                  "calls" => [
+                    %{
+                      "atom" => "move_to",
+                      "args" => %{"x" => 13.0 + n * 0.5, "z" => 21.5, "tolerance" => 0.5}
+                    }
+                  ]
+                },
+                ctx.now,
+                ctx.profile
+              )
+
+            {:ok, store2}
+          end
+        })
+
+      state = Brain.MindCore.init(profile)
+      # 先记一个 review 事实避免 cold_start 抢跑，直接种入已失败的命令节点
+      store0 =
+        Store.commit!(state.store, :decide, :append_fact, %{
+          kind: :review,
+          text: "initial review",
+          at: now,
+          data: %{"cause" => "cold_start"}
+        })
+
+      {store1, _nid1} = seed_failed_move_command(store0, "1", {12.5, 21.5}, "stuck", now)
+      state = %{state | store: store1, now: now}
+
+      obs = %{
+        self: %{entity_id: 9640, scene_id: 1, position: {12.0485, 512.9101, 22.36}},
+        world_seq: 152,
+        entities: [],
+        balances: [],
+        world_time: %{day: 1, minute_of_day: 480}
+      }
+
+      # 1. 首次卡住 -> 允许唤醒 outer #1
+      {_cmds, state} = Brain.MindCore.handle_event({:observation, obs}, state)
+      assert_receive {:stuck_outer, 1, :stuck, _}, 1_000
+      assert_receive {:mind_core, _, {:outer_done, _}} = done1, 1_000
+      {_cmds, state} = Brain.MindCore.handle_event(done1, state)
+
+      # 同步评档并派出新节点命令 move_to
+      assert_receive {:mind_core, _, {:tier, _, _}} = tier1, 1_000
+      {cmds, state} = Brain.MindCore.handle_event(tier1, state)
+      assert [%{id: cmd_id, verb: :move_to}] = cmds
+
+      # 2. 新节点在相同坐标与相同 world_seq 上再次以 :stuck 失败 -> 不得再触发付费 outer（也不得滑落成 :plan_empty）
+      {_cmds, state} =
+        Brain.MindCore.handle_event(
+          {:outcome, %{id: cmd_id, verb: :move_to, status: :rejected, reason: :stuck, data: nil}},
+          state
+        )
+
+      # Jev 判完 :outcome 事实后，连续收到观测也不得再次触发 outer
+      if_jev =
+        receive do
+          {:mind_core, _, {:jev, _, _, _}} = msg -> msg
+        after
+          200 -> nil
+        end
+
+      state =
+        if if_jev != nil do
+          {_c, s} = Brain.MindCore.handle_event(if_jev, state)
+          s
+        else
+          state
+        end
+
+      {_cmds, state} = Brain.MindCore.handle_event({:observation, obs}, state)
+      refute_receive {:stuck_outer, 2, _, _}, 80
+      assert :counters.get(attempts, 1) == 1
+
+      # 3. 注入外部事实（world_seq 推进，代表世界几何发生变化）-> 恰好再唤醒 1 次
+      obs_changed = %{obs | world_seq: 153}
+      {_cmds, _state} = Brain.MindCore.handle_event({:observation, obs_changed}, state)
+      assert_receive {:stuck_outer, 2, :stuck, _}, 1_000
+      assert :counters.get(attempts, 1) == 2
+    end
+
+    test "S-3: 阻碍键被抑制期间，其他非受阻可执行动作（如 say）仍不经 outer 直接执行" do
+      test_pid = self()
+      attempts = :counters.new(1, [:atomics])
+      now = %{day: 1, minute: 480}
+
+      profile =
+        base_profile(%{
+          cid: 9641,
+          tier_fn: fn _root, _ctx -> 2 end,
+          jev_fn: fn :fact_stop, _ctx -> :carry_on end,
+          outer_fn: fn store, reason, _meta, ctx ->
+            :counters.add(attempts, 1, 1)
+            n = :counters.get(attempts, 1)
+            send(test_pid, {:s3_outer, n, reason})
+
+            # 不关闭旧卡住节点，额外新增一条 say 命令，验证即便旧卡住根被抑制，say 仍直接执行
+            {:ok, store2, _} =
+              Accept.accept(
+                store,
+                :outer,
+                "add_command",
+                %{
+                  "what" => "Call for help",
+                  "why" => "tell neighbor",
+                  "calls" => [%{"atom" => "say", "args" => %{"text" => "I am stuck here!"}}]
+                },
+                ctx.now,
+                ctx.profile
+              )
+
+            {:ok, store2}
+          end
+        })
+
+      state = Brain.MindCore.init(profile)
+
+      store0 =
+        Store.commit!(state.store, :decide, :append_fact, %{
+          kind: :review,
+          text: "initial review",
+          at: now,
+          data: %{"cause" => "cold_start"}
+        })
+
+      {store1, _} = seed_failed_move_command(store0, "1", {12.5, 21.5}, "stuck", now)
+      state = %{state | store: store1, now: now}
+
+      obs = %{
+        self: %{entity_id: 9641, scene_id: 1, position: {12.0485, 512.9101, 22.36}},
+        world_seq: 152,
+        entities: [],
+        balances: [],
+        world_time: %{day: 1, minute_of_day: 480}
+      }
+
+      {_cmds, state} = Brain.MindCore.handle_event({:observation, obs}, state)
+      assert_receive {:s3_outer, 1, :stuck}, 1_000
+      assert_receive {:mind_core, _, {:outer_done, _}} = done1, 1_000
+      {_cmds, state} = Brain.MindCore.handle_event(done1, state)
+      assert_receive {:mind_core, _, {:tier, _, _}} = tier1, 1_000
+      {cmds, _state} = Brain.MindCore.handle_event(tier1, state)
+
+      assert [%{verb: :say, text: "I am stuck here!"}] = cmds
+      refute_receive {:s3_outer, 2, _}, 80
+      assert :counters.get(attempts, 1) == 1
+    end
+
+    test "S-4: 新节点以不同的阻碍键（例如 place :occupied_by_body）失败 -> 允许再次唤醒 outer" do
+      test_pid = self()
+      attempts = :counters.new(1, [:atomics])
+      now = %{day: 1, minute: 480}
+
+      profile =
+        base_profile(%{
+          cid: 9642,
+          tier_fn: fn _root, _ctx -> 2 end,
+          jev_fn: fn :fact_stop, _ctx -> :carry_on end,
+          outer_fn: fn store, reason, meta, ctx ->
+            :counters.add(attempts, 1, 1)
+            n = :counters.get(attempts, 1)
+            send(test_pid, {:s4_outer, n, reason})
+
+            store1 =
+              case meta do
+                %{root: root_id} when is_binary(root_id) ->
+                  {:ok, s, _} =
+                    Accept.accept(
+                      store,
+                      :outer,
+                      "close_plan_item",
+                      %{"item" => root_id, "outcome" => "given_up", "note" => "try placing"},
+                      ctx.now,
+                      ctx.profile
+                    )
+
+                  s
+
+                _ ->
+                  store
+              end
+
+            {:ok, store2, _} =
+              Accept.accept(
+                store1,
+                :outer,
+                "add_command",
+                %{
+                  "what" => "Place block #{n}",
+                  "why" => "different action",
+                  "calls" => [
+                    %{
+                      "atom" => "place",
+                      "args" => %{
+                        "x" => 12,
+                        "y" => 512,
+                        "z" => 21,
+                        "material" => 11,
+                        "tool_id" => 1
+                      }
+                    }
+                  ]
+                },
+                ctx.now,
+                ctx.profile
+              )
+
+            {:ok, store2}
+          end
+        })
+
+      state = Brain.MindCore.init(profile)
+
+      store0 =
+        Store.commit!(state.store, :decide, :append_fact, %{
+          kind: :review,
+          text: "initial review",
+          at: now,
+          data: %{"cause" => "cold_start"}
+        })
+
+      {store1, _} = seed_failed_move_command(store0, "1", {12.5, 21.5}, "stuck", now)
+      state = %{state | store: store1, now: now}
+
+      obs = %{
+        self: %{entity_id: 9642, scene_id: 1, position: {12.0485, 512.9101, 22.36}},
+        world_seq: 152,
+        entities: [],
+        balances: [],
+        world_time: %{day: 1, minute_of_day: 480}
+      }
+
+      {_cmds, state} = Brain.MindCore.handle_event({:observation, obs}, state)
+      assert_receive {:s4_outer, 1, :stuck}, 1_000
+      assert_receive {:mind_core, _, {:outer_done, _}} = done1, 1_000
+      {_cmds, state} = Brain.MindCore.handle_event(done1, state)
+      assert_receive {:mind_core, _, {:tier, _, _}} = tier1, 1_000
+      {cmds, state} = Brain.MindCore.handle_event(tier1, state)
+      assert [%{id: cmd_id, verb: :place}] = cmds
+
+      # 以不同阻碍键 (place + occupied_by_body) 失败 -> 必须允许唤醒 outer #2
+      {_cmds, state} =
+        Brain.MindCore.handle_event(
+          {:outcome,
+           %{id: cmd_id, verb: :place, status: :rejected, reason: :occupied_by_body, data: nil}},
+          state
+        )
+
+      if_jev =
+        receive do
+          {:mind_core, _, {:jev, _, _, _}} = msg -> msg
+        after
+          200 -> nil
+        end
+
+      state =
+        if if_jev != nil do
+          {_c, s} = Brain.MindCore.handle_event(if_jev, state)
+          s
+        else
+          state
+        end
+
+      {_cmds, _state} = Brain.MindCore.handle_event({:observation, obs}, state)
+      assert_receive {:s4_outer, 2, :stuck}, 1_000
+      assert :counters.get(attempts, 1) == 2
     end
   end
 end

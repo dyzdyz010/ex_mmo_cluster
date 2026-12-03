@@ -84,6 +84,9 @@ defmodule NpcServer.Brain.MindCore do
     outer_retry_ref: nil,
     outer_retry_token: 0,
     outer_billing_paused?: false,
+    plan_empty_settled_sig: nil,
+    stuck_blocked_keys: MapSet.new(),
+    stuck_external_watermark: nil,
     memory_bank_ensured?: false,
     memory_failures: 0,
     memory_backoff_until_ms: nil,
@@ -146,6 +149,8 @@ defmodule NpcServer.Brain.MindCore do
         experiences: map_size(state.store.experiences),
         diary: length(state.store.diary),
         facts: length(state.store.facts),
+        roles: length(Store.boot_roles(state.store)),
+        concerns: length(Store.active_concerns(state.store)),
         decide_cursor: state.store.decide_cursor,
         inner_cursor: state.store.inner_cursor,
         retain_cursor: state.store.retain_cursor,
@@ -173,6 +178,8 @@ defmodule NpcServer.Brain.MindCore do
       active_workers: for({k, v} <- state.workers, v != nil, into: %{}, do: {k, v.pid}),
       recent_facts: Enum.take(state.store.facts, -10),
       plan_empty?: qv.plan_empty?,
+      plan_empty_suppressed?: plan_empty_suppressed?(state),
+      stuck_blocked_keys: MapSet.size(state.stuck_blocked_keys),
       paused_observation_lost: state.paused_observation_lost,
       next_timer: state.timer_target,
       outer_failures: state.outer_failures,
@@ -437,21 +444,49 @@ defmodule NpcServer.Brain.MindCore do
 
   def handle_event({:mind_core, tag, {:outer_done, result}}, %__MODULE__{} = state) do
     case state.workers.outer do
-      %{tag: ^tag, ref: ref, snapshot: snapshot, reason: trigger_reason} ->
+      %{tag: ^tag, ref: ref, snapshot: snapshot, reason: trigger_reason} = outer_worker ->
         Process.demonitor(ref, [:flush])
         state = put_worker(state, :outer, nil)
+        blocking_key = Map.get(outer_worker, :blocking_key)
 
-        {merged_store, state} =
+        {merged_store, state, settle_mode, record_stuck_key?} =
           case result do
-            {:ok, %Store{} = updated, _stats} ->
-              next_state =
-                if updated.version == snapshot.version and trigger_reason in [:plan_empty, :stuck] do
-                  enter_outer_backoff(state, :no_progress)
-                else
-                  clear_outer_backoff(state)
+            {:ok, %Store{} = updated, stats} ->
+              progressed? = plan_tree_progressed?(snapshot, updated)
+              truncated? = is_map(stats) and Map.get(stats, :max_rounds_reached, false) == true
+
+              {next_state, mode} =
+                cond do
+                  trigger_reason in [:plan_empty, :review] and progressed? ->
+                    {clear_outer_backoff(%{state | plan_empty_settled_sig: nil}), :none}
+
+                  trigger_reason in [:plan_empty, :review] and truncated? ->
+                    Logger.info(
+                      "npc_mind_core_plan_empty_truncated cid=#{inspect(state.cid)} trigger=#{trigger_reason} rounds=#{inspect(Map.get(stats, :rounds))}"
+                    )
+
+                    {enter_outer_backoff(
+                       %{state | plan_empty_settled_sig: nil},
+                       :truncated_no_plan
+                     ), :none}
+
+                  trigger_reason == :plan_empty ->
+                    Logger.info("npc_mind_core_plan_empty_settled cid=#{inspect(state.cid)}")
+                    {clear_outer_backoff(state), :always}
+
+                  trigger_reason == :review ->
+                    # 回顾主动停笔且清除 awaiting_thought 后计划仍空时同样置 settled，避免紧接着多发一次冗余 :plan_empty。
+                    {clear_outer_backoff(state), :if_empty}
+
+                  trigger_reason == :stuck and not progressed? ->
+                    {enter_outer_backoff(state, :no_progress), :none}
+
+                  true ->
+                    {clear_outer_backoff(%{state | plan_empty_settled_sig: nil}), :none}
                 end
 
-              {merge_outer_store(state.store, snapshot, updated), next_state}
+              {merge_outer_store(state.store, snapshot, updated), next_state, mode,
+               trigger_reason == :stuck and blocking_key != nil}
 
             {:error, reason, %Store{} = partial, _stats} ->
               Logger.warning(
@@ -459,25 +494,53 @@ defmodule NpcServer.Brain.MindCore do
               )
 
               {merge_outer_store(state.store, snapshot, partial),
-               enter_outer_backoff(state, reason)}
+               enter_outer_backoff(state, reason), :none, false}
 
             {:error, reason} ->
               Logger.warning(
                 "npc_mind_core_outer_failed cid=#{inspect(state.cid)} trigger=#{inspect(trigger_reason)} reason=#{inspect(reason)}"
               )
 
-              {state.store, enter_outer_backoff(state, reason)}
+              {state.store, enter_outer_backoff(state, reason), :none, false}
 
             other ->
               Logger.warning(
                 "npc_mind_core_outer_failed cid=#{inspect(state.cid)} trigger=#{inspect(trigger_reason)} reason=#{inspect(other)}"
               )
 
-              {state.store, enter_outer_backoff(state, other)}
+              {state.store, enter_outer_backoff(state, other), :none, false}
           end
 
         {final_store, actions} = Decide.apply_outer_finished(merged_store, result, state.now)
-        state = %{state | store: final_store} |> persist_if_changed()
+
+        settle_plan_empty? =
+          case settle_mode do
+            :always ->
+              true
+
+            :if_empty ->
+              empty? = QueueView.compute(final_store, state.now).plan_empty?
+
+              if empty? do
+                Logger.info("npc_mind_core_review_empty_settled cid=#{inspect(state.cid)}")
+              end
+
+              empty?
+
+            :none ->
+              false
+          end
+
+        settled_sig =
+          if settle_plan_empty?,
+            do: plan_empty_wake_signature(final_store),
+            else: state.plan_empty_settled_sig
+
+        state =
+          %{state | store: final_store, plan_empty_settled_sig: settled_sig}
+          |> maybe_record_stuck_blocking_key(record_stuck_key?, blocking_key)
+          |> persist_if_changed()
+
         dispatch_and_pump(state, actions)
 
       _ ->
@@ -741,6 +804,7 @@ defmodule NpcServer.Brain.MindCore do
   end
 
   defp do_pump(state, acc_cmds, depth) do
+    state = if depth == 0, do: refresh_stuck_gate(state), else: state
     ctx = build_decide_ctx(state)
     {next_store, actions} = Decide.step(state.store, state.now, ctx)
     store_changed? = next_store.version != state.store.version
@@ -951,6 +1015,8 @@ defmodule NpcServer.Brain.MindCore do
         updated_at: state.now
       })
 
+    store = maybe_append_fell_asleep_fact(store, frame, fid, state.now)
+
     state = %{state | store: store, executor: exec, suspended_executors: suspended}
     advance_executor(state)
   end
@@ -1119,9 +1185,60 @@ defmodule NpcServer.Brain.MindCore do
           )
       })
 
+    store = maybe_append_woke_up_fact(store, frame, fid, node_id, status, now)
+
     %{state | store: store, executor: nil, active_cmd: nil}
     |> persist_if_changed()
   end
+
+  defp maybe_append_fell_asleep_fact(store, %{way: "sleep_until"} = frame, fid, now) do
+    already? =
+      Enum.any?(store.facts, fn f ->
+        f.kind == :fell_asleep and f.data["frame_id"] == fid
+      end)
+
+    if already? do
+      store
+    else
+      target_desc =
+        case Map.get(frame.bound || %{}, "sleep_until") do
+          %{"day" => d, "minute" => m} ->
+            h = div(m, 60)
+            min = rem(m, 60)
+            hhmm = :io_lib.format("~2..0B:~2..0B", [h, min]) |> IO.iodata_to_binary()
+            " until Day #{d} #{hhmm}"
+
+          _ ->
+            ""
+        end
+
+      Store.commit!(store, :slot, :append_fact, %{
+        kind: :fell_asleep,
+        text: "Fell asleep (frame #{fid})#{target_desc}.",
+        at: now,
+        judged: true,
+        data: %{"frame_id" => fid, "node_id" => frame.node}
+      })
+    end
+  end
+
+  defp maybe_append_fell_asleep_fact(store, _frame, _fid, _now), do: store
+
+  defp maybe_append_woke_up_fact(store, %{way: "sleep_until"}, fid, node_id, status, now) do
+    Store.commit!(store, :slot, :append_fact, %{
+      kind: :woke_up,
+      text: "Woke up from sleep (frame #{fid}, #{status}).",
+      at: now,
+      judged: true,
+      data: %{
+        "frame_id" => fid,
+        "node_id" => node_id,
+        "status" => Atom.to_string(status)
+      }
+    })
+  end
+
+  defp maybe_append_woke_up_fact(store, _frame, _fid, _node_id, _status, _now), do: store
 
   defp summarize_frame_result(%{} = data) do
     def_hex =
@@ -1323,12 +1440,18 @@ defmodule NpcServer.Brain.MindCore do
         send(owner, {:mind_core, tag, {:outer_done, result}})
       end)
 
+    blocking_key =
+      if reason == :stuck and is_map(meta),
+        do: stuck_blocking_key(snapshot, state.observation, meta),
+        else: nil
+
     put_worker(state, :outer, %{
       pid: pid,
       ref: ref,
       tag: tag,
       reason: reason,
-      snapshot: snapshot
+      snapshot: snapshot,
+      blocking_key: blocking_key
     })
   end
 
@@ -1636,46 +1759,62 @@ defmodule NpcServer.Brain.MindCore do
         {:error, :missing_outer_endpoint, store, %{}}
 
       endpoint ->
-        recalled =
-          if skip_recall? do
-            []
-          else
-            recall_opts = [lane: :interactive] ++ outer_recall_focus(store, reason, meta)
-            recall_for_thinking(profile, cid, store, obs, recall_opts)
-          end
+        check_spend? = outer_check_spend?(profile)
+        spend_fn = Map.get(profile, :spend_fn, &NpcServer.SpendBudget.background/0)
 
-        mind_text =
-          Render.mind(store, obs, now,
-            persona: persona_text(profile),
-            profile: profile,
-            recalled: recalled,
-            with_atoms: true
-          )
+        case maybe_precheck_outer_spend(check_spend?, reason, spend_fn) do
+          {:paused, pause_reason} ->
+            {:error, {:spend_paused, pause_reason}, store, %{}}
 
-        user_prompt =
-          if reason == :slot_open and is_binary(meta[:frame_id]) do
-            mind_text <> "\n\n" <> Render.slot_facts(store, meta[:frame_id])
-          else
-            mind_text <> "\n\nTrigger: #{reason}"
-          end
+          :ok ->
+            recalled =
+              if skip_recall? do
+                []
+              else
+                recall_opts = [lane: :interactive] ++ outer_recall_focus(store, reason, meta)
+                recall_for_thinking(profile, cid, store, obs, recall_opts)
+              end
 
-        system_prompt = outer_system_prompt()
+            mind_text =
+              Render.mind(store, obs, now,
+                persona: persona_text(profile),
+                profile: profile,
+                recalled: recalled,
+                with_atoms: true
+              )
 
-        DeepSeek.run_session(
-          store,
-          :outer,
-          endpoint,
-          system_prompt,
-          user_prompt,
-          Formats.outer_tools(profile),
-          now: now,
-          profile: profile,
-          cid: cid,
-          trigger: reason,
-          say_fn: say_fn,
-          query_fn: query_fn,
-          request: Map.get(profile, :request, &NpcServer.Http.request/2)
-        )
+            user_prompt =
+              cond do
+                reason == :slot_open and is_binary(meta[:frame_id]) ->
+                  mind_text <> "\n\n" <> Render.slot_facts(store, meta[:frame_id])
+
+                reason == :review ->
+                  mind_text <> "\n\n" <> format_review_trigger(meta)
+
+                true ->
+                  mind_text <> "\n\nTrigger: #{reason}"
+              end
+
+            system_prompt = outer_system_prompt()
+
+            DeepSeek.run_session(
+              store,
+              :outer,
+              endpoint,
+              system_prompt,
+              user_prompt,
+              Formats.outer_tools(profile),
+              now: now,
+              profile: profile,
+              cid: cid,
+              trigger: reason,
+              check_spend: check_spend?,
+              spend_fn: spend_fn,
+              say_fn: say_fn,
+              query_fn: query_fn,
+              request: Map.get(profile, :request, &NpcServer.Http.request/2)
+            )
+        end
     end
   end
 
@@ -1684,7 +1823,7 @@ defmodule NpcServer.Brain.MindCore do
     """
     You are the outer thinking mind of a resident in a voxel world.
     Your message contains your current mind snapshot:
-    - # Who I am, # Right now (time, position, vitals, injuries, nearby people, dialogue, balances)
+    - # Who I am, # My duties & ongoing concerns (fixed boot duties that cannot be closed, plus your self-chosen concerns with derived last-acted facts), # Right now (time, position, vitals, injuries, nearby people, dialogue, balances)
     - # Regions, # Sources, # Designs, # What I remember (recalled long-term subjective memories, if present), # Recent facts, # Understanding, # Journal
     - # Today's schedule, # Plan items, # Active calls, # Ways I know, and # Basic actions the world provides
     - When triggered by an open slot, # Open slot to fill lists the waiting item, slot, and candidates.
@@ -1692,7 +1831,8 @@ defmodule NpcServer.Brain.MindCore do
     Rules for acting:
     - During thinking, do NOT execute world-changing actions directly; plan them instead. Only read-only queries (look, survey, inspect, query_balances, read_catalog, find_route, find_places, recall_memory) and say run immediately during thinking.
     - recall_memory: actively search your long-term episodic memory when something you see, hear, or think reminds you of past people, places, or promises (pass null for actor_id or place when not filtering).
-    - add_plan_item: create a todo (window: null), a schedule item (use window only for time-bound activities; use after for ordering dependencies), or a subgoal (parent). Pass bindings: [] to let the runtime bind parameters, or [{"param": ..., "value": ...}] to pre-bind non-handle slots.
+    - add_concern / update_concern: maintain your self-chosen long-term directions, promises, or ongoing concerns (title and brief phase/context only — never steps, windows, or how). Fixed [duty: ...] items from boot cannot be modified or closed.
+    - add_plan_item: create a todo (window: null), a schedule item (use window only for time-bound activities; use after for ordering dependencies), or a subgoal (parent). Optionally pass for: "<duty_id or concern_id>" to link the item to a duty or active concern. Pass bindings: [] to let the runtime bind parameters, or [{"param": ..., "value": ...}] to pre-bind non-handle slots.
     - close_plan_item: close an item as done or given_up with a short note.
     - fill_slot: answer an open slot on a waiting plan item using pick ("v1".."vN") or direct values (never both). Runtime handle slots (target_handle, instance) are pick-only.
     - write_experience / retire_experience: author or retire reusable ways built from basic world actions, using {"$param": name} for parameters and {"$result": ref, "path": [...]} to pass step outputs.
@@ -1704,6 +1844,20 @@ defmodule NpcServer.Brain.MindCore do
     """
     |> String.trim()
   end
+
+  defp format_review_trigger(%{cause: :woke_up}),
+    do:
+      "Trigger: review (woke_up) — You just woke up. Review your duties, ongoing concerns, recent facts, and plans for the day."
+
+  defp format_review_trigger(%{cause: :day_rollover}),
+    do:
+      "Trigger: review (day_rollover) — A new game day has begun without sleeping yesterday. Review your duties, ongoing concerns, and plans for today."
+
+  defp format_review_trigger(%{cause: :cold_start}),
+    do:
+      "Trigger: review (cold_start) — You are starting fresh here. Review who you are, your duties, ongoing concerns, and what you mean to do."
+
+  defp format_review_trigger(_meta), do: "Trigger: review"
 
   defp run_real_inner(store, obs, now, profile, cid) do
     case Map.get(profile, :inner_endpoint) || Map.get(profile, :outer_endpoint) do
@@ -1741,6 +1895,7 @@ defmodule NpcServer.Brain.MindCore do
           cid: cid,
           query_fn: inner_query_fn,
           check_spend: true,
+          spend_fn: Map.get(profile, :spend_fn, &NpcServer.SpendBudget.background/0),
           request: Map.get(profile, :request, &NpcServer.Http.request/2)
         )
     end
@@ -1762,6 +1917,7 @@ defmodule NpcServer.Brain.MindCore do
       command: max(live.seq.command, updated.seq.command),
       frame: live.seq.frame,
       fact: live.seq.fact,
+      concern: max(Map.get(live.seq, :concern, 0), Map.get(updated.seq, :concern, 0)),
       order: max(live.seq.order, updated.seq.order)
     }
 
@@ -1776,6 +1932,7 @@ defmodule NpcServer.Brain.MindCore do
         understanding: updated.understanding,
         regions_noted: updated.regions_noted,
         sources_noted: updated.sources_noted,
+        concerns: updated.concerns,
         slot_answers: updated.slot_answers,
         seq: merged_seq
     }
@@ -1811,12 +1968,14 @@ defmodule NpcServer.Brain.MindCore do
     base = Store.new(experiences: G0.experiences())
 
     if Map.has_key?(profile, :boot) or Map.has_key?(profile, :known) or
-         Map.has_key?(profile, :designs) or Map.has_key?(profile, :regions) do
+         Map.has_key?(profile, :designs) or Map.has_key?(profile, :regions) or
+         Map.has_key?(profile, :roles) do
       boot =
         Map.get(profile, :boot, %{})
         |> Map.put_new(:known, Map.get(profile, :known, ""))
         |> Map.put_new(:designs, Map.get(profile, :designs, []))
         |> Map.put_new(:regions, Map.get(profile, :regions, []))
+        |> Map.put_new(:roles, Map.get(profile, :roles, []))
         |> Map.put_new(:scene_id, Map.get(profile, :scene_id))
 
       Store.commit!(base, :boot, :set_boot, boot)
@@ -2064,7 +2223,197 @@ defmodule NpcServer.Brain.MindCore do
 
   defp billing_error?({402, _}), do: true
   defp billing_error?(:insufficient_balance), do: true
+  defp billing_error?({:spend_paused, _}), do: true
   defp billing_error?(_), do: false
+
+  defp outer_check_spend?(profile) when is_map(profile) do
+    Map.get(profile, :check_spend, is_function(Map.get(profile, :spend_fn), 0)) == true
+  end
+
+  defp maybe_precheck_outer_spend(true, reason, spend_fn) when is_function(spend_fn, 0) do
+    if DeepSeek.spontaneous_outer_trigger?(reason) do
+      case spend_fn.() do
+        :open -> :ok
+        {:paused, pause_reason} -> {:paused, pause_reason}
+        other -> {:paused, other}
+      end
+    else
+      :ok
+    end
+  end
+
+  defp maybe_precheck_outer_spend(_, _, _), do: :ok
+
+  # 计划树实质进展判据：新增至少一条带 how/calls 的可执行计划项，或关闭至少一条既有节点（写日记/记区域不算进展）。
+  defp plan_tree_progressed?(%Store{tree: before_tree}, %Store{tree: after_tree}) do
+    added_actionable? =
+      Enum.any?(after_tree, fn {id, node} ->
+        not Map.has_key?(before_tree, id) and (node.how != nil or node.calls != nil)
+      end)
+
+    closed_any? =
+      Enum.any?(before_tree, fn {id, prev} ->
+        prev.closed_outcome == nil and
+          case Map.get(after_tree, id) do
+            %{closed_outcome: outcome} when outcome != nil -> true
+            _ -> false
+          end
+      end)
+
+    added_actionable? or closed_any?
+  end
+
+  defp plan_empty_suppressed?(%{plan_empty_settled_sig: nil}), do: false
+
+  defp plan_empty_suppressed?(%{plan_empty_settled_sig: sig, store: store}) do
+    plan_empty_wake_signature(store) == sig
+  end
+
+  defp plan_empty_wake_signature(%Store{} = store) do
+    closed_count = Enum.count(store.tree, fn {_id, n} -> n.closed_outcome != nil end)
+
+    last_external_fact_id =
+      store.facts
+      |> Enum.reverse()
+      |> Enum.find_value(0, fn f ->
+        if f.kind in [:said, :stuck, :review], do: nil, else: f.id
+      end)
+
+    {map_size(store.tree), closed_count, last_external_fact_id}
+  end
+
+  # 2c 外部事实进展不变量：没有新外部事实（来话/受击/身体变化/世界事件/醒来/动作完成/姿态格/世界 seq/余额变化）
+  # 时，不为同一阻碍键再次付费唤醒 :stuck outer。改树、换节点名、关旧建新不构成外部事实。
+  defp maybe_record_stuck_blocking_key(state, true, key) when key != nil do
+    keys = MapSet.put(state.stuck_blocked_keys, key)
+    wm = external_watermark(state)
+
+    Logger.info(
+      "npc_mind_core_stuck_key_recorded cid=#{inspect(state.cid)} keys=#{MapSet.size(keys)} key=#{inspect(key)}"
+    )
+
+    %{state | stuck_blocked_keys: keys, stuck_external_watermark: wm}
+  end
+
+  defp maybe_record_stuck_blocking_key(state, _, _), do: state
+
+  defp refresh_stuck_gate(%{stuck_blocked_keys: keys} = state) do
+    if MapSet.size(keys) == 0 do
+      state
+    else
+      wm = external_watermark(state)
+
+      if state.stuck_external_watermark != nil and wm != state.stuck_external_watermark do
+        Logger.info(
+          "npc_mind_core_stuck_gate_cleared cid=#{inspect(state.cid)} prev_keys=#{MapSet.size(keys)}"
+        )
+
+        %{state | stuck_blocked_keys: MapSet.new(), stuck_external_watermark: wm}
+      else
+        state
+      end
+    end
+  end
+
+  defp external_watermark(%__MODULE__{store: store, observation: obs}) do
+    last_external_fact_id =
+      store.facts
+      |> Enum.reverse()
+      |> Enum.find_value(0, fn f ->
+        cond do
+          f.kind in [:heard, :hit, :projectile_hit, :body_changed, :world_event, :woke_up] ->
+            f.id
+
+          f.kind == :outcome and get_in(f.data || %{}, ["status"]) == "completed" ->
+            f.id
+
+          true ->
+            nil
+        end
+      end)
+
+    %{
+      last_external_fact_id: last_external_fact_id,
+      pose_cell: observation_pose_cell(obs),
+      world_seq: observation_world_seq(obs),
+      balances: observation_balances_sig(obs)
+    }
+  end
+
+  defp stuck_blocking_key(%Store{} = store, obs, %{triggers: triggers}) when is_list(triggers) do
+    failures =
+      triggers
+      |> Enum.map(fn t -> {trigger_action_class(store, t), t.state, t.reason} end)
+      |> Enum.uniq()
+      |> Enum.sort()
+
+    %{
+      failures: failures,
+      cell: observation_pose_cell(obs),
+      world_seq: observation_world_seq(obs)
+    }
+  end
+
+  defp stuck_blocking_key(_store, _obs, _meta), do: nil
+
+  defp trigger_action_class(store, %{id: nid}) do
+    case Map.get(store.tree, nid) do
+      %{kind: :command, calls: [first | _]} when is_map(first) ->
+        atom = Map.get(first, :atom) || Map.get(first, "atom")
+        "command:#{atom}"
+
+      %{how: %{way: way}} when is_binary(way) ->
+        "way:#{way}"
+
+      %{kind: kind} when is_atom(kind) ->
+        "kind:#{kind}"
+
+      _ ->
+        "unknown"
+    end
+  end
+
+  defp trigger_action_class(_store, _trigger), do: "unknown"
+
+  defp observation_pose_cell(obs) when is_map(obs) do
+    case extract_position(obs) do
+      {x, y, z} when is_number(x) and is_number(y) and is_number(z) ->
+        {floor(x), floor(y), floor(z)}
+
+      _ ->
+        nil
+    end
+  end
+
+  defp observation_pose_cell(_), do: nil
+
+  defp observation_world_seq(obs) when is_map(obs) do
+    Map.get(obs, :world_seq) || Map.get(obs, "world_seq") ||
+      case Map.get(obs, :world) || Map.get(obs, "world") do
+        %{} = w -> Map.get(w, :seq) || Map.get(w, "seq")
+        _ -> nil
+      end
+  end
+
+  defp observation_world_seq(_), do: nil
+
+  defp observation_balances_sig(obs) when is_map(obs) do
+    case Map.get(obs, :balances) || Map.get(obs, "balances") do
+      list when is_list(list) ->
+        list
+        |> Enum.map(fn
+          %{material: m, balance: b} -> {m, b}
+          %{"material" => m, "balance" => b} -> {m, b}
+          other -> other
+        end)
+        |> Enum.sort()
+
+      _ ->
+        nil
+    end
+  end
+
+  defp observation_balances_sig(_), do: nil
 
   defp remaining_outer_backoff_ms(%{outer_backoff_until_ms: nil}), do: nil
 
@@ -2108,6 +2457,9 @@ defmodule NpcServer.Brain.MindCore do
       reason == :slot_open and is_map(meta) and is_binary(meta[:frame_id]) ->
         frame_recall_focus(store, Map.get(store.frame_binding, meta[:frame_id]))
 
+      reason == :review ->
+        review_recall_focus(store)
+
       true ->
         case Store.active_frame(store) do
           %{id: fid} ->
@@ -2149,6 +2501,19 @@ defmodule NpcServer.Brain.MindCore do
     |> then(fn acc ->
       if is_binary(text) and text != "", do: Keyword.put(acc, :focus_text, text), else: acc
     end)
+  end
+
+  defp review_recall_focus(store) do
+    titles =
+      store
+      |> Store.directions()
+      |> Enum.take(4)
+      |> Enum.map(& &1.title)
+
+    case titles do
+      [] -> open_node_recall_focus(store)
+      list -> [focus_text: Enum.join(list, "; ")]
+    end
   end
 
   defp open_node_recall_focus(store) do
@@ -2364,6 +2729,11 @@ defmodule NpcServer.Brain.MindCore do
       running_frame_id: state.executor && state.executor.frame_id,
       at_step_boundary?: state.executor == nil or state.executor.step_done,
       outer_blocked?: in_outer_backoff?(state),
+      plan_empty_suppressed?: plan_empty_suppressed?(state),
+      stuck_suppressed_fn: fn sr ->
+        key = stuck_blocking_key(state.store, state.observation, sr)
+        key != nil and MapSet.member?(state.stuck_blocked_keys, key)
+      end,
       candidates_fn: candidates_fn
     }
   end

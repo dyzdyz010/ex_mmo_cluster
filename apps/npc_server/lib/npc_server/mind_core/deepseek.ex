@@ -17,6 +17,12 @@ defmodule NpcServer.MindCore.DeepSeek do
   @default_max_rounds %{outer: 6, inner: 3}
   @default_lane %{outer: :interactive, inner: :background}
   @default_reasoning_effort %{outer: "low", inner: "high"}
+  # 自发表思考触发集合：受 SpendBudget 闸门管控，而玩家来话引发的 :stop_and_think 与 :slot_open 永不因后台额度暂停而失声。
+  @spontaneous_outer_triggers [:plan_empty, :stuck, :review, :idle_gap]
+
+  @doc "判断给定的表思考触发原因是否属于受花费额度闸控的自发思考触发。"
+  @spec spontaneous_outer_trigger?(term()) :: boolean()
+  def spontaneous_outer_trigger?(trigger), do: trigger in @spontaneous_outer_triggers
 
   @mind_op_names MapSet.new([
                    "write_journal",
@@ -29,6 +35,8 @@ defmodule NpcServer.MindCore.DeepSeek do
                    "note_source",
                    "add_command",
                    "fill_slot",
+                   "add_concern",
+                   "update_concern",
                    "evaluate_experience",
                    "write_understanding"
                  ])
@@ -303,19 +311,30 @@ defmodule NpcServer.MindCore.DeepSeek do
 
   defp check_spend_gate(:inner, opts) do
     if Keyword.get(opts, :check_spend, false) do
-      spend_fn = Keyword.get(opts, :spend_fn, &SpendBudget.background/0)
-
-      case spend_fn.() do
-        :open -> :ok
-        {:paused, reason} -> {:paused, reason}
-        other -> {:paused, other}
-      end
+      run_spend_fn(opts)
     else
       :ok
     end
   end
 
-  defp check_spend_gate(:outer, _opts), do: :ok
+  defp check_spend_gate(:outer, opts) do
+    if Keyword.get(opts, :check_spend, false) and
+         spontaneous_outer_trigger?(Keyword.get(opts, :trigger)) do
+      run_spend_fn(opts)
+    else
+      :ok
+    end
+  end
+
+  defp run_spend_fn(opts) do
+    spend_fn = Keyword.get(opts, :spend_fn, &SpendBudget.background/0)
+
+    case spend_fn.() do
+      :open -> :ok
+      {:paused, reason} -> {:paused, reason}
+      other -> {:paused, other}
+    end
+  end
 
   defp init_stats(origin) do
     %{

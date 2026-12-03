@@ -899,4 +899,169 @@ defmodule NpcServer.MindCoreStoreQueueTest do
       assert length(tool_params_checked) == 5
     end
   end
+
+  describe "P0-2 & P0-3: 自然回顾事实 + boot.roles / store.concerns 单写者、上限与 L2 隔离" do
+    test "R-1: :review (:decide 写) 与 :fell_asleep/:woke_up (:slot 写) 严格单写者、恒 judged: true，且 awaiting :review 无损往返" do
+      store = Store.new()
+
+      assert {:error, {:unauthorized_writer, :outer, :facts}} =
+               Store.commit(store, :outer, :append_fact, %{
+                 kind: :review,
+                 text: "review",
+                 at: @day1_0800
+               })
+
+      assert {:error, {:unauthorized_writer, :decide, :facts}} =
+               Store.commit(store, :decide, :append_fact, %{
+                 kind: :woke_up,
+                 text: "woke up",
+                 at: @day1_0800
+               })
+
+      store =
+        store
+        |> Store.commit!(:slot, :append_fact, %{
+          kind: :fell_asleep,
+          text: "Fell asleep.",
+          at: @day1_0800,
+          judged: false,
+          data: %{"frame_id" => "f1"}
+        })
+        |> Store.commit!(:slot, :append_fact, %{
+          kind: :woke_up,
+          text: "Woke up.",
+          at: @day1_0900,
+          judged: false,
+          data: %{"frame_id" => "f1", "status" => "completed"}
+        })
+        |> Store.commit!(:decide, :append_fact, %{
+          kind: :review,
+          text: "Review requested.",
+          at: @day1_0900,
+          judged: false,
+          data: %{"cause" => "woke_up", "woke_up_fact_id" => 2, "day" => 1}
+        })
+        |> Store.commit!(:decide, :set_awaiting_thought, %{
+          reason: :review,
+          root: nil,
+          frame_id: nil,
+          requested_at: @day1_0900
+        })
+
+      assert Enum.all?(store.facts, &(&1.judged == true))
+      assert Store.unjudged_facts(store) == []
+
+      decoded = store |> Store.to_map() |> Jason.encode!() |> Jason.decode!()
+      assert {:ok, restored} = Store.from_map(decoded)
+      assert restored == store
+    end
+
+    test "C-1: boot.roles 仅 :boot 写、concerns 仅 :accept 写且有上限、不进入 QueueView L2 计算并无损往返" do
+      store =
+        Store.new()
+        |> Store.commit!(:boot, :set_boot, %{
+          known: "Terrace village.",
+          designs: [],
+          needs: %{},
+          scene_id: "scene_1",
+          regions: [],
+          roles: [
+            %{
+              id: "east_watch",
+              title: "Terrace watchman",
+              description: "Keep east path and central plaza safe."
+            }
+          ]
+        })
+
+      # 越权写 concerns 必须被拒
+      assert {:error, {:unauthorized_writer, :boot, :concerns}} =
+               Store.commit(store, :boot, :add_concern, %{
+                 title: "x",
+                 note: "",
+                 at: @day1_0800
+               })
+
+      assert {:error, {:unauthorized_writer, :inner, :concerns}} =
+               Store.commit(store, :inner, :add_concern, %{
+                 title: "x",
+                 note: "",
+                 at: @day1_0800
+               })
+
+      # 试图通过 update_concern 修改/关闭 boot.roles 必须显式失败
+      assert {:error, {:cannot_modify_boot_role, "east_watch"}} =
+               Store.commit(store, :accept, :update_concern, %{
+                 id: "east_watch",
+                 status: :dropped,
+                 note: "quit",
+                 at: @day1_0800
+               })
+
+      # 添加到活跃上限（8 条），第 9 条被拒；关闭一条后可再增
+      limit = Store.max_active_concerns()
+      assert limit == 8
+
+      store_full =
+        Enum.reduce(1..limit, store, fn i, acc ->
+          Store.commit!(acc, :accept, :add_concern, %{
+            title: "Concern #{i}",
+            note: "phase #{i}",
+            at: @day1_0800
+          })
+        end)
+
+      assert {:error, {:concerns_limit_reached, ^limit}} =
+               Store.commit(store_full, :accept, :add_concern, %{
+                 title: "Overflow",
+                 note: "",
+                 at: @day1_0800
+               })
+
+      store_relieved =
+        store_full
+        |> Store.commit!(:accept, :update_concern, %{
+          id: "k1",
+          status: :resolved,
+          note: "finished",
+          at: @day1_0900
+        })
+        |> Store.commit!(:accept, :add_concern, %{
+          title: "Concern 9",
+          note: "new direction",
+          at: @day1_0900
+        })
+
+      assert Store.active_concerns(store_relieved) |> length() == limit
+
+      # L2 隔离：有 boot.roles 和 active concerns 时，QueueView 仍视为 plan_empty? == true 且不产生 L2 节点
+      qv = QueueView.compute(store_relieved, @day1_0900)
+      assert qv.plan_empty? == true
+      assert qv.ready_items == []
+      assert qv.statuses == %{}
+
+      # 带 for: 的节点与 concerns + boot.roles JSON 无损往返，并兼容不含 concerns/roles/for 的旧快照
+      store_with_for =
+        store_relieved
+        |> add_todo(%{id: "t1", for: "east_watch"})
+
+      assert store_with_for.tree["t1"].for == "east_watch"
+
+      encoded = store_with_for |> Store.to_map() |> Jason.encode!() |> Jason.decode!()
+      assert {:ok, restored} = Store.from_map(encoded)
+      assert restored == store_with_for
+
+      legacy_json =
+        encoded
+        |> Map.delete("concerns")
+        |> update_in(["boot"], &Map.delete(&1, "roles"))
+        |> update_in(["seq"], &Map.delete(&1, "concern"))
+        |> update_in(["tree", "t1"], &Map.delete(&1, "for"))
+
+      assert {:ok, legacy_restored} = Store.from_map(legacy_json)
+      assert legacy_restored.concerns == %{}
+      assert legacy_restored.boot.roles == []
+      assert legacy_restored.tree["t1"].for == nil
+    end
+  end
 end

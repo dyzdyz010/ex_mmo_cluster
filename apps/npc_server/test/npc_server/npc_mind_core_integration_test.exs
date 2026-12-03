@@ -653,7 +653,7 @@ defmodule NpcServer.NpcMindCoreIntegrationTest do
 
       %{body: body} = NpcWorld.body(fixture, {Brain.MindCore, profile}, cid: cid)
 
-      assert_receive {:slow_outer_started, slow_pid, :plan_empty}, 10_000
+      assert_receive {:slow_outer_started, slow_pid, :review}, 10_000
       slow_mon = Process.monitor(slow_pid)
 
       # 取 Body 的当前会话身份并投递真实 %Session.Speech{} 下行帧
@@ -773,7 +773,7 @@ defmodule NpcServer.NpcMindCoreIntegrationTest do
 
       {[], state} = Brain.MindCore.handle_event({:observation, obs}, state)
       assert state.store.awaiting_thought != nil
-      assert_receive {:crash_test_outer, 1, :plan_empty}, 2_000
+      assert_receive {:crash_test_outer, 1, :review}, 2_000
 
       # 收到 worker DOWN 后必须立刻清除 awaiting_thought 并进入有界退避，到期后再触发下一次表思考（无死锁、无风暴）
       assert_receive {:DOWN, _ref, :process, _pid, :simulated_outer_crash} = down_msg, 2_000

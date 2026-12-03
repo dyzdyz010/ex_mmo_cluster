@@ -101,6 +101,12 @@ defmodule NpcServer.MindCore.Accept do
       {:outer, "fill_slot"} ->
         accept_fill_slot(store, args, norm_now, profile)
 
+      {:outer, "add_concern"} ->
+        accept_add_concern(store, args, norm_now)
+
+      {:outer, "update_concern"} ->
+        accept_update_concern(store, args, norm_now)
+
       {:inner, "evaluate_experience"} ->
         accept_evaluate_experience(store, args, norm_now)
 
@@ -118,6 +124,8 @@ defmodule NpcServer.MindCore.Accept do
              "note_source",
              "add_command",
              "fill_slot",
+             "add_concern",
+             "update_concern",
              "evaluate_experience",
              "write_understanding"
            ] ->
@@ -311,6 +319,7 @@ defmodule NpcServer.MindCore.Accept do
   defp accept_add_plan_item(store, args, now, profile) do
     what = Map.get(args, "what")
     why = Map.get(args, "why", "")
+    raw_for = Map.get(args, "for")
     raw_how = Map.get(args, "how")
     raw_bindings = Map.get(args, "bindings", [])
     raw_window = Map.get(args, "window")
@@ -320,6 +329,7 @@ defmodule NpcServer.MindCore.Accept do
 
     errs = []
     errs = if is_binary(what) and String.trim(what) != "", do: errs, else: errs ++ [:invalid_what]
+    errs = errs ++ check_for_target(store, raw_for)
 
     errs =
       if raw_window != nil and raw_not_before != nil,
@@ -355,7 +365,7 @@ defmodule NpcServer.MindCore.Accept do
           end
       end
 
-    errs = errs ++ check_parent(store, parent)
+    errs = errs ++ check_parent(store, parent, now)
     errs = errs ++ check_after_list(store, parent, after_ids, now)
 
     {parsed_how, how_errs} = parse_and_check_how(store, raw_how, now, profile)
@@ -402,6 +412,7 @@ defmodule NpcServer.MindCore.Accept do
                kind: kind,
                what: what,
                why: if(is_binary(why), do: why, else: ""),
+               for: raw_for,
                how: parsed_how,
                bindings: normalized_bindings,
                parent: parent,
@@ -420,6 +431,7 @@ defmodule NpcServer.MindCore.Accept do
   defp accept_add_command(store, args, now, profile) do
     what = Map.get(args, "what")
     why = Map.get(args, "why", "")
+    raw_for = Map.get(args, "for")
     calls = Map.get(args, "calls")
     after_ids = Map.get(args, "after", [])
 
@@ -427,6 +439,7 @@ defmodule NpcServer.MindCore.Accept do
 
     errs = []
     errs = if is_binary(what) and String.trim(what) != "", do: errs, else: errs ++ [:invalid_what]
+    errs = errs ++ check_for_target(store, raw_for)
 
     errs =
       cond do
@@ -454,6 +467,7 @@ defmodule NpcServer.MindCore.Accept do
              kind: :command,
              what: what,
              why: if(is_binary(why), do: why, else: ""),
+             for: raw_for,
              how: nil,
              calls: normalized_calls,
              after: after_ids,
@@ -559,6 +573,81 @@ defmodule NpcServer.MindCore.Accept do
         end
     end
   end
+
+  defp accept_add_concern(store, args, now) do
+    forbidden = ["steps", "window", "how", "calls", "schedule", "not_before", "bindings"]
+    bad_keys = Enum.filter(forbidden, &Map.has_key?(args, &1))
+
+    if bad_keys != [] do
+      {:error, [{:concern_forbids_execution_fields, bad_keys}]}
+    else
+      title = Map.get(args, "title")
+      note = Map.get(args, "note", "")
+
+      case Store.commit(store, :accept, :add_concern, %{
+             title: title,
+             note: if(is_binary(note), do: note, else: ""),
+             at: now
+           }) do
+        {:ok, new_store} ->
+          new_id = "k" <> Integer.to_string(new_store.seq.concern)
+          {:ok, new_store, %{ok: true, id: new_id, at: now}}
+
+        {:error, reason} ->
+          {:error, [reason]}
+      end
+    end
+  end
+
+  defp accept_update_concern(store, args, now) do
+    forbidden = ["steps", "window", "how", "calls", "schedule", "not_before", "bindings"]
+    bad_keys = Enum.filter(forbidden, &Map.has_key?(args, &1))
+    id = Map.get(args, "id")
+    status_str = Map.get(args, "status")
+    note = Map.get(args, "note")
+
+    cond do
+      bad_keys != [] ->
+        {:error, [{:concern_forbids_execution_fields, bad_keys}]}
+
+      not is_binary(id) or String.trim(id) == "" ->
+        {:error, [:invalid_concern_id]}
+
+      true ->
+        with {:ok, status} <- parse_concern_status(status_str) do
+          payload =
+            %{id: id, status: status, at: now}
+            |> then(fn p -> if is_binary(note), do: Map.put(p, :note, note), else: p end)
+
+          case Store.commit(store, :accept, :update_concern, payload) do
+            {:ok, new_store} ->
+              {:ok, new_store, %{ok: true, id: id, status: status, at: now}}
+
+            {:error, reason} ->
+              {:error, [reason]}
+          end
+        end
+    end
+  end
+
+  defp parse_concern_status("active"), do: {:ok, :active}
+  defp parse_concern_status("paused"), do: {:ok, :paused}
+  defp parse_concern_status("resolved"), do: {:ok, :resolved}
+  defp parse_concern_status("dropped"), do: {:ok, :dropped}
+  defp parse_concern_status(other), do: {:error, [{:invalid_concern_status, other}]}
+
+  defp check_for_target(_store, nil), do: []
+
+  defp check_for_target(store, ref_id) when is_binary(ref_id) do
+    case Store.direction_status(store, ref_id) do
+      :boot_role -> []
+      {:concern, st} when st in [:active, :paused] -> []
+      {:concern, _closed} -> [{:for_concern_closed, ref_id}]
+      :not_found -> [{:for_target_not_found, ref_id}]
+    end
+  end
+
+  defp check_for_target(_store, _other), do: [:invalid_for_target]
 
   # ---------------------------------------------------------------- :inner 专用工具
 
@@ -813,9 +902,9 @@ defmodule NpcServer.MindCore.Accept do
 
   # ---------------------------------------------------------------- 内部：plan_item / how / after 校验
 
-  defp check_parent(_store, nil), do: []
+  defp check_parent(_store, nil, _now), do: []
 
-  defp check_parent(store, parent) when is_binary(parent) do
+  defp check_parent(store, parent, now) when is_binary(parent) do
     case Map.get(store.tree, parent) do
       nil ->
         [{:parent_not_found, parent}]
@@ -828,13 +917,23 @@ defmodule NpcServer.MindCore.Accept do
           node.how != nil or node.calls != nil or node.kind == :command ->
             [:parent_has_way]
 
+          # F-2 #3 守卫：自然终态父节点（如子节点已全部 completed 令父节点进入 :done）不可再挂子目标。
+          QueueView.item_status(store, parent, now).state in [
+            :done,
+            :closed,
+            :failed,
+            :upstream_failed,
+            :expired
+          ] ->
+            [{:parent_terminal, parent}]
+
           true ->
             []
         end
     end
   end
 
-  defp check_parent(_store, _other), do: [:invalid_parent]
+  defp check_parent(_store, _other, _now), do: [:invalid_parent]
 
   defp check_after_list(_store, _parent, [], _now), do: []
 

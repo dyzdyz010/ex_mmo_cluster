@@ -15,11 +15,18 @@ defmodule NpcServer.MindCore.Store do
   alias NpcServer.Abilities
 
   @max_regions_queried 32
+  @max_active_concerns 8
+  @max_boot_roles 8
+  @max_direction_title_chars 120
+  @max_direction_note_chars 300
+  @role_id_regex ~r/^[a-z][a-z0-9_]{0,30}$/
   @minutes_per_day 1440
 
   @node_kinds [:schedule, :todo, :subgoal, :command]
   @closed_outcomes [:done, :given_up]
   @run_statuses [:completed, :failed, :interrupted]
+  @concern_statuses [:active, :paused, :resolved, :dropped]
+  @active_concern_statuses [:active, :paused]
   @frame_states [
     :binding,
     :suspended_for_thinking,
@@ -32,10 +39,11 @@ defmodule NpcServer.MindCore.Store do
   ]
   @terminal_frame_states [:completed, :failed, :interrupted, :voided]
   @voidable_frame_states [:binding, :suspended_for_thinking, :suspended]
-  @awaiting_reasons [:stop_and_think, :stuck, :slot_open]
+  @awaiting_reasons [:stop_and_think, :stuck, :slot_open, :review]
   @slot_answer_modes [:pick, :values]
   @exp_sources [:g0, :outer, :inner]
   @judgment_verdicts [:judged, :dropped]
+  @role_allowed_keys MapSet.new([:id, :title, :description, "id", "title", "description"])
 
   @fact_writers %{
     outcome: :slot,
@@ -50,7 +58,8 @@ defmodule NpcServer.MindCore.Store do
     window_ended_unstarted: :decide,
     after_not_done: :decide,
     cannot_start: :decide,
-    stuck: :decide
+    stuck: :decide,
+    review: :decide
   }
 
   # 每种操作唯一归属一栏；该栏再唯一归属一个写者（:facts 按事实种类分派写者）。
@@ -81,6 +90,8 @@ defmodule NpcServer.MindCore.Store do
     note_region: :regions_noted,
     record_queried_region: :regions_queried,
     note_source: :sources_noted,
+    add_concern: :concerns,
+    update_concern: :concerns,
     advance_decide_cursor: :decide_cursor,
     advance_inner_cursor: :inner_cursor,
     advance_retain_cursor: :retain_cursor,
@@ -106,6 +117,7 @@ defmodule NpcServer.MindCore.Store do
     regions_noted: :accept,
     regions_queried: :slot,
     sources_noted: :accept,
+    concerns: :accept,
     decide_cursor: :decide,
     inner_cursor: :inner,
     retain_cursor: :memory,
@@ -120,7 +132,8 @@ defmodule NpcServer.MindCore.Store do
     todo: "t",
     subgoal: "g",
     command: "c",
-    frame: "f"
+    frame: "f",
+    concern: "k"
   }
 
   @required_map_keys [
@@ -147,7 +160,7 @@ defmodule NpcServer.MindCore.Store do
     "boot",
     "seq"
   ]
-  @optional_map_keys ["retain_cursor", "retain_diary_cursor"]
+  @optional_map_keys ["retain_cursor", "retain_diary_cursor", "concerns"]
 
   @type game_time :: %{day: integer(), minute: non_neg_integer()}
   @type window :: %{day: integer(), from: non_neg_integer(), to: non_neg_integer()}
@@ -179,6 +192,7 @@ defmodule NpcServer.MindCore.Store do
           regions_noted: %{optional(String.t()) => map()},
           regions_queried: [map()],
           sources_noted: %{optional(String.t()) => map()},
+          concerns: %{optional(String.t()) => map()},
           decide_cursor: non_neg_integer(),
           inner_cursor: non_neg_integer(),
           retain_cursor: non_neg_integer(),
@@ -205,6 +219,7 @@ defmodule NpcServer.MindCore.Store do
             regions_noted: %{},
             regions_queried: [],
             sources_noted: %{},
+            concerns: %{},
             decide_cursor: 0,
             inner_cursor: 0,
             retain_cursor: 0,
@@ -219,6 +234,7 @@ defmodule NpcServer.MindCore.Store do
               command: 0,
               frame: 0,
               fact: 0,
+              concern: 0,
               order: 0
             }
 
@@ -382,6 +398,149 @@ defmodule NpcServer.MindCore.Store do
     Map.merge(boot_regions, noted_regions)
   end
 
+  @doc "返回活跃自驱牵挂（`:active` / `:paused`）的结构上限（#{@max_active_concerns}）。"
+  @spec max_active_concerns() :: pos_integer()
+  def max_active_concerns, do: @max_active_concerns
+
+  @doc "返回 `boot.roles` 常驻岗位的结构上限（#{@max_boot_roles}）。"
+  @spec max_boot_roles() :: pos_integer()
+  def max_boot_roles, do: @max_boot_roles
+
+  @doc "校验并规范化单条 `boot.roles` 岗位定义（`Registry` 与 `Store` 共享唯一真相源，拒绝执行字段）。"
+  @spec validate_boot_role(term()) :: {:ok, map()} | {:error, term()}
+  def validate_boot_role(role) when is_map(role) do
+    bad_keys = Map.keys(role) |> Enum.reject(&MapSet.member?(@role_allowed_keys, &1))
+
+    id = Map.get(role, :id, Map.get(role, "id"))
+    title = Map.get(role, :title, Map.get(role, "title"))
+    desc = Map.get(role, :description, Map.get(role, "description", ""))
+
+    cond do
+      bad_keys != [] ->
+        {:error, {:invalid_role_keys, bad_keys}}
+
+      not is_binary(id) or not Regex.match?(@role_id_regex, id) ->
+        {:error, {:invalid_role_id, id}}
+
+      not is_binary(title) or String.trim(title) == "" or
+          String.length(title) > @max_direction_title_chars ->
+        {:error, {:invalid_role_title, id}}
+
+      not is_binary(desc) or String.length(desc) > @max_direction_note_chars ->
+        {:error, {:invalid_role_description, id}}
+
+      true ->
+        {:ok, %{id: id, title: String.trim(title), description: String.trim(desc)}}
+    end
+  end
+
+  def validate_boot_role(_other), do: {:error, :invalid_role}
+
+  @doc "返回 `boot.roles` 列表（写者 `:boot`，不可被表思考关闭）。"
+  @spec boot_roles(t()) :: [map()]
+  def boot_roles(%__MODULE__{boot: %{roles: roles}}) when is_list(roles), do: roles
+  def boot_roles(_), do: []
+
+  @doc "返回全部未终结（`:active` / `:paused`）的自驱牵挂列表（按单调序号稳定排序）。"
+  @spec active_concerns(t()) :: [map()]
+  def active_concerns(%__MODULE__{concerns: concerns}) do
+    concerns
+    |> Map.values()
+    |> Enum.filter(&(&1.status in @active_concern_statuses))
+    |> Enum.sort_by(&concern_sort_key/1)
+  end
+
+  @doc "返回合并后的长期方向与职责只读视图（固定岗位在前、活跃自驱牵挂在后）。"
+  @spec directions(t()) :: [map()]
+  def directions(%__MODULE__{} = store) do
+    roles =
+      store
+      |> boot_roles()
+      |> Enum.map(fn r ->
+        %{
+          id: r.id,
+          source: :boot,
+          closable?: false,
+          title: r.title,
+          note: r.description,
+          status: :duty
+        }
+      end)
+
+    concerns =
+      store
+      |> active_concerns()
+      |> Enum.map(fn c ->
+        %{
+          id: c.id,
+          source: :concern,
+          closable?: true,
+          title: c.title,
+          note: c.note,
+          status: c.status
+        }
+      end)
+
+    roles ++ concerns
+  end
+
+  @doc "查询 `ref_id` 在 `boot.roles` / `store.concerns` 中的归属与状态。"
+  @spec direction_status(t(), String.t()) :: :boot_role | {:concern, atom()} | :not_found
+  def direction_status(%__MODULE__{} = store, ref_id) when is_binary(ref_id) do
+    cond do
+      Enum.any?(boot_roles(store), &(&1.id == ref_id)) ->
+        :boot_role
+
+      match?(%{status: _}, Map.get(store.concerns, ref_id)) ->
+        {:concern, store.concerns[ref_id].status}
+
+      true ->
+        :not_found
+    end
+  end
+
+  def direction_status(_store, _other), do: :not_found
+
+  @doc """
+  纯派生履职事实：从 `store.tree` 与 `store.last_run` 现算某个岗位或牵挂（`ref_id`）最近一次实际执行记录。
+
+  节点自身 `for == ref_id` 或其任意祖先 `for == ref_id` 均视为服务该方向；无执行记录返回 `nil`。
+  """
+  @spec last_acted_on(t(), String.t()) :: map() | nil
+  def last_acted_on(%__MODULE__{} = store, ref_id) when is_binary(ref_id) do
+    store.last_run
+    |> Enum.flat_map(fn {nid, run} ->
+      case Map.get(store.tree, nid) do
+        nil ->
+          []
+
+        node ->
+          if node_serves_direction?(store, nid, ref_id) do
+            [
+              %{
+                node_id: nid,
+                what: node.what,
+                status: run.status,
+                reason: run.reason,
+                at: run.at,
+                order: node.order
+              }
+            ]
+          else
+            []
+          end
+      end
+    end)
+    |> case do
+      [] ->
+        nil
+
+      runs ->
+        Enum.max_by(runs, fn r -> {to_game_minute(r.at), r.order} end)
+        |> Map.delete(:order)
+    end
+  end
+
   @doc "返回表思考记下的命名料源表（按名字索引）。"
   @spec named_sources(t()) :: %{optional(String.t()) => map()}
   def named_sources(%__MODULE__{sources_noted: sources}), do: sources
@@ -512,6 +671,7 @@ defmodule NpcServer.MindCore.Store do
       "regions_queried" => Enum.map(store.regions_queried, &encode_region_queried/1),
       "sources_noted" =>
         Map.new(store.sources_noted, fn {name, s} -> {name, encode_source_noted(s)} end),
+      "concerns" => Map.new(store.concerns, fn {id, c} -> {id, encode_concern(c)} end),
       "decide_cursor" => store.decide_cursor,
       "inner_cursor" => store.inner_cursor,
       "retain_cursor" => store.retain_cursor,
@@ -566,6 +726,8 @@ defmodule NpcServer.MindCore.Store do
                decode_list(map["regions_queried"], &decode_region_queried/1, :regions_queried),
              {:ok, sources_noted} <-
                decode_map_values(map["sources_noted"], &decode_source_noted/1, :sources_noted),
+             {:ok, concerns} <-
+               decode_map_values(Map.get(map, "concerns", %{}), &decode_concern/1, :concerns),
              {:ok, decide_cursor} <- decode_non_neg_int(map["decide_cursor"], :decide_cursor),
              {:ok, inner_cursor} <- decode_non_neg_int(map["inner_cursor"], :inner_cursor),
              {:ok, retain_cursor} <-
@@ -597,6 +759,7 @@ defmodule NpcServer.MindCore.Store do
              regions_noted: regions_noted,
              regions_queried: regions_queried,
              sources_noted: sources_noted,
+             concerns: concerns,
              decide_cursor: decide_cursor,
              inner_cursor: inner_cursor,
              retain_cursor: retain_cursor,
@@ -624,8 +787,11 @@ defmodule NpcServer.MindCore.Store do
              text when is_binary(text) <- Map.get(payload, :text) do
           fact_id = store.seq.fact + 1
 
-          # P2-2 与 F-8 结构性保证：:said 与 :stuck 恒为 judged: true，永不自打断或重复交 Jev 判停。
-          judged = kind in [:said, :stuck] or Map.get(payload, :judged, false) == true
+          # P2-2 / F-8 / P0-2 结构性保证：:said / :stuck / :review / :fell_asleep / :woke_up 恒为 judged: true，永不进 Jev 判停。
+          judged =
+            kind in [:said, :stuck, :review, :fell_asleep, :woke_up] or
+              Map.get(payload, :judged, false) == true
+
           data = payload |> Map.get(:data, %{}) |> stringify_json_data()
           at_ms = Map.get(payload, :at_ms, System.system_time(:millisecond))
 
@@ -669,8 +835,10 @@ defmodule NpcServer.MindCore.Store do
     bindings = Map.get(payload, :bindings, %{})
     what = Map.get(payload, :what)
     why = Map.get(payload, :why)
+    for_ref = Map.get(payload, :for)
 
     with :ok <- validate_node_shape(kind, what, parent, how, calls, window, after_ids, bindings),
+         :ok <- validate_for_ref(store, for_ref),
          {:ok, created_at} <- fetch_time(payload, :created_at),
          :ok <- validate_parent(store, parent),
          dedup_after = Enum.uniq(after_ids),
@@ -685,6 +853,7 @@ defmodule NpcServer.MindCore.Store do
         kind: kind,
         what: what,
         why: why,
+        for: for_ref,
         how: normalize_how(how),
         bindings: stringify_json_data(bindings),
         calls: if(is_list(calls), do: Enum.map(calls, &stringify_json_data/1), else: nil),
@@ -1222,6 +1391,101 @@ defmodule NpcServer.MindCore.Store do
     end
   end
 
+  defp apply_op(store, :add_concern, %{title: title} = payload) when is_binary(title) do
+    note = Map.get(payload, :note, "")
+    status = Map.get(payload, :status, :active)
+    trimmed_title = String.trim(title)
+
+    cond do
+      trimmed_title == "" or String.length(trimmed_title) > @max_direction_title_chars ->
+        {:error, :invalid_concern_title}
+
+      not is_binary(note) or String.length(note) > @max_direction_note_chars ->
+        {:error, :invalid_concern_note}
+
+      status not in @active_concern_statuses ->
+        {:error, {:invalid_concern_status, status}}
+
+      length(active_concerns(store)) >= @max_active_concerns ->
+        {:error, {:concerns_limit_reached, @max_active_concerns}}
+
+      true ->
+        with {:ok, at} <- fetch_time(payload, :at) do
+          {concern_id, new_seq} = allocate_concern_id(store)
+
+          entry = %{
+            id: concern_id,
+            title: trimmed_title,
+            note: String.trim(note),
+            status: status,
+            created_at: at,
+            updated_at: at
+          }
+
+          {:ok,
+           %{
+             store
+             | version: store.version + 1,
+               concerns: Map.put(store.concerns, concern_id, entry),
+               seq: new_seq
+           }}
+        end
+    end
+  end
+
+  defp apply_op(store, :update_concern, %{id: id} = payload) when is_binary(id) do
+    cond do
+      direction_status(store, id) == :boot_role ->
+        {:error, {:cannot_modify_boot_role, id}}
+
+      not Map.has_key?(store.concerns, id) ->
+        {:error, {:concern_not_found, id}}
+
+      true ->
+        existing = Map.fetch!(store.concerns, id)
+        next_status = Map.get(payload, :status, existing.status)
+        next_note = Map.get(payload, :note, existing.note)
+        next_title = Map.get(payload, :title, existing.title)
+        trimmed_title = if is_binary(next_title), do: String.trim(next_title), else: ""
+
+        reopening? =
+          existing.status not in @active_concern_statuses and
+            next_status in @active_concern_statuses
+
+        cond do
+          next_status not in @concern_statuses ->
+            {:error, {:invalid_concern_status, next_status}}
+
+          trimmed_title == "" or String.length(trimmed_title) > @max_direction_title_chars ->
+            {:error, :invalid_concern_title}
+
+          not is_binary(next_note) or String.length(next_note) > @max_direction_note_chars ->
+            {:error, :invalid_concern_note}
+
+          reopening? and length(active_concerns(store)) >= @max_active_concerns ->
+            {:error, {:concerns_limit_reached, @max_active_concerns}}
+
+          true ->
+            with {:ok, at} <- fetch_time(payload, :at) do
+              updated = %{
+                existing
+                | title: trimmed_title,
+                  note: String.trim(next_note),
+                  status: next_status,
+                  updated_at: at
+              }
+
+              {:ok,
+               %{
+                 store
+                 | version: store.version + 1,
+                   concerns: Map.put(store.concerns, id, updated)
+               }}
+            end
+        end
+    end
+  end
+
   defp apply_op(store, :advance_decide_cursor, payload) do
     max_id = store.seq.fact
 
@@ -1331,28 +1595,31 @@ defmodule NpcServer.MindCore.Store do
     if store.boot != nil do
       {:error, :boot_already_set}
     else
-      regions =
-        payload
-        |> Map.get(:regions, [])
-        |> Enum.map(fn r ->
-          %{
-            name: r.name,
-            min: r.min,
-            max: r.max,
-            note: Map.get(r, :note, ""),
-            at: normalize_time(Map.get(r, :at, %{day: 1, minute: 0}))
-          }
-        end)
+      with {:ok, roles} <- validate_boot_roles(Map.get(payload, :roles, [])) do
+        regions =
+          payload
+          |> Map.get(:regions, [])
+          |> Enum.map(fn r ->
+            %{
+              name: r.name,
+              min: r.min,
+              max: r.max,
+              note: Map.get(r, :note, ""),
+              at: normalize_time(Map.get(r, :at, %{day: 1, minute: 0}))
+            }
+          end)
 
-      boot = %{
-        known: Map.get(payload, :known, ""),
-        designs: Map.get(payload, :designs, []),
-        needs: stringify_json_data(Map.get(payload, :needs, %{})),
-        scene_id: Map.get(payload, :scene_id),
-        regions: regions
-      }
+        boot = %{
+          known: Map.get(payload, :known, ""),
+          designs: Map.get(payload, :designs, []),
+          needs: stringify_json_data(Map.get(payload, :needs, %{})),
+          scene_id: Map.get(payload, :scene_id),
+          regions: regions,
+          roles: roles
+        }
 
-      {:ok, %{store | version: store.version + 1, boot: boot}}
+        {:ok, %{store | version: store.version + 1, boot: boot}}
+      end
     end
   end
 
@@ -1414,6 +1681,79 @@ defmodule NpcServer.MindCore.Store do
   defp normalize_how(%{way: w}) when is_binary(w), do: %{way: w}
   defp normalize_how(%{sleep_until: t}), do: %{sleep_until: normalize_time(t)}
   defp normalize_how(other), do: other
+
+  defp validate_for_ref(_store, nil), do: :ok
+
+  defp validate_for_ref(store, ref_id) when is_binary(ref_id) do
+    case direction_status(store, ref_id) do
+      :not_found -> {:error, {:for_target_not_found, ref_id}}
+      _ -> :ok
+    end
+  end
+
+  defp validate_for_ref(_store, other), do: {:error, {:invalid_for_target, other}}
+
+  defp validate_boot_roles(raw_roles) when is_list(raw_roles) do
+    if length(raw_roles) > @max_boot_roles do
+      {:error, {:boot_roles_limit_reached, @max_boot_roles}}
+    else
+      Enum.reduce_while(raw_roles, {:ok, {[], MapSet.new()}}, fn raw, {:ok, {acc, seen}} ->
+        case validate_boot_role(raw) do
+          {:ok, role} ->
+            if MapSet.member?(seen, role.id) do
+              {:halt, {:error, {:duplicate_role_id, role.id}}}
+            else
+              {:cont, {:ok, {[role | acc], MapSet.put(seen, role.id)}}}
+            end
+
+          {:error, _} = err ->
+            {:halt, err}
+        end
+      end)
+      |> case do
+        {:ok, {acc, _seen}} -> {:ok, Enum.reverse(acc)}
+        err -> err
+      end
+    end
+  end
+
+  defp validate_boot_roles(_other), do: {:error, :invalid_boot_roles}
+
+  defp allocate_concern_id(store) do
+    role_ids = store |> boot_roles() |> MapSet.new(& &1.id)
+
+    do_allocate_concern_id(
+      Map.get(store.seq, :concern, 0) + 1,
+      store.concerns,
+      role_ids,
+      store.seq
+    )
+  end
+
+  defp do_allocate_concern_id(n, concerns, role_ids, seq) do
+    id = "k" <> Integer.to_string(n)
+
+    if Map.has_key?(concerns, id) or MapSet.member?(role_ids, id) do
+      do_allocate_concern_id(n + 1, concerns, role_ids, seq)
+    else
+      {id, Map.put(seq, :concern, n)}
+    end
+  end
+
+  defp concern_sort_key(%{id: "k" <> rest} = c) do
+    case Integer.parse(rest) do
+      {n, ""} -> {0, n, c.id}
+      _ -> {1, 0, c.id}
+    end
+  end
+
+  defp concern_sort_key(%{id: id}), do: {1, 0, id}
+
+  defp node_serves_direction?(store, node_id, ref_id) do
+    store
+    |> lineage(node_id)
+    |> Enum.any?(fn n -> Map.get(n, :for) == ref_id end)
+  end
 
   defp validate_parent(_store, nil), do: :ok
 
@@ -1633,6 +1973,7 @@ defmodule NpcServer.MindCore.Store do
       "kind" => Atom.to_string(n.kind),
       "what" => n.what,
       "why" => n.why,
+      "for" => Map.get(n, :for),
       "how" => encode_how(n.how),
       "bindings" => n.bindings,
       "calls" => n.calls,
@@ -1646,25 +1987,31 @@ defmodule NpcServer.MindCore.Store do
     }
   end
 
-  defp decode_node(%{
-         "id" => id,
-         "kind" => kind_str,
-         "what" => what,
-         "why" => why,
-         "how" => raw_how,
-         "bindings" => bindings,
-         "calls" => calls,
-         "parent" => parent,
-         "after" => after_ids,
-         "window" => raw_window,
-         "closed_outcome" => raw_outcome,
-         "closed_at" => raw_closed_at,
-         "created_at" => raw_created_at,
-         "order" => order
-       })
+  defp decode_node(
+         %{
+           "id" => id,
+           "kind" => kind_str,
+           "what" => what,
+           "why" => why,
+           "how" => raw_how,
+           "bindings" => bindings,
+           "calls" => calls,
+           "parent" => parent,
+           "after" => after_ids,
+           "window" => raw_window,
+           "closed_outcome" => raw_outcome,
+           "closed_at" => raw_closed_at,
+           "created_at" => raw_created_at,
+           "order" => order
+         } = raw
+       )
        when is_binary(id) and is_binary(what) and is_map(bindings) and is_list(after_ids) and
               is_integer(order) do
-    with {:ok, kind} <- decode_enum_atom(kind_str, @node_kinds, :node_kind),
+    for_ref = Map.get(raw, "for")
+
+    with :ok <-
+           if(is_nil(for_ref) or is_binary(for_ref), do: :ok, else: {:error, :invalid_node_for}),
+         {:ok, kind} <- decode_enum_atom(kind_str, @node_kinds, :node_kind),
          {:ok, how} <- decode_how(raw_how),
          {:ok, window} <- decode_window(raw_window),
          {:ok, closed_outcome} <-
@@ -1677,6 +2024,7 @@ defmodule NpcServer.MindCore.Store do
          kind: kind,
          what: what,
          why: why,
+         for: for_ref,
          how: how,
          bindings: bindings,
          calls: calls,
@@ -2142,6 +2490,47 @@ defmodule NpcServer.MindCore.Store do
 
   defp decode_slot_answers(_), do: {:error, :invalid_slot_answers}
 
+  defp encode_concern(c) do
+    %{
+      "id" => c.id,
+      "title" => c.title,
+      "note" => c.note,
+      "status" => Atom.to_string(c.status),
+      "created_at" => encode_time(c.created_at),
+      "updated_at" => encode_time(c.updated_at)
+    }
+  end
+
+  defp decode_concern(%{
+         "id" => id,
+         "title" => title,
+         "note" => note,
+         "status" => status_str,
+         "created_at" => raw_created,
+         "updated_at" => raw_updated
+       })
+       when is_binary(id) and is_binary(title) and is_binary(note) do
+    with {:ok, status} <- decode_enum_atom(status_str, @concern_statuses, :concern_status),
+         {:ok, created_at} <- decode_time(raw_created),
+         {:ok, updated_at} <- decode_time(raw_updated) do
+      {:ok,
+       %{
+         id: id,
+         title: title,
+         note: note,
+         status: status,
+         created_at: created_at,
+         updated_at: updated_at
+       }}
+    end
+  end
+
+  defp decode_concern(_), do: {:error, :invalid_concern}
+
+  defp encode_boot_role(r) do
+    %{"id" => r.id, "title" => r.title, "description" => r.description}
+  end
+
   defp encode_boot(nil), do: nil
 
   defp encode_boot(b) do
@@ -2150,22 +2539,34 @@ defmodule NpcServer.MindCore.Store do
       "designs" => b.designs,
       "needs" => b.needs,
       "scene_id" => b.scene_id,
-      "regions" => Enum.map(b.regions, &encode_region_noted/1)
+      "regions" => Enum.map(b.regions, &encode_region_noted/1),
+      "roles" => Enum.map(Map.get(b, :roles, []), &encode_boot_role/1)
     }
   end
 
   defp decode_boot(nil), do: {:ok, nil}
 
-  defp decode_boot(%{
-         "known" => known,
-         "designs" => designs,
-         "needs" => needs,
-         "scene_id" => scene_id,
-         "regions" => raw_regions
-       })
+  defp decode_boot(
+         %{
+           "known" => known,
+           "designs" => designs,
+           "needs" => needs,
+           "scene_id" => scene_id,
+           "regions" => raw_regions
+         } = raw
+       )
        when is_binary(known) and is_list(designs) and is_map(needs) do
-    with {:ok, regions} <- decode_list(raw_regions, &decode_region_noted/1, :boot_regions) do
-      {:ok, %{known: known, designs: designs, needs: needs, scene_id: scene_id, regions: regions}}
+    with {:ok, regions} <- decode_list(raw_regions, &decode_region_noted/1, :boot_regions),
+         {:ok, roles} <- validate_boot_roles(Map.get(raw, "roles", [])) do
+      {:ok,
+       %{
+         known: known,
+         designs: designs,
+         needs: needs,
+         scene_id: scene_id,
+         regions: regions,
+         roles: roles
+       }}
     end
   end
 
@@ -2179,22 +2580,41 @@ defmodule NpcServer.MindCore.Store do
       "command" => seq.command,
       "frame" => seq.frame,
       "fact" => seq.fact,
+      "concern" => Map.get(seq, :concern, 0),
       "order" => seq.order
     }
   end
 
-  defp decode_seq(%{
-         "schedule" => s,
-         "todo" => t,
-         "subgoal" => g,
-         "command" => c,
-         "frame" => f,
-         "fact" => fact,
-         "order" => order
-       })
+  defp decode_seq(
+         %{
+           "schedule" => s,
+           "todo" => t,
+           "subgoal" => g,
+           "command" => c,
+           "frame" => f,
+           "fact" => fact,
+           "order" => order
+         } = raw
+       )
        when is_integer(s) and is_integer(t) and is_integer(g) and is_integer(c) and
               is_integer(f) and is_integer(fact) and is_integer(order) do
-    {:ok, %{schedule: s, todo: t, subgoal: g, command: c, frame: f, fact: fact, order: order}}
+    concern = Map.get(raw, "concern", 0)
+
+    if is_integer(concern) and concern >= 0 do
+      {:ok,
+       %{
+         schedule: s,
+         todo: t,
+         subgoal: g,
+         command: c,
+         frame: f,
+         fact: fact,
+         concern: concern,
+         order: order
+       }}
+    else
+      {:error, :invalid_seq}
+    end
   end
 
   defp decode_seq(_), do: {:error, :invalid_seq}
