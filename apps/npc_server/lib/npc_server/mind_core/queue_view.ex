@@ -141,6 +141,7 @@ defmodule NpcServer.MindCore.QueueView do
       |> Map.new(&{&1, Map.fetch!(memo, &1)})
 
     has_not_rated = Enum.any?(open_statuses, fn {_id, st} -> st.state == :not_rated end)
+    has_running = Enum.any?(open_statuses, fn {_id, st} -> st.state == :running end)
     has_will_start = Enum.any?(open_statuses, fn {_id, st} -> st.state in @will_start_states end)
 
     plan_empty? =
@@ -152,6 +153,15 @@ defmodule NpcServer.MindCore.QueueView do
         not has_not_rated and
         not has_will_start
 
+    # P1 #1 转空边界纯派生（零时长阈值）：无未判事实/就绪项/运行帧/思考等待，仅剩未来 waits_for_time 日程。
+    idle_gap_next =
+      if unjudged == [] and ready_items == [] and active == nil and store.awaiting_thought == nil and
+           held_roots == [] and not has_not_rated and not has_running do
+        earliest_waits_for_time(store, open_statuses, now_abs)
+      else
+        nil
+      end
+
     head = compute_head(store, unjudged, ready_items, active)
 
     %{
@@ -162,6 +172,7 @@ defmodule NpcServer.MindCore.QueueView do
       statuses: open_statuses,
       stuck_roots: do_stuck_roots(store, now_abs, memo),
       plan_empty?: plan_empty?,
+      idle_gap_next: idle_gap_next,
       next_timer: do_next_timer(store, now_abs, memo)
     }
   end
@@ -588,6 +599,35 @@ defmodule NpcServer.MindCore.QueueView do
   end
 
   defp parse_fact_trigger_key(_), do: nil
+
+  # ---------------------------------------------------------------- P1 #1 转空边界下一日程派生
+
+  defp earliest_waits_for_time(store, open_statuses, now_abs) do
+    candidates =
+      for {id, %{state: :waits_for_time, detail: %{until: until}}} <- open_statuses,
+          node = Map.get(store.tree, id),
+          node != nil,
+          until_abs = Store.to_game_minute(until),
+          until_abs > now_abs do
+        {until_abs, node.order, id, node, until}
+      end
+
+    case candidates do
+      [] ->
+        nil
+
+      list ->
+        {until_abs, _order, id, node, until} =
+          Enum.min_by(list, fn {until_abs, order, id, _node, _until} -> {until_abs, order, id} end)
+
+        %{
+          node_id: id,
+          what: node.what,
+          until: until,
+          gap_minutes: until_abs - now_abs
+        }
+    end
+  end
 
   # ---------------------------------------------------------------- P1-7 定时器计算
 

@@ -1064,4 +1064,61 @@ defmodule NpcServer.MindCoreStoreQueueTest do
       assert legacy_restored.tree["t1"].for == nil
     end
   end
+
+  describe "P1 #1 白天空档（Store :idle_gap + QueueView idle_gap_next 无阈值派生）" do
+    test "G-1: awaiting_thought.reason == :idle_gap JSON 无损往返；QueueView 纯派生最早 waits_for_time 节点且无时长阈值" do
+      store =
+        Store.new()
+        |> add_todo(%{
+          id: "s_late",
+          kind: :schedule,
+          what: "Evening rounds",
+          window: %{day: 1, from: 1080, to: 1125}
+        })
+        |> rate("s_late", 3)
+        |> add_todo(%{
+          id: "s_early",
+          kind: :schedule,
+          what: "Midday plaza inspection",
+          window: %{day: 1, from: 720, to: 750}
+        })
+        |> rate("s_early", 3)
+
+      # 长空档（08:00 -> 12:00, 240m）与短空档（11:45 -> 12:00, 15m）均返回最早 waits_for_time（零硬编码时长阈值）
+      qv_long = QueueView.compute(store, @day1_0800)
+      assert qv_long.plan_empty? == false
+      assert qv_long.ready_items == []
+
+      assert %{
+               node_id: "s_early",
+               what: "Midday plaza inspection",
+               until: %{day: 1, minute: 720},
+               gap_minutes: 240
+             } = qv_long.idle_gap_next
+
+      qv_short = QueueView.compute(store, %{day: 1, minute: 705})
+      assert qv_short.idle_gap_next.node_id == "s_early"
+      assert qv_short.idle_gap_next.gap_minutes == 15
+
+      # 存在就绪项时 idle_gap_next 必须为 nil
+      store_with_ready =
+        store |> add_todo(%{id: "t_now", what: "Check stone pile"}) |> rate("t_now", 2)
+
+      assert QueueView.compute(store_with_ready, @day1_0800).idle_gap_next == nil
+
+      # awaiting_thought.reason == :idle_gap 允许提交并 JSON 无损往返，且思考期 idle_gap_next == nil
+      store_awaiting =
+        Store.commit!(store, :decide, :set_awaiting_thought, %{
+          reason: :idle_gap,
+          root: nil,
+          frame_id: nil,
+          requested_at: @day1_0800
+        })
+
+      assert QueueView.compute(store_awaiting, @day1_0800).idle_gap_next == nil
+      encoded = store_awaiting |> Store.to_map() |> Jason.encode!() |> Jason.decode!()
+      assert {:ok, restored} = Store.from_map(encoded)
+      assert restored.awaiting_thought.reason == :idle_gap
+    end
+  end
 end

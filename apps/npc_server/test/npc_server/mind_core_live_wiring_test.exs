@@ -2374,4 +2374,316 @@ defmodule NpcServer.MindCoreLiveWiringTest do
       assert :counters.get(attempts, 1) == 2
     end
   end
+
+  # ---------------------------------------------------------------- 12. P1 #1 白天空档（转空边界 Jev + :idle_gap 表思考 + SpendBudget 闸门）
+
+  describe "12. P1 #1 白天空档转空边界、每段最多问 1 次 Jev、主动停笔抑制与 SpendBudget 闸门" do
+    defp seed_reviewed_future_schedule(store, now, sched_from_min) do
+      morning_at = %{day: now.day, minute: max(now.minute - 60, 0)}
+
+      store
+      |> Store.commit!(:boot, :set_boot, %{
+        scene_id: 1,
+        known: "Terrace plaza at (19, 21).",
+        roles: [
+          %{
+            id: "terrace_watch",
+            title: "Terrace watchman",
+            description: "Keep the village terrace perimeter and plaza safe."
+          }
+        ]
+      })
+      |> Store.commit!(:decide, :append_fact, %{
+        kind: :review,
+        text: "reviewed",
+        at: morning_at,
+        judged: true,
+        data: %{"cause" => "cold_start", "day" => now.day}
+      })
+      |> Store.commit!(:accept, :add_node, %{
+        id: "s2",
+        kind: :schedule,
+        what: "Morning patrol",
+        why: "duty",
+        for: "terrace_watch",
+        window: %{day: now.day, from: morning_at.minute, to: now.minute},
+        how: %{way: "stay_a_while"},
+        created_at: morning_at
+      })
+      |> Store.commit!(:importance, :set_tier, %{node_id: "s2", tier: 3})
+      |> Store.commit!(:slot, :set_last_run, %{
+        node_id: "s2",
+        frame_id: "f_s2",
+        status: :completed,
+        at: now
+      })
+      |> Store.commit!(:accept, :add_node, %{
+        id: "s3",
+        kind: :schedule,
+        what: "Midday plaza inspection",
+        why: "duty",
+        for: "terrace_watch",
+        window: %{day: now.day, from: sched_from_min, to: sched_from_min + 30},
+        how: %{way: "stay_a_while"},
+        created_at: morning_at
+      })
+      |> Store.commit!(:importance, :set_tier, %{node_id: "s3", tier: 3})
+    end
+
+    test "G-3: Jev 判 wait 抑制同一转空段（忽略的 world_event 不重问）；判 use_the_time 发 :idle_gap，主动停笔后抑制、新帧完成后再开新边界" do
+      test_pid = self()
+      now = %{day: 1, minute: 432}
+
+      # 1) Jev 判 :wait -> 仅问 1 次，后续观测及被判 :carry_on 的附近人物事件不重问
+      wait_asks = :counters.new(1, [:atomics])
+
+      wait_profile =
+        base_profile(%{
+          cid: 9651,
+          jev_fn: fn
+            :idle_gap, ctx ->
+              :counters.add(wait_asks, 1, 1)
+              send(test_pid, {:wait_jev_idle_gap, ctx.gap.node_id, ctx.gap.gap_minutes})
+              :wait
+
+            :fact_stop, _ctx ->
+              :carry_on
+          end,
+          outer_fn: fn store, reason, _meta, _ctx ->
+            send(test_pid, {:unexpected_outer, reason})
+            {:ok, store}
+          end
+        })
+
+      state = Brain.MindCore.init(wait_profile)
+      state = %{state | store: seed_reviewed_future_schedule(state.store, now, 720), now: now}
+
+      obs0 = %{
+        self: %{entity_id: 9651, scene_id: 1, position: {13.0, 513.0, 17.0}},
+        entities: [],
+        balances: [],
+        world_time: %{day: 1, minute_of_day: 432}
+      }
+
+      {_cmds, state} = Brain.MindCore.handle_event({:observation, obs0}, state)
+      assert_receive {:wait_jev_idle_gap, "s3", 288}, 1_000
+      assert_receive {:mind_core, _, {:jev, :idle_gap, _, _}} = j_wait, 1_000
+      {_cmds, state} = Brain.MindCore.handle_event(j_wait, state)
+      assert Brain.MindCore.observe(state).idle_gap_suppressed? == true
+      refute_receive {:unexpected_outer, _}, 100
+
+      # 再喂观测与路人进入（:world_event -> :carry_on），同一转空段不得重问 idle_gap
+      obs1 = %{
+        obs0
+        | entities: [
+            %{
+              entity_id: 9999,
+              entity_epoch: 1,
+              kind: :npc,
+              name: "路人",
+              position: {15.0, 513.0, 17.0}
+            }
+          ],
+          world_time: %{day: 1, minute_of_day: 440}
+      }
+
+      {_cmds, state} = Brain.MindCore.handle_event({:observation, obs1}, state)
+      assert_receive {:mind_core, _, {:jev, :fact_stop, _, _}} = j_fact, 1_000
+      {_cmds, state} = Brain.MindCore.handle_event(j_fact, state)
+
+      {_cmds, _state} =
+        Brain.MindCore.handle_event(
+          {:observation, %{obs1 | world_time: %{day: 1, minute_of_day: 450}}},
+          state
+        )
+
+      assert :counters.get(wait_asks, 1) == 1
+
+      # 2) Jev 判 :use_the_time -> 发 :idle_gap 表思考；首次加一条 command 执行完毕后开启新边界，第二次主动停笔则抑制
+      idle_asks = :counters.new(1, [:atomics])
+      outer_calls = :counters.new(1, [:atomics])
+
+      use_profile =
+        base_profile(%{
+          cid: 9652,
+          tier_fn: fn _root, _ctx -> 2 end,
+          jev_fn: fn
+            :idle_gap, ctx ->
+              :counters.add(idle_asks, 1, 1)
+
+              send(
+                test_pid,
+                {:use_jev_idle_gap, :counters.get(idle_asks, 1), ctx.gap.gap_minutes}
+              )
+
+              :use_the_time
+
+            :fact_stop, _ctx ->
+              :carry_on
+          end,
+          outer_fn: fn store, reason, meta, ctx ->
+            :counters.add(outer_calls, 1, 1)
+            n = :counters.get(outer_calls, 1)
+            send(test_pid, {:use_outer, n, reason, meta})
+
+            if n == 1 do
+              {:ok, s1, _} =
+                Accept.accept(
+                  store,
+                  :outer,
+                  "add_command",
+                  %{
+                    "what" => "Quick balance check during morning gap",
+                    "why" => "use open morning time",
+                    "for" => "terrace_watch",
+                    "calls" => [%{"atom" => "query_balances", "args" => %{}}]
+                  },
+                  ctx.now,
+                  ctx.profile
+                )
+
+              {:ok, s1}
+            else
+              # 第二次主动停笔不新增任务 -> 抑制
+              {:ok, store}
+            end
+          end
+        })
+
+      state2 = Brain.MindCore.init(use_profile)
+      state2 = %{state2 | store: seed_reviewed_future_schedule(state2.store, now, 720), now: now}
+      obs2 = %{obs0 | self: %{entity_id: 9652, scene_id: 1, position: {13.0, 513.0, 17.0}}}
+
+      {_cmds, state2} = Brain.MindCore.handle_event({:observation, obs2}, state2)
+      assert_receive {:use_jev_idle_gap, 1, 288}, 1_000
+      assert_receive {:mind_core, _, {:jev, :idle_gap, _, _}} = j_use1, 1_000
+      {_cmds, state2} = Brain.MindCore.handle_event(j_use1, state2)
+
+      assert_receive {:use_outer, 1, :idle_gap, %{node_id: "s3"}}, 1_000
+      assert_receive {:mind_core, _, {:outer_done, _}} = od1, 1_000
+      {_cmds, state2} = Brain.MindCore.handle_event(od1, state2)
+
+      assert_receive {:mind_core, _, {:tier, _, _}} = t1, 1_000
+      {cmds, state2} = Brain.MindCore.handle_event(t1, state2)
+      assert [%{id: cmd_id, verb: :query_balances}] = cmds
+
+      # 命令执行完毕 -> last_run 变更开启第二个转空边界 -> 再次问 Jev 1 次
+      {_cmds, state2} =
+        Brain.MindCore.handle_event(
+          {:outcome, %{id: cmd_id, verb: :query_balances, status: :done, data: %{balances: []}}},
+          state2
+        )
+
+      assert_receive {:use_jev_idle_gap, 2, 288}, 1_000
+      assert_receive {:mind_core, _, {:jev, :idle_gap, _, _}} = j_use2, 1_000
+      {_cmds, state2} = Brain.MindCore.handle_event(j_use2, state2)
+      assert_receive {:use_outer, 2, :idle_gap, _}, 1_000
+      assert_receive {:mind_core, _, {:outer_done, _}} = od2, 1_000
+      {_cmds, state2} = Brain.MindCore.handle_event(od2, state2)
+
+      assert Brain.MindCore.observe(state2).idle_gap_suppressed? == true
+
+      {_cmds, _state2} =
+        Brain.MindCore.handle_event(
+          {:observation, %{obs2 | world_time: %{day: 1, minute_of_day: 460}}},
+          state2
+        )
+
+      refute_receive {:use_jev_idle_gap, 3, _}, 100
+      refute_receive {:use_outer, 3, _, _}, 100
+    end
+
+    test "G-4: SpendBudget 暂停时拦截 :idle_gap（0 次 Jev、0 次 outer）；真实 TypeSafe :answers 路径发出对称选项并触发 :idle_gap" do
+      test_pid = self()
+      now = %{day: 1, minute: 432}
+
+      obs = %{
+        self: %{entity_id: 9653, scene_id: 1, position: {13.0, 513.0, 17.0}},
+        entities: [],
+        balances: [],
+        world_time: %{day: 1, minute_of_day: 432}
+      }
+
+      # 1) SpendBudget 暂停 -> 零 Jev、零 outer 并进入账单退避
+      paused_profile =
+        base_profile(%{
+          cid: 9653,
+          check_spend: true,
+          spend_fn: fn -> {:paused, :daily_limit} end,
+          jev_fn: fn kind, _ctx ->
+            send(test_pid, {:paused_unexpected_jev, kind})
+            :use_the_time
+          end,
+          outer_fn: fn store, reason, _meta, _ctx ->
+            send(test_pid, {:paused_unexpected_outer, reason})
+            {:ok, store}
+          end
+        })
+
+      p_state = Brain.MindCore.init(paused_profile)
+
+      p_state = %{
+        p_state
+        | store: seed_reviewed_future_schedule(p_state.store, now, 720),
+          now: now
+      }
+
+      {_cmds, p_state} = Brain.MindCore.handle_event({:observation, obs}, p_state)
+      refute_receive {:paused_unexpected_jev, _}, 100
+      refute_receive {:paused_unexpected_outer, _}, 100
+      assert Brain.MindCore.observe(p_state).outer_backoff_ms > 0
+
+      # 2) 真实 Jev TypeSafe :answers 路径（无 jev_fn 替身）
+      real_profile =
+        base_profile(%{
+          cid: 9654,
+          jev: %{
+            url: "https://jev.test/answers",
+            key: NpcServer.Secret.wrap("k"),
+            model: "jev-test"
+          },
+          request: fn _endpoint, payload ->
+            send(test_pid, {:real_jev_payload, payload})
+
+            {:ok,
+             %{
+               "answers" => %{
+                 "activity" => %{"choice" => "use_the_time", "confidence" => 0.94}
+               }
+             }}
+          end,
+          outer_fn: fn store, reason, meta, _ctx ->
+            send(test_pid, {:real_outer_triggered, reason, meta})
+            {:ok, store}
+          end
+        })
+
+      r_state = Brain.MindCore.init(real_profile)
+
+      r_state = %{
+        r_state
+        | store: seed_reviewed_future_schedule(r_state.store, now, 720),
+          now: now
+      }
+
+      {_cmds, r_state} =
+        Brain.MindCore.handle_event(
+          {:observation,
+           %{obs | self: %{entity_id: 9654, scene_id: 1, position: {13.0, 513.0, 17.0}}}},
+          r_state
+        )
+
+      assert_receive {:real_jev_payload, payload}, 1_000
+      criteria = payload.questions.activity.criteria
+      assert Map.has_key?(criteria, "wait")
+      assert Map.has_key?(criteria, "use_the_time")
+      assert payload.state =~ "# My duties & ongoing concerns"
+      assert payload.state =~ "[s3]"
+      assert payload.state =~ "288 minutes from now"
+
+      assert_receive {:mind_core, _, {:jev, :idle_gap, _, _}} = j_real, 1_000
+      {_cmds, _r_state} = Brain.MindCore.handle_event(j_real, r_state)
+      assert_receive {:real_outer_triggered, :idle_gap, %{node_id: "s3", gap_minutes: 288}}, 1_000
+    end
+  end
 end

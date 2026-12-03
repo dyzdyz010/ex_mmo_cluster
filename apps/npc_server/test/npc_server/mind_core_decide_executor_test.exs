@@ -1395,4 +1395,77 @@ defmodule NpcServer.MindCoreDecideExecutorTest do
       assert inner =~ "[concern: k1, active] Improve west workshop"
     end
   end
+
+  describe "13. P1 #1 白天空档 Decide 纯状态机跃迁" do
+    test "G-2: 无就绪项且仅剩未来 waits_for_time 时发 {:ask_jev, :idle_gap, gap}；受抑制/退避时不发；apply_idle_gap_judgment 分支正确" do
+      store =
+        base_store()
+        |> Store.commit!(:decide, :append_fact, %{
+          kind: :review,
+          text: "cold start reviewed",
+          at: %{day: 1, minute: 369},
+          judged: true,
+          data: %{"cause" => "cold_start", "day" => 1}
+        })
+        |> Store.commit!(:accept, :add_node, %{
+          id: "s2",
+          kind: :schedule,
+          what: "Morning patrol",
+          why: "duty",
+          window: %{day: 1, from: 375, to: 420},
+          how: %{way: "stay_a_while"},
+          created_at: %{day: 1, minute: 369}
+        })
+        |> Store.commit!(:importance, :set_tier, %{node_id: "s2", tier: 3})
+        |> Store.commit!(:slot, :set_last_run, %{
+          node_id: "s2",
+          frame_id: "f_s2",
+          status: :completed,
+          at: %{day: 1, minute: 432}
+        })
+        |> Store.commit!(:accept, :add_node, %{
+          id: "s3",
+          kind: :schedule,
+          what: "Midday plaza inspection",
+          why: "duty",
+          window: %{day: 1, from: 720, to: 750},
+          how: %{way: "stay_a_while"},
+          created_at: %{day: 1, minute: 369}
+        })
+        |> Store.commit!(:importance, :set_tier, %{node_id: "s3", tier: 3})
+
+      now_0712 = %{day: 1, minute: 432}
+
+      {store_same, actions} = Decide.step(store, now_0712, %{profile: @profile})
+      assert store_same == store
+
+      assert [
+               {:ask_jev, :idle_gap,
+                %{
+                  node_id: "s3",
+                  what: "Midday plaza inspection",
+                  until: %{day: 1, minute: 720},
+                  gap_minutes: 288
+                } = gap}
+             ] = actions
+
+      # 受抑制或退避期间不得再发 ask_jev(:idle_gap)
+      assert {^store, []} =
+               Decide.step(store, now_0712, %{profile: @profile, idle_gap_suppressed?: true})
+
+      assert {^store, []} =
+               Decide.step(store, now_0712, %{profile: @profile, outer_blocked?: true})
+
+      # 判 :wait 不改 store、不请表思考
+      assert {^store, []} = Decide.apply_idle_gap_judgment(store, :wait, gap, now_0712)
+
+      # 判 :use_the_time 置 awaiting_thought(:idle_gap) 并发 {:request_outer, :idle_gap, gap}
+      {store_thinking, outer_actions} =
+        Decide.apply_idle_gap_judgment(store, :use_the_time, gap, now_0712)
+
+      assert store_thinking.awaiting_thought.reason == :idle_gap
+      assert store_thinking.awaiting_thought.root == nil
+      assert [{:request_outer, :idle_gap, ^gap}] = outer_actions
+    end
+  end
 end

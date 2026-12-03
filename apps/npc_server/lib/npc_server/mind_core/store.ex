@@ -39,7 +39,7 @@ defmodule NpcServer.MindCore.Store do
   ]
   @terminal_frame_states [:completed, :failed, :interrupted, :voided]
   @voidable_frame_states [:binding, :suspended_for_thinking, :suspended]
-  @awaiting_reasons [:stop_and_think, :stuck, :slot_open, :review]
+  @awaiting_reasons [:stop_and_think, :stuck, :slot_open, :review, :idle_gap]
   @slot_answer_modes [:pick, :values]
   @exp_sources [:g0, :outer, :inner]
   @judgment_verdicts [:judged, :dropped]

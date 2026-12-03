@@ -1,6 +1,8 @@
 # 当前会话接力：NPC 四层认知自驱与长期方向（2026-12-03）
 
-**当前停点（分支 `npc-life-20261111` + 同级 `../Voxim` `main`，均未提交）**：与 Claude Opus 5.5 (`high`) + GPT 6.2-Astra (`xhigh`) 完成两轮联合根因追查并获用户批准路线 A；**P0-1 / P0-2 / P0-3**、**石砚卡死根因修复（1a World 身体相交准入 + 2a/2b Path/Route/Body 显式嵌入事实 + 2c MindCore 外部事实进展不变量 + 可观测修复）** 以及 **1b（跨仓共享 `VoximMovement` 核几何变更触发有界恢复 + 显式 `Embedded` 清零速度 + UE 双端锁步对齐 + `Body`/`Route` 权威 `embedded` 消费）** 均已完成实现与 RED → GREEN 跨仓验证（服务端 WSL Linux 全量相关单测 + Windows Rust 双配置单测 + `VoximEditor` 编译 + UE Automation 66/66 全绿）。完整设计、根因三方共识、对照读数与 1b 验收明细见唯一决策稿：[2026-12-02-npc-autonomy-and-long-term-direction-decision.md](./2026-12-02-npc-autonomy-and-long-term-direction-decision.md)。
+**当前停点（分支 `npc-life-20261111` + 同级 `../Voxim` `main`）**：
+- **已本地提交**：`ex_mmo_cluster-npc`（`5b964218` P0-1/P0-2/P0-3 + 2c、`20d45431` 1a + 1b + 2a/2b + 文档）、`../Voxim`（`ba906cef` 1b 共享核/UE 锁步，工作区原有未提交的经济 E4/v55 改动保留未动）。
+- **本轮新增已完成（待提交）**：**P1 #1（白天空档转空边界 Jev 二选一判断点 + `:idle_gap` 受控表思考）**已完成两步闭环：① 低成本离线证伪（Variant C 纯事实头 + 对称无阈值选项正反序 **24/24 全中**：正例 7/7、负例误触 0/5，总花费 `$0.042`）；② L2 实现（`store.ex` / `queue_view.ex` / `decide.ex` / `brain/mind_core.ex`，零硬编码时长阈值、零新定时器）、WSL 全套 MindCore + Registry + 集成单测 **102/102 全绿**（0 警告、`mix format --check-formatted` 通过），以及同种子 `1337` **10 分钟短场实测**（`error_lines=0 / crashes=0 / total_usd=$0.5342 / world_seq_delta=+255`，线上 12 次 `idle_gap` Jev 判定 100% 区分短间隔 `3m/23m -> wait` 与长空档 `119m..660m -> use_the_time`，林眺早巡后 23m 静等、660m 唤醒 `:idle_gap` 汇报并补排午巡且零空转，全部容器已清理）。详细证据见 [2026-12-02-npc-autonomy-and-long-term-direction-decision.md](./2026-12-02-npc-autonomy-and-long-term-direction-decision.md) 与 `.demo/observe/npc-idle-gap-replay-20261203/`。
 
 - **已完成未提交改动**：
   - P0-1/P0-2/P0-3 + 2c：`apps/npc_server/lib/npc_server/mind_core/{store.ex,decide.ex,formats.ex,accept.ex,deepseek.ex,render.ex,world_query.ex}`、`apps/npc_server/lib/npc_server/brain/mind_core.ex`、`apps/npc_server/lib/npc_server/registry.ex`、`apps/npc_server/lib/npc_server/{body.ex,route.ex,skills/expand.ex}`

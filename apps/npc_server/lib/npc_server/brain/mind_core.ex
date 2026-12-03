@@ -85,6 +85,7 @@ defmodule NpcServer.Brain.MindCore do
     outer_retry_token: 0,
     outer_billing_paused?: false,
     plan_empty_settled_sig: nil,
+    idle_gap_settled_sig: nil,
     stuck_blocked_keys: MapSet.new(),
     stuck_external_watermark: nil,
     memory_bank_ensured?: false,
@@ -179,6 +180,8 @@ defmodule NpcServer.Brain.MindCore do
       recent_facts: Enum.take(state.store.facts, -10),
       plan_empty?: qv.plan_empty?,
       plan_empty_suppressed?: plan_empty_suppressed?(state),
+      idle_gap_next: qv.idle_gap_next,
+      idle_gap_suppressed?: idle_gap_suppressed?(state, qv),
       stuck_blocked_keys: MapSet.size(state.stuck_blocked_keys),
       paused_observation_lost: state.paused_observation_lost,
       next_timer: state.timer_target,
@@ -412,6 +415,49 @@ defmodule NpcServer.Brain.MindCore do
     end
   end
 
+  def handle_event(
+        {:mind_core, tag, {:jev, :idle_gap, %{gap: gap, sig: sig}, verdict}},
+        %__MODULE__{} = state
+      ) do
+    case state.workers.jev do
+      %{tag: ^tag, ref: ref} ->
+        Process.demonitor(ref, [:flush])
+        state = put_worker(state, :jev, nil)
+        decision = normalize_idle_gap_verdict(verdict)
+
+        Logger.info(
+          "npc_mind_core_idle_gap_judged cid=#{inspect(state.cid)} next=#{gap.node_id} gap_min=#{gap.gap_minutes} decision=#{decision}"
+        )
+
+        # 若在 Jev 往返期间已有新帧启动、进入思考期或边界签名变化，则丢弃过时判定并重新泵送。
+        current_qv = QueueView.compute(state.store, state.now)
+
+        if current_qv.idle_gap_next != nil and
+             idle_gap_boundary_sig(state.store, current_qv.idle_gap_next) == sig do
+          {store1, actions} =
+            Decide.apply_idle_gap_judgment(
+              state.store,
+              decision,
+              current_qv.idle_gap_next,
+              state.now
+            )
+
+          next_sig = if decision == :wait, do: sig, else: state.idle_gap_settled_sig
+
+          state =
+            %{state | store: store1, idle_gap_settled_sig: next_sig}
+            |> persist_if_changed()
+
+          dispatch_and_pump(state, actions)
+        else
+          pump(state)
+        end
+
+      _ ->
+        {[], state}
+    end
+  end
+
   def handle_event({:mind_core, tag, {:tier, root_id, tier}}, %__MODULE__{} = state) do
     case state.workers.tier do
       %{tag: ^tag, ref: ref} ->
@@ -457,10 +503,10 @@ defmodule NpcServer.Brain.MindCore do
 
               {next_state, mode} =
                 cond do
-                  trigger_reason in [:plan_empty, :review] and progressed? ->
+                  trigger_reason in [:plan_empty, :review, :idle_gap] and progressed? ->
                     {clear_outer_backoff(%{state | plan_empty_settled_sig: nil}), :none}
 
-                  trigger_reason in [:plan_empty, :review] and truncated? ->
+                  trigger_reason in [:plan_empty, :review, :idle_gap] and truncated? ->
                     Logger.info(
                       "npc_mind_core_plan_empty_truncated cid=#{inspect(state.cid)} trigger=#{trigger_reason} rounds=#{inspect(Map.get(stats, :rounds))}"
                     )
@@ -474,8 +520,8 @@ defmodule NpcServer.Brain.MindCore do
                     Logger.info("npc_mind_core_plan_empty_settled cid=#{inspect(state.cid)}")
                     {clear_outer_backoff(state), :always}
 
-                  trigger_reason == :review ->
-                    # 回顾主动停笔且清除 awaiting_thought 后计划仍空时同样置 settled，避免紧接着多发一次冗余 :plan_empty。
+                  trigger_reason in [:review, :idle_gap] ->
+                    # 回顾或白天空档主动停笔且清除 awaiting_thought 后计划仍空时同样置 settled，避免紧接着多发冗余 :plan_empty。
                     {clear_outer_backoff(state), :if_empty}
 
                   trigger_reason == :stuck and not progressed? ->
@@ -512,6 +558,7 @@ defmodule NpcServer.Brain.MindCore do
           end
 
         {final_store, actions} = Decide.apply_outer_finished(merged_store, result, state.now)
+        final_qv = QueueView.compute(final_store, state.now)
 
         settle_plan_empty? =
           case settle_mode do
@@ -519,7 +566,7 @@ defmodule NpcServer.Brain.MindCore do
               true
 
             :if_empty ->
-              empty? = QueueView.compute(final_store, state.now).plan_empty?
+              empty? = final_qv.plan_empty?
 
               if empty? do
                 Logger.info("npc_mind_core_review_empty_settled cid=#{inspect(state.cid)}")
@@ -536,8 +583,43 @@ defmodule NpcServer.Brain.MindCore do
             do: plan_empty_wake_signature(final_store),
             else: state.plan_empty_settled_sig
 
+        # P1 #1：表思考正常收尾（非截断、非出错）后按 {:outer, last_run, tree_size, closed} 记录当前外层签名，
+        # 使刚新建的未评档未来日程在 :tier 评完档后不会立刻反触发空档 Jev；一旦有新帧跑完（last_run 变更）即自动开启新转空边界。
+        clean_outer_ok? =
+          case result do
+            {:ok, %Store{}, stats} ->
+              not (is_map(stats) and Map.get(stats, :max_rounds_reached, false) == true)
+
+            _ ->
+              false
+          end
+
+        idle_gap_sig =
+          cond do
+            clean_outer_ok? and final_qv.ready_items == [] and
+                Store.active_frame(final_store) == nil ->
+              if trigger_reason == :idle_gap and final_qv.idle_gap_next != nil do
+                Logger.info(
+                  "npc_mind_core_idle_gap_settled cid=#{inspect(state.cid)} next=#{final_qv.idle_gap_next.node_id}"
+                )
+              end
+
+              idle_gap_outer_sig(final_store)
+
+            clean_outer_ok? ->
+              nil
+
+            true ->
+              state.idle_gap_settled_sig
+          end
+
         state =
-          %{state | store: final_store, plan_empty_settled_sig: settled_sig}
+          %{
+            state
+            | store: final_store,
+              plan_empty_settled_sig: settled_sig,
+              idle_gap_settled_sig: idle_gap_sig
+          }
           |> maybe_record_stuck_blocking_key(record_stuck_key?, blocking_key)
           |> persist_if_changed()
 
@@ -719,6 +801,10 @@ defmodule NpcServer.Brain.MindCore do
             else
               pump(state)
             end
+
+          %{kind: :idle_gap, sig: sig} ->
+            # Jev 进程崩溃时保守按 :wait 结算当前转空边界，防止崩溃自旋。
+            pump(%{state | idle_gap_settled_sig: sig})
         end
 
       match?(%{ref: ^ref}, state.workers.tier) ->
@@ -866,6 +952,27 @@ defmodule NpcServer.Brain.MindCore do
       {[], state}
     else
       {[], spawn_jev_slot_worker(state, fid, spec, listing)}
+    end
+  end
+
+  defp dispatch_action(state, {:ask_jev, :idle_gap, gap}) do
+    if state.workers.jev != nil do
+      {[], state}
+    else
+      check_spend? = outer_check_spend?(state.profile)
+      spend_fn = Map.get(state.profile, :spend_fn, &NpcServer.SpendBudget.background/0)
+
+      case maybe_precheck_outer_spend(check_spend?, :idle_gap, spend_fn) do
+        {:paused, pause_reason} ->
+          Logger.info(
+            "npc_mind_core_idle_gap_spend_paused cid=#{inspect(state.cid)} reason=#{inspect(pause_reason)}"
+          )
+
+          {[], enter_outer_backoff(state, {:spend_paused, pause_reason})}
+
+        :ok ->
+          {[], spawn_jev_idle_gap_worker(state, gap)}
+      end
     end
   end
 
@@ -1362,6 +1469,39 @@ defmodule NpcServer.Brain.MindCore do
     })
   end
 
+  defp spawn_jev_idle_gap_worker(state, gap) do
+    owner = state.owner
+    tag = make_ref()
+    profile = state.profile
+    store = state.store
+    obs = render_observe_snapshot(state)
+    now = state.now
+    cid = state.cid
+    sig = idle_gap_boundary_sig(store, gap)
+
+    {pid, ref} =
+      spawn_monitor(fn ->
+        verdict =
+          case Map.get(profile, :jev_fn) do
+            fun when is_function(fun, 2) ->
+              fun.(:idle_gap, %{
+                gap: gap,
+                store: store,
+                observe: obs,
+                now: now,
+                profile: profile
+              })
+
+            _ ->
+              ask_real_jev_idle_gap(profile, cid, gap, store, obs, now)
+          end
+
+        send(owner, {:mind_core, tag, {:jev, :idle_gap, %{gap: gap, sig: sig}, verdict}})
+      end)
+
+    put_worker(state, :jev, %{pid: pid, ref: ref, tag: tag, kind: :idle_gap, gap: gap, sig: sig})
+  end
+
   defp spawn_tier_worker(state, root_id) do
     owner = state.owner
     tag = make_ref()
@@ -1572,6 +1712,46 @@ defmodule NpcServer.Brain.MindCore do
       {:ok, "stop_and_think"} -> :stop_and_think
       {:ok, "answer_while_working"} -> :answer_while_working
       {:ok, "carry_on"} -> :carry_on
+      {:fallback, default} -> default
+    end
+  end
+
+  # P1 #1 白天空档专用二选一问法（2026-12-03 离线证伪 Variant C：正反序 24/24 全中、零硬编码时长阈值）。
+  defp ask_real_jev_idle_gap(profile, cid, gap, store, obs, now) do
+    jev_profile = %{
+      instructions:
+        "This character has no ready task right now; only a future scheduled item remains. " <>
+          "Based on who they are, their duties and ongoing concerns, the time of day, and how much " <>
+          "time remains until that item starts, decide whether to wait quietly until the next " <>
+          "scheduled item begins or pause to think about using this open time.",
+      activities: %{
+        "wait" =>
+          "Wait quietly until the next scheduled item begins — for example, when the next " <>
+            "item is coming up soon, it is almost time to rest, or no extra activity is needed in between.",
+        "use_the_time" =>
+          "Pause to think about using this open time for duties, ongoing concerns, errands, " <>
+            "or neighbors, when a substantial open stretch remains before the next scheduled item."
+      }
+    }
+
+    until_str = format_game_time(gap.until)
+
+    situation =
+      "Current situation: You have finished what you were doing and have no ready task right now.\n" <>
+        "Your next scheduled item is [#{gap.node_id}] \"#{gap.what}\", starting at #{until_str} (#{gap.gap_minutes} minutes from now).\n" <>
+        "Nothing else in your plan is scheduled to start before then.\n\n" <>
+        Render.mind(store, obs, now, persona: persona_text(profile), profile: profile)
+
+    case ask_real_jev_choice(
+           profile,
+           cid,
+           :mind_core_idle_gap,
+           jev_profile,
+           situation,
+           :wait
+         ) do
+      {:ok, "use_the_time"} -> :use_the_time
+      {:ok, "wait"} -> :wait
       {:fallback, default} -> default
     end
   end
@@ -1791,6 +1971,9 @@ defmodule NpcServer.Brain.MindCore do
                 reason == :review ->
                   mind_text <> "\n\n" <> format_review_trigger(meta)
 
+                reason == :idle_gap ->
+                  mind_text <> "\n\n" <> format_idle_gap_trigger(meta, now)
+
                 true ->
                   mind_text <> "\n\nTrigger: #{reason}"
               end
@@ -1858,6 +2041,21 @@ defmodule NpcServer.Brain.MindCore do
       "Trigger: review (cold_start) — You are starting fresh here. Review who you are, your duties, ongoing concerns, and what you mean to do."
 
   defp format_review_trigger(_meta), do: "Trigger: review"
+
+  defp format_idle_gap_trigger(%{node_id: nid, what: what, until: until, gap_minutes: gap}, now) do
+    "Trigger: idle_gap — It is #{format_game_time(now)}. You have no ready task right now; " <>
+      "your next scheduled item is [#{nid}] \"#{what}\" at #{format_game_time(until)} (#{gap} minutes from now). " <>
+      "Consider your duties, ongoing concerns, neighbors, and rest: either plan something to do with this open time, " <>
+      "or stop without adding ready items if waiting quietly fits better."
+  end
+
+  defp format_idle_gap_trigger(_meta, _now), do: "Trigger: idle_gap"
+
+  defp format_game_time(%{day: day, minute: minute}) do
+    h = minute |> div(60) |> Integer.to_string() |> String.pad_leading(2, "0")
+    m = minute |> rem(60) |> Integer.to_string() |> String.pad_leading(2, "0")
+    "Day #{day} #{h}:#{m}"
+  end
 
   defp run_real_inner(store, obs, now, profile, cid) do
     case Map.get(profile, :inner_endpoint) || Map.get(profile, :outer_endpoint) do
@@ -2280,6 +2478,38 @@ defmodule NpcServer.Brain.MindCore do
       end)
 
     {map_size(store.tree), closed_count, last_external_fact_id}
+  end
+
+  # P1 #1 转空边界签名：仅在执行新帧（last_run 变更）、计划树变更（增删/关闭节点）或最早等待日程变更时刷新；
+  # 路人走过等被判 :carry_on 的普通外部事件不打断同一转空段的静等抑制。
+  defp idle_gap_suppressed?(%{idle_gap_settled_sig: nil}), do: false
+
+  defp idle_gap_suppressed?(state) do
+    qv = QueueView.compute(state.store, state.now)
+    idle_gap_suppressed?(state, qv)
+  end
+
+  defp idle_gap_suppressed?(%{idle_gap_settled_sig: nil}, _qv), do: false
+  defp idle_gap_suppressed?(_state, %{idle_gap_next: nil}), do: false
+
+  defp idle_gap_suppressed?(%{idle_gap_settled_sig: {:outer, _, _, _} = sig, store: store}, _qv) do
+    idle_gap_outer_sig(store) == sig
+  end
+
+  defp idle_gap_suppressed?(%{idle_gap_settled_sig: sig, store: store}, %{idle_gap_next: gap}) do
+    idle_gap_boundary_sig(store, gap) == sig
+  end
+
+  defp idle_gap_outer_sig(%Store{} = store) do
+    closed_count = Enum.count(store.tree, fn {_id, n} -> n.closed_outcome != nil end)
+    {:outer, store.last_run, map_size(store.tree), closed_count}
+  end
+
+  defp idle_gap_boundary_sig(%Store{} = store, %{node_id: node_id, until: until}) do
+    closed_count = Enum.count(store.tree, fn {_id, n} -> n.closed_outcome != nil end)
+
+    {:wait, node_id, Store.to_game_minute(until), store.last_run, map_size(store.tree),
+     closed_count}
   end
 
   # 2c 外部事实进展不变量：没有新外部事实（来话/受击/身体变化/世界事件/醒来/动作完成/姿态格/世界 seq/余额变化）
@@ -2730,6 +2960,7 @@ defmodule NpcServer.Brain.MindCore do
       at_step_boundary?: state.executor == nil or state.executor.step_done,
       outer_blocked?: in_outer_backoff?(state),
       plan_empty_suppressed?: plan_empty_suppressed?(state),
+      idle_gap_suppressed?: idle_gap_suppressed?(state),
       stuck_suppressed_fn: fn sr ->
         key = stuck_blocking_key(state.store, state.observation, sr)
         key != nil and MapSet.member?(state.stuck_blocked_keys, key)
@@ -2956,6 +3187,12 @@ defmodule NpcServer.Brain.MindCore do
   defp normalize_fact_verdict({:ok, :answer_while_working}), do: :answer_while_working
   defp normalize_fact_verdict("answer_while_working"), do: :answer_while_working
   defp normalize_fact_verdict(_), do: :carry_on
+
+  defp normalize_idle_gap_verdict(:use_the_time), do: :use_the_time
+  defp normalize_idle_gap_verdict({:ok, :use_the_time}), do: :use_the_time
+  defp normalize_idle_gap_verdict("use_the_time"), do: :use_the_time
+  defp normalize_idle_gap_verdict({:ok, "use_the_time"}), do: :use_the_time
+  defp normalize_idle_gap_verdict(_), do: :wait
 
   defp normalize_slot_choice({:ok, choice}) when is_binary(choice), do: choice
   defp normalize_slot_choice(choice) when is_binary(choice), do: choice

@@ -23,8 +23,10 @@ defmodule NpcServer.MindCore.Decide do
   @type action ::
           {:ask_jev, :fact_stop, map()}
           | {:ask_jev, :slot, String.t(), map(), Candidates.listing()}
+          | {:ask_jev, :idle_gap, map()}
           | {:request_tier, String.t()}
-          | {:request_outer, :stop_and_think | :stuck | :slot_open | :plan_empty | :review, map()}
+          | {:request_outer,
+             :stop_and_think | :stuck | :slot_open | :plan_empty | :review | :idle_gap, map()}
           | {:answer_while_working, pos_integer()}
           | {:cancel_outer, atom()}
           | {:request_inner, :sleep}
@@ -51,12 +53,16 @@ defmodule NpcServer.MindCore.Decide do
         do: Enum.reject(qv.stuck_roots, stuck_suppressed_fn),
         else: qv.stuck_roots
 
-    # 若存在未关的卡住根且全部被“无新外部事实的同一阻碍键”门禁抑制，不得滑落到优先级 5 触发冗余 :plan_empty；
+    # 若存在未关的卡住根且全部被“无新外部事实的同一阻碍键”门禁抑制，不得滑落到优先级 5 触发冗余 :plan_empty 或 :idle_gap；
     # 仍允许优先级 4 执行其它就绪计划项（如对话、挖掘、传送）或自然回顾。
     step_ctx =
-      if qv.stuck_roots != [] and eligible_stuck == [],
-        do: Map.put(ctx, :plan_empty_suppressed?, true),
-        else: ctx
+      if qv.stuck_roots != [] and eligible_stuck == [] do
+        ctx
+        |> Map.put(:plan_empty_suppressed?, true)
+        |> Map.put(:idle_gap_suppressed?, true)
+      else
+        ctx
+      end
 
     cond do
       # 优先级 1：未判事实（:said / :stuck 恒 judged: true，已自动跳过）
@@ -142,6 +148,30 @@ defmodule NpcServer.MindCore.Decide do
 
     request = {:request_outer, :stop_and_think, %{fact_id: fact_id, urgent: urgent?}}
     {store2, cancel_actions ++ idle_actions ++ [request]}
+  end
+
+  @doc """
+  应用 Jev 对白天空档（转空边界，P1 #1）的二选一结论（`:wait` 或 `:use_the_time`）。
+
+  - `:wait`：静等下一条未来日程，不写噪音事实、不请表思考；
+  - `:use_the_time`：置 `awaiting_thought.reason = :idle_gap` 并发出 `{:request_outer, :idle_gap, gap}`。
+  """
+  @spec apply_idle_gap_judgment(Store.t(), :wait | :use_the_time, map(), map()) ::
+          {Store.t(), [action()]}
+  def apply_idle_gap_judgment(%Store{} = store, :wait, _gap, _now), do: {store, []}
+
+  def apply_idle_gap_judgment(%Store{} = store, :use_the_time, gap, now) when is_map(gap) do
+    norm_now = Store.normalize_time(now)
+
+    store1 =
+      Store.commit!(store, :decide, :set_awaiting_thought, %{
+        reason: :idle_gap,
+        root: nil,
+        frame_id: nil,
+        requested_at: norm_now
+      })
+
+    {store1, [{:request_outer, :idle_gap, gap}]}
   end
 
   @doc """
@@ -369,6 +399,12 @@ defmodule NpcServer.MindCore.Decide do
       not outer_blocked? and not has_any_review?(store) ->
         trigger_review(store, %{cause: :cold_start, day: norm_now.day}, norm_now)
 
+      # P1 #1 白天空档转空边界：最近一次回顾后已有非睡眠帧执行完毕、此刻无就绪项且仅剩未来 waits_for_time 日程，
+      # 由 Jev 判 wait / use_the_time（无时长阈值、无新时钟）。
+      qv.idle_gap_next != nil and has_non_sleep_run_since_review?(store) and
+        not outer_blocked? and not Map.get(ctx, :idle_gap_suppressed?, false) ->
+        {store, [{:ask_jev, :idle_gap, qv.idle_gap_next}]}
+
       # 优先级 5：计划表空（M-3f D-4；退避期或主动停笔抑制期不重复触发，防无界空转）
       qv.plan_empty? and not outer_blocked? and
           not Map.get(ctx, :plan_empty_suppressed?, false) ->
@@ -452,6 +488,25 @@ defmodule NpcServer.MindCore.Decide do
 
   defp has_any_review?(store) do
     Enum.any?(store.facts, &(&1.kind == :review))
+  end
+
+  # P1 #1：仅在最近一次自然回顾之后确实有非睡眠帧运行结束时，才构成“帧做完转空”边界；
+  # 刚完成 cold_start / woke_up / day_rollover 回顾而尚未开跑任何新帧时，不紧接着二次触发空档判停。
+  defp has_non_sleep_run_since_review?(%Store{last_run: last_run}) when map_size(last_run) == 0,
+    do: false
+
+  defp has_non_sleep_run_since_review?(%Store{} = store) do
+    latest_review_abs =
+      store.facts
+      |> Enum.filter(&(&1.kind == :review))
+      |> Enum.map(&Store.to_game_minute(&1.at))
+      |> Enum.max(fn -> -1 end)
+
+    Enum.any?(store.last_run, fn {nid, run} ->
+      node = Map.get(store.tree, nid)
+      sleep_node? = node != nil and match?(%{sleep_until: _}, node.how)
+      not sleep_node? and Store.to_game_minute(run.at) >= latest_review_abs
+    end)
   end
 
   defp trigger_review(store, meta, norm_now) do
