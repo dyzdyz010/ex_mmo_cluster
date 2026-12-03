@@ -1,0 +1,145 @@
+# NPC 自驱运行、长期方向（`boot.roles` + `concerns`）与安全护栏决策稿（2026-12-02）
+
+> **分类**：NPC 四层心智自驱与长期规划演进决策稿（`AGENTS.md` §3.8）。
+> **状态**：**用户已批准方向并授权先推进实施（2026-12-02）**；**P0-1（安全护栏 + F-2 #3 缺陷修复）**、**P0-0（24 游戏小时无委派基线）**、**P0-2（自然回顾请求 `:review`）** 与 **P0-3（`boot.roles` + `store.concerns` 薄栏与 L2 `for:` 履职派生）** 均已完成实现与单测验收；下一步按评估方案决定是否先补同坐标 `:stuck` 退避与复测脚本修补后重跑同口径 24 游戏小时对照。
+> **上位文档**：
+> - 四层总框架稿 [`2026-11-25-npc-four-layer-framework-decision.md`](2026-11-25-npc-four-layer-framework-decision.md)（F-1–F-13）
+> - 白天空档机理与离线证伪稿 [`2026-12-01-npc-daytime-gap-decision.md`](2026-12-01-npc-daytime-gap-decision.md)
+> - 产品化与唯一能力表稿 [`2026-12-01-npc-productization-and-capability-ssot-decision.md`](2026-12-01-npc-productization-and-capability-ssot-decision.md)
+> - 花费额度决策稿 [`2026-11-18-npc-spend-budget-decision.md`](2026-11-18-npc-spend-budget-decision.md)
+> - 测试设计规范 [`../../../../Voxim/Docs/Testing.md`](../../../../Voxim/Docs/Testing.md)
+
+---
+
+## 一、背景与联合评估结论
+
+2026-12-02 联合架构评估（Gemini + Claude Opus 5.5 经独立代码/文档审查与两轮交叉质询达成完全一致）得出三项核心结论：
+
+1. **保留四层骨架（L0–L3），不推翻、不另造 L4 / HTN / 第二计划真值**。
+2. **前几轮压测的盲区与产品双峰失效**：别墅/演武场/soak 均由外部 QUIC 委派 + 短窗口（49s–9min 墙钟 ≈ 20–216 游戏分）撑出；产品 `MindCore` 在无人委派时存在**双峰失效**：
+   - **峰 A（整段沉默）**：存在未来 `waits_for_time` 日程时 `QueueView` 的 `plan_empty?` 恒假，完成帧在 `Brain.MindCore` 硬编码 `judged: true` 不进 Jev，产品里思考仅在 `sleep_until` 触发（未移植 H-5 4 小时按时投递）；
+   - **峰 B（空转烧钱，违反 F-6）**：`plan_empty` 无进展判据误用 `store.version`（只写日记即清退避）、退避封顶仅 30s，且 `DeepSeek.check_spend_gate(:outer, _)` 恒返 `:ok`，自发表思考车道缺乏 `SpendBudget` 闸门。
+3. **长期规划与可控岗位统一解法**：
+   - 代码核实 `QueueView` 的 `children_done` 会把第一阶段做完的 L2 项目根立刻判入终态 `:done`，且 `Accept.check_parent` 遗漏自然终态父节点拦截（违反 F-2 #3）；常驻岗位（守卫/掌柜）本无终态，不得强行与一次性 L2 执行节点共用抽象（`AGENTS.md` §2.2 #2）。
+   - 复用 `Store.named_regions/1`（`boot.regions` + `regions_noted`）既有模式：**`boot.roles`（写者 `:boot`，策划可控、不可关闭）+ `store.concerns`（写者 `:accept`，自生方向/承诺/副业）**，同时覆盖“纯自驱居民”与“必有人当的可控岗位活人”，零第二写者、零第二计划真值。
+
+---
+
+## 二、总体闭环与分期路线
+
+```mermaid
+flowchart LR
+  IN["L3 里思考（入睡 + P1 恢复 H-5 按时投递）<br/>只读 Hindsight 心智模型 & concerns"] -->|"写结构化 understanding（4 小节）<br/>不写计划 / 不写 concerns（守 U-17）"| M[("Store（单写者）<br/>boot.roles · concerns · understanding · tree")]
+  M -->|"P0: understanding + roles/concerns<br/>P1: + 情绪/信任/people_known"| OUT["L3 表思考<br/>① 醒来/不眠日界/冷启动回顾（P0-2）<br/>② 有界 plan_empty · stuck · slot_open（P0-1）<br/>③ 外来 stop_and_think（不挡玩家来话）"]
+  OUT -->|"单写者经 Accept 维护 concerns<br/>并拆解今明 L2 执行节点"| M
+  M --> L2["L2 决策循环（QueueView / Decide）"]
+  L2 --> L1["L1 单执行槽"] --> L0["L0 权威（Body / World）"]
+```
+
+### P0（决定自驱生死与安全护栏，严格按序）
+
+| 阶段 | 决策项 | 核心契约与不变量 |
+|---|---|---|
+| **P0-1**（本批先落地） | **安全护栏与 F-2 #3 缺陷修复** | ① `DeepSeek.check_spend_gate(:outer, opts)` 仅闸控**自发表思考**触发（`:plan_empty` / `:stuck` / `:review` / `:idle_gap`），玩家来话触发的 `:stop_and_think` 与 `:slot_open` 恒放行；`Registry.brain("mind_core", _)` 注入 `spend_fn: &SpendBudget.background/0`（对齐 `Life`）；暂停时跳过 Hindsight 召回并切入长退避。<br>② `plan_empty` 无进展判据改为**计划树进展**（新增至少一条带 `how`/`calls` 的可执行节点，或关闭至少一条既有节点），不再看 `store.version`（写日记不清退避）。<br>③ `plan_empty` 再请改用**结构判据**（不碰 M-3f D-5“代码不拿连续次数作门槛”）：会话因 `stats.max_rounds_reached` 截断且无计划进展时允许退避后再请；会话主动停笔且无计划进展时进入 `plan_empty_suppressed`，直到计划树变更或有新的非 `:said` 事实到达才恢复。<br>④ `Accept.check_parent/3` 校验 `QueueView.item_status(store, parent, now)`，显式拒绝往自然终态（`:done`/`:failed`/`:expired`/`:upstream_failed`/`:closed`）父节点下挂子目标（返回 `{:parent_terminal, parent}`），修复 F-2 #3 违例。 |
+| **P0-0** | **产品无委派 24 游戏小时基线实跑** | 在 P0-1 护栏到位后、P0-2/P0-3 落地前，于唯一生产根运行 3 名无委派 NPC（含“不可耗尽价值观种子人设”组与 M-3j 式对照组）连续 24 游戏小时，采集：执行槽空闲占比、每小时表思考会话数与花费、`plan_empty` 抑制/截断次数、≥180m 空档段数、承诺→节点比。 |
+| **P0-2** | **自然回顾请求（`review`）** | 新增直达表思考的回顾请求（不经 Jev，写下 `judged: true` 事实，不增新栏、不增新定时器）：① 醒来（`woke_up` 事实，每睡眠周期 ≤ 1 次）；② 不眠日界兜底（在现有节拍现算 `now.day`，上一游戏日无 `fell_asleep`/`woke_up` 事实且未睡时 ≤ 1 次）；③ 冷启动首次（1 次）。 |
+| **P0-3** | **`boot.roles` + `store.concerns` 长期方向薄栏** | `boot.roles`（写者 `:boot`，策划可控岗位，不可被表思考关闭）与 `store.concerns`（写者 `:accept`，自生方向/承诺/副业）在视图层合并为 `# My duties & ongoing concerns`。三条硬约束：① 只写方向与阶段/状态，不写步骤/时段/`how`，不参与 L2 就绪或终态计算；② 单写者严格分离；③ 条目数有结构上限。L2 节点支持可选只读 `for: <role_id \| concern_id>`，渲染纯派生履职事实（`last acted on: ...`）。角色卡 `Persona.personal` 只放不可耗尽价值观/身份种子，不放一次性任务清单。 |
+
+### P1（泛用性与跨周常驻，按序）
+
+1. **白天空档 Jev 新判断点（`wait` / `use_the_time`）**：先用 M-3j 快照低成本离线证伪，不过即放弃；
+2. **`people_known`（含 `last_seen`，执行槽写）+ 第三方/世界事件写者（补 F-11 #2）**；
+3. **漏洞 3（事件条件就绪）+ F-4 修订（预置高优反应先于重想开帧）+ `$fact` 参数值来源**；
+4. **里思考恢复 H-5 按时投递 + 重定位为“长期认知整合”**（4 小节 `understanding` + 只读接入 Hindsight 四份心智模型）；
+5. **接入 Life 情绪与信任作为系统功能栏**（补齐趋利避害的社交与情感正负反馈）；
+6. **L0 `give` / `take` 原子 + “收到东西”事实**；
+7. **跨周工程卫生**：F-H-3 终态显示窗、`Store` 窗口化截断与增量落盘；
+8. **移除 `design_guard` 名称特判**；
+9. **人群密集下“人进出 → Jev”成本实测读数**。
+
+### P2 与坚决不做
+
+- **P2（先读数、不预建）**：L2 习惯/固定班表模板（漏洞 4，视岗位履职率读数决定）、需求衰减与人格漂移、L1 持续守望技能、Jev 多选扩展。
+- **坚决不做**：推翻四层；另造 L4 / HTN / 周月规划器；复活 `DayPlan`/`Tasks` 双真值；把 Hindsight 当计划真值；给 `concerns` 加步骤/时段/自动推进；用任意时长阈值或新时钟请表思考；硬编码功利打分器替代模型判断。
+
+---
+
+## 三、P0-1 测试矩阵（遵守 `../Voxim/Docs/Testing.md`）
+
+| # | 层次 | 要证明的契约 | 最小证伪反例（改前红、改后绿） |
+|---|---|---|---|
+| **T-1** | 算法（`mind_core_formats_accept_test.exs`） | `Accept.check_parent/3` 拒绝往自然终态父节点挂子目标（守 F-2 #3） | 父节点子节点全部 `completed`（自然 `:done`）且未调用 `close_plan_item` 时，再 `add_plan_item(parent: root)` 必须返回 `{:error, [{:parent_terminal, root}]}` |
+| **T-2** | 算法（`mind_core_live_wiring_test.exs`） | `DeepSeek.run_session/7` 对自发 `:outer` 触发执行 `SpendBudget` 闸门，但不挡 `:stop_and_think` / `:slot_open` | 注入暂停 `spend_fn` 时：`trigger: :plan_empty` 与 `:stuck` 返回 `{:error, {:spend_paused, _}, _, _}` 且 0 次 HTTP 调用；`trigger: :stop_and_think` 与 `:slot_open` 正常发出 HTTP 请求并返回 `:ok` |
+| **T-3** | 组件集成（`mind_core_live_wiring_test.exs`） | 写日记不清 `plan_empty` 退避，且主动停笔进入 `plan_empty_suppressed` 不再空转；`max_rounds_reached` 截断允许退避续写；新来话/事件立即打破抑制且不被暂停闸门阻断 | ① `plan_empty` 会话只调 `write_journal` 主动停笔 → `plan_empty_suppressed? == true`，继续喂观测与定时器不再发起第二次 `plan_empty`；② 注入 `:heard` 后立即正常触发 `:stop_and_think`（即使 `spend_fn` 返回 `:paused`）；③ `plan_empty` 因 `max_rounds_reached: true` 截断且无计划进展 → 不进入永久抑制，进入退避并在定时器到期后允许续写 |
+| **T-4** | 算法（`npc_registry_test.exs`） | `Registry.brain("mind_core", _)` 生产边界默认注入 `spend_fn: &SpendBudget.background/0` | 解析 `mind_core` 注册参数后断言 `profile.spend_fn == &NpcServer.SpendBudget.background/0` |
+
+### P0-2 & P0-3 测试矩阵（遵守 `../Voxim/Docs/Testing.md`）
+
+| # | 层次 | 要证明的契约 | 最小证伪反例（改前红、改后绿） |
+|---|---|---|---|
+| **R-1** | 算法（`mind_core_store_queue_test.exs`） | `:review`（`:decide` 写）与 `:fell_asleep`/`:woke_up`（`:slot` 写）严格单写者、恒 `judged: true`，且 `awaiting_thought.reason == :review` JSON 无损往返 | 越权写返回 `{:error, {:unauthorized_writer, _, :facts}}`；写入时即使传 `judged: false` 仍落为 `judged: true` 且 `unjudged_facts == []` |
+| **R-2** | 算法（`mind_core_decide_executor_test.exs`） | `Decide.step/3` 三种自然回顾触发（冷启动首次 / 醒来 `woke_up` / 不眠日界兜底 `day_rollover`）均直达 `:review`（0 次 Jev）、不增新栏/新定时器且严格 ≤ 1 次 | ① 仅有未来日程冷启动发 1 次 `:review(cold_start)`，同日不再发；② `woke_up` 直达 `:review(woke_up)`，同周期不重复、次日新醒来再发 1 次；③ 前日无睡眠跨日发 1 次 `:review(day_rollover)`，前日有 `fell_asleep` 则不发 |
+| **R-3** | 组件集成（`mind_core_live_wiring_test.exs`） | `Brain.MindCore` 真实 `sleep_until` 帧自动写 `:fell_asleep` 与 `:woke_up` 并直达 `:review`（0 次 Jev）；冷启动 `:review` 主动停笔在空树上置 `plan_empty_suppressed` 不连发多余 `:plan_empty` | 跑完 `cold_start -> sleep_until -> 11:00 woke_up -> review`，断言 `jev_calls == 0`、同周期不二发 |
+| **C-1** | 算法（`mind_core_store_queue_test.exs`） | `boot.roles` 仅 `:boot` 写、不可关闭；`store.concerns` 仅 `:accept` 写、活跃上限 8 条、不进入 `QueueView` L2 计算、JSON 无损往返并兼容无新键旧快照 | 越权写 `:concerns` 被拒；尝试改/关 `boot.roles` 返 `{:cannot_modify_boot_role, _}`；第 9 条活跃 concern 返 `{:concerns_limit_reached, 8}`；有岗位和牵挂时 `QueueView.plan_empty?` 仍为 `true` |
+| **C-2** | 算法（`mind_core_formats_accept_test.exs`） | `outer_tools` 含 `add_concern`/`update_concern` 且 `add_plan_item`/`add_command` 含 `for`，DeepSeek `/beta` strict 0 违例；`:inner` 禁调（守 U-17）；拒绝执行键、关闭 `boot.roles` 与非法/已关 `for:` | `strict_problems == []`；`:inner` 返 `:unauthorized_origin`；带 `steps`/`how` 返 `:concern_forbids_execution_fields`；未知/已关 `for:` 返 `:for_target_not_found` / `:for_concern_closed` |
+| **C-3** | 算法（`mind_core_decide_executor_test.exs`） | `Render.mind/4` 与 `Render.inner_view/4` 合并渲染 `# My duties & ongoing concerns` 并纯派生 `last acted on:`（含子目标沿谱系继承父 `for:`） | 执行前渲染 `last acted on: never`；关联子目标完成运行后无需新栏即派生 `last acted on: Day 1 09:00 (completed: ...)` |
+| **C-4** | 组件集成（`mind_core_live_wiring_test.exs`） | `Registry.brain("mind_core", _)` 校验 `"roles"` 并在边界拒非法键/重名；`Brain.MindCore` 合并表思考新增 `concerns` 并在 `observe/1` 暴露 `roles`/`concerns` 计数 | 含 `"how"` 或重复 `id` 均 `raise ArgumentError`；合法 `"roles"` 注入 `boot.roles` 且 `outer_done` 后 `store.concerns["k1"]` 与 `observe` 计数一致 |
+
+---
+
+## 四、进度日志
+
+- **2026-12-02**：与 Claude Opus 5.5 完成两轮交叉质询并达成完全一致；用户确认方向与 `boot.roles` + `concerns` 覆盖方案，并授权推进。落盘本决策稿，启动 **P0-1** 实施与 RED → GREEN 验证。
+- **2026-12-02**：**P0-1 安全护栏 + `Accept.check_parent/3` F-2 #3 缺陷修复完成并通过 RED → GREEN 验收**：
+  - 改动文件：`apps/npc_server/lib/npc_server/mind_core/{accept.ex,deepseek.ex,decide.ex}`、`apps/npc_server/lib/npc_server/brain/mind_core.ex`、`apps/npc_server/lib/npc_server/registry.ex`。
+  - RED 基线：`mind_core_formats_accept_test.exs` + `mind_core_live_wiring_test.exs` 新增 4 组证伪用例（T-1～T-4）5 项失败（28/33）。
+  - GREEN 验收（WSL Linux，OTP 29.1.2 / Elixir 1.20.5）：`MIX_ENV=test mix compile --warnings-as-errors` 0 警告；全套 MindCore + Registry 共 7 个测试文件 **106/106 全绿**；`mix format --check-formatted` 全量通过。
+  - **P0-0 无人委派 24 游戏小时基线（已完成，2026-12-02）**：
+    - 配置：WSL Linux `voxim_server` prod release（含 P0-1 护栏，尚无 P0-2 / P0-3）+ 真实 DeepSeek API + 本地 Hindsight Docker；`Day 914 06:10 → Day 915 06:10`（1,440 游戏分钟，3,600.5s 墙钟，30s 采样 117 点）；3 名零委派 NPC：`石砚`（A 组 values-seed 匠人）、`林眺`（B 组纯 persona 巡夜岗，无 `boot.roles`）、`柳莺`（C 组 M-3j 对照组）。
+    - 全局健康：`error_lines = 0`、`crashes = 0`、`world_seq_delta = +146`、峰值 BEAM RSS `437.3 MiB`、自发 NPC 间对话 `108` 次 `dialogue.speech`（含 29 次 `dialogue_reply`）、报告总费用 `$1.8702`（`product $1.0818 + hindsight $0.7884`）。
+    - 三组核心读数：
+      - **林眺（B 组，纯 persona 巡岗无 `boot.roles`）**：清醒空转 **85.3%**（52/61 清醒点 `IDLE`），最长连续空转 **430 游戏分钟（7.2 小时，10:48–17:58）**，`>=180m` 空档 1 次（另含 76m、101m 两段），全天仅执行 `patrol_two_points` 3 个采样点；`outer = 28`、`inner = 3`（仅入睡）、`Jev = 46`。**直接证伪“仅靠高责任感 persona 即可稳定守岗”，验证了 `boot.roles` 与自然回顾的必要性。**
+      - **柳莺（C 组，对照组）**：清醒空转 **78.6%**（55/70 清醒点 `IDLE`），最长连续空转 **391 游戏分钟（6.5 小时，06:10–12:41）**，`>=180m` 空档 1 次（另含 101m、127m 两段）；`outer = 27`、`inner = 3`（仅入睡）、`Jev = 32`。**复现了预判的峰 A（白天长时静默）。**
+      - **石砚（A 组，values-seed 匠人）**：清醒空转仅 **3.3%**（最长 8 分钟，`>=180m` 空档 0 次），前 12 分钟真实执行了采集与建造（`seq 6 → 48`），但随后在 `{12.048, 512.91, 22.36}` 触发物理卡位（`npc_move_rejected reason=stuck`），因无退避上限对持续 `stuck` 的反复重规划，产生 **`outer = 212`（`plan_empty: 86`, `stuck: 81`）**，59 个工作采样点中 56 个停在 `WAIT(...)`；同时暴露了“有自驱但遇物理卡死时的 L3 重试风暴”问题。
+    - 线上护栏与基础设施发现：
+      - 运行第 29 分钟（`18:21:19`）起 Hindsight 出现 `:timeout` 并于 `18:22:24` 转为 `:transport_error`（疑似高并发 retain/recall 下容器不可达），30 分钟后（`18:51:24`）`SpendBudget` 按设计切入 `state=paused reason=unmeasured`，**P0-1 新增的 `:outer` 自发花费闸门在 `18:51:56` 立即拦截了石砚与柳莺的 `:plan_empty`（`reason={:spend_paused, ...}`）**。诚实归因：Day 915 06:02 石砚与柳莺醒来后的短时 `IDLE` 受该次 `spend_paused` 影响，而非单独由缺失 `woke_up` 触发导致。
+    - 产物路径：`.demo/observe/npc-mindcore-p0-baseline-20261202/`（`p0-baseline-full24h-summary.json`、`p0-baseline-full24h-stdout.txt`、`p0-baseline-full24h.log`、`run_p0_baseline.py`、`analyze_full24h.py`）。
+    - 环境清理：全部 `voxim-mindcore*` Docker 容器与本轮 release 节点已回收。
+    - 下一步：进入 **P0-2（自然回顾：`woke_up` / 无眠跨日兜底 / 冷启动）+ P0-3（`boot.roles` + `store.concerns` 薄栏与合并渲染）** 实施与 RED → GREEN 验收，完成后以同一 24 游戏小时脚本复测做前后对照。
+- **2026-12-02**：**P0-2（自然回顾 `:review`）+ P0-3（`boot.roles` + `store.concerns` + L2 `for:` 履职派生）实现并通过 RED → GREEN 验收**：
+  - 改动文件：`apps/npc_server/lib/npc_server/mind_core/{store.ex,decide.ex,formats.ex,accept.ex,deepseek.ex,render.ex}`、`apps/npc_server/lib/npc_server/brain/mind_core.ex`、`apps/npc_server/lib/npc_server/registry.ex` 及 5 个 MindCore 测试文件。
+  - RED 基线：新增 9 项证伪用例（R-1～R-3、C-1～C-4）在 4 个测试文件精准 9/9 RED（63/72）。
+  - GREEN 验收（WSL Linux，OTP 29.1.2 / Elixir 1.20.5）：`MIX_ENV=test mix compile --warnings-as-errors` 0 警告；全套 MindCore + Registry 共 7 个测试文件 **115/115 全绿**；`mix format --check-formatted` 全量通过。
+  - **石砚 `{12.048, 512.91, 22.36}` 卡位 `:stuck` 重试风暴三方联合根因结论（Antigravity + Claude Opus 5.5 high + GPT 6.2-Astra xhigh 两轮交叉取证与 WSL 原版 NIF 复现，纠正此前“节流层是真正根因 / 81 次 stuck 全由卡死引起”的初判）**：
+    1. **第一因（放置权威缺身体相交准入）**：`VoxelRegion.World.Production.build_material/3`（以及 `Prefabs`、`Structures`）均不检查新增实心阻挡体是否与在场角色胶囊（含施动者自己）相交，玩家与 NPC 共用 `SceneServer.Movement.Intent.run/3`。WSL 原版基线 release NIF 可执行复现（误差 `~1.04×10⁻¹¹` m；注：原场事务盘已清理，日志未打 `coord`，具体三格坐标属高置信因果重建）：种子 `1337` 在 `(11,512,22)` 有天然实心雪且事发前未被挖动；落地 `Y = 512 + 0.9 + 0.01 + 0.0001 = 512.9101`；放置 `(12,512,21)` 将胶囊沿 `+Z` 推至 `22 + 0.35 + 0.01 = 22.36`；再放 `(12,512,22)` 触发 Rapier 单拍 `0.25×身高 = 0.45 m` 有界静止脱嵌沿 `-X` 推至 `12.048487...`，直接推入 `(11,512,22)` 天然雪格形成 `±X` 夹缝。
+    2. **第二物理缺陷（求解器脱嵌与速度投影缺口，跨仓 `../Voxim` `VoximMovement`）**：进入夹缝后短下扫失败 → `grounded = 0` → 每拍叠加重力使期望位移 `> 1e-5` → Rapier `0.35.3` KCC 永不再进入静止脱嵌，主扫掠 20 次 `±X` 交替零 TOI 返回严格 `(0,0,0)` 位移（单格移除天然雪即解除卡死）；且初始穿透接触不进速度投影平面，导致写回速度持续累加至 `vy = -25.86 m/s`（释放时约 `25 kJ` 撞击）。
+    3. **下游掩盖与放大器（精确三段口径）**：`Path`/`Route` 因 `trusted_start: true`（`run06` 细化格先例）将实心起点当正常站立，把 `dig` 标为 `:same_as_walk` 省略；`Body` 报 `:stuck` 时 `data: nil`。按 HTTP outer 启动口径重计（全程 219 次启动 / 212 次返回，其中 `stuck` 82 启动 / 81 返回）：首个候选放置前 `91` 次启动 / `26` 次 `stuck` / `2.96M` tokens（正常施工节拍 + 各自对应新外部失败，90.7% cache_read，非风暴）；放置后至首次报警前 `20` / `3` / `0.72M`；**首次 Body 报警（L12238）起 `108` 次启动 / `53` 次 `stuck` / `4.11M` tokens**（26 次 Body 拒绝 → ~14 次节点失败 → 12 次 `:stuck` 会话 → 53 次 HTTP 请求，因 `plan_tree_progressed?` 将改树算作进展，卡死期间 `outer_backoff` 0 次生效）。
+    4. **已批准实施方案（路线 A）**：① 补齐可观测缺口（`character_intent` 日志记录 `coord`，复测脚本全量 `NpcServer.Context.plain/1` 防 tuple 序列化崩溃，保持种子 `1337` 场地不变）；② **1a**：在 `World` 提交边界接入基于 `CollisionSource` 0→1 阻挡增量与 Scene 权威角色胶囊快照（含自己，绕开 `tool_candidates` 战斗门禁）的相交准入，原子拒绝 `{:error, :occupied_by_body}`；③ **2a/2b**：`Path`/`Route` 复用 `walk_kind` 区分 `run06` 细化格（`nil`）与实心嵌入（`:solid`），`Body` 透传带类型的物理失败原因与数据；④ **2c**：`MindCore` 用事件驱动的“无新外部事实不为同一阻碍键再次付费唤醒 outer”不变量替代 `plan_tree_progressed?`；⑤ 完成各自最小确定性单测（RED → GREEN）与短场实测后，执行同种子 24 游戏小时对照复测；**1b**（跨仓 `../Voxim` 共享核几何变更恢复 + `Embedded` 清零速度）另行对齐双端锁步。
+- **2026-12-02**：**路线 A（1a + 2a/2b + 2c + 可观测修复）实现、WSL 跨 app 验证、10 分钟短场与 24 游戏小时对照复测全部通过**：
+  - **改动文件**：
+    - `1a` 身体相交准入：`apps/voxel_region/lib/voxel_region/world/{body_admission.ex,production.ex,prefabs.ex,tools.ex}`、`apps/scene_server/lib/scene_server/movement/{player.ex,intent.ex}`、`apps/npc_server/lib/npc_server/skills/expand.ex`、`apps/voxel_region/test/voxel_region/body_admission_world_test.exs`、`apps/scene_server/test/scene_server/movement/intent_test.exs`。
+    - `2a/2b` 显式嵌入事实：`apps/scene_server/lib/scene_server/movement/path.ex`、`apps/npc_server/lib/npc_server/{body.ex,route.ex,mind_core/world_query.ex}`、`apps/scene_server/test/scene_server/movement/path_test.exs`、`apps/npc_server/test/npc_server/route_embedded_test.exs`。
+    - `2c` MindCore 外部事实进展不变量：`apps/npc_server/lib/npc_server/mind_core/decide.ex`、`apps/npc_server/lib/npc_server/brain/mind_core.ex`、`apps/npc_server/test/npc_server/mind_core_live_wiring_test.exs`。
+  - **WSL 单测与编译验收**：`MIX_ENV=test mix compile --warnings-as-errors` 0 警告、`mix format --check-formatted` 通过；`voxel_region`（`body_admission_world_test` 3/3 + `prefab_macro_world_test`）、`scene_server`（`intent_test` 5/5 + `path_test` 62/62 含 `run06` + `tool_action_test`）、`npc_server`（全套 MindCore + Registry + Route 共 8 文件 **120/120 全绿**）。
+  - **10 分钟短场实测（`short10m`，`.demo/observe/npc-mindcore-p0-retest-20261202/p0-retest-short10m-summary.json`）**：同种子 `1337` 未削平雪格，`error_lines=0 / crashes=0 / total_usd=$0.3860 / world_seq_delta=+141`，日志直接捕获 `1a` 在 `{18,512,24}` 拦截石砚自埋（`body_admission_rejected=1`、`move_rejected_stuck=0`），终态 Store JSON 零错误导出。
+  - **24 游戏小时组合对照复测（`full24h`，P0-2/P0-3 + 1a/2a/2b/2c，`.demo/observe/npc-mindcore-p0-retest-20261202/p0-retest-full24h-summary.json`）**：
+    - 全局健康：`Day 919 06:09 → Day 920 06:10`（3,604.0s 墙钟，116 点），`error_lines=0`、`crashes=0`、`SpendBudget` 全程保持 `state=open / hindsight_read=ok`（无 Hindsight 超时暂停），总花费 `$2.0107`（`product $1.0913 + hindsight $0.9194`，对比 P0-0 的 `$1.8702` / `product $1.0818` 几乎持平），**`world_seq_delta = +297`（超 P0-0 `+146` 逾两倍）**、自发对话 **`141` 次**（P0-0 为 `108` 次）。
+    - **物理自埋与重试风暴彻底消除**：日志实证 `1a` 再次现场拦下石砚在 `{11,512,16}` 的自埋尝试（`voxel_body_admission_rejected`），石砚随即改道退步并完成 4×3 石台、石凳与 `木亭` 搭建；全场三名 NPC **`move_rejected_stuck = 0`、`move_rejected_start_embedded = 0`**（P0-0 为 26 次连续卡死）；`2c` 阻碍键门禁全场平稳记录/清除（石砚 6/5、林眺 2/2、柳莺 1/1），石砚 `stuck` outer 从 `81` 降至 `31` 且无任何失控风暴。
+    - **P0-2 三路自然回顾全部实证触发**：三名 NPC 均完成 `cold_start` 回顾；林眺在 `Day 920 06:00` 完整走通 `fell_asleep → woke_up → review`；石砚在 `Day 919` 熬夜跨日于 `Day 920 00:00` 触发 `day_rollover` 回顾并随即在 `00:06` 安排入睡。
+    - **P0-3 `boot.roles` / `concerns` / `for:` 100% 接纳与诚实观察**：三名 NPC 全部计划节点 100% 绑定 `for:`（石砚 `51/51` 且主动将 `k1` 标为 `resolved` 并新建 `k3`；林眺 `11/11` 绑定 `terrace_watch` 与 `k1`；柳莺 `23/23` 绑定 `k1`）。**柳莺（C 组）**清醒空转从 `78.6%` 大幅降至 **`32.9%`**，`>=180m` 空档从 `1`（`391m`）降至 **`0`**（最长 `151m`）。**林眺（B 组 + `boot.roles`）**完整履职早/午/晚三班巡检与邻里通报并在次日 `06:00` 准时唤醒 `review`，但清醒空转仅从 `85.3%` 降至 **`80.8%`**（最长 `366m` 均带 `had_future_timer=true`，因 LLM 自主把巡逻排成离散定点时段并在早班后空等午班 `window` 定时器），这是明确的节奏/规划行为观察而非机制缺口。
+    - 环境清理：全部隔离 PG/Hindsight Docker 容器与 release 进程均已停止清理。
+    - 剩余项：**1b**（跨仓 `../Voxim` 共享 `VoximMovement` 核几何变更恢复 + `Embedded` 清零速度 + UE 双端锁步对齐）随后作为独立跨仓任务实施（见下条）。
+- **2026-12-03**：**1b（共享 `VoximMovement` 核几何变更触发有界恢复 + 显式 `Embedded` 清零速度 + 双端锁步对齐 + `Body`/`Route` 权威消费）完成实现并通过 RED → GREEN 跨仓全栈验收**：
+  - **协议 / FFI / 内核身份影响边界**：
+    - **线协议零字节变更、无需升级 `ProtocolVersion`**：保留 `Session.State` 全部冻结字节（`grounded ∈ {0, 1}`，`voxim_m1_contract_test.exs` 19/19 与 `Voxim.M1.Codec.*` 16/16 逐位不变）；UE 侧由共享 Rust 核在相同 `apply_tick`（`Revision != CurrentRevision`）确定性重演同规则，并在迟到 ACK 失配时对 `Grounded==0 && Velocity==0` 推导回放起点，无需新增 wire 字段；同集群 NPC `Body` 经 `Player` 进程侧 `{:mmo_embedded, identity, bool}` 通知消费权威 `embedded` 事实。
+    - **C ABI / NIF 严格增量扩展**：新增 `VmRecoveryResult` 与 `vm_world_recover_geometry`（`voxim_movement.h` 由 `build.rs` `cbindgen` 重生成），既有 `VmState` / `VmStepOutput` / `VmProfile` / `vm_world_step` 布局与签名零变更（`static_assert(offsetof(VmRecoveryResult, state) == 8)` 与既有 `offsetof(VmState, grounded) == 48` 均通过）；Elixir NIF 新增 DirtyCpu `recover_geometry/4`。
+    - **内核身份提醒**：修改 `VoximMovement/Native/src/*.rs` 会改变 `kernel_id`（`Native/tools/kernel_identity.py`），后续正式上线/联机前需同步使用匹配的新版 Linux NIF 与 Windows `voxim_movement.dll`（Editor/Game）并重新生成内核 manifest。
+  - **核心设计实现**：
+    - 共享 Rust 核（`../Voxim/Plugins/VoximMovement/Native/src/{movement.rs,online.rs,ffi.rs}`）：普通 60 Hz `World::step` 零改动、常规无变更帧零额外 overlap 查询；新增纯函数 `World::recover_from_geometry_change/4`，展开 chunk `Compound` 子形状并按归一化 AABB 空间键排序（彻底脱离瞬时 `ColliderHandle`），严格区分初始穿透体（`dist < -1e-4`）与初始分离阻挡体（如低顶 `(12,514,22)`），在正常可达边界（水平 `≤ step_height + snap_distance`、向上 `≤ step_height + skin`）内校验沿途 swept `cast_shapes` 不穿透初始分离体、目标位 `intersect_shape` 净空、活动域合法与 `+Y` 有效站立支撑（含相邻竖墙 `skin` 贴面回退探测 `recovery_supported`），按 `(dist_bucket_1um, is_vertical, dir_rank, spatial_key)` 确定性打破平局；无合格解时返回显式 `Embedded`，冻结步进并将速度清零、`grounded = 0`。
+    - 服务端与下游（`apps/scene_server/native/voxim_movement_nif/src/lib.rs`、`apps/scene_server/lib/scene_server/native/voxim_movement.ex`、`apps/scene_server/lib/scene_server/movement/player.ex`、`apps/npc_server/lib/npc_server/{body.ex,route.ex}`）：`Player.advance/1` 仅在首次跨入新 `collision_revision`（含已 `embedded` 等待变更解除）时调用 `recover_geometry/4`，`embedded` 时冻结普通 `step_characters`、清零速度、保持输入 ACK / 朝向 / 碰撞更新 / `relocated` / `gm_teleport` 契约，在 `observation/1` 暴露 `embedded` / `recovery_checks` / `recoveries`，并向 `kind == 1` NPC 控制器推送 `{:mmo_embedded, identity, bool}`；`Body` / `Route` 优先消费运动层权威 `embedded` 事实（保留 `2a` 宏格检测与 `run06` 细化格兼容）。
+    - UE 侧锁步（`../Voxim/Source/Voxim/Movement/{MmoPrediction.h,MmoPrediction.cpp,VoxelM1Client.cpp}`、`../Voxim/Source/VoximTestOnly/Tests/{VoxelM1NativeTests.cpp,VoxelM1CollisionTimelineTests.cpp}`）：`FMmoPrediction::Step` 与 `Player` 逐拍同条件触发 `vm_world_recover_geometry`，`FSample` 携带 `Revision`/`bEmbedded` 贯穿回滚重放与 `ConfirmAck`/`Relocate`，`M1 input` 日志追加 `embedded=%d`；新增 `Voxim.M1.CollisionTimeline.GeometryRecoveryAndLateReplayDeterminism`。
+  - **RED → GREEN 验证证据**：
+    - **RED 基线**：新增 `../Voxim/Plugins/VoximMovement/Native/tests/geometry_recovery.rs`（14 处未解析符号编译红）与 `apps/scene_server/test/scene_server/movement/geometry_recovery_test.exs`（0/3 红）。
+    - **WSL Linux Rust 核（双特性配置）**：`CARGO_TARGET_DIR=/tmp/voxim_movement_wsl_target cargo test --locked` 与 `--no-default-features` 均 100% 全绿（含 `geometry_recovery` 6/6、`query_footprint_tests` 4/4、`momentum` 17/17、`online` 8/8 等）。
+    - **WSL Linux Elixir（OTP 29.1.2 / Elixir 1.20.5）**：`mix format --check-formatted` 通过、`MIX_ENV=test mix compile --warnings-as-errors` 0 警告；`scene_server` 核心运动/NIF/恢复套件 9 文件 **57/57** + `path_test`/`intent_test` **67/67**；`mmo_contracts` `voxim_m1_contract_test.exs` **19/19**；`npc_server` `route_embedded_test` + `npc_body_events_test` + MindCore/Registry 共 8 文件 **88/88** 全绿。
+    - **Windows Rust 核 + DLL + UE 5.8 编译与 Automation**：已编译更新 `Plugins/VoximMovement/Binaries/Win64/voxim_movement.dll`（Editor）与 `Win64/Game/voxim_movement.dll`（Game）；Windows `cargo test --locked` 与 `--no-default-features` 全绿；`Build.bat VoximEditor Win64 Development -NoUBA -MaxParallelActions=4` 编译成功（`Result: Succeeded`，改动文件 0 警告）；`python Docs/R5/tools/run_tests.py filter=Voxim.M1.Native.+Voxim.M1.CollisionTimeline.+Voxim.M1.Prediction.+Voxim.M1.Codec. tag=1b_geometry_recovery out=Saved/Automation/1b_geometry_recovery.txt` **66/66 全绿**（`failed=0, missing=0, unexpected=0, rc=0`，含新增 `Voxim.M1.CollisionTimeline.GeometryRecoveryAndLateReplayDeterminism`；产物 `../Voxim/Saved/Automation/1b_geometry_recovery.txt`）。

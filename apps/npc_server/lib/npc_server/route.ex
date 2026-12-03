@@ -108,13 +108,16 @@ defmodule NpcServer.Route do
   `Perception.survey_columns/0` 列、各边离自己不超过 `Perception.reach/0` 米（同 survey）。返回 `{:route, plan}`；
   区域太大 `{:error, :region_too_large}`、太远 `{:error, :too_far}`；形状不对 nil。
   """
+  def prepare(position, profile, command, opts \\ [])
+
   def prepare(
         {px, py, pz},
         profile,
-        %{verb: :find_route, min: {x0, z0}, max: {x1, z1}, tool_id: tool}
+        %{verb: :find_route, min: {x0, z0}, max: {x1, z1}, tool_id: tool},
+        opts
       )
       when is_integer(x0) and is_integer(z0) and is_integer(x1) and is_integer(z1) and
-             x0 <= x1 and z0 <= z1 and is_integer(tool) do
+             x0 <= x1 and z0 <= z1 and is_integer(tool) and is_list(opts) do
     reach = Perception.reach()
     columns = Perception.survey_columns()
 
@@ -129,18 +132,22 @@ defmodule NpcServer.Route do
         {:route,
          %{
            start: Body.foot({px, py, pz}, profile.half_height),
+           from: {px, pz},
+           radius: Map.get(profile, :radius),
            region: {x0, z0, x1, z1},
            tool_id: tool,
            step: floor(profile.step_height),
            height: Context.clearance(profile),
            # 站位上眼睛的高度要用（`dig_order/3`）：站在格心时胶囊中心 = 脚 + 半高。
            half_height: profile.half_height,
-           step_seconds: 1 / profile.speed
+           step_seconds: 1 / profile.speed,
+           # 1b：运动层权威 embedded 事实（可选，默认 false 以兼容只读离线查询）。
+           embedded: Keyword.get(opts, :embedded, false) == true
          }}
     end
   end
 
-  def prepare(_position, _profile, _command), do: nil
+  def prepare(_position, _profile, _command, _opts), do: nil
 
   @doc """
   敲掉一格的次数与秒数（纯函数）：每击伤害 = `VoxelRegion.Damage.amount(材料行, 工具行, 0)`（max(0, 威力 − 防御) × 按动作名最长前缀
@@ -247,22 +254,50 @@ defmodule NpcServer.Route do
       end
     }
 
-    searched =
-      for kind <- @kinds do
-        result =
-          if kind == :dig_place and placing == nil,
-            do: :no_material,
-            else:
-              Path.find_with_edits(grid, start, goals, plan.step, plan.height, edits[kind],
-                trusted_start: true
-              )
+    authority_embedded = Map.get(plan, :embedded, false)
 
-        {kind, result}
+    embedded =
+      case plan do
+        %{from: from, radius: radius} when is_number(radius) ->
+          Path.embedded_cells(grid, from, sy, radius, plan.height)
+
+        _ ->
+          []
       end
 
-    {routes, omitted} = classify(searched)
-    context = %{plan: plan, digs: digs, placing: placing}
-    routes = Enum.map(routes, &describe(&1, start, context))
+    diggable_embedded =
+      for {x, y, z} = cell <- embedded,
+          {:ok, hits, seconds, material} <- [digs[cell]] do
+        %{
+          cell: [x, y, z],
+          material: material,
+          estimated_hits: hits,
+          estimated_seconds: seconds,
+          call: %{atom: "dig_cell", args: %{x: x, y: y, z: z, tool_id: plan.tool_id}}
+        }
+      end
+
+    {routes, omitted} =
+      if authority_embedded or embedded != [] do
+        {[], Enum.map(@kinds, &%{kind: &1, reason: :start_embedded})}
+      else
+        searched =
+          for kind <- @kinds do
+            result =
+              if kind == :dig_place and placing == nil,
+                do: :no_material,
+                else:
+                  Path.find_with_edits(grid, start, goals, plan.step, plan.height, edits[kind],
+                    trusted_start: true
+                  )
+
+            {kind, result}
+          end
+
+        {routes, omitted} = classify(searched)
+        context = %{plan: plan, digs: digs, placing: placing}
+        {Enum.map(routes, &describe(&1, start, context)), omitted}
+      end
 
     undiggable =
       Enum.frequencies(for {_cell, {:blocked, reason}} <- digs, do: reason)
@@ -277,14 +312,17 @@ defmodule NpcServer.Route do
       goals: MapSet.size(goals),
       routes: routes,
       omitted: omitted,
-      undiggable: undiggable
+      undiggable: undiggable,
+      authority_embedded: authority_embedded,
+      embedded_cells: Enum.map(embedded, &Tuple.to_list/1),
+      diggable_embedded: diggable_embedded
     }
 
     Logger.info(
       "npc_find_route cid=#{cid} start=#{inspect(start)} region=#{inspect([x0, z0, x1, z1], charlists: :as_lists)} " <>
         "routes=#{inspect(Enum.map(routes, &{&1.kind, Float.round(&1.estimated_seconds * 1.0, 2)}))} " <>
         "omitted=#{inspect(Enum.map(omitted, &{&1.kind, &1.reason}))} undiggable=#{inspect(undiggable)} " <>
-        "goals=#{MapSet.size(goals)} elapsed_ms=#{System.monotonic_time(:millisecond) - started}"
+        "embedded=#{inspect(embedded)} goals=#{MapSet.size(goals)} elapsed_ms=#{System.monotonic_time(:millisecond) - started}"
     )
 
     answer

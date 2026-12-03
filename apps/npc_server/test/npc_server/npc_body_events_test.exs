@@ -638,6 +638,52 @@ defmodule NpcServer.NpcBodyEventsTest do
     end
   end
 
+  describe "1b authoritative embedded consumption" do
+    test "Body 接收 Player 权威 {:mmo_embedded, identity, true} 时立刻以 :start_embedded 终止在途 move_to 并在 observe/observation 暴露 embedded",
+         %{body: body, player: player} do
+      start_input_loop(body, player, {0.5, 1.9, 0.5})
+      assert Body.observe(body).embedded == false
+
+      Body.command(body, %{id: :walk_embed, verb: :move_to, position: {15.5, 0.5}, tolerance: 0.5})
+
+      reply_flat_ground(0)
+      await_path_ready(body)
+
+      send(body, {:mmo_embedded, @identity, true})
+
+      assert_receive {:brain_event,
+                      {:outcome,
+                       %{
+                         id: :walk_embed,
+                         verb: :move_to,
+                         status: :rejected,
+                         reason: :start_embedded,
+                         data: %{authority_embedded: true}
+                       }}},
+                     2_000
+
+      assert Body.observe(body).embedded == true
+
+      send(
+        body,
+        {:mmo_datagram, @identity,
+         %Movement.OwnerAck{
+           identity: @identity,
+           server_tick: 2,
+           processed_input_seq: 1,
+           collision_revision: 2,
+           state: session_state({0.5, 1.9, 0.5}, {0.0, 0.0, 0.0}),
+           substituted_through_seq: 0
+         }}
+      )
+
+      assert_receive {:brain_event, {:observation, %{self: %{embedded: true}}}}, 2_000
+
+      send(body, {:mmo_embedded, @identity, false})
+      assert Body.observe(body).embedded == false
+    end
+  end
+
   describe "existing Brains safely ignore new events" do
     test "Patrol, Routine, Tree, Social and Llm do not crash on :hit, :projectile_hit, :body_changed" do
       events = [

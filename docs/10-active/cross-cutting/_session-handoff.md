@@ -1,4 +1,32 @@
-# 当前会话接力：世界分页与空间权威拆分（2026-10-28）
+# 当前会话接力：NPC 四层认知自驱与长期方向（2026-12-03）
+
+**当前停点（分支 `npc-life-20261111` + 同级 `../Voxim` `main`，均未提交）**：与 Claude Opus 5.5 (`high`) + GPT 6.2-Astra (`xhigh`) 完成两轮联合根因追查并获用户批准路线 A；**P0-1 / P0-2 / P0-3**、**石砚卡死根因修复（1a World 身体相交准入 + 2a/2b Path/Route/Body 显式嵌入事实 + 2c MindCore 外部事实进展不变量 + 可观测修复）** 以及 **1b（跨仓共享 `VoximMovement` 核几何变更触发有界恢复 + 显式 `Embedded` 清零速度 + UE 双端锁步对齐 + `Body`/`Route` 权威 `embedded` 消费）** 均已完成实现与 RED → GREEN 跨仓验证（服务端 WSL Linux 全量相关单测 + Windows Rust 双配置单测 + `VoximEditor` 编译 + UE Automation 66/66 全绿）。完整设计、根因三方共识、对照读数与 1b 验收明细见唯一决策稿：[2026-12-02-npc-autonomy-and-long-term-direction-decision.md](./2026-12-02-npc-autonomy-and-long-term-direction-decision.md)。
+
+- **已完成未提交改动**：
+  - P0-1/P0-2/P0-3 + 2c：`apps/npc_server/lib/npc_server/mind_core/{store.ex,decide.ex,formats.ex,accept.ex,deepseek.ex,render.ex,world_query.ex}`、`apps/npc_server/lib/npc_server/brain/mind_core.ex`、`apps/npc_server/lib/npc_server/registry.ex`、`apps/npc_server/lib/npc_server/{body.ex,route.ex,skills/expand.ex}`
+  - 1a + 2a：`apps/voxel_region/lib/voxel_region/world/{body_admission.ex,production.ex,prefabs.ex,tools.ex}`、`apps/scene_server/lib/scene_server/movement/{player.ex,intent.ex,path.ex}`
+  - 1b（跨仓）：
+    - `../Voxim`：`Plugins/VoximMovement/Native/src/{movement.rs,online.rs,ffi.rs}`、`Plugins/VoximMovement/Native/tests/geometry_recovery.rs`、`Plugins/VoximMovement/Source/VoximMovement/Public/voxim_movement.h`、`Plugins/VoximMovement/Binaries/Win64/{,Game/}voxim_movement.dll`、`Source/Voxim/Movement/{MmoPrediction.h,MmoPrediction.cpp,VoxelM1Client.cpp}`、`Source/VoximTestOnly/Tests/{VoxelM1NativeTests.cpp,VoxelM1CollisionTimelineTests.cpp}`（保留工作区原有未提交的经济 E4 改动未触动）。
+    - `ex_mmo_cluster-npc`：`apps/scene_server/native/voxim_movement_nif/src/lib.rs`、`apps/scene_server/lib/scene_server/native/voxim_movement.ex`、`apps/scene_server/lib/scene_server/movement/player.ex`、`apps/scene_server/test/scene_server/movement/geometry_recovery_test.exs`（及 4 处测试 Native 代理）、`apps/npc_server/lib/npc_server/{body.ex,route.ex}`、`apps/npc_server/test/npc_server/{route_embedded_test.exs,npc_body_events_test.exs}`。
+  - 测试与脚本：`body_admission_world_test.exs`、`intent_test.exs`、`path_test.exs`、`route_embedded_test.exs`、`geometry_recovery_test.exs`、5 个 MindCore 测试文件、`.demo/observe/npc-mindcore-p0-retest-20261202/run_p0_retest.py`
+  - 跨仓验证（2026-12-03）：
+    - WSL Linux：`MIX_ENV=test mix compile --warnings-as-errors` 0 警告、`mix format --check-formatted` 通过；Rust 核 `cargo test --locked` 与 `--no-default-features` 双配置全绿；`scene_server` 运动/NIF/恢复 9 文件 **57/57** + `path_test`/`intent_test` **67/67**；`mmo_contracts` `voxim_m1_contract_test.exs` **19/19**（0 线协议字节变更）；`npc_server` 8 文件 **88/88**（全套前期含集成 120/120）。
+    - Windows UE：`cargo test --locked` 与 `--no-default-features` 全绿；`VoximEditor Win64 Development` 编译通过（`Result: Succeeded`）；UE Automation `Voxim.M1.Native.+Voxim.M1.CollisionTimeline.+Voxim.M1.Prediction.+Voxim.M1.Codec.` **66/66 全绿**（产物 `../Voxim/Saved/Automation/1b_geometry_recovery.txt`）。
+    - **联机部署提醒**：1b 改动了共享 Rust 核源码，会导致 `kernel_id`（`Native/tools/kernel_identity.py`）变化；下一次联机/发布前需确保服务端 Linux NIF 与客户端 Windows DLL 同步匹配并按流程刷新 kernel manifest。
+- **P0-0（基线） vs 复测（P0-2/P0-3 + 1a/2a/2b/2c）24 游戏小时同种子 `1337` 对照核心读数**：
+  - 产物目录：基线 `.demo/observe/npc-mindcore-p0-baseline-20261202/` vs 复测 `.demo/observe/npc-mindcore-p0-retest-20261202/`（含 `short10m` 与 `full24h` 完整终态 Store JSON、`summary.json`、`log`）。
+  - **全局**：`error_lines 0→0`、`crashes 0→0`、`world_seq_delta +146→+297`（翻倍）、`dialogue.speech 108→141`、总花费 `$1.8702→$2.0107`（产品 `$1.0818→$1.0913`，Hindsight 全程健康 `state=open` 无超时暂停）。
+  - **石砚（A 组）**：`1a` 现场在 `{11,512,16}` 拦下自埋（`body_admission_rejected=1`），`move_rejected_stuck 26→0`，完成 4×3 石台/石凳/木亭；`stuck` outer `81→31`，`2c` 门禁记录 6 / 清除 5；熬夜跨日于 `Day 920 00:00` 触发 `day_rollover` 回顾并随即入睡；`51/51` 节点挂 `for:` 且主动将 `k1` 结项 `resolved`。
+  - **林眺（B 组 + `boot.roles`）**：`11/11` 节点挂 `for:`，完成早/午/晚三班巡检并在 `Day 920 06:00` 完整走通 `fell_asleep → woke_up → review`；清醒空转 `85.3%→80.8%`、最长空档 `430m→366m`（均带 `had_future_timer=true`，因自主排班为早/午/晚离散定点时段，中间空等 `window` 定时器）。
+  - **柳莺（C 组）**：`23/23` 节点挂 `for:`，清醒空转 `78.6%→32.9%`，`>=180m` 空档 `1(391m)→0(最长151m)`。
+- **下一会话任务**：
+  1. 视用户确认分批提交 `ex_mmo_cluster-npc`（`npc-life-20261111`：P0-1/P0-2/P0-3 + 1a/2a/2b/2c + 1b 服务端/NPC）与 `../Voxim`（`main`：1b 共享核/UE 锁步，注意与工作区既有未提交的经济 E4 改动分离）；
+  2. 正式联机/发布前，按 `../Voxim/Plugins/VoximMovement/Native/tools/kernel_identity.py` 刷新匹配新版 1b 核的 `kernel_id` manifest，并确保服务端 release Linux NIF 与客户端 Windows DLL 同版本；
+  3. 若需进一步压低林眺等定点岗位的日间 `window` 空等，可在不改核心状态机的前提下作为提示词/行为节拍优化议题单列。**注意**：所有服务端编译/测试/release 仅在 WSL Linux 执行（`export PATH=/home/dyz/voxim-toolchains/otp-29.1.2/bin:/home/dyz/voxim-toolchains/elixir-1.20.5/bin:/usr/local/bin:/usr/bin:/bin`）。
+
+---
+
+# 历史会话接力：世界分页与空间权威拆分（2026-10-28）
 
 **最终停点：S0 已按批准范围收口（2026-10-28）**。详细证据、复用范围与残余历史事项见[执行计划页首收口记录](../voxel-authority/2026-10-24-world-region-paging/execution-plan.md#s0-本轮收口2026-10-28覆盖下方历史停点)，覆盖下方执行中及更早摘要。最后ring投影修补已进入正常v3正式release，完整N1提交最大231.731ms／p99 128.717ms、最长World回合228.147ms，179笔0错误；G0、D11与当前v3近远景真实验收完成。当前发布物性全部88项材料已配置并由公共API核对。原矩阵、R4 1x/4x、R5不重跑；原失败与F0旧oracle范围保留，不声称所有历史用例全绿。源码与世界WIP原样保留，无提交／推送；本轮UE／BEAM与隔离PG已全部停止，未动如园保护库／备份。后续从既定S1a／Scene分块计划接续，天气／气候仍后移；本轮没有开始S1a。
 

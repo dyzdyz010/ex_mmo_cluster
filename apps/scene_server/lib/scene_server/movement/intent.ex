@@ -17,7 +17,7 @@ defmodule SceneServer.Movement.Intent do
   NPC Body 在进本模块之前拒绝的命令（类型守卫、位置未知、编辑盒越界）记 `npc_intent_rejected`。
   """
   require Logger
-  alias SceneServer.Movement.{Player, ToolAction}
+  alias SceneServer.Movement.{Player, Scene, ToolAction}
   alias VoxelRegion.World
 
   @type kind ::
@@ -52,9 +52,9 @@ defmodule SceneServer.Movement.Intent do
     {result, refresh} = execute(session, kind, request, ingress)
 
     # 三类入口（玩家、NPC、技能经 Body）共用的一行；夹具可能缺 cid / client_intent_seq，按 Map.get 读。
-    # action / tool / g 区分同一 kind 下的动作（挖掘与拆解、放置与进食、人物探测与命中）；prefab 与发布没有这些字段，留空。
+    # action / tool / g 区分同一 kind 下的动作（挖掘与拆解、放置与进食、人物探测与命中）；coord 记录放置/prefab 目标坐标，没有时为 nil。
     Logger.info(
-      "character_intent kind=#{kind} cid=#{Map.get(session, :cid)} client_seq=#{Map.get(request, :client_intent_seq, 0)} request_id=#{request.request_id} elapsed_us=#{System.monotonic_time(:microsecond) - started} action=#{Map.get(request, :action)} tool=#{Map.get(request, :tool_id)} g=#{Map.get(request, :granularity)} result=#{summary(result)}"
+      "character_intent kind=#{kind} cid=#{Map.get(session, :cid)} client_seq=#{Map.get(request, :client_intent_seq, 0)} request_id=#{request.request_id} elapsed_us=#{System.monotonic_time(:microsecond) - started} action=#{Map.get(request, :action)} tool=#{Map.get(request, :tool_id)} g=#{Map.get(request, :granularity)} result=#{summary(result)} coord=#{inspect(Map.get(request, :coord) || Map.get(request, :anchor))}"
     )
 
     {result, refresh}
@@ -71,12 +71,74 @@ defmodule SceneServer.Movement.Intent do
   defp execute(session, kind, request, ingress) do
     case Player.tool_context(session.player, session.identity) do
       {:ok, actor} ->
-        actor = Map.merge(actor, ingress)
+        actor =
+          actor
+          |> Map.merge(ingress)
+          |> maybe_attach_body_capsules(kind, request)
+
         {world_call(session.world_ref, actor, kind, request), kind != :voxel_prefab_publish_v1}
 
       error ->
         {error, false}
     end
+  end
+
+  # 仅对新增实心体素的放置意图采集本 Scene 存活角色胶囊快照（含自身，绕开战斗许可门禁）；
+  # 进食/合成/取液/拆解/发布不触发额外采集。
+  defp maybe_attach_body_capsules(actor, kind, request) do
+    if solid_placement_intent?(kind, request) do
+      Map.put(actor, :body_capsules, collect_scene_capsules(actor))
+    else
+      actor
+    end
+  end
+
+  defp solid_placement_intent?(:voxel_production_intent, %{action: 1}), do: true
+
+  defp solid_placement_intent?(kind, _request)
+       when kind in [:voxel_prefab_place_v1, :voxel_prefab_replace_v1], do: true
+
+  defp solid_placement_intent?(_, _), do: false
+
+  defp collect_scene_capsules(actor) do
+    self_entry = self_capsule(actor)
+    scene = Map.get(actor, :scene)
+
+    others =
+      if scene != nil do
+        case safe_burst_candidates(scene) do
+          {:ok, players} ->
+            for player <- players,
+                player != actor.player,
+                {:ok, ctx} <- [Player.hit_context(player)],
+                ctx.status != :dead do
+              %{cid: ctx.id, position: ctx.position, profile: ctx.profile, sim_tick: ctx.sim_tick}
+            end
+
+          _ ->
+            []
+        end
+      else
+        []
+      end
+
+    if self_entry != nil, do: [self_entry | others], else: others
+  end
+
+  defp self_capsule(%{position: {_, _, _} = pos, profile: %{} = profile} = actor),
+    do: %{
+      cid: Map.get(actor, :cid),
+      position: pos,
+      profile: profile,
+      sim_tick: Map.get(actor, :sim_tick)
+    }
+
+  defp self_capsule(_), do: nil
+
+  defp safe_burst_candidates(scene) do
+    Scene.burst_candidates(scene)
+  catch
+    :exit, _ -> {:error, :scene_unavailable}
   end
 
   defp world_call(world, actor, :voxel_production_intent, request),

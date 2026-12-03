@@ -21,7 +21,7 @@ defmodule NpcServer.MindCore.WorldQuery do
   alias NpcServer.Skills.Expand
   alias VoxelRegion.{EditBounds, World}
 
-  @default_movement_profile %{half_height: 0.9, step_height: 1.0, speed: 5.0}
+  @default_movement_profile %{half_height: 0.9, step_height: 1.0, speed: 5.0, radius: 0.35}
   @default_place_spacing 1
 
   @doc """
@@ -770,7 +770,10 @@ defmodule NpcServer.MindCore.WorldQuery do
           @default_movement_profile.step_height,
       speed:
         Map.get(body, :walk_speed_m_s) || Map.get(body, "walk_speed_m_s") ||
-          @default_movement_profile.speed
+          @default_movement_profile.speed,
+      radius:
+        Map.get(body, :radius_m) || Map.get(body, "radius_m") ||
+          @default_movement_profile.radius
     }
   end
 

@@ -226,4 +226,27 @@ defmodule SceneServer.Movement.PathTest do
                max_nodes: 1
              )
   end
+
+  test "embedded_cells: 区分实心宏格嵌入、贴墙站立与 run06 细化格（网格缺席）" do
+    # 实心夹缝：石砚在 (12.0485, 22.36) 跨在天然雪格 (11,512,22) 与自放格 (12,512,22) 之间
+    grid = %{
+      {11, 511, 22} => :solid,
+      {12, 511, 22} => :solid,
+      {11, 512, 22} => :solid,
+      {12, 512, 22} => :solid,
+      {11, 513, 22} => :open,
+      {12, 513, 22} => :open
+    }
+
+    assert [{11, 512, 22}, {12, 512, 22}] ==
+             Walk.embedded_cells(grid, {12.048487, 22.36}, 512, 0.35, 2)
+
+    # 合法贴墙站立：仅 (11,512,22) 实心，角色在 x=12.36（距墙 0.36m = r+skin）-> 不算嵌入
+    wall_grid = Map.put(grid, {12, 512, 22}, :open)
+    assert [] == Walk.embedded_cells(wall_grid, {12.36, 22.36}, 512, 0.35, 2)
+
+    # run06 细化面板：起点格 (12,512,22) 不在网格（walk_kind == nil）-> 不算实心嵌入，保留 trusted_start
+    refined_grid = grid |> Map.delete({12, 512, 22}) |> Map.put({11, 512, 22}, :open)
+    assert [] == Walk.embedded_cells(refined_grid, {12.5, 22.5}, 512, 0.35, 2)
+  end
 end

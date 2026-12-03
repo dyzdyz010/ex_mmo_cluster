@@ -33,4 +33,8 @@ defmodule SceneServer.Native.VoximMovement do
   def constrain_travel(_previous, _next, _bounds), do: :erlang.nif_error(:nif_not_loaded)
   @doc "沿 probe 下扫至 min_center_y，首个接触合法才返回出生状态。"
   def find_spawn(_world, _profile, _probe, _min_center_y), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc "几何变更拍上的纯几何有界恢复；返回 `{:clear | :recovered | :embedded, state}`，普通无变更帧不得调用。"
+  def recover_geometry(_world, _profile, _state, _travel_bounds),
+    do: :erlang.nif_error(:nif_not_loaded)
 end

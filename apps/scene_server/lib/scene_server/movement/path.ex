@@ -104,6 +104,31 @@ defmodule SceneServer.Movement.Path do
     do: %{standable: standable?(grid, cell, height), landed: land(grid, cell, height)}
 
   @doc """
+  起点胶囊覆盖范围内的实心宏格（2a 起点嵌入判定）：仅检查 `grid` 中为 `:solid` 的格；
+  网格缺席格（`nil`，如 `run06` 细化面板或液体）不视作实心嵌入，保留 `trusted_start: true` 对细化格空隙的兼容。
+  半径内收 `0.02` 米容差，避免合法贴墙站立（紧贴 `skin`）被误判。
+  """
+  def embedded_cells(grid, {px, pz}, foot_y, radius, height)
+      when is_number(px) and is_number(pz) and is_integer(foot_y) and is_number(radius) and
+             is_integer(height) and height > 0 do
+    r = max(0.0, radius - 0.02)
+    x0 = floor(px - r)
+    x1 = floor(px + r)
+    z0 = floor(pz - r)
+    z1 = floor(pz + r)
+
+    for x <- x0..x1,
+        z <- z0..z1,
+        dy <- 0..(height - 1),
+        cell = {x, foot_y + dy, z},
+        sample(grid, cell) == :solid do
+      cell
+    end
+    |> Enum.uniq()
+    |> Enum.sort()
+  end
+
+  @doc """
   `cells` 是 `find/6` 的结果，`from` / `target` 是水平点 `{x, z}`（target 在最后一格内），`level` 是起步所站的层。
   返回依次要走到的点，最后一个恒为 `target`。
   """

@@ -24,6 +24,7 @@ defmodule SceneServer.Movement.VoximInstrumentationTest do
     defdelegate query_bounds(profile, state, impulse_dv_bound), to: P1
     defdelegate constrain_travel(previous, next, bounds), to: P1
     defdelegate find_spawn(world, profile, probe, min_y), to: P1
+    defdelegate recover_geometry(world, profile, state, bounds), to: P1
 
     def step_characters(world, profile, characters) do
       result = P1.step_characters(world, profile, characters)

@@ -31,6 +31,19 @@ defmodule SceneServer.Movement.IntentTest do
       do: {:reply, {:ok, s.actor |> Map.put(:player, self()) |> Map.merge(ingress)}, s}
 
     def handle_call({:authorize_tool, _, _, _}, _, s), do: {:reply, s.authorize, s}
+
+    def handle_call({:hit_context, _}, _, %{hit_context: ctx} = s), do: {:reply, {:ok, ctx}, s}
+  end
+
+  defmodule PeacefulScene do
+    @moduledoc "只测试：和平区 Scene 替身，仅实现 :burst_candidates（不检查战斗许可，拒绝 :tool_candidates）。"
+    use GenServer
+    def start_link(players), do: GenServer.start_link(__MODULE__, players)
+    def init(players), do: {:ok, players}
+    def handle_call(:burst_candidates, _, players), do: {:reply, {:ok, players}, players}
+
+    def handle_call(:tool_candidates, _, players),
+      do: {:reply, {:error, :combat_not_permitted}, players}
   end
 
   # 与 Prefab 发布派发测试同一份最小 VXPD v3 定义（一个材料 11 的节点）。
@@ -230,5 +243,79 @@ defmodule SceneServer.Movement.IntentTest do
 
     assert id == :crypto.hash(:sha256, @vxpd)
     assert World.published_prefabs(c.world) == [{@cid, "intent", @vxpd}]
+  end
+
+  test "和平区 Intent 经 Scene.burst_candidates 采集自身与他人胶囊：自埋/埋人拒绝并记 coord，邻格放行", c do
+    {:ok, _} = World.material_supply(c.world, @cid, "body-admission-intent", %{19 => 4096})
+    profile = %{radius: 0.35, half_height: 0.9, skin: 0.01}
+
+    bystander_ctx = %{
+      id: 2002,
+      position: {3.5, 1.9101, 2.5},
+      profile: profile,
+      sim_tick: 88,
+      status: :alive
+    }
+
+    bystander =
+      c.owner.(%{
+        hit_context: bystander_ctx
+      })
+
+    scene = start_supervised!({PeacefulScene, [bystander]}, id: make_ref())
+
+    self_actor = %{
+      cid: @cid,
+      gate: self(),
+      identity: c.identity,
+      refresh: &SceneServer.Movement.Player.tool_context/2,
+      eye: {1.5, 2.5101, 2.5},
+      position: {1.5, 1.9101, 2.5},
+      profile: profile,
+      scene: scene,
+      sim_tick: 88,
+      tick_us: 16_667,
+      action_key: {c.identity, 1}
+    }
+
+    self_owner = c.owner.(%{actor: self_actor})
+    s = session(c, self_owner)
+    seq0 = World.seq(c.world)
+
+    # 1. 放进自己站立格 (1,1,2)：拒绝且日志带 coord={1, 1, 2}
+    self_place = %{
+      request_id: 21,
+      client_intent_seq: 21,
+      logical_scene_id: 1,
+      action: 1,
+      coord: {1, 1, 2},
+      tool_id: 1,
+      material: 19
+    }
+
+    log =
+      capture_log(fn ->
+        assert {{:error, :occupied_by_body}, true} =
+                 Intent.run(s, {:voxel_production_intent, self_place}, ingress())
+      end)
+
+    assert log =~ "result=error reason=:occupied_by_body coord={1, 1, 2}"
+    assert World.seq(c.world) == seq0
+
+    # 2. 放进和平区旁观者胶囊格 (3,1,2)：虽未开放战斗，仍通过 burst_candidates 拦下
+    other_place = %{self_place | request_id: 22, client_intent_seq: 22, coord: {3, 1, 2}}
+
+    assert {{:error, :occupied_by_body}, true} =
+             Intent.run(s, {:voxel_production_intent, other_place}, ingress())
+
+    assert World.seq(c.world) == seq0
+
+    # 3. 放进两者之间的合法空位 (2,1,2)：与两侧胶囊均保持 0.50m > 0.36m 间隙 -> 允许
+    clear_place = %{self_place | request_id: 23, client_intent_seq: 23, coord: {2, 1, 2}}
+
+    assert {{:ok, seq1}, true} =
+             Intent.run(s, {:voxel_production_intent, clear_place}, ingress())
+
+    assert seq1 == seq0 + 1
   end
 end

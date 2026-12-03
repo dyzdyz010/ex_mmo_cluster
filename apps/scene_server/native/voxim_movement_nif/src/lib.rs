@@ -1,7 +1,7 @@
 //! 已发布碰撞版本的只读 BEAM 边界；事务在私有副本中构建完成后发布。
 use rustler::{Atom, Binary, Encoder, Env, Error, NifResult, ResourceArc, Term};
 use voxim_movement::{
-    movement::{ContactFact, ImpulseInput, Input, Profile, State, StepOutput},
+    movement::{ContactFact, ImpulseInput, Input, Profile, RecoveryStatus, State, StepOutput},
     online::{self, ChunkCoord, Vec3, World},
 };
 
@@ -9,7 +9,7 @@ use voxim_movement::{
 #[path = "../test-support/concurrency.rs"]
 mod concurrency;
 
-mod atoms { rustler::atoms! { ok, not_found, set, remove } }
+mod atoms { rustler::atoms! { ok, not_found, set, remove, clear, recovered, embedded } }
 struct WorldResource(World);
 #[rustler::resource_impl]
 impl rustler::Resource for WorldResource {}
@@ -303,6 +303,26 @@ fn find_spawn<'a>(env:Env<'a>,resource:ResourceArc<WorldResource>,p:Term,probe:T
     let p=profile(p)?; let probe=vector(probe)?; let min_center_y=finite(min_center_y)?;
     let found=resource.0.find_spawn(&p,probe,min_center_y);
     Ok(if found.found==1 {(atoms::ok(),tuple(found.state)).encode(env)} else {atoms::not_found().encode(env)})
+}
+
+/// 几何变更拍上的纯几何有界恢复；返回 `{:clear | :recovered | :embedded, state}`。
+#[rustler::nif(schedule = "DirtyCpu")]
+fn recover_geometry(
+    resource:ResourceArc<WorldResource>,
+    p:Term,
+    s:StateTuple,
+    travel_bounds:(Triple,Triple),
+)->NifResult<(Atom,StateTuple)> {
+    let p=profile(p)?;
+    let s=state(s)?;
+    let bounds=online::Aabb{min:vector(travel_bounds.0)?,max:vector(travel_bounds.1)?};
+    let res=resource.0.recover_from_geometry_change(&p,s,bounds);
+    let status=match res.status {
+        x if x==RecoveryStatus::Clear as u32 => atoms::clear(),
+        x if x==RecoveryStatus::Recovered as u32 => atoms::recovered(),
+        _ => atoms::embedded(),
+    };
+    Ok((status,tuple(res.state)))
 }
 
 #[cfg(not(feature = "concurrency-test"))]

@@ -13,10 +13,11 @@ defmodule VoxelRegion.World.Production do
 
   # nil = 这一格的放置记录被清掉；`placed_by` 是按子块嵌套的表（`Canonical.chunk_put/3`）。
   def merge_placed(placed_by, delta),
-    do: Enum.reduce(delta, placed_by, fn
-      {cell, nil}, acc -> chunk_delete(acc, cell)
-      {cell, cid}, acc -> chunk_put(acc, cell, cid)
-    end)
+    do:
+      Enum.reduce(delta, placed_by, fn
+        {cell, nil}, acc -> chunk_delete(acc, cell)
+        {cell, cid}, acc -> chunk_put(acc, cell, cid)
+      end)
 
   # 收据按角色与 World 事务号唯一；创建、日志重放与只读 Replica 使用同一合并语义。
   def merge_food_receipts(receipts, delta),
@@ -24,13 +25,19 @@ defmodule VoxelRegion.World.Production do
 
   # Canonical ownership deltas share the transaction with the actual geometry edit.
   # No-op edits retain identity; nil removes a row on both replay backends.
-  def ownership_metadata(txn,before,state,cells) do
-    Enum.reduce([:placed_by,:macro_owners],txn,fn key,txn ->
-      old = Map.fetch!(before,key)
-      new = Map.fetch!(state,key)
+  def ownership_metadata(txn, before, state, cells) do
+    Enum.reduce([:placed_by, :macro_owners], txn, fn key, txn ->
+      old = Map.fetch!(before, key)
+      new = Map.fetch!(state, key)
       get = if key == :placed_by, do: &chunk_get/2, else: &Map.get/2
-      delta = for cell <- cells, get.(old,cell) != get.(new,cell), into: %{}, do: {cell,get.(new,cell)}
-      if map_size(delta) == 0, do: txn, else: Map.put(txn,key,delta)
+
+      delta =
+        for cell <- cells,
+            get.(old, cell) != get.(new, cell),
+            into: %{},
+            do: {cell, get.(new, cell)}
+
+      if map_size(delta) == 0, do: txn, else: Map.put(txn, key, delta)
     end)
   end
 
@@ -43,19 +50,29 @@ defmodule VoxelRegion.World.Production do
     }
   end
 
-  def drop_table(state, material), do: get_in(state, [Access.key(:properties), Access.key(:materials, %{}), material, "drops"])
+  def drop_table(state, material),
+    do: get_in(state, [Access.key(:properties), Access.key(:materials, %{}), material, "drops"])
 
   # [0, 1) 的确定性骰子；seq + 1 是这一笔事务将要取得的序号。
   def drop_roll(state, {x, y, z}, index) do
     <<n::32, _::binary>> =
-      :crypto.hash(:sha256, <<state.cv::64, state.seq + 1::64, x::64-signed, y::64-signed, z::64-signed, index::16>>)
+      :crypto.hash(
+        :sha256,
+        <<state.cv::64, state.seq + 1::64, x::64-signed, y::64-signed, z::64-signed, index::16>>
+      )
 
     n / 4_294_967_296
   end
 
   def build_cost(state, material),
-    do: get_in(state, [Access.key(:properties), Access.key(:materials, %{}), material, "place_units"]) ||
-          @micro * @micro * @micro * state.material_units_per_micro
+    do:
+      get_in(state, [
+        Access.key(:properties),
+        Access.key(:materials, %{}),
+        material,
+        "place_units"
+      ]) ||
+        @micro * @micro * @micro * state.material_units_per_micro
 
   def settle_material(state, cid, material, delta) do
     key = {cid, material}
@@ -67,39 +84,69 @@ defmodule VoxelRegion.World.Production do
 
   def supply_materials(before, {cid, _} = key, quantities) do
     {next, balances, inventory, energy, phase_units} =
-      Enum.reduce(quantities, {before, %{}, %{}, 0.0, 0}, fn {material, units}, {s, balances, inventory, energy, phase_units} ->
+      Enum.reduce(quantities, {before, %{}, %{}, 0.0, 0}, fn {material, units},
+                                                             {s, balances, inventory, energy,
+                                                              phase_units} ->
         balance = Map.get(s.material_balances, {cid, material}, 0)
         {s, paid} = settle_material(s, cid, material, units)
+
         if phase_material?(s, material) do
           m = s.properties.materials[material]
           # 供给指定相态与完整度：环境温度限定在该相态的转变点一侧，
           # 例如液态岩浆和固态冰，新增焓随供给事务记账。
-          temperature = if Phase.liquid?(material),
-            do: max(Phases.phase_ambient(s), m["phase_transition_kelvin"]),
-            else: min(Phases.phase_ambient(s), m["phase_transition_kelvin"])
+          temperature =
+            if Phase.liquid?(material),
+              do: max(Phases.phase_ambient(s), m["phase_transition_kelvin"]),
+              else: min(Phases.phase_ambient(s), m["phase_transition_kelvin"])
+
           added = Phase.energy(%{material: material}, units / liquid_capacity(s), m, temperature)
           {e, i} = Phases.inventory_phase(before, cid, material, balance)
-          {s, Map.merge(balances, paid.material_balances), Map.put(inventory, {cid, material}, {e + added, i + units}), energy + added, phase_units + units}
+
+          {s, Map.merge(balances, paid.material_balances),
+           Map.put(inventory, {cid, material}, {e + added, i + units}), energy + added,
+           phase_units + units}
         else
           {s, Map.merge(balances, paid.material_balances), inventory, energy, phase_units}
         end
       end)
-    thermal = if next.thermal, do: next.thermal
-      |> Map.update(:phase_authored_energy_j, energy, &(&1 + energy))
-      |> Map.update(:phase_authored_units, phase_units, &(&1 + phase_units)), else: nil
+
+    thermal =
+      if next.thermal,
+        do:
+          next.thermal
+          |> Map.update(:phase_authored_energy_j, energy, &(&1 + energy))
+          |> Map.update(:phase_authored_units, phase_units, &(&1 + phase_units)),
+        else: nil
+
     receipt = %{seq: before.seq + 1, quantities: quantities, phase_energy_j: energy}
-    next = %{next | seq: receipt.seq, thermal: thermal,
-      material_supplies: Map.put(next.material_supplies, key, receipt),
-      phase_inventory: Map.merge(next.phase_inventory, inventory)}
-    txn = %{seq: next.seq, entries: [], coarse: [], material_balances: balances,
-      material_supplies: %{key => receipt}, phase_inventory: inventory, thermal: thermal}
+
+    next = %{
+      next
+      | seq: receipt.seq,
+        thermal: thermal,
+        material_supplies: Map.put(next.material_supplies, key, receipt),
+        phase_inventory: Map.merge(next.phase_inventory, inventory)
+    }
+
+    txn = %{
+      seq: next.seq,
+      entries: [],
+      coarse: [],
+      material_balances: balances,
+      material_supplies: %{key => receipt},
+      phase_inventory: inventory,
+      thermal: thermal
+    }
+
     case Log.append_log(before, next, txn, :operator) do
       :ok ->
         next = Log.remember_entry(next, txn)
         Observation.fanout(next, txn)
         Observation.fanout_canonical(next, txn, [], [], before)
         {:reply, {:ok, next.seq}, next}
-      {:error, reason} -> {:reply, {:error, reason}, before}
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, before}
     end
   end
 
@@ -115,14 +162,28 @@ defmodule VoxelRegion.World.Production do
         {:reply, {:error, :replayed_build}, before}
 
       true ->
-        result = cond do
-          request.action == 4 -> craft(before, actor, request)
-          request.action == 5 -> consume(before, actor, request)
-          VoxelRegion.Access.authorize_cells({:character, actor.cid}, before.protection, [request.coord], :character_intent) != :ok ->
-            {:error, :protected_region}
-          request.action in [2,3] -> Liquids.transfer_liquid(before, actor, request)
-          true -> build_material(before, actor, request)
-        end
+        result =
+          cond do
+            request.action == 4 ->
+              craft(before, actor, request)
+
+            request.action == 5 ->
+              consume(before, actor, request)
+
+            VoxelRegion.Access.authorize_cells(
+              {:character, actor.cid},
+              before.protection,
+              [request.coord],
+              :character_intent
+            ) != :ok ->
+              {:error, :protected_region}
+
+            request.action in [2, 3] ->
+              Liquids.transfer_liquid(before, actor, request)
+
+            true ->
+              build_material(before, actor, request)
+          end
 
         if match?({:error, {:pages_missing, _}}, result) do
           {:reply, result, before}
@@ -174,7 +235,10 @@ defmodule VoxelRegion.World.Production do
       not Map.has_key?(product, "recipe_inputs") or material not in state.production_materials ->
         {:error, :unknown_recipe}
 
-      Enum.any?(product["recipe_inputs"], &(balance_state(state, cid, &1["material_id"]).balance < &1["units"])) ->
+      Enum.any?(
+        product["recipe_inputs"],
+        &(balance_state(state, cid, &1["material_id"]).balance < &1["units"])
+      ) ->
         {:error, :insufficient_material}
 
       true ->
@@ -193,23 +257,35 @@ defmodule VoxelRegion.World.Production do
     materials = Enum.sort(state.production_materials)
 
     eat =
-      for material <- materials, {:ok, %{units: units}} <- [consumable(state, cid, material)],
-        do: %{material: material, name: display_name(state, material), units: units}
+      for material <- materials,
+          {:ok, %{units: units}} <- [consumable(state, cid, material)],
+          do: %{material: material, name: display_name(state, material), units: units}
 
     craft =
-      for material <- materials, {:ok, product} <- [craftable(state, cid, material)],
-        do: %{
-          material: material,
-          name: product["display_name"],
-          inputs: Enum.map(product["recipe_inputs"], &%{material: &1["material_id"], units: &1["units"]}),
-          units: product["recipe_units"]
-        }
+      for material <- materials,
+          {:ok, product} <- [craftable(state, cid, material)],
+          do: %{
+            material: material,
+            name: product["display_name"],
+            inputs:
+              Enum.map(
+                product["recipe_inputs"],
+                &%{material: &1["material_id"], units: &1["units"]}
+              ),
+            units: product["recipe_units"]
+          }
 
     %{seq: state.seq, eat: eat, craft: craft}
   end
 
   defp display_name(state, material),
-    do: get_in(state, [Access.key(:properties), Access.key(:materials, %{}), material, "display_name"])
+    do:
+      get_in(state, [
+        Access.key(:properties),
+        Access.key(:materials, %{}),
+        material,
+        "display_name"
+      ])
 
   # 全局系统功能（身体闭环 H1）：进食 = 生产意图 action 5，material = 可食材料（目录“可食”轴 food），一次吃一株 = place_units。
   # 余额足额才扣一株（`consumable/3`）；food_ledger 记累计吃掉的单位，营养收据与扣料同笔持久化。
@@ -223,18 +299,37 @@ defmodule VoxelRegion.World.Production do
         {state, paid} = settle_material(before, actor.cid, request.material, -units)
         ledger = Map.update(state.food_ledger, request.material, units, &(&1 + units))
         seq = before.seq + 1
-        receipts = %{actor.cid => %{seq => %{protein_g: food["protein_g"], energy_j: food["energy_j"]}}}
-        next = %{state | seq: seq, food_ledger: ledger,
-          food_receipts: merge_food_receipts(state.food_receipts, receipts)}
-        txn = %{seq: next.seq, entries: [], coarse: [], material_balances: paid.material_balances,
-          food_ledger: ledger, food_receipts: receipts}
+
+        receipts = %{
+          actor.cid => %{seq => %{protein_g: food["protein_g"], energy_j: food["energy_j"]}}
+        }
+
+        next = %{
+          state
+          | seq: seq,
+            food_ledger: ledger,
+            food_receipts: merge_food_receipts(state.food_receipts, receipts)
+        }
+
+        txn = %{
+          seq: next.seq,
+          entries: [],
+          coarse: [],
+          material_balances: paid.material_balances,
+          food_ledger: ledger,
+          food_receipts: receipts
+        }
 
         case Log.append_log(before, next, txn, {:character, actor.cid}) do
           :ok ->
             next = Log.remember_entry(next, txn)
             Observation.fanout(next, txn)
             Observation.fanout_canonical(next, txn, [], [], before)
-            Logger.info("voxel_consume seq=#{next.seq} cid=#{actor.cid} material=#{request.material} units=#{units} protein_g=#{food["protein_g"]} energy_j=#{food["energy_j"]}")
+
+            Logger.info(
+              "voxel_consume seq=#{next.seq} cid=#{actor.cid} material=#{request.material} units=#{units} protein_g=#{food["protein_g"]} energy_j=#{food["energy_j"]}"
+            )
+
             {:ok, next}
 
           error ->
@@ -247,7 +342,13 @@ defmodule VoxelRegion.World.Production do
   # 输入全部足额（`craftable/3`）才整笔扣减、产物入库；合成账 craft_ledger 记各材料累计净变化。拆掉产物只返还产物本身（不可拆回原料）。
   def craft(before, actor, request) do
     with {:ok, product} <- craftable(before, actor.cid, request.material) do
-      delta = Map.put(Map.new(product["recipe_inputs"], &{&1["material_id"], -&1["units"]}), request.material, product["recipe_units"])
+      delta =
+        Map.put(
+          Map.new(product["recipe_inputs"], &{&1["material_id"], -&1["units"]}),
+          request.material,
+          product["recipe_units"]
+        )
+
       convert(before, actor, delta, "voxel_craft", "product=#{request.material}")
     end
   end
@@ -261,7 +362,13 @@ defmodule VoxelRegion.World.Production do
 
   def sort(before, actor, request) do
     with {:ok, _tool, ore} <- sortable(before, actor, request) do
-      delta = Map.put(Map.new(ore["composition"], &{&1["material_id"], &1["units"]}), request.material, -before.material_units_per_micro)
+      delta =
+        Map.put(
+          Map.new(ore["composition"], &{&1["material_id"], &1["units"]}),
+          request.material,
+          -before.material_units_per_micro
+        )
+
       convert(before, actor, delta, "voxel_sort", "ore=#{request.material}")
     end
   end
@@ -271,10 +378,17 @@ defmodule VoxelRegion.World.Production do
     ore = Map.get(state.properties.materials, request.material, %{})
 
     cond do
-      not match?(%{"action" => "ore.sort"}, tool) -> {:error, :invalid_tool}
-      not Map.has_key?(ore, "composition") or request.material not in state.production_materials -> {:error, :not_sortable}
-      balance_state(state, actor.cid, request.material).balance < state.material_units_per_micro -> {:error, :insufficient_material}
-      true -> {:ok, tool, ore}
+      not match?(%{"action" => "ore.sort"}, tool) ->
+        {:error, :invalid_tool}
+
+      not Map.has_key?(ore, "composition") or request.material not in state.production_materials ->
+        {:error, :not_sortable}
+
+      balance_state(state, actor.cid, request.material).balance < state.material_units_per_micro ->
+        {:error, :insufficient_material}
+
+      true ->
+        {:ok, tool, ore}
     end
   end
 
@@ -286,9 +400,20 @@ defmodule VoxelRegion.World.Production do
         {s, Map.merge(balances, paid.material_balances)}
       end)
 
-    ledger = Enum.reduce(delta, state.craft_ledger, fn {material, units}, l -> Map.update(l, material, units, &(&1 + units)) end)
+    ledger =
+      Enum.reduce(delta, state.craft_ledger, fn {material, units}, l ->
+        Map.update(l, material, units, &(&1 + units))
+      end)
+
     next = %{state | seq: before.seq + 1, craft_ledger: ledger}
-    txn = %{seq: next.seq, entries: [], coarse: [], material_balances: balances, craft_ledger: ledger}
+
+    txn = %{
+      seq: next.seq,
+      entries: [],
+      coarse: [],
+      material_balances: balances,
+      craft_ledger: ledger
+    }
 
     case Log.append_log(before, next, txn, {:character, actor.cid}) do
       :ok ->
@@ -340,7 +465,9 @@ defmodule VoxelRegion.World.Production do
         {%{outcome: :no_material, cell: cell, roll: roll}, state}
 
       true ->
-        {material, form} = Enum.at(candidates, floor(drop_roll(state, cell, 1) * length(candidates)))
+        {material, form} =
+          Enum.at(candidates, floor(drop_roll(state, cell, 1) * length(candidates)))
+
         facts = %{cell: cell, roll: roll, material: material, units: eighth}
 
         case drop_cell(state, cid, cell, material, form) do
@@ -354,8 +481,11 @@ defmodule VoxelRegion.World.Production do
                 else: death_place(state, cid, target, material)
 
             case committed do
-              {:ok, next} -> {Map.merge(facts, %{outcome: :dropped, target: target, seq: next.seq}), next}
-              {:error, reason} -> {Map.merge(facts, %{outcome: :rejected, target: target, reason: reason}), state}
+              {:ok, next} ->
+                {Map.merge(facts, %{outcome: :dropped, target: target, seq: next.seq}), next}
+
+              {:error, reason} ->
+                {Map.merge(facts, %{outcome: :rejected, target: target, reason: reason}), state}
             end
         end
     end
@@ -371,18 +501,24 @@ defmodule VoxelRegion.World.Production do
   end
 
   def drop_cell(state, cid, {x, y, z}, material, form) do
-    offsets = Enum.sort_by(for(dx <- -1..1, dy <- -1..1, dz <- -1..1, do: {dx, dy, dz}),
-      fn {dx, dy, dz} -> {dx * dx + dy * dy + dz * dz, dy, dx, dz} end)
+    offsets =
+      Enum.sort_by(
+        for(dx <- -1..1, dy <- -1..1, dz <- -1..1, do: {dx, dy, dz}),
+        fn {dx, dy, dz} -> {dx * dx + dy * dy + dz * dz, dy, dx, dz} end
+      )
 
     Enum.reduce_while(offsets, {nil, state}, fn {dx, dy, dz}, {nil, s} ->
       c = {x + dx, y + dy, z + dz}
 
-      if VoxelRegion.Access.writable?({:character, cid}, s.protection, [c]) and not Map.has_key?(s.refined, c) and
+      if VoxelRegion.Access.writable?({:character, cid}, s.protection, [c]) and
+           not Map.has_key?(s.refined, c) and
            (form == :place or Liquids.liquid_inside?(c, s.liquid_bounds)) do
         case cell_value(s, 0, c) do
           {:ok, {0, _}, s} ->
-            if form == :pour or match?({:ok, _}, plant_support(s, %{material: material, coord: c})),
-              do: {:halt, {c, s}}, else: {:cont, {nil, s}}
+            if form == :pour or
+                 match?({:ok, _}, plant_support(s, %{material: material, coord: c})),
+               do: {:halt, {c, s}},
+               else: {:cont, {nil, s}}
 
           {_, _, s} ->
             {:cont, {nil, s}}
@@ -395,72 +531,130 @@ defmodule VoxelRegion.World.Production do
 
   def death_place(state, cid, cell, material) do
     {state, settlement} = settle_material(state, cid, material, -build_cost(state, material))
-    Edits.apply_batch(state, {:character, cid}, [{cell, material}], false, Map.put(settlement, :placed, %{cell => cid}))
+
+    Edits.apply_batch(
+      state,
+      {:character, cid},
+      [{cell, material}],
+      false,
+      Map.put(settlement, :placed, %{cell => cid})
+    )
   end
 
   def build_material(before, actor, request) do
-          with :ok <-
-                 if(request.action == 1 and not Phase.liquid?(request.material) and request.material in before.production_materials,
-                   do: :ok,
-                   else: {:error, :unknown_resource}
+    with :ok <-
+           if(
+             request.action == 1 and not Phase.liquid?(request.material) and
+               request.material in before.production_materials,
+             do: :ok,
+             else: {:error, :unknown_resource}
+           ),
+         # 只有带射程的工具能放置（徒手分选 ore.sort 没有射程，回 invalid_tool）。
+         range when is_number(range) <-
+           VoxelRegion.World.Tools.tool_range(before, request.tool_id),
+         :ok <- build_reach(actor.eye, request.coord, range),
+         :ok <-
+           if(
+             balance_state(before, actor.cid, request.material).balance >=
+               build_cost(before, request.material),
+             do: :ok,
+             else: {:error, :insufficient_material}
+           ),
+         :ok <-
+           if(
+             phase_material?(before, request.material) and
+               elem(
+                 Phases.inventory_phase(
+                   before,
+                   actor.cid,
+                   request.material,
+                   balance_state(before, actor.cid, request.material).balance
                  ),
-               # 只有带射程的工具能放置（徒手分选 ore.sort 没有射程，回 invalid_tool）。
-               range when is_number(range) <- VoxelRegion.World.Tools.tool_range(before, request.tool_id),
-               :ok <- build_reach(actor.eye, request.coord, range),
-               :ok <-
-                 if(
-                   balance_state(before, actor.cid, request.material).balance >= build_cost(before, request.material),
-                   do: :ok,
-                   else: {:error, :insufficient_material}
-                 ),
-               :ok <- if(phase_material?(before,request.material) and
-                   elem(Phases.inventory_phase(before,actor.cid,request.material,balance_state(before,actor.cid,request.material).balance),1)<=0,
-                 do: {:error,:broken_material},else: :ok),
-               false <- Map.has_key?(before.refined, request.coord),
-               {:ok, {old, _}, state} <- cell_value(before, 0, request.coord),
-               {:ok, state} <- plant_support(state, request),
-               {:ok, state, displaced, displacement} <- displace_for_build(state, request.coord, old),
-               :ok <- VoxelRegion.World.CircuitAdmission.macro(before, state, request.coord, request.material,
-                 actor.cid, state.circuit_component_limit) do
-            {state, settlement} =
-              settle_material(
-                state,
-                actor.cid,
-                request.material,
-                -build_cost(state, request.material)
-              )
+                 1
+               ) <= 0, do: {:error, :broken_material}, else: :ok),
+         false <- Map.has_key?(before.refined, request.coord),
+         {:ok, {old, _}, state} <- cell_value(before, 0, request.coord),
+         :ok <-
+           VoxelRegion.World.BodyAdmission.check_macro(actor, request.coord, request.material),
+         {:ok, state} <- plant_support(state, request),
+         {:ok, state, displaced, displacement} <- displace_for_build(state, request.coord, old),
+         :ok <-
+           VoxelRegion.World.CircuitAdmission.macro(
+             before,
+             state,
+             request.coord,
+             request.material,
+             actor.cid,
+             state.circuit_component_limit
+           ) do
+      {state, settlement} =
+        settle_material(
+          state,
+          actor.cid,
+          request.material,
+          -build_cost(state, request.material)
+        )
 
-            # 溯源：这一格是 actor 花自己的材料放下的。
-            settlement = settlement |> Map.put(:placed, %{request.coord => actor.cid})
-              |> Map.merge(Observation.operation_metadata(before,actor,request,2,%{material: request.material,micro: Observation.center_micro(request.coord)}))
+      # 溯源：这一格是 actor 花自己的材料放下的。
+      settlement =
+        settlement
+        |> Map.put(:placed, %{request.coord => actor.cid})
+        |> Map.merge(
+          Observation.operation_metadata(before, actor, request, 2, %{
+            material: request.material,
+            micro: Observation.center_micro(request.coord)
+          })
+        )
 
-            if phase_material?(state,request.material) do
-              cost=liquid_capacity(state)
-              balance=balance_state(before,actor.cid,request.material).balance
-              carried=Phases.inventory_phase(before,actor.cid,request.material,balance)
-              {portion,remaining}=Phase.transfer({0,0},carried,balance,cost,:pour)
-              inventory=%{{actor.cid,request.material}=>remaining}
-              state=%{state | phase_inventory: Map.merge(state.phase_inventory,inventory)}
-              # Inventory Ice stays solid; any later thermal phase completion is ordinary simulation.
-              Edits.apply_batch(state,{:character,actor.cid},displaced++[{request.coord,request.material}],false,Map.merge(settlement,%{
-                liquid_changes: Map.put(displacement.liquid_changes,request.coord,cost),
-                phase_values: Map.put(displacement.phase_values,request.coord,portion),phase_inventory: inventory}))
-            else
-              Edits.apply_batch(state, {:character, actor.cid}, displaced++[{request.coord, request.material}], false, Map.merge(settlement,displacement))
-            end
-          else
-            true -> {:error, :occupied}
-            {:ok, _, _} -> {:error, :occupied}
-            {:error, reason} -> {:error, reason}
-          end
+      if phase_material?(state, request.material) do
+        cost = liquid_capacity(state)
+        balance = balance_state(before, actor.cid, request.material).balance
+        carried = Phases.inventory_phase(before, actor.cid, request.material, balance)
+        {portion, remaining} = Phase.transfer({0, 0}, carried, balance, cost, :pour)
+        inventory = %{{actor.cid, request.material} => remaining}
+        state = %{state | phase_inventory: Map.merge(state.phase_inventory, inventory)}
+        # Inventory Ice stays solid; any later thermal phase completion is ordinary simulation.
+        Edits.apply_batch(
+          state,
+          {:character, actor.cid},
+          displaced ++ [{request.coord, request.material}],
+          false,
+          Map.merge(settlement, %{
+            liquid_changes: Map.put(displacement.liquid_changes, request.coord, cost),
+            phase_values: Map.put(displacement.phase_values, request.coord, portion),
+            phase_inventory: inventory
+          })
+        )
+      else
+        Edits.apply_batch(
+          state,
+          {:character, actor.cid},
+          displaced ++ [{request.coord, request.material}],
+          false,
+          Map.merge(settlement, displacement)
+        )
+      end
+    else
+      true -> {:error, :occupied}
+      {:ok, _, _} -> {:error, :occupied}
+      {:error, reason} -> {:error, reason}
+    end
   end
 
   # 地面花草只能种在草、苔或土上；其余材料不看下方。
   def plant_support(state, %{material: material, coord: {x, y, z}}) when material in 32..39 do
     case cell_value(state, 0, {x, y - 1, z}) do
-      {:ok, {below, _}, state} when below in [1, 3, 7] -> if(is_map_key(state.refined, {x, y - 1, z}), do: {:error, :unsupported}, else: {:ok, state})
-      {:ok, _, _} -> {:error, :unsupported}
-      {:error, reason, _} -> {:error, reason}
+      {:ok, {below, _}, state} when below in [1, 3, 7] ->
+        if(is_map_key(state.refined, {x, y - 1, z}),
+          do: {:error, :unsupported},
+          else: {:ok, state}
+        )
+
+      {:ok, _, _} ->
+        {:error, :unsupported}
+
+      {:error, reason, _} ->
+        {:error, reason}
     end
   end
 
@@ -468,24 +662,40 @@ defmodule VoxelRegion.World.Production do
 
   # 先形成完整不可变计划，再与扣料及实体放置共同提交；拒绝时不留下部分排液。
   def displace_for_build(state, _cell, 0),
-    do: {:ok,state,[],%{liquid_changes: %{},phase_values: %{}}}
+    do: {:ok, state, [], %{liquid_changes: %{}, phase_values: %{}}}
+
   # 地面花草可被替换：建造直接覆盖，不产生排液。
   def displace_for_build(state, _cell, material) when material in 32..39,
-    do: {:ok,state,[],%{liquid_changes: %{},phase_values: %{}}}
+    do: {:ok, state, [], %{liquid_changes: %{}, phase_values: %{}}}
+
   def displace_for_build(state, cell, material) do
-    if Phase.liquid?(material) and Liquids.liquid_enabled?(state) and Liquids.liquid_inside?(cell,state.liquid_bounds) do
-      cells = cell |> then(&Liquid.neighborhood([&1])) |> Enum.filter(&Liquids.liquid_inside?(&1,state.liquid_bounds))
-      {open,water,state} = Liquids.liquid_cells(state,cells,material)
+    if Phase.liquid?(material) and Liquids.liquid_enabled?(state) and
+         Liquids.liquid_inside?(cell, state.liquid_bounds) do
+      cells =
+        cell
+        |> then(&Liquid.neighborhood([&1]))
+        |> Enum.filter(&Liquids.liquid_inside?(&1, state.liquid_bounds))
+
+      {open, water, state} = Liquids.liquid_cells(state, cells, material)
       # 建造排液不排进持有者不同的格。
-      with {:ok,changes,flows} <- Liquid.displace(water,cell,liquid_capacity(state),state.liquid_bounds,
-             &(Map.fetch!(open,&1) and Protection.same_holder?(state.protection,cell,&1))) do
-        {values,state} = Phases.phase_values(state,Map.keys(changes))
-        values = if Phases.finite_enabled?(state),do: Phase.transport(values,water,flows),else: %{}
-        edits = for {to,_} <- changes,to != cell,do: {to,material}
-        {:ok,state,edits,%{liquid_changes: changes,phase_values: values}}
+      with {:ok, changes, flows} <-
+             Liquid.displace(
+               water,
+               cell,
+               liquid_capacity(state),
+               state.liquid_bounds,
+               &(Map.fetch!(open, &1) and Protection.same_holder?(state.protection, cell, &1))
+             ) do
+        {values, state} = Phases.phase_values(state, Map.keys(changes))
+
+        values =
+          if Phases.finite_enabled?(state), do: Phase.transport(values, water, flows), else: %{}
+
+        edits = for {to, _} <- changes, to != cell, do: {to, material}
+        {:ok, state, edits, %{liquid_changes: changes, phase_values: values}}
       end
     else
-      {:error,:occupied}
+      {:error, :occupied}
     end
   end
 

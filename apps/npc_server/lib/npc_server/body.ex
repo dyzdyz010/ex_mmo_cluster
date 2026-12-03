@@ -213,6 +213,8 @@ defmodule NpcServer.Body do
        confirmed_yaw: 0,
        position: nil,
        velocity: {0.0, 0.0, 0.0},
+       # 运动层权威嵌入状态（Player 在状态跃迁时推送 `{:mmo_embedded, identity, bool}`）；供 move_to / Route / Brain 优先消费。
+       embedded: false,
        # 已送出、权威还没处理的帧：[{seq, 是否带方向}]；限速用它推算这些帧生效后的速度。
        inflight: [],
        tick: 0,
@@ -333,6 +335,7 @@ defmodule NpcServer.Body do
         confirmed_yaw: 0,
         position: nil,
         velocity: {0.0, 0.0, 0.0},
+        embedded: false,
         inflight: [],
         processed: 0,
         # 新会话的 Player 入场时会再发一份。
@@ -386,6 +389,7 @@ defmodule NpcServer.Body do
       Map.take(state, [
         :position,
         :tick,
+        :embedded,
         :move,
         :world,
         :entities,
@@ -534,6 +538,7 @@ defmodule NpcServer.Body do
       state
       | position: relocate.state.position,
         velocity: relocate.state.velocity,
+        embedded: false,
         inflight: []
     }
 
@@ -565,6 +570,31 @@ defmodule NpcServer.Body do
     }
 
     {:noreply, %{state | speed_scale: speed_scale}}
+  end
+
+  # 1b 运动层权威嵌入状态推送（Player 在状态跃迁/入场/移交激活时发给同集群 NPC Body）：
+  # 进入 embedded 时立刻以 :start_embedded 终止在途 move_to，避免空跑 180 拍才报 :stuck。
+  def handle_info(
+        {:mmo_embedded, identity, embedded},
+        %{identity: identity} = state
+      )
+      when is_boolean(embedded) do
+    state = %{state | embedded: embedded}
+
+    case {embedded, state.move} do
+      {true, %{verb: :move_to} = move} ->
+        diag = %{
+          authority_embedded: true,
+          position: state.position,
+          target: move.target,
+          embedded_cells: []
+        }
+
+        {:noreply, reject_move(state, :start_embedded, diag)}
+
+      _ ->
+        {:noreply, state}
+    end
   end
 
   # 台词自带权威发言人身份，不依赖 EntityEnter 的到达顺序；本人回声不作为外界唤醒。
@@ -740,6 +770,9 @@ defmodule NpcServer.Body do
       {:no_path, diagnostic} ->
         {:noreply, reject_move(state, :no_path, diagnostic)}
 
+      {:start_embedded, diagnostic} ->
+        {:noreply, reject_move(state, :start_embedded, diagnostic)}
+
       # 取盒时会话的 Player 已退出（执行进程的退出规则）。
       {:error, reason} ->
         {:noreply, reject_move(state, reason)}
@@ -868,6 +901,7 @@ defmodule NpcServer.Body do
         position: session.position,
         yaw: session.yaw,
         grounded: session.grounded,
+        embedded: state.embedded,
         processed_input_seq: state.processed,
         body_state: state.body_state,
         caster: state.caster
@@ -964,7 +998,14 @@ defmodule NpcServer.Body do
         {%{state | move: %{move | zero_from: max(state.sent, due) + 1}}, {0, 0, state.yaw}, 0.0}
 
       state.tick - since > @stall_ticks ->
-        {reject_move(%{state | move: move}, :stuck), {0, 0, state.yaw}, 0.0}
+        diag = %{
+          position: state.position,
+          target: move.target,
+          waypoint: target,
+          stalled_ticks: state.tick - since
+        }
+
+        {reject_move(%{state | move: move}, :stuck, diag), {0, 0, state.yaw}, 0.0}
 
       true ->
         # 从“已送帧生效时”的预计位置瞄准，抵消送帧提前量带来的转向滞后。
@@ -1199,7 +1240,8 @@ defmodule NpcServer.Body do
           goal_y: goal_y,
           step: floor(profile.step_height),
           height: Context.clearance(profile),
-          radius: profile.radius
+          radius: profile.radius,
+          embedded: state.embedded
         }
 
         send(
@@ -1499,12 +1541,12 @@ defmodule NpcServer.Body do
   defp read_call(%{position: position, profile: %{} = profile}, %{verb: :survey} = command),
     do: Perception.prepare(position, command, Context.clearance(profile))
 
-  # 路线查询：起点是身体的权威位置，台阶 / 身高 / 步速取自权威下发的移动 profile（同 move_to）。
+  # 路线查询：起点是身体的权威位置，台阶 / 身高 / 步速取自权威下发的移动 profile（同 move_to），并透传运动层权威 embedded 事实。
   defp read_call(
-         %{position: {_, _, _} = position, profile: %{} = profile},
+         %{position: {_, _, _} = position, profile: %{} = profile, embedded: embedded},
          %{verb: :find_route} = command
        ),
-       do: Route.prepare(position, profile, command)
+       do: Route.prepare(position, profile, command, embedded: embedded)
 
   defp read_call(_state, %{verb: :find_route}), do: nil
 
@@ -1741,25 +1783,39 @@ defmodule NpcServer.Body do
           into: %{},
           do: {List.to_tuple(row.cell), kind}
 
-    # 起点是身体的权威位置：落不到站立格（站在细化格空着的部分或它上面）也从这里出发，不因网格保守而判成哪儿都去不了
-    # （run06：起点是自己放的面板格，对任何目标 no_path，建设者两次永久卡死）。
-    case Path.find(grid, start, goal, goal_y, plan.step, plan.height, trusted_start: true) do
-      {:ok, cells} ->
-        {:ok, Path.smooth(grid, plan.from, sy, cells, target, plan.radius, plan.height)}
+    # 起点是身体的权威位置：优先消费运动层权威 embedded 事实，同时保留 2a 实心宏格嵌入检测；
+    # 细化格（walk_kind == nil，不在 grid 中）在权威未嵌入时仍保留 run06 对细化面板空隙的 trusted_start 兼容。
+    authority_embedded = Map.get(plan, :embedded, false)
+    embedded = Path.embedded_cells(grid, plan.from, sy, plan.radius, plan.height)
 
-      :no_path ->
-        # 只用本次寻路快照解释拒绝，不重查世界、不另算一条替代路径。
-        {:no_path,
-         %{
-           seq: snapshot.seq,
-           start: start,
-           goal: {gx, goal_y, gz},
-           goal_position:
-             if(goal_y != nil, do: Path.position(grid, {gx, goal_y, gz}, plan.height))
-         }}
+    if authority_embedded or embedded != [] do
+      {:start_embedded,
+       %{
+         seq: snapshot.seq,
+         start: start,
+         position: plan.from,
+         authority_embedded: authority_embedded,
+         embedded_cells: embedded
+       }}
+    else
+      case Path.find(grid, start, goal, goal_y, plan.step, plan.height, trusted_start: true) do
+        {:ok, cells} ->
+          {:ok, Path.smooth(grid, plan.from, sy, cells, target, plan.radius, plan.height)}
 
-      error ->
-        error
+        :no_path ->
+          # 只用本次寻路快照解释拒绝，不重查世界、不另算一条替代路径。
+          {:no_path,
+           %{
+             seq: snapshot.seq,
+             start: start,
+             goal: {gx, goal_y, gz},
+             goal_position:
+               if(goal_y != nil, do: Path.position(grid, {gx, goal_y, gz}, plan.height))
+           }}
+
+        error ->
+          error
+      end
     end
   end
 

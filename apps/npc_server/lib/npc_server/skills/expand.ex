@@ -61,8 +61,8 @@ defmodule NpcServer.Skills.Expand do
   alias VoxelRegion.{Phase, Spatial, World}
 
   @metrics %{request_count: 0, jev_request_count: 0}
-  # prefab_place / place 被这些原因拒绝 = 这块地此刻放不下（被人抢先占了、够不着、出了部署编辑盒、在保护区），换下一个候选。
-  @refused [:occupied, :out_of_reach, :out_of_bounds, :protected_region]
+  # prefab_place / place 被这些原因拒绝 = 这块地此刻放不下（被人抢先占了、撞到角色身体、够不着、出了部署编辑盒、在保护区），换下一个候选。
+  @refused [:occupied, :occupied_by_body, :out_of_reach, :out_of_bounds, :protected_region]
   # 这些跳过原因 = 地块本可成立，只是此刻走不到、够不着或附近采不到料（终态 no_reachable_site）；其余跳过原因是地块不成立。
   @unreachable Skill.unreachable() ++ [:out_of_reach, :insufficient_material]
   # 足迹内地表高差不超过这么多格才平整（站位离目标地面也不超过它）。

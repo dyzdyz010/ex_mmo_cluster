@@ -28,6 +28,7 @@ defmodule SceneServer.Movement.FrostMovementTest do
     defdelegate set_chunks(world, operations), to: Physics
     defdelegate query_bounds(profile, state, impulse_dv_bound), to: Physics
     defdelegate constrain_travel(previous, next, travel), to: Physics
+    defdelegate recover_geometry(world, profile, state, travel), to: Physics
 
     def step_characters(world, profile, inputs) do
       send(self(), {:stepped, profile, inputs})

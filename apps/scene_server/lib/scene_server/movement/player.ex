@@ -53,7 +53,8 @@ defmodule SceneServer.Movement.Player do
     :life_generation,
     :effect_receipts,
     :tool_action,
-    :teleported_at_us
+    :teleported_at_us,
+    :embedded
   ]
 
   @push_attribution_ttl_ticks 600
@@ -253,6 +254,11 @@ defmodule SceneServer.Movement.Player do
         tick: 0,
         physics_steps: 0,
         step_us: 0,
+        # 1b 几何变更触发有界恢复与显式嵌入状态：仅在 collision_revision 变化拍调用 recover_geometry，
+        # 无合格解时冻结普通步进并清零速度，保留输入 ACK、碰撞更新与重定位契约。
+        embedded: false,
+        recovery_checks: 0,
+        recoveries: 0,
         rejected_inputs: 0,
         old_identity: 0,
         substitutions: 0,
@@ -634,16 +640,20 @@ defmodule SceneServer.Movement.Player do
               "voxim_gm_teleport entity=#{state.id} probe=#{inspect(probe)} from=#{inspect(state.state.position)} to=#{inspect(position)}"
             )
 
-            {:reply, {:ok, position},
-             %{
-               state
-               | state: %{
-                   state.state
-                   | position: position,
-                     velocity: velocity,
-                     grounded: grounded
-                 }
-             }}
+            next_state =
+              %{
+                state
+                | state: %{
+                    state.state
+                    | position: position,
+                      velocity: velocity,
+                      grounded: grounded
+                  },
+                  embedded: false
+              }
+              |> maybe_notify_embedded(state.embedded, :gm_teleport)
+
+            {:reply, {:ok, position}, next_state}
 
           :outside ->
             {:reply, {:error, :outside_collision_window}, state}
@@ -673,6 +683,7 @@ defmodule SceneServer.Movement.Player do
       |> register_body_contact()
       |> advance()
       |> publish()
+      |> sync_embedded_to_controller()
       # 移交后的新 owner 在激活时接替在场（旧 owner seal 时已推 :absent；World 按 pid 登记，先后无关）。
       |> push_presence(:present)
 
@@ -1987,8 +1998,12 @@ defmodule SceneServer.Movement.Player do
       # 用于消除客户端预测超前 lead_ticks (133 ms) 导致的移动/急停平行射线偏移；静止时仅含 [eye]。
       aim_eyes: aim_eyes,
       position: {x, y, z},
-      # 该确认位置对应的模拟 tick；只进 voxel_area_tool 观察日志。
+      profile: state.config.profile,
+      scene: state.scene,
+      # 该确认位置对应的模拟 tick；只进 voxel_area_tool 与身体准入观察日志。
       sim_tick: state.simulation_tick,
+      # 运动层权威嵌入状态：几何变更无合格脱嵌解时为 true，供下游 Body/Route 优先消费。
+      embedded: state.embedded,
       # 已确认姿态的 yaw（canonical Y-up 量化角）；战斗招式据此复核出招朝向（World.AreaTool）。
       yaw: state.state.yaw,
       feet: {x, y - state.config.profile.half_height, z},
@@ -2008,6 +2023,8 @@ defmodule SceneServer.Movement.Player do
   # 绝不信任客户端自报坐标；角色静止且无待处理移动输入时零 NIF 开销、仅返回 [base_eye]。
   @max_aim_predict_ticks 8
   @max_aim_extrapolate_ticks 2
+
+  defp predicted_aim_eyes(%{embedded: true}, base_eye), do: [base_eye]
 
   defp predicted_aim_eyes(
          %{slots: %InputSlots{} = slots, origin: origin, updates: %{world: world}} = state,
@@ -2538,11 +2555,13 @@ defmodule SceneServer.Movement.Player do
     %{
       state
       | state: spawned,
+        embedded: false,
         revive: nil,
         relocate_to: nil,
         relocate_reason: nil,
         teleport_reply: nil
     }
+    |> maybe_notify_embedded(state.embedded, :relocate)
   end
 
   defp relocated(state), do: state
@@ -2606,7 +2625,10 @@ defmodule SceneServer.Movement.Player do
         content_version: state.content_version
       })
 
-      publish(%{state | origin: origin, slots: InputSlots.new(state.identity, origin)})
+      state
+      |> Map.merge(%{origin: origin, slots: InputSlots.new(state.identity, origin)})
+      |> sync_embedded_to_controller()
+      |> publish()
     else
       state
     end
@@ -2659,6 +2681,9 @@ defmodule SceneServer.Movement.Player do
           {movement_apply_tick, movement_factor, input_limit} = movement_scale(state, tick)
           {x, z, action_flags} = input
           profile = state.config.profile_tuple
+          travel = domain_at(state, tick).travel
+          prev_revision = state.simulation_revision
+          prev_embedded = state.embedded
 
           {due_impulses, remaining_impulses} =
             Enum.split_with(state.pending_impulses, &(&1.apply_tick == tick))
@@ -2687,12 +2712,52 @@ defmodule SceneServer.Movement.Player do
             lag_ticks: state.tick - tick
           })
 
-          {us, [{_, result, contacts, energy}]} =
-            :timer.tc(fn ->
-              state.updates.native.step_characters(world, profile, [
-                {state.id, pod(state.state), input, movement_factor, input_limit, nif_impulses}
-              ])
-            end)
+          # 1b：仅在角色首次跨入新碰撞版本（revision != prev_revision）时执行共享核纯几何有界恢复；
+          # 普通无几何变更帧（!prev_embedded 且 revision == prev_revision）零额外 overlap 查询，逐位保持原固定步。
+          {recovery_status, pre_step_pod, recovery_checked?, recovered?} =
+            if revision != prev_revision do
+              {status, recovered_pod} =
+                state.updates.native.recover_geometry(world, profile, pod(state.state), travel)
+
+              if status == :recovered do
+                {new_pos, _v, new_grounded} = recovered_pod
+
+                character_event(state, state, :movement_geometry_recovered, %{
+                  simulation_tick: tick,
+                  collision_revision: revision,
+                  from: Tuple.to_list(state.state.position),
+                  to: Tuple.to_list(new_pos),
+                  grounded: new_grounded
+                })
+              end
+
+              {status, recovered_pod, true, status == :recovered}
+            else
+              if prev_embedded do
+                {:embedded, {state.state.position, {0.0, 0.0, 0.0}, 0}, false, false}
+              else
+                {:clear, pod(state.state), false, false}
+              end
+            end
+
+          {us, result, contacts, energy, constrained, next_embedded} =
+            if recovery_status == :embedded do
+              # 显式 Embedded：冻结普通步进并清零速度，消灭假重力与撞击累积；保留输入 ACK、yaw 更新与碰撞推进。
+              frozen = {state.state.position, {0.0, 0.0, 0.0}, 0}
+              {0, frozen, [], {{0.0, 0.0, 0.0}, 0.0, 0.0, 0.0, 0, 0, 0}, frozen, true}
+            else
+              {step_us, [{_, step_result, step_contacts, step_energy}]} =
+                :timer.tc(fn ->
+                  state.updates.native.step_characters(world, profile, [
+                    {state.id, pre_step_pod, input, movement_factor, input_limit, nif_impulses}
+                  ])
+                end)
+
+              step_constrained =
+                state.updates.native.constrain_travel(pre_step_pod, step_result, travel)
+
+              {step_us, step_result, step_contacts, step_energy, step_constrained, false}
+            end
 
           if state.resume_pending do
             character_event(state, state, :transfer_resumed, %{
@@ -2703,20 +2768,15 @@ defmodule SceneServer.Movement.Player do
           end
 
           state = %{state | resume_pending: false}
-
-          constrained =
-            state.updates.native.constrain_travel(
-              pod(state.state),
-              result,
-              domain_at(state, tick).travel
-            )
-
           next = from_pod(constrained, yaw)
           {_v_pre, impulse_dk, _fric_j, _cap_j, _dropped, _support_seq, _support_n} = energy
 
           state = %{
             state
             | state: next,
+              embedded: next_embedded,
+              recovery_checks: state.recovery_checks + if(recovery_checked?, do: 1, else: 0),
+              recoveries: state.recoveries + if(recovered?, do: 1, else: 0),
               slots: slots,
               simulation_tick: tick,
               simulation_revision: revision,
@@ -2728,6 +2788,8 @@ defmodule SceneServer.Movement.Player do
               pending_impulses: remaining_impulses,
               updates: CollisionUpdates.retire_before(state.updates, tick)
           }
+
+          state = maybe_notify_embedded(state, prev_embedded, :step)
 
           state =
             settle_due_impulses(state, due_impulses, tick, v_before, next.velocity, impulse_dk)
@@ -3194,6 +3256,9 @@ defmodule SceneServer.Movement.Player do
       movement_apply_tick: movement_apply_tick,
       movement_speed: elem(state.config.profile_tuple, 2) * movement_factor,
       collision_revision: state.simulation_revision,
+      embedded: state.embedded,
+      recovery_checks: state.recovery_checks,
+      recoveries: state.recoveries,
       pending_inputs: if(state.slots, do: map_size(state.slots.pending), else: 0),
       pending_spell_requests: map_size(state.spell_requests),
       processed_input_seq: if(state.slots, do: state.slots.processed_input_seq, else: 0),
@@ -3415,6 +3480,29 @@ defmodule SceneServer.Movement.Player do
 
     state
   end
+
+  # 1b：权威 embedded 状态跃迁时打结构化日志，并仅向同集群无头 NPC 控制器（kind == 1）推送权威事实；
+  # 玩家客户端（kind == 0）由 UE MmoPrediction 经同一共享 Rust 核按 apply_tick 锁步推导，不改动线协议字节。
+  defp maybe_notify_embedded(%{embedded: same} = state, same, _source), do: state
+
+  defp maybe_notify_embedded(state, _previous, source) do
+    character_event(state, state, :movement_embedded, %{
+      embedded: state.embedded,
+      source: source,
+      simulation_tick: state.simulation_tick,
+      collision_revision: state.simulation_revision,
+      position: if(state.state, do: Tuple.to_list(state.state.position), else: nil)
+    })
+
+    sync_embedded_to_controller(state)
+  end
+
+  defp sync_embedded_to_controller(%{kind: 1} = state) do
+    send(state.gate, {:mmo_embedded, state.identity, state.embedded})
+    state
+  end
+
+  defp sync_embedded_to_controller(state), do: state
 
   defp pod(state), do: {state.position, state.velocity, state.grounded}
 
