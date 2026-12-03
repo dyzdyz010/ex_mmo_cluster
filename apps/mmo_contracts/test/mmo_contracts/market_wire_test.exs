@@ -120,19 +120,19 @@ defmodule MmoContracts.MarketWireTest do
   >>
 
   test "Hello 54 保留区域订单簿市场能力（Hello 48 引入）并拒绝旧版 Hello 53 / 49 / 48 / 47" do
-    assert Session.Codec.protocol_version() == 54
+    assert Session.Codec.protocol_version() == 55
 
     {:ok, packet} =
       Session.Codec.encode(%Session.Hello{
-        protocol_version: 54,
+        protocol_version: 55,
         kernel_id: <<1::256>>,
         profile_id: <<2::256>>
       })
 
-    <<prefix::binary-size(9), 54::16, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), 55::16, tail::binary>> = IO.iodata_to_binary(packet)
 
-    assert {:ok, %Session.Hello{protocol_version: 54}} =
-             Session.Codec.decode(prefix <> <<54::16>> <> tail)
+    assert {:ok, %Session.Hello{protocol_version: 55}} =
+             Session.Codec.decode(prefix <> <<55::16>> <> tail)
 
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<49::16>> <> tail)
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<48::16>> <> tail)

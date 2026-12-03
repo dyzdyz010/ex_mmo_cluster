@@ -15,6 +15,7 @@ defmodule MmoContracts.VoximM1ContractTest do
   @v52 Path.join(@root, "fixtures/movement-wire-v52")
   @v53 Path.join(@root, "fixtures/movement-wire-v53")
   @v54 Path.join(@root, "fixtures/movement-wire-v54")
+  @v55 Path.join(@root, "fixtures/movement-wire-v55")
 
   defp replace(bytes, offset, value) do
     <<prefix::binary-size(^offset), _::binary-size(byte_size(^value)), rest::binary>> = bytes
@@ -86,9 +87,9 @@ defmodule MmoContracts.VoximM1ContractTest do
     end
   end
 
-  test "历史双方 v42/v43/v51/v52/v53 Hello、旧 122 B Profile 与无 solids 的旧 Voxel 帧拒绝；Hello 54 匹配 v2 profile_id" do
+  test "历史双方 v42/v43/v51/v52/v53/v54 Hello、旧 122 B Profile 与无 solids 的旧 Voxel 帧拒绝；Hello 55 匹配 v2 profile_id" do
     {1, value, current} = packet("hello")
-    assert value.protocol_version == 54
+    assert value.protocol_version == 55
     assert {:ok, ^value} = Codec.decode(current)
 
     for {version, fixtures} <- [
@@ -97,7 +98,8 @@ defmodule MmoContracts.VoximM1ContractTest do
           {50, @v50},
           {51, @v51},
           {52, @v52},
-          {53, @v53}
+          {53, @v53},
+          {54, @v54}
         ],
         File.dir?(fixtures),
         producer <- ["elixir", "ue"] do
@@ -105,9 +107,9 @@ defmodule MmoContracts.VoximM1ContractTest do
       assert binary_part(old, 9, 2) == <<version::16>>
       assert {:error, :invalid_m1_message} = Codec.decode(old)
 
-      if version == 53 do
-        # Hello 54 与 v53 的 Hello 帧仅改变 protocol_version 字段（53 -> 54）。
-        assert replace(old, 9, <<54::16>>) == current
+      if version == 54 do
+        # Hello 55 与 v54 的 Hello 帧仅改变 protocol_version 字段（54 -> 55）。
+        assert replace(old, 9, <<55::16>>) == current
       end
     end
 
@@ -123,9 +125,25 @@ defmodule MmoContracts.VoximM1ContractTest do
       assert {:error, :invalid_m1_message} = Voxel.Codec.decode_m1(old_boot)
     end
 
-    # 若 movement-wire-v54 已捕获则全量逐字节对拍；否则对拍 v53 的全部非 hello 矢量与 profile/profile_id。
-    if File.dir?(@v54) do
+    # 若 movement-wire-v55 已捕获则全量逐字节对拍；否则对拍 v54 的全部非 hello 矢量与 profile/profile_id。
+    if File.dir?(@v55) do
       for {name, domain, value} <- VoximM1Vectors.vectors(), producer <- ["elixir", "ue"] do
+        golden = File.read!(Path.join(@v55, "#{producer}_#{name}.bin"))
+        assert {:ok, ^value} = VoximM1Vectors.decode(domain, golden)
+        assert {:ok, ^golden} = VoximM1Vectors.encode(domain, value)
+      end
+
+      for producer <- ["elixir", "ue"] do
+        assert Codec.encode_profile(VoximM1Vectors.profile()) ==
+                 File.read!(Path.join(@v55, "#{producer}_profile.bin"))
+
+        assert Codec.profile_id(VoximM1Vectors.profile(), VoximM1Vectors.blocking_hash()) ==
+                 File.read!(Path.join(@v55, "#{producer}_profile_id.bin"))
+      end
+    else
+      for {name, domain, value} <- VoximM1Vectors.vectors(),
+          name != "hello",
+          producer <- ["elixir", "ue"] do
         golden = File.read!(Path.join(@v54, "#{producer}_#{name}.bin"))
         assert {:ok, ^value} = VoximM1Vectors.decode(domain, golden)
         assert {:ok, ^golden} = VoximM1Vectors.encode(domain, value)
@@ -137,22 +155,6 @@ defmodule MmoContracts.VoximM1ContractTest do
 
         assert Codec.profile_id(VoximM1Vectors.profile(), VoximM1Vectors.blocking_hash()) ==
                  File.read!(Path.join(@v54, "#{producer}_profile_id.bin"))
-      end
-    else
-      for {name, domain, value} <- VoximM1Vectors.vectors(),
-          name != "hello",
-          producer <- ["elixir", "ue"] do
-        golden = File.read!(Path.join(@v53, "#{producer}_#{name}.bin"))
-        assert {:ok, ^value} = VoximM1Vectors.decode(domain, golden)
-        assert {:ok, ^golden} = VoximM1Vectors.encode(domain, value)
-      end
-
-      for producer <- ["elixir", "ue"] do
-        assert Codec.encode_profile(VoximM1Vectors.profile()) ==
-                 File.read!(Path.join(@v53, "#{producer}_profile.bin"))
-
-        assert Codec.profile_id(VoximM1Vectors.profile(), VoximM1Vectors.blocking_hash()) ==
-                 File.read!(Path.join(@v53, "#{producer}_profile_id.bin"))
       end
     end
   end

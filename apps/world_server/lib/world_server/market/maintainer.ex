@@ -44,8 +44,9 @@ defmodule WorldServer.Market.Maintainer do
     if Process.whereis(DataService.Repo) do
       try do
         expired = DataService.Market.expire_due_orders()
+        expired_contracts = DataService.Contracts.expire_due_contracts()
         :ok = WorldServer.Market.seed_all_hubs()
-        {:ok, %{expired: expired}}
+        {:ok, %{expired: expired, expired_contracts: expired_contracts}}
       rescue
         err ->
           Logger.warning("market_maintainer_sweep_skipped reason=#{Exception.message(err)}")

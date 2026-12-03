@@ -11,8 +11,9 @@ defmodule DataService.Market do
   """
   use MmoContracts.StateClassed, class: :durable_authoritative
 
-  alias DataService.{Economy, Repo}
+  alias DataService.{Economy, Repo, Reputation}
   alias MmoContracts.Economy, as: Contract
+  alias MmoContracts.Reputation, as: RepContract
 
   @default_order_ttl_seconds 7 * 24 * 3600
   @max_book_rows 64
@@ -80,19 +81,7 @@ defmodule DataService.Market do
       ).rows
       |> Enum.map(&decode_order/1)
 
-    deliveries =
-      Ecto.Adapters.SQL.query!(
-        Repo,
-        """
-        SELECT id, hub_id, owner_cid, asset_kind, asset_id, amount, source_kind, source_order_id, status, claim_settlement_id
-        FROM market_deliveries
-        WHERE hub_id = $1 AND owner_cid = $2 AND status IN ('pending', 'claiming')
-        ORDER BY id ASC
-        LIMIT $3
-        """,
-        [hub_id, cid, @max_book_rows]
-      ).rows
-      |> Enum.map(&decode_delivery/1)
+    deliveries = list_pending_deliveries(hub_id, cid)
 
     %{
       hub_id: hub_id,
@@ -101,6 +90,24 @@ defmodule DataService.Market do
       my_orders: my_orders,
       deliveries: deliveries
     }
+  end
+
+  @doc "仅查询角色本人在指定枢纽的待领交付箱条目（敌对清退路径复用，零市场情报泄露）。"
+  @spec list_pending_deliveries(String.t(), pos_integer()) :: [map()]
+  def list_pending_deliveries(hub_id, cid)
+      when is_binary(hub_id) and is_integer(cid) and cid > 0 do
+    Ecto.Adapters.SQL.query!(
+      Repo,
+      """
+      SELECT id, hub_id, owner_cid, asset_kind, asset_id, amount, source_kind, source_order_id, status, claim_settlement_id
+      FROM market_deliveries
+      WHERE hub_id = $1 AND owner_cid = $2 AND status IN ('pending', 'claiming')
+      ORDER BY id ASC
+      LIMIT $3
+      """,
+      [hub_id, cid, @max_book_rows]
+    ).rows
+    |> Enum.map(&decode_delivery/1)
   end
 
   @doc """
@@ -116,6 +123,8 @@ defmodule DataService.Market do
     unit_price = Map.fetch!(attrs, :unit_price)
     quantity = Map.fetch!(attrs, :quantity)
     broker_fee_bps = Map.get(attrs, :broker_fee_bps, 0)
+    hub_org_id = Map.get(attrs, :hub_org_id)
+    org_fee_share_bps = Map.get(attrs, :org_fee_share_bps, 0)
     ttl_s = Map.get(attrs, :ttl_seconds, @default_order_ttl_seconds)
     now = Map.get(attrs, :now, DateTime.utc_now())
 
@@ -151,7 +160,7 @@ defmodule DataService.Market do
           [
             {{:character, cid}, -(gross + broker_fee)},
             {{:escrow, escrow_id}, gross}
-          ] ++ if(broker_fee > 0, do: [{{:system, :sink}, broker_fee}], else: [])
+          ] ++ fee_entries(broker_fee, hub_org_id, org_fee_share_bps)
 
         with {:ok, normalized} <- Contract.validate_entries(entries),
              {:ok, _tx} <-
@@ -192,6 +201,8 @@ defmodule DataService.Market do
     unit_price = Map.fetch!(attrs, :unit_price)
     quantity = Map.fetch!(attrs, :quantity)
     broker_fee_bps = Map.get(attrs, :broker_fee_bps, 0)
+    hub_org_id = Map.get(attrs, :hub_org_id)
+    org_fee_share_bps = Map.get(attrs, :org_fee_share_bps, 0)
     settlement_id = Map.fetch!(attrs, :settlement_id)
     ttl_s = Map.get(attrs, :ttl_seconds, @default_order_ttl_seconds)
     now = Map.get(attrs, :now, DateTime.utc_now())
@@ -205,7 +216,9 @@ defmodule DataService.Market do
       case Repo.transaction(fn ->
              fee_result =
                if broker_fee > 0 do
-                 entries = [{{:character, cid}, -broker_fee}, {{:system, :sink}, broker_fee}]
+                 entries =
+                   [{{:character, cid}, -broker_fee}] ++
+                     fee_entries(broker_fee, hub_org_id, org_fee_share_bps)
 
                  with {:ok, normalized} <- Contract.validate_entries(entries) do
                    Economy.post_in_tx(
@@ -291,6 +304,8 @@ defmodule DataService.Market do
     quantity = Map.fetch!(attrs, :quantity)
     max_price = Map.get(attrs, :max_price, 0)
     sales_tax_bps = Map.get(attrs, :sales_tax_bps, 0)
+    hub_org_id = Map.get(attrs, :hub_org_id)
+    org_fee_share_bps = Map.get(attrs, :org_fee_share_bps, 0)
     idempotency_key = Map.fetch!(attrs, :idempotency_key)
     now = Map.get(attrs, :now, DateTime.utc_now())
 
@@ -344,10 +359,9 @@ defmodule DataService.Market do
                       {:ok, %{fee: tax, net: net}} =
                         Contract.fee_and_net(fill_gross, sales_tax_bps)
 
-                      [
-                        {{:character, buyer_cid}, -fill_gross},
-                        {{:character, owner_cid}, net}
-                      ] ++ if(tax > 0, do: [{{:system, :sink}, tax}], else: [])
+                      [{{:character, buyer_cid}, -fill_gross}] ++
+                        payout_entries_in_tx(owner_cid, net) ++
+                        fee_entries(tax, hub_org_id, org_fee_share_bps)
 
                     "npc_seed" ->
                       [
@@ -378,6 +392,15 @@ defmodule DataService.Market do
                      total_spent: total_spent
                    }
                  ) do
+            maybe_award_rep_in_tx(
+              "rep:market_buy:#{idempotency_key}",
+              buyer_cid,
+              hub_org_id,
+              total_spent,
+              "market_instant_buy",
+              %{hub_id: hub_id}
+            )
+
             delivery_id =
               insert_delivery_in_tx(
                 hub_id,
@@ -449,6 +472,8 @@ defmodule DataService.Market do
     quantity = Map.fetch!(attrs, :quantity)
     min_price = Map.get(attrs, :min_price, 0)
     sales_tax_bps = Map.get(attrs, :sales_tax_bps, 0)
+    hub_org_id = Map.get(attrs, :hub_org_id)
+    org_fee_share_bps = Map.get(attrs, :org_fee_share_bps, 0)
     idempotency_key = Map.fetch!(attrs, :idempotency_key)
     now = Map.get(attrs, :now, DateTime.utc_now())
 
@@ -500,10 +525,9 @@ defmodule DataService.Market do
                 end
 
               new_entries =
-                [
-                  {source_account, -fill_gross},
-                  {{:character, seller_cid}, net}
-                ] ++ if(tax > 0, do: [{{:system, :sink}, tax}], else: [])
+                [{source_account, -fill_gross}] ++
+                  payout_entries_in_tx(seller_cid, net) ++
+                  fee_entries(tax, hub_org_id, org_fee_share_bps)
 
               new_deliv =
                 if owner_kind == "character",
@@ -523,6 +547,15 @@ defmodule DataService.Market do
                  normalized,
                  %{hub_id: hub_id, seller_cid: seller_cid, filled: filled, total_net: total_net}
                ) do
+          maybe_award_rep_in_tx(
+            "rep:market_sell:#{idempotency_key}",
+            seller_cid,
+            hub_org_id,
+            total_net,
+            "market_instant_sell",
+            %{hub_id: hub_id}
+          )
+
           Enum.each(buyer_deliveries, fn {buyer_cid, amount, order_id} ->
             insert_delivery_in_tx(
               hub_id,
@@ -939,6 +972,91 @@ defmodule DataService.Market do
         }
     end
   end
+
+  @doc false
+  # 供同库事务内的 DataService.Contracts 复用统一待领交付箱（不造第二套待领箱表与领取协议）。
+  def insert_contract_delivery_in_tx(
+        hub_id,
+        owner_cid,
+        asset_kind,
+        asset_id,
+        amount,
+        source_kind,
+        source_contract_id,
+        now
+      ) do
+    [[id]] =
+      Ecto.Adapters.SQL.query!(
+        Repo,
+        """
+        INSERT INTO market_deliveries
+          (hub_id, owner_cid, asset_kind, asset_id, amount, source_kind, source_contract_id, status, inserted_at, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8, $8)
+        RETURNING id
+        """,
+        [hub_id, owner_cid, asset_kind, asset_id, amount, source_kind, source_contract_id, now]
+      ).rows
+
+    id
+  end
+
+  @doc false
+  # 供同库事务内的 Market / Contracts 共用：将税费按枢纽分润比例拆给 `{:org, hub_org_id}` 与 `{:system, :sink}`。
+  def fee_entries(fee, _hub_org_id, _org_fee_share_bps) when not is_integer(fee) or fee <= 0,
+    do: []
+
+  def fee_entries(fee, hub_org_id, org_fee_share_bps)
+      when is_integer(hub_org_id) and hub_org_id > 0 and is_integer(org_fee_share_bps) and
+             org_fee_share_bps > 0 do
+    {:ok, %{org_share: org_share, sink_share: sink_share}} =
+      RepContract.split_fee(fee, org_fee_share_bps)
+
+    if(org_share > 0, do: [{{:org, hub_org_id}, org_share}], else: []) ++
+      if(sink_share > 0, do: [{{:system, :sink}, sink_share}], else: [])
+  end
+
+  def fee_entries(fee, _hub_org_id, _org_fee_share_bps), do: [{{:system, :sink}, fee}]
+
+  @doc false
+  # 供同库事务内的 Market / Contracts 共用：将成员税后净收入按其公会 `tax_bps` 抽成至 `{:org, guild_id}`。
+  def payout_entries_in_tx(_cid, net) when not is_integer(net) or net <= 0, do: []
+
+  def payout_entries_in_tx(cid, net) when is_integer(cid) and cid > 0 do
+    case Ecto.Adapters.SQL.query!(
+           Repo,
+           """
+           SELECT c.guild_id, COALESCE(g.tax_bps, 0)
+           FROM characters c
+           LEFT JOIN orgs g ON g.id = c.guild_id
+           WHERE c.id = $1
+           """,
+           [cid]
+         ).rows do
+      [[guild_id, tax_bps]] when is_integer(guild_id) and guild_id > 0 and tax_bps > 0 ->
+        {:ok, %{guild_share: guild_share, member_net: member_net}} =
+          RepContract.split_guild_tax(net, tax_bps)
+
+        if(member_net > 0, do: [{{:character, cid}, member_net}], else: []) ++
+          if(guild_share > 0, do: [{{:org, guild_id}, guild_share}], else: [])
+
+      _ ->
+        [{{:character, cid}, net}]
+    end
+  end
+
+  @doc false
+  def maybe_award_rep_in_tx(key, cid, hub_org_id, gross, reason, meta)
+      when is_integer(hub_org_id) and hub_org_id > 0 do
+    gain = RepContract.trade_reputation_gain(gross)
+
+    if gain > 0 do
+      Reputation.adjust_in_tx(key, cid, hub_org_id, gain, reason, meta)
+    end
+
+    :ok
+  end
+
+  def maybe_award_rep_in_tx(_key, _cid, _hub_org_id, _gross, _reason, _meta), do: :ok
 
   defp insert_delivery_in_tx(
          hub_id,

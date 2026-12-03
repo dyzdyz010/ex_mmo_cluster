@@ -1,7 +1,7 @@
 # 流通与经济系统设计决策稿（货币账本、面对面交易、EVE 式订单簿市场）
 
 日期：2026-11-26。分类：**Global system 设计**；验收夹具、Demo 市场种子配置与测试驱动属于 Test-only。
-状态：**切片 E1（货币账本 + 钱包）、切片 E2（面对面安全交易 + 给予）、切片 E3（EVE 式区域订单簿市集 + NPC 种子单 + 待领交付箱）双端代码、Hello 48 跨端黄金字节、全套 UMG 资产（`WBP_Inventory` / `WBP_Hud` / `WBP_Trade*` / `WBP_Market*` / `WBP_NearbyRow` + `L_GameplayDemo` 接线）与自动化测试均已收口并提交于隔离分支 `dyzdyz010/economy-e1`**；真机双客户端 QUIC 联调、青岚分发集成与后续 E4（合约/公会税/声望折扣）待独立安排。
+状态：**切片 E1（货币账本 + 钱包）、切片 E2（面对面安全交易 + 给予）、切片 E3（EVE 式区域订单簿市集 + NPC 种子单 + 待领交付箱）已合入双仓主分支（`ex_mmo_cluster` `master` / `Voxim` `main`），完成同镜像双端冒烟并随 `20261130-qinglan-r2` 线上热切上线；切片 E4（E4a 阵营声望账本/阶梯费率/敌对拒入/枢纽与公会分润 + E4b 多物料打包合约，Hello 55）双端代码、跨端 `movement-wire-v55` 黄金字节与自动化/隔离 PG 集成测试已实现并实跑通过**（详见 [E4 设计决策稿](2026-12-02-economy-e4-reputation-and-contracts-design.md)）。剩余项为运行 `author_market_panel.py --only-ui` 落盘第四页签蓝图节点、真机双端 QUIC 联调与后续 E4c 实体摊位。
 
 相关真相源与设计前提：
 - [Voxim 运行时边界](../../00-current-truth/design/server/voxim-runtime.md)
@@ -160,7 +160,7 @@ sequenceDiagram
 
 ## 6. 线协议扩展规划
 
-- 现行版本：[Session.Codec](file:///D:/hemifuture/ex_mmo_cluster/apps/mmo_contracts/lib/mmo_contracts/session/codec.ex#L2) 已随切片 E1→E2→E3 逐次升至 **Hello 48**（E1=46、E2=47、E3=48），kind 1..26 均已定型并落入两端手写跨端字节 golden 与 `movement-wire-v48`（38/38 逐字节一致）。
+- 现行版本：[Session.Codec](file:///D:/hemifuture/ex_mmo_cluster/apps/mmo_contracts/lib/mmo_contracts/session/codec.ex#L2) 的经济消息随切片 E1→E2→E3 逐次升至 Hello 48（E1=46、E2=47、E3=48，kind 18..26 定型）；后续主线已随动量与云端法术书（kind 27..29）演进至 **Hello 54**，经济帧保持字节稳定，E4 如需新增控制流消息将从 **kind 30+ / Hello 55** 起顺序追加。
 - **原则**：严格只追加新消息 kind，不修改既有 1..17 字段，不重捕获 G0 31 个冻结字节样本。
 - 建议按切片逐次升版本，或按以下编号预留：
   - **切片 E1（钱包）**：
@@ -276,3 +276,7 @@ sequenceDiagram
     - 待后续安排：真机双客户端 QUIC 在线联调与视觉截图验收、合并入主分支及运行 `integrate_current.py` 同步至青岚分发、以及切片 E4（多物料合约 / 公会税 / 声望减免费率）。
 - **2026-11-30（青岚市集坐标双端同步迁移）**：
   - 客户端核查青岚自然地形 `(0, 0)` 地面高度为 `y = 514`，原 `qinglan_market` 坐标 `{0.0, 512.0, 0.0}` 埋于地下 2 m 被体素视线检测遮挡；服务端 `WorldServer.Market` 与测试同步将 `qinglan_market` 迁至青岚广场高台地表上方 `{16.0, 517.0, 32.0}`（保留 `scene_id: 1`、`radius_m: 6.0` 与现行 Hello 49 线协议不变）。
+- **2026-11-30（主分支合入与 `20261130-qinglan-r2` 线上正式上线）**：
+  - E1–E3 已合入 `ex_mmo_cluster` `master`（`5bb74763` / `fcc13b46`）与 `Voxim` `main`（`a00a1559` / `4981254b` / `147955f3`），并在 `L_Qinglan` 完整接入 `WBP_TradePanel` / `WBP_MarketPanel` 与 `WBP_Menu` 钱包显示；
+  - 同镜像双端冒烟拦截并修复了 E2 来电交易邀请卡片点击穿透、`Y/N` 快捷键缺失与 `UVoximHudWidget::NativeTick` 覆写 `HitTestInvisible` 缺陷（`dc04ad94` / `0df9ea48`），复测 `r6` 17/17 绿（含双端 `F → Y`、硬件点击接受按钮零穿透、青岚市集 8 挂单、零和审计 `ok: true`）；
+  - 完成生产切流与公网真机冒烟上线（证据见 `Voxim/Docs/Playtest/release-20261130-qinglan-r2.md`）。后续主线协议已推进至 Hello 54，E1–E3 运行稳定，剩余工作为切片 E4。

@@ -10,14 +10,14 @@
 
 当前主线边界见 [Voxim runtime](../design/server/voxim-runtime.md)。
 
-- `apps/voxel_region/lib/voxel_region/`：canonical World owner、GeneratedStore、OverlayLog、热/液相/电路/魔法与只读 Replica。
-- `apps/scene_server/lib/scene_server/movement/`、`body/`：Scene/Player、bootstrap/Ready、身体热伤/修复、历史碰撞与 Replication/AOI。
+- `apps/voxel_region/lib/voxel_region/`：canonical World owner、GeneratedStore、OverlayLog、热/液相/电路/魔法、材料交易幂等收据（`World.Economy`）与只读 Replica。
+- `apps/scene_server/lib/scene_server/movement/`、`body/`、`trade.ex`：Scene/Player、bootstrap/Ready、身体热伤/修复、面对面交易状态机（`SceneServer.Trade`）、历史碰撞与 Replication/AOI。
 - `apps/npc_server/lib/npc_server/application.ex`：常驻 NPC 正式组合根；感知、决策、技能、情绪与记忆由独立 NPC 应用拥有。
-- `apps/world_server/lib/world_server/session.ex`、`movement.ex`：玩家与 NPC 共用的会话占用、路由与跨 Scene 移交 owner。
+- `apps/world_server/lib/world_server/session.ex`、`movement.ex`、`economy.ex`、`economy/hub_policy.ex`、`market.ex`、`contracts.ex`：玩家与 NPC 共用的会话占用、路由与跨 Scene 移交，以及跨 World 幂等经济结算/恢复（`Economy.Reconciler`）、枢纽准入与声望费率裁决（`HubPolicy`）、区域订单簿市集（`Market` / `Maintainer`）与多物料打包合约（`Contracts`）。
 - `apps/gate_server/lib/gate_server/transport/quic_listener.ex`、`session/quic_connection.ex`：正式 QUIC 入口与会话分帧/鉴权。
 - `apps/auth_server/lib/auth_server/`：Phoenix 账号鉴权、角色目录、凭证签发与会话审计。
-- `apps/data_service/lib/data_service/`：PostgreSQL 持久化（角色身体 `BodyStore`、体素页/日志后端等）。
-- `apps/mmo_contracts/lib/mmo_contracts/{session,movement,voxel}/`：现行纯字节契约 SSOT（31 个 G0 fixture 保持冻结）。
+- `apps/data_service/lib/data_service/`：PostgreSQL 持久化（角色身体 `BodyStore`、体素页/日志后端、复式记账货币账本 `Economy`、订单簿与待领箱 `Market`、多物料合约 `Contracts`、组织立场与公会税 `Orgs`、个人声望账本 `Reputation` 等）。
+- `apps/mmo_contracts/lib/mmo_contracts/{session,movement,voxel}/`、`economy.ex`、`reputation.ex`：现行纯字节契约 SSOT（31 个 G0 fixture 保持冻结）与经济/声望纯算术校验契约。
 
 > 旧 TCP/WS、Gate 遗留 codec、`ChunkProcess`、`ChunkDirectory`、`FieldRuntime` 与旧 region ledger/store 链路均已在 `af180c98` 删除，详见 [Voxim runtime §已删除的旧链路](../design/server/voxim-runtime.md#已删除的旧链路)。
 
