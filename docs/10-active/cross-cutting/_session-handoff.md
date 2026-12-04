@@ -1,8 +1,23 @@
 # 当前会话接力：NPC 四层认知自驱与长期方向（2026-12-03）
 
 **当前停点（分支 `npc-life-20261111` + 同级 `../Voxim` `main`）**：
-- **已本地提交**：`ex_mmo_cluster-npc`（`5b964218` P0-1/P0-2/P0-3 + 2c、`20d45431` 1a + 1b + 2a/2b + 文档、`7bec38a3` P1 #1 白天空档转空边界 + 离线证伪 + 短场验收）、`../Voxim`（`ba906cef` 1b 共享核/UE 锁步）。
-- **本轮新增已完成（待提交）**：**显式短发呆（`daydream_or_rest` + 受控 `:daydream` 里思考）+ 林眺「班余爱好」对照实验**：
+- **已本地提交**：`ex_mmo_cluster-npc`（`5b964218` P0-1/P0-2/P0-3 + 2c、`20d45431` 1a + 1b + 2a/2b + 文档、`7bec38a3` P1 #1 白天空档转空边界 + 离线证伪 + 短场验收、`b519bd3c` 显式短发呆 `daydream_or_rest` + 受控 `:daydream` 里思考、`7feb957b` 合入 `master` Hello 56 + 1b/Slice 4b 运动核对齐）、`../Voxim`（`ba906cef` 1b 共享核/UE 锁步、`0085b04b` Slice 4b、`70156f91` Hello 56 合并与 kernel manifest 刷新、`92896f28` 联机验证记录）。
+- **本轮已完成（`7feb957b`）**：**主线 `master`（`9d5b7fd2`，Hello 56：动量 Slice 4b + 经济 E4 等）无损合入 `npc-life-20261111` + 1b/Slice 4b 运动核身份对齐**：
+  - 合并与冲突解决（1a `body_admission`、1b `recover_geometry`/`embedded`、2a/2b/2c、P0-1/2/3、P1 #1、`daydream_or_rest` 与 MindCore 全量保留）：
+    - `apps/scene_server/native/voxim_movement_nif/src/lib.rs`：移除 `b519bd3c` 的 2 参临时适配，并入正式 Hello 56 / Slice 4b 接口（`step_characters` 7-tuple `step_time_us`、`query_bounds/4`、`kinematic_dv_bound`、`set_structures` 运动学规格与 `EnergyTuple` 8-tuple `support_work_j`），同时保留 1b `recover_geometry` 与 `RecoveryStatus` 原子。
+    - `apps/scene_server/lib/scene_server/movement/player.ex`：合并 1b 几何恢复/`embedded` 冻结分支与 Slice 4b `Clock.step_time_us/2` 调用及 `energy` 8-tuple（`:embedded` 分支补齐第 8 项 `0.0`）。
+    - `apps/scene_server/test/scene_server/movement/geometry_recovery_test.exs`：`CountingNative` 代理补齐 `kinematic_dv_bound/1` 与 `query_bounds/4` 委托。
+  - 双端运动核身份对齐（未触动 `../Voxim` 任何工作区文件）：
+    - `../Voxim/Plugins/VoximMovement/Native/tools/kernel_identity.py` 单测通过（1/1）；按当前共享核（含 1b + Slice 4b）生成的 manifest（`163,080` 字节，`kernel_id = 1d581d676c88f4ca25dfb04c50b3d645604a57cd6cb05cb684e727c377990ca7`）与已跟踪 `../Voxim/Docs/M1/runtime/P1/kernel-manifest.{bin,sha256}` **逐字节一致**。
+    - `../Voxim` Win64 Editor DLL（`Binaries/Win64/voxim_movement.dll`，mtime `2026-12-03 07:45:22`，`sha256 = b7325850dc9408233bf2b226c089d53384585f4c7cf5751822f8c4ff77e97d4d`）与 Game DLL（`Binaries/Win64/Game/voxim_movement.dll`，mtime `2026-12-03 08:52:52`，`sha256 = 5de14fe7a8375ef5f611c1e9924b858f1631a82b3e3433680a607840d4395102`）均编译于最新 `Native/src` 修改（`07:25:48`）之后，且均已导出 `vm_world_recover_geometry` 与 `vm_world_set_kinematic_structure`，无需重编。
+    - 服务端 WSL Linux NIF 已按同一共享核源码重编：`_build/test/lib/scene_server/priv/native/voxim_movement_nif.so`（`sha256 = ab5d36210eeba3dbd07f67362d2cdc8d643a58b2b775780dcc18a9760085c612`）。
+  - WSL Linux 验证（OTP 29.1.2 / Elixir 1.20.5 / rustc 1.98.1）：
+    - `mix format --check-formatted` 通过、`MIX_ENV=test mix compile --warnings-as-errors` **0 警告**；
+    - `mmo_contracts`（`voxim_m1_contract_test`、`contract_wire_test`、`reputation_and_fee_math_test`）：**28/28 全绿**；
+    - `voxel_region`（`body_admission_world_test`、`momentum_slice3b_test`、`momentum_slice3c_test`、`momentum_slice4b_test`）：**25/25 全绿**；
+    - `scene_server`（`geometry_recovery_test`、`voxim_native_test`、`path_test`、`intent_test`、`kinematic_structure_test`、`frost_movement_test`、`voxim_scene_test`、`structure_collision_test`、`teleport_to_spawn_test` **115/115**，外加按临时只读 manifest 补跑 `voxim_instrumentation_test` + `voxim_collision_timeline_test` **11/11**、1 excluded `:slow`）：**126/126 全绿**；
+    - `npc_server`（MindCore 6 + Registry 2 + Route/Body/Expand 8 共 16 文件）：**226/226 全绿**（7 excluded `:live_llm`/`:live_jev`/`:npc_scale`/`:npc_soak`）。
+- **前序已提交改动摘要（`b519bd3c`）**：**显式短发呆（`daydream_or_rest` + 受控 `:daydream` 里思考）+ 林眺「班余爱好」对照实验**：
   - 生产改动：`apps/npc_server/lib/npc_server/mind_core/{g0.ex,candidates.ex,decide.ex}`、`apps/npc_server/lib/npc_server/brain/mind_core.ex`（新增第 17 条 G0 经验 `daydream_or_rest`，`seconds` schema 限制 `60..1_800` 游戏秒；`Candidates.list_duration/2` 通用尊重 schema 上下界；`daydream_or_rest` 启动且有未反思真实新事实时伴随触发受 `SpendBudget.background` 与 U-17 保护的 `:daydream` 里思考，排除发呆自身正常结束 `:outcome` 避免连环空转），以及 `apps/scene_server/native/voxim_movement_nif/src/lib.rs` 2 参适配同级 `../Voxim` Slice 4b `online.rs`（`0` / `0.0`，保持 Hello 54 行为不变）。
   - 单测验证（WSL Linux）：新增 D-1/D-2/D-3 先 RED（0/3）后 GREEN；`mix format --check-formatted` 通过、`MIX_ENV=test mix compile --warnings-as-errors` 0 警告，`npc_server` 9 文件 **74/74 全绿**，`scene_server` NIF/恢复 **8/8 全绿**。
   - 10 分钟清晨 + 午后双场实跑验收（产物 `.demo/observe/npc-daydream-hobby-20261203/`）：
