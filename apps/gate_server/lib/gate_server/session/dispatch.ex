@@ -322,6 +322,122 @@ defmodule GateServer.Session.Dispatch do
     {:ok, state}
   end
 
+  # 经济 E4（Hello 56）：阵营声望/费率/金库摘要与多物料打包合约查询。
+  def handle({:contract_query, request}, %{status: :in_scene, cid: cid} = state) do
+    contracts_mod = Map.get(state, :contracts_mod, WorldServer.Contracts)
+    {gate, _} = state.sink.ref
+
+    opts =
+      [
+        scope: request.scope,
+        scene_id: state.identity.scene_id
+      ] ++ player_position_opt(state)
+
+    case contracts_mod.query(request.hub_id, cid, opts) do
+      {:ok, view} ->
+        send_contract_view(gate, state.identity, request.request_id, view)
+
+      {:error, reason} ->
+        send_contract_result(
+          gate,
+          state.identity,
+          request.request_id,
+          1,
+          to_string(reason),
+          0,
+          0,
+          0
+        )
+    end
+
+    {:ok, state}
+  end
+
+  # 经济 E4（Hello 56）：多物料打包合约动作（创建 / 承接 / 撤销）。
+  def handle({:contract_action, request}, %{status: :in_scene, cid: cid} = state) do
+    contracts_mod = Map.get(state, :contracts_mod, WorldServer.Contracts)
+    {gate, _} = state.sink.ref
+
+    opts =
+      [
+        scene_id: state.identity.scene_id,
+        world_ref: Map.get(state, :world_ref),
+        world_mod: Map.get(state, :world_mod, VoxelRegion.World)
+      ] ++ player_position_opt(state)
+
+    req_map = %{
+      hub_id: request.hub_id,
+      cid: cid,
+      request_id: request.request_id,
+      action: request.action,
+      contract_id: request.contract_id,
+      assignee_cid: request.assignee_cid,
+      offer_currency: request.offer_currency,
+      ask_currency: request.ask_currency,
+      offer_assets:
+        Enum.map(request.offer_assets, fn a -> %{kind: a.kind, id: a.id, amount: a.amount} end),
+      ask_assets:
+        Enum.map(request.ask_assets, fn a -> %{kind: a.kind, id: a.id, amount: a.amount} end),
+      ttl_hours: if(request.ttl_hours > 0, do: request.ttl_hours, else: 72)
+    }
+
+    case contracts_mod.execute(req_map, opts) do
+      {:ok, res} ->
+        send_contract_result(
+          gate,
+          state.identity,
+          request.request_id,
+          0,
+          "ok",
+          res.contract_id,
+          res.balance,
+          res.world_seq
+        )
+
+        %{balance: bal, revision: rev} = read_wallet(state, cid)
+
+        Sink.reliable(gate, state.identity, :control, %MmoContracts.Session.WalletState{
+          identity: state.identity,
+          balance: bal,
+          revision: rev
+        })
+
+        if res.world_seq > 0 and Map.get(state, :world_ref) != nil do
+          world_mod = Map.get(state, :world_mod, VoxelRegion.World)
+
+          for row <- world_mod.material_balances(state.world_ref, cid) do
+            send_encoded(
+              state,
+              {:voxel_material_balance, Map.put(row, :request_id, request.request_id)}
+            )
+          end
+        end
+
+        emit(state, "economy.contract_result", %{
+          request_id: request.request_id,
+          hub_id: request.hub_id,
+          action: request.action,
+          status: :ok,
+          contract_id: res.contract_id,
+          world_seq: res.world_seq
+        })
+
+      {:error, reason} ->
+        reason_str = to_string(reason)
+        send_contract_result(gate, state.identity, request.request_id, 1, reason_str, 0, 0, 0)
+
+        emit(state, "economy.contract_result", %{
+          request_id: request.request_id,
+          hub_id: request.hub_id,
+          action: request.action,
+          status: :rejected,
+          reason: reason_str
+        })
+    end
+
+    {:ok, state}
+  end
+
   # Hello 50：登录接纳后自动下发一次云端法术书与 9 格战斗技能栏快照（request_id = 0）。
   def handle({:spell_book_sync, request}, %{status: :in_scene, cid: cid} = state) do
     spell_book_mod = Map.get(state, :spell_book_mod, DataService.CharacterSpells)
@@ -1010,6 +1126,10 @@ defmodule GateServer.Session.Dispatch do
         s when s in ["buy_fill", :buy_fill, 1] -> 1
         s when s in ["sell_cancel", :sell_cancel, 2] -> 2
         s when s in ["sell_expired", :sell_expired, 3] -> 3
+        s when s in ["sell_refund", :sell_refund, 4] -> 4
+        s when s in ["contract_offer", :contract_offer, 5] -> 5
+        s when s in ["contract_ask", :contract_ask, 6] -> 6
+        s when s in ["contract_refund", :contract_refund, 7] -> 7
         _ -> 4
       end
 
@@ -1020,6 +1140,77 @@ defmodule GateServer.Session.Dispatch do
       amount: d.amount,
       source_kind: source_code
     }
+  end
+
+  defp send_contract_view(gate, identity, request_id, view) do
+    Sink.reliable(gate, identity, :control, %MmoContracts.Session.ContractView{
+      identity: identity,
+      request_id: request_id,
+      hub_id: view.hub_id,
+      reputation_score: view.reputation_score,
+      standing_tier: view.standing_tier_code,
+      broker_fee_bps: view.broker_fee_bps,
+      sales_tax_bps: view.sales_tax_bps,
+      guild_tax_bps: view.guild_tax_bps,
+      hub_org_share_bps: view.hub_org_share_bps,
+      hub_org_balance: view.hub_org_balance,
+      guild_org_balance: view.guild_org_balance,
+      contracts: Enum.map(view.contracts, &to_wire_contract/1)
+    })
+  end
+
+  defp send_contract_result(
+         gate,
+         identity,
+         request_id,
+         status,
+         reason,
+         contract_id,
+         balance,
+         world_seq
+       ) do
+    Sink.reliable(gate, identity, :control, %MmoContracts.Session.ContractResult{
+      identity: identity,
+      request_id: request_id,
+      status: status,
+      reason: reason,
+      contract_id: contract_id,
+      balance: balance,
+      world_seq: world_seq
+    })
+  end
+
+  defp to_wire_contract(c) do
+    status_code =
+      case c.status do
+        s when s in ["open", :open, 1] -> 1
+        s when s in ["completed", :completed, 2] -> 2
+        s when s in ["cancelled", :cancelled, 3] -> 3
+        s when s in ["expired", :expired, 4] -> 4
+        _ -> 1
+      end
+
+    %MmoContracts.Session.ContractEntry{
+      contract_id: c.contract_id,
+      status: status_code,
+      issuer_cid: c.issuer_cid,
+      issuer_name: Map.get(c, :issuer_name, ""),
+      assignee_cid: c.assignee_cid || 0,
+      offer_currency: c.offer_currency,
+      ask_currency: c.ask_currency,
+      offer_assets: Enum.map(c.offer_assets, &to_wire_contract_asset/1),
+      ask_assets: Enum.map(c.ask_assets, &to_wire_contract_asset/1),
+      expires_at_ms:
+        case Map.get(c, :expires_at) do
+          %DateTime{} = dt -> DateTime.to_unix(dt, :millisecond)
+          ms when is_integer(ms) -> ms
+          _ -> 0
+        end
+    }
+  end
+
+  defp to_wire_contract_asset(%{kind: kind, id: id, amount: amount}) do
+    %MmoContracts.Session.TradeAsset{kind: kind, id: id, amount: amount}
   end
 
   defp validate_spell_program(%{world_ref: nil}, _catalog_digest, _program),

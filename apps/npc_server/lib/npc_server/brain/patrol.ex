@@ -59,8 +59,10 @@ defmodule NpcServer.Brain.Patrol do
 
   def handle_event({:outcome, _}, state), do: {[], state}
 
-  # 巡逻没有语言决策；对话事件不改当前路点、攻击或冷却。
-  def handle_event({kind, _}, state) when kind in [:dialogue, :heard], do: {[], state}
+  # 巡逻不响应对话、受击与身体跃迁事件；当前路点、攻击与冷却保持不变。
+  def handle_event({kind, _}, state)
+      when kind in [:dialogue, :heard, :hit, :projectile_hit, :body_changed],
+      do: {[], state}
 
   defp identity(target), do: Map.take(target, [:micro, :incarnation, :owner, :material])
   defp next(%{route: [head | rest]} = state), do: %{state | route: rest ++ [head]}

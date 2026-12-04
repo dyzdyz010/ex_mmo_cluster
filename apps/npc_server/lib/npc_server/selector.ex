@@ -109,12 +109,17 @@ defmodule NpcServer.Selector do
         name: "choose_activity",
         group: :select,
         description: "一项活动结束后，在已登记的候选活动里选出下一项。",
+        en_description:
+          "Choose the next activity from the registered candidates after the previous activity ends (ended is null, \"completed\", or \"failed\" with act and reason). " <>
+            "Done: data.activity is the chosen candidate name; rejected with the failure reason if selection fails.",
         done: "data.activity 是被选中的候选名；发问失败时 rejected，原因即失败原因。",
         params: [
           ended: {:nullable, {:enum, %{"completed" => :completed, "failed" => :failed}}},
           act: {:nullable, :string},
           reason: {:nullable, :string}
         ],
+        sem: %{ended: :op, act: :text, reason: :text},
+        result_schema: %{},
         build: fn
           %{ended: :failed, act: act, reason: reason}, _ ->
             %{verb: :choose_activity, ended: {:failed, act, reason}}

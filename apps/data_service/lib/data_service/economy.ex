@@ -448,7 +448,9 @@ defmodule DataService.Economy do
           ON s.settlement_id = a.owner_id AND s.status = 'reserved'
         LEFT JOIN market_orders m
           ON m.escrow_id = a.owner_id AND m.status = 'open'
-        WHERE a.kind = 'escrow' AND a.balance <> 0 AND s.settlement_id IS NULL AND m.id IS NULL
+        LEFT JOIN economy_contracts c
+          ON c.escrow_id = a.owner_id AND c.status = 'open'
+        WHERE a.kind = 'escrow' AND a.balance <> 0 AND s.settlement_id IS NULL AND m.id IS NULL AND c.id IS NULL
         """,
         []
       ).rows

@@ -273,11 +273,15 @@ defmodule NpcServer.Mind do
   # （`Life.Tasks.Prompt.user_message/4`）都经它，映射放在别处就会有一路漏掉或写法不一。原因码本身（树的 `:last_failure`、
   # Selector 历史、Life 持久行里的结构化结局）不变，只换给模型读的那半句。
   #
-  # 只收实跑导出里出现过的四个码（`.demo/observe/` 下 `failed (…)` 计数：build: insufficient_material 427、
-  # build: occupied 63、gather: exhausted 40、travel: no_path 36）。每个码在产品里只有一个含义，所以按码查、不按“动作 + 码”，
-  # 动作名照旧写在前面。措辞是原创的，依据各码在产品源码里的真实含义：
-  # - exhausted：采石候选用尽，余额增量仍不到 units（`skills/gather.ex:22`、`:195`），与身体无关——K-0 两轮把旧写法
-  #   读成“我累坏了”，这一句就是为它写的（离线对照见 `.demo/observe/npc-reason-wording-20261119/`）；
+  # 收实跑导出里出现过的四个码（`.demo/observe/` 下 `failed (…)` 计数：build: insufficient_material 427、
+  # build: occupied 63、gather: exhausted 40、travel: no_path 36），加上 gather 新拆出的 out_of_reach（决策稿
+  # `docs/10-active/cross-cutting/2026-11-30-npc-gather-out-of-reach-decision.md` D-4）。每个码在产品里只有一个含义，所以按码查、
+  # 不按“动作 + 码”，动作名照旧写在前面。措辞是原创的，依据各码在产品源码里的真实含义：
+  # - exhausted：采石候选用尽，盒里真的不够——够不着的格加上也补不上差额（`skills/gather.ex` 的 `finish/1`），与身体无关——
+  #   K-0 两轮把旧写法读成“我累坏了”，这一句就是为它写的（离线对照见 `.demo/observe/npc-reason-wording-20261119/`）；
+  # - out_of_reach：走到过站位，但从站到的地方都够不着（build 见 `skills/build.ex:17`；gather 见 `skills/gather.ex` 的 `finish/1`：
+  #   够不着的格数能补上差额）。两种技能同一个意思、同一句；写“the places I got to stand”而不是“anywhere”，不把试过的站位
+  #   外推成所有站位；
   # - insufficient_material：放下 / 吃 / 合成要的材料余额不够（`apps/voxel_region/lib/voxel_region/world/prefabs.ex:214-218`、
   #   同目录 `production.ex:160`、`:177-178`）；
   # - occupied：要放的格或挂点已经有东西（同目录 `prefabs.ex:411`、`:423`、`:430`、`:451`）；
@@ -288,13 +292,14 @@ defmodule NpcServer.Mind do
       "there was nothing left there that I could cut, and I had less than I set out to gather",
     "insufficient_material" => "I did not have enough material for it",
     "occupied" => "something else was already in the place where it had to go",
-    "no_path" => "there was no way for me to walk there"
+    "no_path" => "there was no way for me to walk there",
+    "out_of_reach" => "it was out of my reach from the places I got to stand"
   }
 
   @doc """
   一项活动的结局的英文写法（“最近做过的事”一栏、活动经历与任务推进的“已做步骤的结局”共用）：`completed`、
   `failed (动作: 原因)`，或被对话回合打断的 `interrupted (原因文字)`（`NpcServer.Selector.interrupted/2`）。
-  失败的原因在实跑里出现过的四个码（`exhausted`、`insufficient_material`、`occupied`、`no_path`）写成一句直白英文，
+  失败的原因有五个码（`exhausted`、`insufficient_material`、`occupied`、`no_path`、`out_of_reach`）写成一句直白英文，
   如 `failed (travel: there was no way for me to walk there)`；其余的码原样写，如 `failed (travel: stuck)`。
   """
   @spec result(:completed | {:failed, String.t(), String.t()} | {:interrupted, String.t()}) ::

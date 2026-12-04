@@ -297,6 +297,52 @@ defmodule MmoContracts.Voxel.Codec do
 
   def decode(<<0x82, _::binary>>), do: {:error, :invalid_message}
 
+  # 施法者状态 0x83 v2（下行，大端，161 B，与 encode({:voxel_caster_state, _}) 互逆；供无头 NPC Body 等消费）。
+  def decode(
+        <<0x83, rid::64, seq::64, energy_j::float-64, capacity_j::float-64,
+          resolution_eff::float-64, quote_j::float-64, quote_s::float-64, spent_j::float-64,
+          quote_windup_s::float-64, x0::float-64, x_star::float-64, e_min_j::float-64,
+          p_maint_w::float-64, life_s::float-64, detect_w::float-64, fail_step::float-64,
+          rejects_mask::float-64, entries_charge::float-64, entries_spoof::float-64,
+          first_tick_min_j::float-64>>
+      ) do
+    mask = trunc(rejects_mask)
+
+    rejects =
+      @spell_reject_checks
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {name, bit} ->
+        if Bitwise.band(mask, Bitwise.bsl(1, bit)) != 0, do: [name], else: []
+      end)
+
+    {:ok,
+     {:voxel_caster_state,
+      %{
+        request_id: rid,
+        seq: seq,
+        energy_j: energy_j,
+        capacity_j: capacity_j,
+        resolution_eff: resolution_eff,
+        quote_j: quote_j,
+        quote_s: quote_s,
+        spent_j: spent_j,
+        quote_windup_s: quote_windup_s,
+        x0: x0,
+        x_star: x_star,
+        e_min_j: e_min_j,
+        p_maint_w: p_maint_w,
+        life_s: life_s,
+        detect_w: detect_w,
+        fail_step: trunc(fail_step),
+        rejects: rejects,
+        entries_charge: trunc(entries_charge),
+        entries_spoof: trunc(entries_spoof),
+        first_tick_min_j: first_tick_min_j
+      }}}
+  end
+
+  def decode(<<0x83, _::binary>>), do: {:error, :invalid_message}
+
   # 传送信标出发（Hello 41，Voxim Docs/Gameplay/Beacon.md），大端：request_id u64、client_intent_seq u32、scene u64、
   # 出发信标 id（u8 长度 + UTF-8）、目的信标 id（同）。
   def decode(

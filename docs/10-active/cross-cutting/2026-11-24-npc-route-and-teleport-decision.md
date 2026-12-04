@@ -131,6 +131,7 @@ flowchart TB
 - 结局：挖掉（材料进余额）；拒绝原样来自 `mine/3` 与权威（够不着、被挡、不是天然宏格、`protected_region`、`ineffective_tool` 等）。
 - 路线里每个 `dig_cell` 前面有一步 `move_to` 到规划的站位；同一步要敲的几格按离站位眼睛由近到远敲（`Route.dig_order/3`：上台阶时先下后上，
   §10 2026-11-25），“从这里挖得到”由此保证，权威仍是最终裁决。身体是否真到了站位看 `move_to` 的结局——它只按水平容差判完成（已知限制，§10 同日）。
+- （2026-12-01 加注：`dig_cell` 已在调 `Gather.mine/3` 之前增加单格 `look` 判空，目标是未细化空气格时不动手、直接以 `done` 带 `already_air: true` 结束并记 `npc_dig_cell` 日志，详见 [dig_cell 空气格决策稿](2026-12-01-npc-dig-cell-air-decision.md)。）
 
 ### 5.5 原子 `teleport_to_spawn`
 

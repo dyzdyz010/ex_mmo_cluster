@@ -33,6 +33,9 @@ defmodule NpcServer.Skills.Speak do
   def definition(_profile) do
     %{
       description: "走近选定的角色，为其写一句话并交给 Scene 裁决；conversation_id 为 0 是新话题，否则在该会话里回复。",
+      en_description:
+        "Walk up to the chosen character (entity_id, entity_epoch), draft one line addressed to name, and submit it to the Scene; conversation_id 0 starts a new topic, otherwise replies in that conversation. " <>
+          "Done: one final result when it ends (verb is the skill name, data the skill result).",
       parameters: %{
         type: "object",
         properties: %{
@@ -43,7 +46,14 @@ defmodule NpcServer.Skills.Speak do
         },
         required: ["entity_id", "entity_epoch", "name", "conversation_id"],
         additionalProperties: false
-      }
+      },
+      sem: %{
+        entity_id: :person,
+        entity_epoch: :person,
+        name: :text,
+        conversation_id: :conversation
+      },
+      result_schema: %{}
     }
   end
 

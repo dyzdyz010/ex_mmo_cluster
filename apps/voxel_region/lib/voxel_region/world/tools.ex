@@ -42,7 +42,7 @@ defmodule VoxelRegion.World.Tools do
       {target,s}=target_at(micro,s)
       cond do
         target==nil -> {nil,s}
-        Phase.liquid?(target.material) and r.material != target.material and tool["action"] not in ["phase.cool","phase.heat"] -> {nil,s}
+        Phase.liquid?(target.material) and r.material != target.material and tool["action"] not in ["phase.cool","phase.heat","liquid.scoop"] -> {nil,s}
         finite_target?(s,target) and Map.has_key?(s.liquid_units,Damage.macro(target)) and
             not finite_phase_ray?(actor.eye,r.direction,tool["range_macro"],Damage.macro(target),
               s.liquid_units[Damage.macro(target)]/liquid_capacity(s)) -> {nil,s}
@@ -232,6 +232,10 @@ defmodule VoxelRegion.World.Tools do
       # R8-04 增量 3：电源安装、补能与加热器投料退役（目录 retired_tools）。迁移前的旧目录仍可加载，其工具只被拒绝。
       tool["action"] in ["circuit.install", "circuit.feed", "heat"] ->
         {:reply, {:error, :retired_tool}, state}
+
+      # 徒手分选 ore.sort 走背包生产通道，不是对准世界格的 tool_intent；显式拒绝，禁止落入损伤分支。
+      tool["action"] == "ore.sort" ->
+        {:reply, {:error, :invalid_tool}, before}
 
       String.starts_with?(tool["action"], "combustion.") ->
         operate_combustion(before, state, actor, request, target, tool)

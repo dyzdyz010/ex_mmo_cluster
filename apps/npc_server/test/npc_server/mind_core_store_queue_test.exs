@@ -1,0 +1,902 @@
+defmodule NpcServer.MindCoreStoreQueueTest do
+  @moduledoc """
+  MindCore 底座（Store / QueueView / G0）纯算法测试（@moduletag :t0）。
+
+  覆盖单写者强制、JSON 冷重启无损往返、P0-1 补槽消费防回退、F-7 全部 14 态与 F-O-7 打断语义、
+  间接环检测、F-8 卡住判定与去重、M-3f D-4 plan_empty?、P1-7 window.to 定时修复与 G0 动态工具槽。
+  """
+  use ExUnit.Case, async: true
+
+  @moduletag :t0
+
+  alias NpcServer.Abilities
+  alias NpcServer.MindCore.{G0, QueueView, Store}
+
+  @day1_0800 %{day: 1, minute: 8 * 60}
+  @day1_0900 %{day: 1, minute: 9 * 60}
+  @day1_1000 %{day: 1, minute: 10 * 60}
+  @day1_1610 %{day: 1, minute: 16 * 60 + 10}
+  @day1_1630 %{day: 1, minute: 16 * 60 + 30}
+  @day1_1705 %{day: 1, minute: 17 * 60 + 5}
+
+  defp add_todo(store, attrs) do
+    base = %{
+      kind: :todo,
+      what: "do work",
+      why: "needed",
+      how: %{way: "stay_a_while"},
+      created_at: @day1_0800
+    }
+
+    Store.commit!(store, :accept, :add_node, Map.merge(base, attrs))
+  end
+
+  defp add_schedule(store, attrs) do
+    base = %{
+      kind: :schedule,
+      what: "scheduled task",
+      why: "routine",
+      how: %{way: "stay_a_while"},
+      window: %{day: 1, from: 9 * 60, to: 11 * 60},
+      created_at: @day1_0800
+    }
+
+    Store.commit!(store, :accept, :add_node, Map.merge(base, attrs))
+  end
+
+  defp rate(store, node_id, tier) do
+    Store.commit!(store, :importance, :set_tier, %{node_id: node_id, tier: tier})
+  end
+
+  describe "Store 单写者约束与事实语义" do
+    test "每个受保护栏位拒绝越权写者并返回 {:error, {:unauthorized_writer, writer, column}}" do
+      store = Store.new()
+
+      cases = [
+        {:decide, :add_node, %{kind: :todo, what: "x", created_at: @day1_0800}, :tree},
+        {:slot, :set_not_before, %{node_id: "t1", at: @day1_0900}, :not_before_planned},
+        {:accept, :set_tier, %{node_id: "t1", tier: 2}, :tier},
+        {:decide, :set_last_run,
+         %{node_id: "t1", frame_id: "f1", status: :completed, reason: nil, at: @day1_0900},
+         :last_run},
+        {:accept, :open_frame,
+         %{node: "t1", way: "stay_a_while", params: [], started_at: @day1_0800}, :frame_binding},
+        {:decide, :run_frame, %{frame_id: "f1", step: 0, atom: "travel", updated_at: @day1_0800},
+         :frame_progress},
+        {:slot, :write_experience,
+         %{name: "w", intent: "i", params: %{}, steps: %{}, updated_at: @day1_0800},
+         :experiences},
+        {:accept, :record_experience_stat,
+         %{name: "w", version: 1, status: :completed, reason: nil, at: @day1_0800},
+         :experience_stats},
+        {:slot, :append_way_judgment,
+         %{name: "w", version: 1, verdict: :judged, note: "ok", at: @day1_0800}, :way_judgments},
+        {:decide, :append_diary, %{text: "hi", at: @day1_0800}, :diary},
+        {:outer, :set_understanding, %{text: "world"}, :understanding},
+        {:slot, :note_region,
+         %{name: "plaza", min: [0, 0], max: [10, 10], note: "", at: @day1_0800}, :regions_noted},
+        {:accept, :record_queried_region, %{min: [0, 0], max: [10, 10], at: @day1_0800},
+         :regions_queried},
+        {:decide, :note_source,
+         %{name: "quarry", box: [[0, 0, 0], [2, 2, 2]], material: 1, note: "", at: @day1_0800},
+         :sources_noted},
+        {:slot, :advance_decide_cursor, %{to: 1}, :decide_cursor},
+        {:decide, :advance_inner_cursor, %{to: 1}, :inner_cursor},
+        {:accept, :set_awaiting_thought,
+         %{reason: :stop_and_think, root: nil, frame_id: nil, requested_at: @day1_0800},
+         :awaiting_thought},
+        {:decide, :put_slot_answer,
+         %{frame_id: "f1", slot: "s", value: 1, mode: :values, pick: nil, at: @day1_0800},
+         :slot_answers},
+        {:accept, :set_boot, %{known: "", designs: [], needs: %{}, scene_id: "s0"}, :boot}
+      ]
+
+      for {writer, op, payload, expected_column} <- cases do
+        assert {:error, {:unauthorized_writer, ^writer, ^expected_column}} =
+                 Store.commit(store, writer, op, payload)
+      end
+
+      assert_raise ArgumentError, fn ->
+        Store.commit!(store, :slot, :set_tier, %{node_id: "t1", tier: 3})
+      end
+    end
+
+    test "事实日志按种类严格校验单写者，且 :said 与 :stuck 强制 judged: true（修 P2-2）" do
+      store = Store.new()
+
+      # 越权写事实一律被拒
+      assert {:error, {:unauthorized_writer, :body, :facts}} =
+               Store.commit(store, :body, :append_fact, %{
+                 kind: :outcome,
+                 text: "done",
+                 at: @day1_0800
+               })
+
+      assert {:error, {:unauthorized_writer, :slot, :facts}} =
+               Store.commit(store, :slot, :append_fact, %{
+                 kind: :heard,
+                 text: "hello",
+                 at: @day1_0800
+               })
+
+      assert {:error, {:unauthorized_writer, :decide, :facts}} =
+               Store.commit(store, :decide, :append_fact, %{
+                 kind: :said,
+                 text: "hi",
+                 at: @day1_0800
+               })
+
+      assert {:error, {:unauthorized_writer, :outer, :facts}} =
+               Store.commit(store, :outer, :append_fact, %{
+                 kind: :stuck,
+                 text: "stuck",
+                 at: @day1_0800
+               })
+
+      # 各类合法写入
+      store =
+        store
+        |> Store.commit!(:slot, :append_fact, %{kind: :outcome, text: "ok", at: @day1_0800})
+        |> Store.commit!(:body, :append_fact, %{kind: :heard, text: "hey", at: @day1_0800})
+        |> Store.commit!(:body, :append_fact, %{kind: :hit, text: "ouch", at: @day1_0800})
+        |> Store.commit!(:body, :append_fact, %{
+          kind: :projectile_hit,
+          text: "arrow",
+          at: @day1_0800
+        })
+        |> Store.commit!(:body, :append_fact, %{
+          kind: :body_changed,
+          text: "hungry",
+          at: @day1_0800
+        })
+        |> Store.commit!(:outer, :append_fact, %{
+          kind: :said,
+          text: "hello back",
+          at: @day1_0800,
+          judged: false
+        })
+        |> Store.commit!(:decide, :append_fact, %{
+          kind: :stuck,
+          text: "root stuck",
+          at: @day1_0800,
+          judged: false,
+          data: %{"root" => "t1", "ends" => []}
+        })
+
+      said_fact = Enum.find(store.facts, &(&1.kind == :said))
+      stuck_fact = Enum.find(store.facts, &(&1.kind == :stuck))
+
+      assert said_fact.judged == true
+      assert stuck_fact.judged == true
+
+      unjudged_kinds = store |> Store.unjudged_facts() |> Enum.map(& &1.kind)
+      assert :said not in unjudged_kinds
+      assert :stuck not in unjudged_kinds
+      assert unjudged_kinds == [:outcome, :heard, :hit, :projectile_hit, :body_changed]
+    end
+
+    test "regions_queried 有界上限为 32 条" do
+      store =
+        Enum.reduce(1..40, Store.new(), fn i, acc ->
+          Store.commit!(acc, :slot, :record_queried_region, %{
+            min: [i, 0],
+            max: [i + 5, 5],
+            at: %{day: 1, minute: i}
+          })
+        end)
+
+      assert length(store.regions_queried) == 32
+      assert hd(store.regions_queried).min == [9, 0]
+      assert List.last(store.regions_queried).min == [40, 0]
+    end
+  end
+
+  describe "Store JSON 持久化无损冷重启往返" do
+    test "to_map |> Jason.encode! |> Jason.decode! |> from_map 全栏位完全一致" do
+      store =
+        Store.new(experiences: G0.experiences())
+        |> Store.commit!(:boot, :set_boot, %{
+          known: "Village square is at origin.",
+          designs: [%{"id" => "abc"}],
+          needs: %{"wood" => 10},
+          scene_id: "scene_main",
+          regions: [
+            %{name: "square", min: [-10, -10], max: [10, 10], note: "boot", at: @day1_0800}
+          ]
+        })
+        |> add_schedule(%{id: "s1", how: nil, window: %{day: 1, from: 9 * 60, to: 12 * 60}})
+        |> add_todo(%{
+          id: "g1",
+          kind: :subgoal,
+          parent: "s1",
+          how: %{way: "stay_a_while"},
+          bindings: %{"seconds" => 300}
+        })
+        |> add_todo(%{
+          id: "c1",
+          kind: :command,
+          how: nil,
+          calls: [%{"atom" => "query_balances", "args" => %{}}]
+        })
+        |> Store.commit!(:accept, :set_not_before, %{node_id: "g1", at: @day1_0900})
+        |> rate("s1", 3)
+        |> rate("c1", 2)
+        |> Store.commit!(:decide, :open_frame, %{
+          id: "f1",
+          node: "g1",
+          way: "stay_a_while",
+          way_version: 1,
+          params: ["place", "seconds"],
+          started_at: @day1_0900
+        })
+        |> Store.commit!(:decide, :bind_slot, %{frame_id: "f1", slot: "seconds", value: 300})
+        |> Store.commit!(:decide, :await_thought_on_frame, %{
+          frame_id: "f1",
+          slot: "place",
+          pending_slot: %{"slot" => "place", "options" => %{}}
+        })
+        |> Store.commit!(:accept, :put_slot_answer, %{
+          frame_id: "f1",
+          slot: "place",
+          value: %{"x" => 1, "z" => 2},
+          mode: :values,
+          pick: nil,
+          at: @day1_0900
+        })
+        |> Store.commit!(:slot, :set_last_run, %{
+          node_id: "c1",
+          frame_id: "f0",
+          status: :completed,
+          reason: "done",
+          at: @day1_0900
+        })
+        |> Store.commit!(:slot, :record_experience_stat, %{
+          name: "stay_a_while",
+          version: 1,
+          status: :completed,
+          reason: nil,
+          at: @day1_0900
+        })
+        |> Store.commit!(:accept, :append_way_judgment, %{
+          name: "stay_a_while",
+          version: 1,
+          verdict: :judged,
+          note: "reliable",
+          at: @day1_0900
+        })
+        |> Store.commit!(:accept, :append_diary, %{text: "Quiet morning", at: @day1_0900})
+        |> Store.commit!(:accept, :set_understanding, %{text: "Stone lies north."})
+        |> Store.commit!(:accept, :note_region, %{
+          name: "north_hill",
+          min: [0, 20],
+          max: [20, 40],
+          note: "stone",
+          at: @day1_0900
+        })
+        |> Store.commit!(:slot, :record_queried_region, %{
+          min: [0, 0],
+          max: [8, 8],
+          at: @day1_0900
+        })
+        |> Store.commit!(:accept, :note_source, %{
+          name: "stone_pile",
+          box: [[1, 0, 21], [3, 2, 23]],
+          material: 2,
+          note: "good stone",
+          at: @day1_0900
+        })
+        |> Store.commit!(:body, :append_fact, %{
+          kind: :heard,
+          text: "Good morning!",
+          at: @day1_0900,
+          data: %{"speaker_id" => 42}
+        })
+        |> Store.commit!(:outer, :append_fact, %{kind: :said, text: "Morning!", at: @day1_0900})
+        |> Store.commit!(:decide, :advance_decide_cursor, %{to: 1})
+        |> Store.commit!(:inner, :advance_inner_cursor, %{to: 1})
+        |> Store.commit!(:decide, :set_awaiting_thought, %{
+          reason: :slot_open,
+          root: "s1",
+          frame_id: "f1",
+          requested_at: @day1_0900
+        })
+
+      encoded = store |> Store.to_map() |> Jason.encode!()
+      decoded_json = Jason.decode!(encoded)
+
+      assert {:ok, restored} = Store.from_map(decoded_json)
+      assert restored == store
+
+      # 坏数据显式失败
+      assert {:error, _} = Store.from_map(%{"broken" => true})
+      assert {:error, _} = Store.from_map("not a map")
+    end
+  end
+
+  describe "P0-1 根治：consume_slot_answer/3 消费清理与 answered_slots 锁定" do
+    test "消费补槽答案同时移除 slot_answers、记入 answered_slots，且阻止 B-7 重试该区域槽" do
+      store =
+        Store.new()
+        |> add_todo(%{id: "t1", how: %{way: "gather_and_return"}})
+        |> rate("t1", 2)
+        |> Store.commit!(:decide, :open_frame, %{
+          id: "f1",
+          node: "t1",
+          way: "gather_and_return",
+          way_version: 1,
+          params: ["region for source", "source"],
+          started_at: @day1_0800
+        })
+        |> Store.commit!(:decide, :await_thought_on_frame, %{
+          frame_id: "f1",
+          slot: "region for source",
+          pending_slot: %{"slot" => "region for source", "options" => %{}}
+        })
+        |> Store.commit!(:accept, :put_slot_answer, %{
+          frame_id: "f1",
+          slot: "region for source",
+          value: %{"region" => %{"name" => "quarry", "min" => [0, 0], "max" => [10, 10]}},
+          mode: :values,
+          pick: nil,
+          at: @day1_0800
+        })
+        |> Store.commit!(:decide, :resume_frame_binding, %{frame_id: "f1"})
+
+      assert {:ok, answer, store2} = Store.consume_slot_answer(store, "f1", "region for source")
+      assert answer.mode == :values
+
+      assert answer.value == %{
+               "region" => %{"name" => "quarry", "min" => [0, 0], "max" => [10, 10]}
+             }
+
+      assert Map.get(store2.slot_answers, {"f1", "region for source"}) == nil
+      assert "region for source" in store2.frame_binding["f1"].answered_slots
+
+      # 二次消费返回 :none，不会重复循环
+      assert :none == Store.consume_slot_answer(store2, "f1", "region for source")
+
+      # 绑定后 B-7 绝不可回退已由表思考显式回答的区域槽
+      store3 =
+        Store.commit!(store2, :decide, :bind_slot, %{
+          frame_id: "f1",
+          slot: "region for source",
+          value: answer.value
+        })
+
+      assert {:error, {:region_slot_answered, "region for source"}} =
+               Store.commit(store3, :decide, :retry_region, %{
+                 frame_id: "f1",
+                 slot: "source",
+                 region_slot: "region for source",
+                 shown: 0,
+                 total: 0
+               })
+    end
+  end
+
+  describe "QueueView F-7 全部 14 态、关闭优先重开与 F-O-7 打断语义" do
+    test "准确计算全部 14 种 F-7 节点状态" do
+      store =
+        Store.new()
+        # 1. done (last_run completed)
+        |> add_todo(%{id: "n_done"})
+        |> rate("n_done", 2)
+        |> Store.commit!(:slot, :set_last_run, %{
+          node_id: "n_done",
+          frame_id: "f_done",
+          status: :completed,
+          reason: nil,
+          at: @day1_0900
+        })
+        # 2. closed (closed_outcome: :given_up)
+        |> add_todo(%{id: "n_closed"})
+        |> Store.commit!(:accept, :close_node, %{
+          node_id: "n_closed",
+          outcome: :given_up,
+          at: @day1_0900
+        })
+        # 3. failed (cannot_start fact)
+        |> add_todo(%{id: "n_failed"})
+        |> rate("n_failed", 2)
+        |> Store.commit!(:decide, :append_fact, %{
+          kind: :cannot_start,
+          text: "no candidates",
+          at: @day1_0900,
+          data: %{"node_id" => "n_failed", "reason_kind" => "no_candidates"}
+        })
+        # 4. upstream_failed (after n_failed)
+        |> add_todo(%{id: "n_upstream_failed", after: ["n_failed"]})
+        |> rate("n_upstream_failed", 2)
+        # 5. expired (window 08:00..09:00, now 10:00)
+        |> add_schedule(%{id: "n_expired", window: %{day: 1, from: 8 * 60, to: 9 * 60}})
+        |> rate("n_expired", 2)
+        # 6. no_way (how: nil, calls: nil, no children)
+        |> add_todo(%{id: "n_no_way", how: nil})
+        # 7. waits_for_steps (parent with non-done child)
+        |> add_todo(%{id: "n_parent", how: nil})
+        |> rate("n_parent", 2)
+        |> add_todo(%{id: "n_child_ready", kind: :subgoal, parent: "n_parent"})
+        # 8. not_rated (no tier)
+        |> add_todo(%{id: "n_not_rated"})
+        # 9. waits_for_thinking (root has a suspended_for_thinking frame)
+        |> add_todo(%{id: "n_think_root", how: nil})
+        |> rate("n_think_root", 2)
+        |> add_todo(%{id: "n_think_child", kind: :subgoal, parent: "n_think_root"})
+        |> Store.commit!(:decide, :open_frame, %{
+          id: "f_think",
+          node: "n_think_child",
+          way: "stay_a_while",
+          way_version: 1,
+          params: ["place"],
+          started_at: @day1_0900
+        })
+        |> Store.commit!(:decide, :await_thought_on_frame, %{
+          frame_id: "f_think",
+          slot: "place",
+          pending_slot: %{"slot" => "place", "options" => %{}}
+        })
+        # 10. suspended (先在槽里运行，再被高档抢占挂起，遵守 T-1 单槽不变量)
+        |> add_todo(%{id: "n_suspended"})
+        |> rate("n_suspended", 1)
+        |> Store.commit!(:decide, :open_frame, %{
+          id: "f_susp",
+          node: "n_suspended",
+          way: "stay_a_while",
+          way_version: 1,
+          params: [],
+          started_at: @day1_0800
+        })
+        |> Store.commit!(:slot, :run_frame, %{
+          frame_id: "f_susp",
+          step: 0,
+          atom: "travel",
+          updated_at: @day1_0800
+        })
+        |> Store.commit!(:slot, :suspend_frame, %{
+          frame_id: "f_susp",
+          step: 1,
+          atom: "travel",
+          updated_at: @day1_0900
+        })
+        # 11. running (live frame running in slot)
+        |> add_todo(%{id: "n_running"})
+        |> rate("n_running", 2)
+        |> Store.commit!(:decide, :open_frame, %{
+          id: "f_run",
+          node: "n_running",
+          way: "stay_a_while",
+          way_version: 1,
+          params: [],
+          started_at: @day1_0900
+        })
+        |> Store.commit!(:slot, :run_frame, %{
+          frame_id: "f_run",
+          step: 0,
+          atom: "travel",
+          updated_at: @day1_0900
+        })
+        # 12. blocked (after n_child_ready which is not done)
+        |> add_todo(%{id: "n_blocked", after: ["n_child_ready"]})
+        |> rate("n_blocked", 2)
+        # 13. waits_for_time (future not_before 12:00 at now 10:00)
+        |> add_todo(%{id: "n_waits_time"})
+        |> rate("n_waits_time", 2)
+        |> Store.commit!(:accept, :set_not_before, %{
+          node_id: "n_waits_time",
+          at: %{day: 1, minute: 12 * 60}
+        })
+
+      # 14. ready (n_child_ready is already ready!)
+
+      expected = %{
+        "n_done" => :done,
+        "n_closed" => :closed,
+        "n_failed" => :failed,
+        "n_upstream_failed" => :upstream_failed,
+        "n_expired" => :expired,
+        "n_no_way" => :no_way,
+        "n_parent" => :waits_for_steps,
+        "n_not_rated" => :not_rated,
+        "n_think_child" => :waits_for_thinking,
+        "n_running" => :running,
+        "n_suspended" => :suspended,
+        "n_blocked" => :blocked,
+        "n_waits_time" => :waits_for_time,
+        "n_child_ready" => :ready
+      }
+
+      for {nid, expected_state} <- expected do
+        assert QueueView.item_status(store, nid, @day1_1000).state == expected_state,
+               "expected #{nid} to be #{expected_state}, got #{inspect(QueueView.item_status(store, nid, @day1_1000))}"
+      end
+    end
+
+    test "closed_outcome: :done 覆盖先前 failed 并重新激活 upstream_failed 后继（M-3e Q4 / F-H-15）" do
+      store =
+        Store.new()
+        |> add_todo(%{id: "t1"})
+        |> rate("t1", 2)
+        |> add_todo(%{id: "t2", after: ["t1"]})
+        |> rate("t2", 2)
+        |> Store.commit!(:slot, :set_last_run, %{
+          node_id: "t1",
+          frame_id: "f1",
+          status: :failed,
+          reason: "no_path",
+          at: @day1_0900
+        })
+
+      assert QueueView.item_status(store, "t1", @day1_1000).state == :failed
+      assert QueueView.item_status(store, "t2", @day1_1000).state == :upstream_failed
+
+      # 表思考以 :done 关闭 t1 → t1 变 :done，t2 重新变为 :ready
+      store2 =
+        Store.commit!(store, :accept, :close_node, %{
+          node_id: "t1",
+          outcome: :done,
+          at: @day1_1000
+        })
+
+      assert QueueView.item_status(store2, "t1", @day1_1000).state == :done
+      assert QueueView.item_status(store2, "t2", @day1_1000).state == :ready
+    end
+
+    test "F-O-7 打断语义：带 bindings 的方式节点与 sleep_until 回 :ready（过窗转 :expired），command 进 :failed" do
+      store =
+        Store.new()
+        |> add_schedule(%{
+          id: "s_way",
+          how: %{way: "stay_a_while"},
+          bindings: %{"seconds" => 600},
+          window: %{day: 1, from: 16 * 60, to: 17 * 60}
+        })
+        |> rate("s_way", 2)
+        |> add_todo(%{
+          id: "t_sleep",
+          how: %{sleep_until: %{day: 2, minute: 6 * 60}}
+        })
+        |> rate("t_sleep", 2)
+        |> add_todo(%{
+          id: "c_cmd",
+          kind: :command,
+          how: nil,
+          calls: [%{"atom" => "query_balances", "args" => %{}}]
+        })
+        |> rate("c_cmd", 2)
+        |> Store.commit!(:slot, :set_last_run, %{
+          node_id: "s_way",
+          frame_id: "f1",
+          status: :interrupted,
+          reason: "stop_and_think",
+          at: @day1_1630
+        })
+        |> Store.commit!(:slot, :set_last_run, %{
+          node_id: "t_sleep",
+          frame_id: "f2",
+          status: :interrupted,
+          reason: "stop_and_think",
+          at: @day1_1630
+        })
+        |> Store.commit!(:slot, :set_last_run, %{
+          node_id: "c_cmd",
+          frame_id: "f3",
+          status: :interrupted,
+          reason: "stop_and_think",
+          at: @day1_1630
+        })
+
+      assert QueueView.item_status(store, "s_way", @day1_1630).state == :ready
+      assert QueueView.item_status(store, "t_sleep", @day1_1630).state == :ready
+      assert QueueView.item_status(store, "c_cmd", @day1_1630).state == :failed
+
+      # s_way 过了 window.to 后转 :expired
+      assert QueueView.item_status(store, "s_way", @day1_1705).state == :expired
+    end
+  end
+
+  describe "间接环检测（after 边 + parent->child 边）" do
+    test "X.g1 after Q 后再加 Q.g2 after X 被检测为间接环并拒绝" do
+      store =
+        Store.new()
+        |> add_todo(%{id: "X", how: nil})
+        |> add_todo(%{id: "Q", how: nil})
+        |> add_todo(%{id: "g1", kind: :subgoal, parent: "X", after: ["Q"]})
+
+      assert Store.indirect_ancestors_wait_on?(store, "Q", "X") == true
+      assert Store.indirect_ancestors_wait_on?(store, "X", "X") == true
+      assert Store.indirect_ancestors_wait_on?(store, "X", "Q") == false
+
+      assert {:error, {:after_cycle, "X"}} =
+               Store.commit(store, :accept, :add_node, %{
+                 id: "g2",
+                 kind: :subgoal,
+                 parent: "Q",
+                 what: "cycle step",
+                 how: %{way: "stay_a_while"},
+                 after: ["X"],
+                 created_at: @day1_0800
+               })
+    end
+  end
+
+  describe "F-8 卡住判定、去重与已关闭节点不触发" do
+    test "根卡住触发一次、写入 stuck 事实后去重、新增失败节点后再触发，已关闭节点不触发" do
+      store =
+        Store.new()
+        |> add_todo(%{id: "r1", how: nil})
+        |> rate("r1", 2)
+        |> add_todo(%{id: "g1", kind: :subgoal, parent: "r1"})
+        |> add_todo(%{id: "g2", kind: :subgoal, parent: "r1"})
+        |> Store.commit!(:slot, :set_last_run, %{
+          node_id: "g1",
+          frame_id: "f1",
+          status: :failed,
+          reason: "no_path",
+          at: @day1_0900
+        })
+
+      # g2 仍为 :ready，所以 r1 尚未卡住
+      assert QueueView.stuck_roots(store, @day1_1000) == []
+
+      # 让 g2 变成 :done → r1 全员安定且含失败触发节点 → 卡住
+      store =
+        Store.commit!(store, :slot, :set_last_run, %{
+          node_id: "g2",
+          frame_id: "f2",
+          status: :completed,
+          reason: nil,
+          at: @day1_0900
+        })
+
+      assert [%{root: "r1", triggers: [%{id: "g1", state: :failed}]}] =
+               QueueView.stuck_roots(store, @day1_1000)
+
+      # 写入 stuck 事实后去重
+      store =
+        Store.commit!(store, :decide, :append_fact, %{
+          kind: :stuck,
+          text: "r1 stuck on g1",
+          at: @day1_1000,
+          data: %{
+            "root" => "r1",
+            "ends" => [
+              %{"id" => "g1", "state" => "failed", "at" => %{"day" => 1, "minute" => 9 * 60}}
+            ]
+          }
+        })
+
+      assert QueueView.stuck_roots(store, @day1_1000) == []
+
+      # 表思考新增 g3 并再次失败 → 出现新触发节点 → 再次触发
+      store =
+        store
+        |> add_todo(%{id: "g3", kind: :subgoal, parent: "r1"})
+        |> Store.commit!(:slot, :set_last_run, %{
+          node_id: "g3",
+          frame_id: "f3",
+          status: :failed,
+          reason: "blocked",
+          at: @day1_1000
+        })
+
+      assert [%{root: "r1", triggers: triggers}] = QueueView.stuck_roots(store, @day1_1000)
+      assert Enum.map(triggers, & &1.id) == ["g1", "g3"]
+
+      # 若触发节点被表思考以 :given_up 关闭，且后继因它进 :upstream_failed，均不触发卡住
+      store_closed =
+        Store.new()
+        |> add_todo(%{id: "a1"})
+        |> rate("a1", 2)
+        |> add_todo(%{id: "a2", after: ["a1"]})
+        |> rate("a2", 2)
+        |> Store.commit!(:accept, :close_node, %{
+          node_id: "a1",
+          outcome: :given_up,
+          at: @day1_0900
+        })
+
+      assert QueueView.item_status(store_closed, "a2", @day1_1000).state == :upstream_failed
+      assert QueueView.stuck_roots(store_closed, @day1_1000) == []
+    end
+  end
+
+  describe "M-3f D-4 plan_empty? 与就绪队列排序" do
+    test "存在未来 :waits_for_time 节点时 plan_empty? 返回 false，全备忘/空树时返回 true" do
+      assert QueueView.compute(Store.new(), @day1_1000).plan_empty? == true
+
+      store_wait =
+        Store.new()
+        |> add_todo(%{id: "t_future"})
+        |> rate("t_future", 2)
+        |> Store.commit!(:accept, :set_not_before, %{
+          node_id: "t_future",
+          at: %{day: 1, minute: 14 * 60}
+        })
+
+      view = QueueView.compute(store_wait, @day1_1000)
+      assert view.ready_items == []
+      assert view.plan_empty? == false
+
+      store_memo = Store.new() |> add_todo(%{id: "memo", how: nil})
+      assert QueueView.compute(store_memo, @day1_1000).plan_empty? == true
+    end
+
+    test "就绪队列按未判事实优先、根档位降序、窗终/创建序、子目标随父分组排序" do
+      store =
+        Store.new()
+        |> add_todo(%{id: "p_low", how: nil, created_at: @day1_0800})
+        |> rate("p_low", 2)
+        |> add_todo(%{id: "g_low1", kind: :subgoal, parent: "p_low", created_at: @day1_0800})
+        |> add_todo(%{id: "g_low2", kind: :subgoal, parent: "p_low", created_at: @day1_0900})
+        |> add_todo(%{id: "t_high", created_at: @day1_0900})
+        |> rate("t_high", 4)
+        |> add_schedule(%{
+          id: "s_mid_soon",
+          window: %{day: 1, from: 8 * 60, to: 10 * 60 + 30},
+          created_at: @day1_0900
+        })
+        |> rate("s_mid_soon", 2)
+
+      view = QueueView.compute(store, @day1_1000)
+      assert Enum.map(view.ready_items, & &1.id) == ["t_high", "s_mid_soon", "g_low1", "g_low2"]
+      assert {:item, %{id: "t_high"}} = view.head
+
+      # 未判事实优先于任何计划节点
+      store_fact =
+        Store.commit!(store, :body, :append_fact, %{
+          kind: :heard,
+          text: "listen",
+          at: @day1_1000
+        })
+
+      view_fact = QueueView.compute(store_fact, @day1_1000)
+      assert {:fact, %{kind: :heard}} = view_fact.head
+
+      # 槽忙时仅严格更高档位可抢占，且直接兼容 WorldTime.at/1 的 %{day, minute_of_day}
+      store_running =
+        Store.new()
+        |> add_todo(%{id: "t_mid"})
+        |> rate("t_mid", 2)
+        |> add_todo(%{id: "t_same"})
+        |> rate("t_same", 2)
+        |> Store.commit!(:decide, :open_frame, %{
+          id: "f_mid",
+          node: "t_mid",
+          way: "stay_a_while",
+          way_version: 1,
+          params: [],
+          started_at: @day1_0900
+        })
+        |> Store.commit!(:slot, :run_frame, %{
+          frame_id: "f_mid",
+          step: 0,
+          atom: "travel",
+          updated_at: @day1_0900
+        })
+
+      assert %{id: "f_mid", node: "t_mid", state: :running} = Store.active_frame(store_running)
+      assert QueueView.compute(store_running, %{day: 1, minute_of_day: 10 * 60}).head == nil
+
+      store_preempt =
+        store_running
+        |> add_todo(%{id: "t_urgent"})
+        |> rate("t_urgent", 4)
+
+      assert {:item, %{id: "t_urgent"}} =
+               QueueView.compute(store_preempt, %{day: 1, minute_of_day: 10 * 60}).head
+    end
+
+    test "Store 辅助查询 next_id/2、named_regions/1、named_sources/1 与父节点全部子目标完成转 :done" do
+      store = Store.new()
+      assert Store.next_id(store, :schedule) == "s1"
+      assert Store.next_id(store, :todo) == "t1"
+      assert Store.next_id(store, :subgoal) == "g1"
+      assert Store.next_id(store, :command) == "c1"
+      assert Store.next_id(store, :frame) == "f1"
+      assert Store.next_id(store, :fact) == 1
+
+      store =
+        store
+        |> Store.commit!(:boot, :set_boot, %{
+          known: "base",
+          designs: [],
+          needs: %{},
+          scene_id: "s0",
+          regions: [%{name: "spawn", min: [0, 0], max: [5, 5], note: "", at: @day1_0800}]
+        })
+        |> Store.commit!(:accept, :note_region, %{
+          name: "quarry",
+          min: [10, 10],
+          max: [20, 20],
+          note: "stone",
+          at: @day1_0800
+        })
+        |> Store.commit!(:accept, :note_source, %{
+          name: "stone_vein",
+          box: [[11, 0, 11], [12, 2, 12]],
+          material: 2,
+          note: "",
+          at: @day1_0800
+        })
+        |> add_todo(%{how: nil})
+        |> rate("t1", 2)
+        |> add_todo(%{kind: :subgoal, parent: "t1"})
+        |> Store.commit!(:slot, :set_last_run, %{
+          node_id: "g1",
+          frame_id: "f1",
+          status: :completed,
+          reason: nil,
+          at: @day1_0900
+        })
+
+      assert Store.next_id(store, :todo) == "t2"
+      assert Store.next_id(store, :subgoal) == "g2"
+      assert Map.keys(Store.named_regions(store)) |> Enum.sort() == ["quarry", "spawn"]
+      assert Map.keys(Store.named_sources(store)) == ["stone_vein"]
+      assert QueueView.item_status(store, "t1", @day1_1000).state == :done
+    end
+  end
+
+  describe "P1-7 回归测试：next_timer/2 必须发出 window.to 到期定时器" do
+    test "日程 s1(16:00..17:00) 带次日 06:00 子目标 g1 时，next_timer 返回当日 17:00 :window_to 而非次日 06:00" do
+      store =
+        Store.new()
+        |> add_schedule(%{
+          id: "s1",
+          how: nil,
+          window: %{day: 1, from: 16 * 60, to: 17 * 60},
+          created_at: @day1_0800
+        })
+        |> rate("s1", 2)
+        |> add_todo(%{id: "g1", kind: :subgoal, parent: "s1", created_at: @day1_0800})
+        |> Store.commit!(:accept, :set_not_before, %{
+          node_id: "g1",
+          at: %{day: 2, minute: 6 * 60}
+        })
+
+      assert QueueView.next_timer(store, @day1_1610) == %{
+               day: 1,
+               minute: 17 * 60,
+               kind: :window_to,
+               node_id: "s1"
+             }
+    end
+  end
+
+  describe "G0 基线经验包" do
+    test "G0.experiences/0 返回 16 条合法经验，全部 sem 合法且无硬编码 tool_id enum [1]" do
+      exps = G0.experiences()
+      valid_sems = Abilities.sem_types()
+
+      assert length(exps) == 16
+      assert exps |> Enum.map(& &1.name) |> Enum.uniq() |> length() == 16
+
+      tool_params_checked =
+        for exp <- exps do
+          assert is_binary(exp.name) and exp.name != ""
+          assert is_binary(exp.intent) and exp.intent != ""
+          assert is_map(exp.steps) and map_size(exp.steps) > 0
+          assert exp.source == :g0
+          assert exp.retired == false
+
+          for {pname, pspec} <- exp.params do
+            assert pspec.sem in valid_sems,
+                   "experience #{exp.name}.#{pname} has invalid sem #{inspect(pspec.sem)}"
+
+            refute Map.get(pspec, :enum) == [1],
+                   "experience #{exp.name}.#{pname} must not hardcode enum: [1]"
+
+            if pname == "tool_id" do
+              assert pspec.sem == :tool
+              refute Map.has_key?(pspec, :enum)
+              {exp.name, pname}
+            end
+          end
+        end
+        |> List.flatten()
+        |> Enum.reject(&is_nil/1)
+
+      assert length(tool_params_checked) == 5
+    end
+  end
+end

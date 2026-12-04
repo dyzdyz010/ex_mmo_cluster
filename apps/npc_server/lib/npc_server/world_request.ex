@@ -19,6 +19,8 @@ defmodule NpcServer.WorldRequest do
   alias MmoContracts.Voxel.Codec
 
   @tool %{probe_toward: 0, use_tool: 1, dismantle: 2}
+  # 战斗招式（g=6 球形判定区）复用 0x7D action=1；水平朝向最小长度与 AreaTool.@vertical 同口径。
+  @vertical 1.0e-6
   @production %{place: 1, scoop: 2, pour: 3}
   # 合成与进食不读坐标与工具（World 生产意图 action 4 / 5），与玩家客户端同样填零坐标与 1 号工具。
   @inventory %{craft: 4, eat: 5}
@@ -31,7 +33,7 @@ defmodule NpcServer.WorldRequest do
   # 工具目标句柄里进请求的身份字段（与 0x7D 线帧同名）。
   @handle [:micro, :incarnation, :owner, :material, :granularity]
   @verbs Enum.flat_map([@tool, @production, @inventory, @attachment, @prefab], &Map.keys/1) ++
-           [:cast_spell]
+           [:strike, :cast_spell]
 
   @type context :: %{
           seq: pos_integer(),
@@ -42,7 +44,11 @@ defmodule NpcServer.WorldRequest do
   @doc "本模块拼装的全部规范动词（Body 据此拼成线同形请求：施法 0x82 交给 `Player.cast_spell/5`，其余进 `Intent.run/3`）。"
   def verbs, do: @verbs
 
-  @doc "该命令是否要由 Body 按眼点补方向（`use_tool` / `dismantle` / `cast_spell` 给了目标句柄、没给方向）；眼点未知时 Body 回 `:invalid_session`。"
+  @doc "该命令是否要由 Body 按眼点补方向（`use_tool` / `dismantle` / `cast_spell` 给了目标句柄、没给方向，或 `probe_toward` 给了 `aim_cell`）；眼点未知时 Body 回 `:invalid_session`。"
+  def aims?(%{verb: :probe_toward, aim_cell: {x, y, z}})
+      when is_integer(x) and is_integer(y) and is_integer(z),
+      do: true
+
   def aims?(%{verb: verb} = command) when verb in [:use_tool, :dismantle, :cast_spell],
     do: Map.get(command, :direction) == nil and is_map(Map.get(command, :target))
 
@@ -65,15 +71,40 @@ defmodule NpcServer.WorldRequest do
   def aim(_eye, %{granularity: 5} = handle), do: vector(Map.get(handle, :direction))
   def aim(_eye, %{granularity: 3}), do: {1.0, 0.0, 0.0}
 
-  def aim({ex, ey, ez}, %{micro: {x, y, z}} = handle)
+  def aim({_, _, _} = eye, %{micro: {x, y, z}} = handle)
       when is_integer(x) and is_integer(y) and is_integer(z) do
     offset = if Map.get(handle, :granularity, 0) == 0, do: 4, else: 0.5
-    {dx, dy, dz} = {(x + offset) / 8 - ex, (y + offset) / 8 - ey, (z + offset) / 8 - ez}
+    toward(eye, {(x + offset) / 8, (y + offset) / 8, (z + offset) / 8})
+  end
+
+  def aim(_eye, _handle), do: nil
+
+  @doc """
+  眼点 `eye` → 点 `point`（都是米）的单位向量；眼点恰在该点上（没有方向，同 `Attention.toward/2` 的 zero_direction）
+  返回 nil。`aim/2` 的 g0 / g1 / g2 分支与 `NpcServer.Skills.Gather.mine/3` 的格心 / 面心瞄准都用它，算法只定义在这里。
+  """
+  def toward({ex, ey, ez}, {x, y, z}) do
+    {dx, dy, dz} = {x - ex, y - ey, z - ez}
     length = :math.sqrt(dx * dx + dy * dy + dz * dz)
     if length > 0, do: {dx / length, dy / length, dz / length}
   end
 
-  def aim(_eye, _handle), do: nil
+  @doc """
+  水平朝向单位向量 `{hx, 0.0, hz}`（自 `from` 指向 `to`，单位米）；水平距离短于 `1.0e-6` 返回 nil。
+  与 `VoxelRegion.World.AreaTool` 的水平判定球朝向同口径。
+  """
+  def horizontal_toward({fx, _fy, fz}, {tx, _ty, tz}),
+    do: horizontal_unit({tx - fx, 0.0, tz - fz})
+
+  def horizontal_toward(_, _), do: nil
+
+  @doc "将任意三维向量投影到水平面并归一化为 `{hx, 0.0, hz}`；水平分量短于 `1.0e-6` 返回 nil。"
+  def horizontal_unit({dx, dy, dz}) when is_number(dx) and is_number(dy) and is_number(dz) do
+    length = :math.sqrt(dx * dx + dz * dz)
+    if length >= @vertical, do: {dx / length, 0.0, dz / length}
+  end
+
+  def horizontal_unit(_), do: nil
 
   @doc """
   前摇中取消施法：`build/2` 拼出的施放请求换 action 2 与本次 request_id（`context.seq`），client_intent_seq 不变——
@@ -105,6 +136,25 @@ defmodule NpcServer.WorldRequest do
       do:
         {:voxel_tool_intent,
          common(context, Map.merge(fields, %{action: @tool[verb], tool_id: tool, beacon_id: ""}))}
+  end
+
+  # g=6 战斗招式（单体段 object / 范围段 direction）：不依赖射线探测，填零坐标与无提示 owner {0,0}/incarnation 0，
+  # 方向投影到水平单位向量；完整约束由 Codec.tool_intent?/1 与 AreaTool 统一裁决。
+  defp shape(%{verb: :strike, tool_id: tool, direction: dir}, context) when is_integer(tool) do
+    if direction = horizontal_unit(dir) do
+      {:voxel_tool_intent,
+       common(context, %{
+         action: 1,
+         tool_id: tool,
+         direction: direction,
+         micro: {0, 0, 0},
+         incarnation: 0,
+         owner: {0, 0},
+         material: 0,
+         granularity: 6,
+         beacon_id: ""
+       })}
+    end
   end
 
   defp shape(
@@ -197,15 +247,22 @@ defmodule NpcServer.WorldRequest do
 
   defp shape(_command, _context), do: nil
 
-  # 0x7D 与 0x82 同一目标表示：方向（命令给了就用，否则按句柄从眼点瞄准）+ 句柄的身份字段（缺的取零值）；
+  # 0x7D 与 0x82 同一目标表示：方向（命令给了就用，否则按 aim_cell 格心或句柄从眼点瞄准）+ 句柄的身份字段（缺的取零值）；
   # 方向或句柄不合法返回 nil。
   defp target_fields(command, context) do
     target = Map.get(command, :target)
 
     direction =
-      if aims?(command),
-        do: aim(context.eye, target),
-        else: vector(Map.get(command, :direction))
+      case command do
+        %{verb: :probe_toward, aim_cell: {x, y, z}}
+        when is_integer(x) and is_integer(y) and is_integer(z) ->
+          if is_tuple(context.eye), do: toward(context.eye, {x + 0.5, y + 0.5, z + 0.5})
+
+        _ ->
+          if aims?(command),
+            do: aim(context.eye, target),
+            else: vector(Map.get(command, :direction))
+      end
 
     if direction != nil and handle?(target) do
       %{

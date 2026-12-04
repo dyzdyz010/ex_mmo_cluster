@@ -55,6 +55,7 @@ defmodule NpcServer.Registry do
   require Logger
   alias DataService.NpcSpecs
   alias NpcServer.{Abilities, Body, Brain, Offers, Persona, Secret, Trees}
+  alias NpcServer.MindCore.Formats
 
   @names NpcServer.Names
   # 注册表可登记的技能：build / gather / expand / travel 无配置；design_house 的配置只有会话预算（params 的 `design_budget`，缺省同
@@ -66,7 +67,8 @@ defmodule NpcServer.Registry do
     "travel" => :travel,
     "design_house" => :design_house
   }
-  @design_budget %{rounds: 12, tokens: 240_000, max_output_tokens: 4096}
+  # 缺省 24 轮 / 1_000_000 总 token / 单轮最大输出 32_768，支持四层以上复杂建筑的多轮 edit → check → repair → publish。
+  @design_budget %{rounds: 24, tokens: 1_000_000, max_output_tokens: 32_768}
   # 统一形态的候选活动可用的技能：都不需要模型接口（design_house 要 LLM，不在其中）。
   @activity_skills %{
     "build" => :build,
@@ -74,6 +76,10 @@ defmodule NpcServer.Registry do
     "expand" => :expand,
     "travel" => :travel
   }
+  # mind_core 缺省能力组（批 1 白名单）与缺省技能集；可由注册参数 "groups" / "skills" 显式覆盖。
+  @mind_core_default_groups [:move, :sense, :act, :build, :inventory, :dialogue, :skill]
+  @mind_core_default_skills %{build: %{}, gather: %{}, travel: %{}, dig_cell: %{}}
+  @mind_core_skills Map.put(@skills, "dig_cell", :dig_cell)
   # “去找某人”候选可用的选择器（作者条件，`NpcServer.Mind.people/3` 按人判定）：现在只有 confront_wrecker 要用的 distrusted。
   @people %{"distrusted" => :distrusted}
   # 一次 Jev 请求的超时（毫秒）。选择是秒级决策（离线实验 4,076 次里最慢 3.12 秒），不沿用给 LLM 定的 60 秒缺省。
@@ -319,6 +325,84 @@ defmodule NpcServer.Registry do
     {Brain.Patrol, profile}
   end
 
+  def brain("mind_core", %{"who" => who, "persona" => persona, "tools" => tools} = params)
+      when is_binary(who) and who != "" and is_map(tools) do
+    card =
+      case Persona.new(persona) do
+        {:ok, card} -> card
+        {:error, reason} -> raise ArgumentError, "persona 不合法：#{inspect(reason)}"
+      end
+
+    known = Map.get(params, "known", "")
+
+    unless is_binary(known),
+      do: raise(ArgumentError, "known 必须是字符串，收到 #{inspect(known)}")
+
+    designs = Map.get(params, "designs", [])
+
+    unless is_list(designs),
+      do: raise(ArgumentError, "designs 必须是列表，收到 #{inspect(designs)}")
+
+    skills =
+      case Map.fetch(params, "skills") do
+        :error ->
+          @mind_core_default_skills
+
+        {:ok, list} when is_list(list) ->
+          Map.new(list, &mind_core_skill(&1, params))
+
+        {:ok, other} ->
+          raise ArgumentError, "skills 必须是列表，收到 #{inspect(other)}"
+      end
+
+    hindsight =
+      case Map.get(params, "hindsight_url") || System.get_env("NPC_LIFE_HINDSIGHT_URL") do
+        url when is_binary(url) and url != "" -> %{url: url}
+        _ -> nil
+      end
+
+    outer_ep = mind_core_endpoint(:interactive)
+
+    base_profile = %{
+      who: who,
+      persona: card,
+      tools: belt(tools),
+      skills: skills,
+      # 法术带 %{名字 => 小写十六进制 IR v2}：与 "llm" 同口径，登记边界一次解码成字节（NpcServer.Spells）。
+      spells: NpcServer.Spells.decode!(Map.new(Map.get(params, "spells", %{}), &spell/1)),
+      genesis: flag(Map.get(params, "genesis", false)),
+      known: known,
+      designs: designs,
+      groups: nil,
+      jev: jev_endpoint(),
+      endpoint: outer_ep,
+      outer_endpoint: outer_ep,
+      inner_endpoint: mind_core_endpoint(:background),
+      hindsight: hindsight
+    }
+
+    resolved_groups =
+      case Map.get(params, "groups") do
+        nil -> @mind_core_default_groups
+        list -> groups(base_profile, list)
+      end
+
+    profile = %{base_profile | groups: resolved_groups}
+
+    # 注册边界一次性校验 DeepSeek /beta 严格模式工具表，确保 0 违例。
+    problems =
+      profile
+      |> Formats.outer_tools()
+      |> Formats.for_api()
+      |> Formats.strict_problems()
+
+    if problems != [] do
+      raise ArgumentError, "mind_core outer_tools 违反严格模式约束：#{Enum.join(problems, "; ")}"
+    end
+
+    {Brain.MindCore, profile}
+  end
+
   defp cadence("automatic"), do: :automatic
   defp cadence("manual"), do: :manual
 
@@ -407,6 +491,11 @@ defmodule NpcServer.Registry do
     do: {:design_house, %{budget: design_budget(Map.get(params, "design_budget", %{}))}}
 
   defp skill(name, _params), do: {Map.fetch!(@skills, name), %{}}
+
+  defp mind_core_skill("design_house", params),
+    do: {:design_house, %{budget: design_budget(Map.get(params, "design_budget", %{}))}}
+
+  defp mind_core_skill(name, _params), do: {Map.fetch!(@mind_core_skills, name), %{}}
 
   # 会话预算：给了的键覆盖缺省，每项必须是正整数。
   defp design_budget(budget) when is_map(budget) do
@@ -558,6 +647,49 @@ defmodule NpcServer.Registry do
       timeout_ms: @jev_timeout_ms,
       lane: :interactive
     }
+  end
+
+  # MindCore 表思考（`:interactive`）与里思考（`:background`）共用的 DeepSeek /beta 入口：
+  # URL/Key/Model 优先取 `NPC_MIND_CORE_*`，缺省依次回落至 `NPC_REFLECT_*` / `NPC_LLM_*`。
+  # 思考档位仅接受 `NPC_MIND_CORE_EFFORT`（及里思考专属 `NPC_MIND_CORE_INNER_EFFORT`），不继承旧 Reflect 写作器的
+  # `NPC_REFLECT_EFFORT`（其缺省 "medium" 在 DeepSeek 上映射为 "high"，会违背 M-3e D-10 表思考缺省 "low" 的设计并导致 8K 截断）。
+  defp mind_core_endpoint(lane) do
+    url = first_env!(["NPC_MIND_CORE_URL", "NPC_REFLECT_URL", "NPC_LLM_URL"])
+    key = first_secret_env!(["NPC_MIND_CORE_KEY", "NPC_REFLECT_KEY", "NPC_LLM_KEY"])
+    model = first_env!(["NPC_MIND_CORE_MODEL", "NPC_REFLECT_MODEL", "NPC_LLM_MODEL"])
+
+    effort =
+      case lane do
+        :background ->
+          System.get_env("NPC_MIND_CORE_INNER_EFFORT") || System.get_env("NPC_MIND_CORE_EFFORT")
+
+        _ ->
+          System.get_env("NPC_MIND_CORE_EFFORT")
+      end
+
+    base = %{url: url, key: key, model: model, lane: lane}
+    if effort != nil and effort != "", do: Map.put(base, :reasoning_effort, effort), else: base
+  end
+
+  defp first_env!(names) do
+    Enum.find_value(names, fn name ->
+      case System.get_env(name) do
+        val when is_binary(val) and val != "" -> val
+        _ -> nil
+      end
+    end) || raise(System.EnvError, env: hd(names))
+  end
+
+  defp first_secret_env!(names) do
+    name =
+      Enum.find(names, fn n ->
+        case System.get_env(n) do
+          val when is_binary(val) and val != "" -> true
+          _ -> false
+        end
+      end) || hd(names)
+
+    secret_env!(name)
   end
 
   # 读一个模型 key：它只用作 HTTP 请求头的值（`NpcServer.Http`），所以在这里按 RFC 9110 §5.5 校验一次再包成

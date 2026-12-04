@@ -26,7 +26,7 @@ defmodule WorldServer.MarketOrderBookIntegrationTest do
   setup do
     Ecto.Adapters.SQL.query!(
       Repo,
-      "TRUNCATE TABLE market_deliveries, market_orders, economy_entries, economy_transactions, economy_settlements, economy_accounts RESTART IDENTITY CASCADE",
+      "TRUNCATE TABLE reputation_entries, character_reputations, economy_contracts, market_deliveries, market_orders, economy_entries, economy_transactions, economy_settlements, economy_accounts, org_standings, orgs, characters RESTART IDENTITY CASCADE",
       []
     )
 
@@ -325,7 +325,10 @@ defmodule WorldServer.MarketOrderBookIntegrationTest do
              )
 
     assert Economy.balance({:character, 101}) == 993
-    assert Economy.balance({:system, :sink}) == 7
+
+    # E4a 枢纽分润（20%）：Broker Fee = 7 按整数拆为 1 入青岚枢纽金库 {:org, 1}，6 入 :sink（合计 7 严格零和）
+    assert Economy.balance({:org, 1}) == 1
+    assert Economy.balance({:system, :sink}) == 6
 
     # 到期清扫测试：放置一个 1 秒后过期的买单，推进时间清扫后自动退回 Escrow
     now = DateTime.utc_now()

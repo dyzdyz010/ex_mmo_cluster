@@ -1,4 +1,4 @@
-# 动量切片 4 实施稿：表面响应历史、冰面滑行、软垫减伤与纯水体阻力（Hello 56）
+# 动量切片 4 实施稿：表面响应历史、冰面滑行、软垫减伤与纯水体阻力（Hello 57）
 
 > 状态：**已完成并通过实机验收（2026-12-03）**  
 > 分支：`momentum-slice4-20261203`（基于已合入主线的 Hello 55 切片 4b：客户端 `0085b04b`、服务端 `7edc6f5e`）  
@@ -36,8 +36,8 @@
        - **涉水减速**：贴地涉水时水平目标步速按 `max(0.55, 1.0 - 0.45 * alpha)` 缩放并叠加水阻，保持正常贴地走跳。
      - **明确边界（用户 2026-12-03 拍板收窄）**：本切片**不开放**深水浮力漂浮、`MOVE_Swimming` 游泳态与 `action_flags` bit 2 上浮/下潜，完整游泳体验（泳姿动画、`Body` 屏息溺水、水下音效/镜头、代谢耗能与操作门禁）留待独立游泳专项一次性闭环。
 
-3. **协议升级（Hello 55 → 56）与客户端呈现**
-   - `MmoContracts.Session.Codec.@protocol_version` 与 UE `FMmoHello::ProtocolVersion` 升至 **`56`**（保护 `voxim-blocking-v3` 握手一致性）；
+3. **协议升级（Hello 56 → 57）与客户端呈现**
+   - 合流主线经济 E4（Hello 56）与 1b 几何变更恢复后，`MmoContracts.Session.Codec.@protocol_version` 与 UE `FMmoHello::ProtocolVersion` 升至 **`57`**（保护 `voxim-blocking-v3` 握手一致性）；
    - `Movement.InputFrame` `@valid_action_mask` 保持 **`3`**（仅 `bit 0 = jump`、`bit 1 = brace`，`4..255` 仍严格拒收）；
    - 客户端 `MmoPrediction` 透传 `WaterImmersion`、`FootSurfaceClass` 与 `FMmoImpactEvent.SurfaceClass`；HUD 呈现「冰面滑行」「软垫缓冲」状态提示，`UVoxelAudioComponent::PresentImpact` 对软垫着陆做柔和缓冲衰减，不新增未使用的 `ContinuousForce` 线消息或风力（严格遵守 E5 与极简纪律）。
 
@@ -76,4 +76,7 @@
 - **2026-12-03（用户拍板收窄为纯水体阻力，移除未配套游泳半成品）**：
   - 按用户确认（暂不提前开放缺乏泳姿动画、屏息溺水与水下声镜配套的深水漂浮/潜泳）：
     - Rust 核移除浮力、`WATER_SWIM_ALPHA` 游泳分支与 `ACTION_SWIM_UP`，保留纯水体阻力（3 m 深水 10 m 坠落被水阻减速至 `~2.0 m/s` 无伤稳沉池底，齐腰涉水减速至 `< 0.8 * walk_speed`），重建 Editor/Game DLL 与 `kernel-manifest`（`kernel_id = f7776a88db571e526da4dad3fc85ea52cc5b5527fcd763a5c8a22e7d81382b2e`），`cargo test` **62/62**、`--no-default-features` **60/60** 通过；
-    - 协议与双端恢复 `@valid_action_mask = 3`（保留 Hello 56 与 `voxim-blocking-v3`），服务端 `mmo_contracts` **249/249**、`voxel_region` `collision_source_surface_test` **4/4**、`scene_server` 移动/NIF 套件 **21/21**、全仓 `mix format --check-formatted` 全部通过；客户端同步移除 `MmoActionSwimUp` / `bSwimUpHeld` / `MOVE_Swimming` / 「水中浮游」徽章，更新 `session.json` `kernel_id = f7776a88...`，`VoximEditor` 0 错编过，11 组 UE Automation **145/145 通过**（`movement-wire-v56` 38/38 黄金字节零差异）。
+    - 协议与双端恢复 `@valid_action_mask = 3`（保留 `voxim-blocking-v3`），客户端同步移除 `MmoActionSwimUp` / `bSwimUpHeld` / `MOVE_Swimming` / 「水中浮游」徽章，并完成客户端撞击反馈重标定（`Voxim::MomentumImpact` SSOT：微小/轻度落地零震屏，高落/撞墙按分级渐强反馈）。
+- **2026-12-04（合流主线经济 E4 Hello 56 与 1b 几何变更恢复，升级 Hello 57 全量闭环）**：
+  - 合流客户端 `origin/main`（经济 E4 Hello 56、1b `geometry_recovery` / 显式嵌入式锁步与树叶分级）及服务端 `origin/master`（经济 E4 Hello 56、NPC MindCore 与 `burst_shockwave_candidates` 闭包），双端协议升级至 **Hello 57**；
+  - Rust 运动核重建 Editor/Game DLL 与 `kernel-manifest.bin`（`kernel_id = 80c931e77178af8ccb120313db456e759d1454d499710966ae5d1bea5af41ae6`、`profile_id = 160b01852e5fc59262bdd7df28286713303684518402733f9cd30008062eefa1`），`cargo test --locked` **68/68**、`--no-default-features` **66/66** 全部通过（含 `geometry_recovery` 6/6 与 `surface_and_water` 7/7）；捕获 `Docs/M1/fixtures/movement-wire-v57/` 双向黄金字节并通过 UE Automation 与全量 WSL CI 对等验证。

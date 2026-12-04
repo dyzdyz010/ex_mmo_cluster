@@ -5,14 +5,16 @@ defmodule NpcServer.Abilities do
 
   组合各域条目：`Actions`（移动、工具、建造、液体、背包；施法 `spells/1`）、`Genesis`（创世 fill_box / set_cells）、
   `Perception`（look / survey / inspect / query_balances / read_catalog）、`Route`（find_route）、`Attention`（关注与目标组）、`Memory`（长期记忆）、
-  `Skills`（已配置的长技能）、`Selector`（选择下一项活动，只在 profile 带候选表时）。每个条目只有
-  `%{name, group, done, description, params, build}`：
+  `Skills`（已配置的长技能）、`Selector`（选择下一项活动，只在 profile 带候选表时）。每个条目为唯一能力表（SSOT）事实源，包含
+  `%{name, group, done, description, en_description, params, sem, result_schema, build}`：
 
   - `name`：稳定 snake_case 英文，即 LLM 工具名、行为树 act 名、技能名；
   - `group`：`:move | :sense | :attend | :act | :build | :liquid | :inventory | :magic | :genesis | :dialogue | :memory | :skill | :select`，供 `profile.groups` 裁剪；
-  - `done`：done 的确切含义（一句话），`description`：给模型看的说明，数字由各域的源常量插值；
-  - `params`：一份手写参数规格，同时生成 strict JSON Schema（`tools/1`）与参数译码（`command/4`）；
+  - `done`：done 的确切含义（一句话），`description`：给模型看的中文说明，`en_description`：英文说明（供 MindCore 四层心智直接消费），数字均由各域的源常量插值；
+  - `params`：一份手写参数规格，同时生成 strict JSON Schema（`tools/1` / `atom_specs/1`）与参数译码（`command/4`）；
     技能是 `{:skill, schema}`，schema 原样取自技能的 `definition/1`，参数透传给技能；
+  - `sem`：参数名（原子）→ 语义类型（取值来自 `sem_types/0`），供 MindCore 统一派生 L1 经验参数来源与 L2 槽位绑定约束；
+  - `result_schema`：输出路径（字符串列表）→ JSON Schema 映射，声明可被 `$result` 引用的结构化结果契约（默认 `%{}`）；
   - `build`：`(定型参数, profile) -> 不含 :id 的规范命令`，命令形状只在 `NpcServer.Brain` 的 moduledoc。
 
   参数规格（spec）：
@@ -57,6 +59,38 @@ defmodule NpcServer.Abilities do
   # D-2：2026-10-08 对当前代理做过一次 strict 工具 live 请求（enum、nullable、定长数组、嵌套对象），代理接受并按 schema 调用。
   @strict true
 
+  # 空间/动态句柄（仅运行时产生，L2 bindings / fill_slot 禁止手填，必须 pick 候选或经 $result 传递）。
+  @forbidden_binding_sems [:site, :route, :person, :target_handle, :instance]
+  # 空间/世界值（L2 绑定允许，L1 经验模板禁止写死字面量，须经 $param 或 $result）。
+  @spatial_value_sems [
+    :place,
+    :cell,
+    :region_cells,
+    :region_columns,
+    :source,
+    :direction,
+    :attachment_slot
+  ]
+  # 领域标量、枚举与开放文本。
+  @scalar_sems [
+    :tool,
+    :quantity,
+    :prefab,
+    :duration,
+    :count,
+    :held_material,
+    :recipe_product,
+    :material,
+    :spell,
+    :conversation,
+    :catalog_kind,
+    :op,
+    :text,
+    :open
+  ]
+  @sem_types @forbidden_binding_sems ++ @spatial_value_sems ++ @scalar_sems
+
+  @type sem_type :: atom()
   @type group ::
           :move
           | :sense
@@ -87,9 +121,28 @@ defmodule NpcServer.Abilities do
           group: group(),
           done: String.t(),
           description: String.t(),
+          en_description: String.t(),
           params: [{atom(), spec()}] | {:skill, map()},
+          sem: %{optional(atom()) => sem_type()},
+          result_schema: %{optional([String.t()]) => map()},
           build: (map(), map() -> map())
         }
+
+  @doc "唯一语义类型词汇表：全部合法的 `entry.sem` 取值（动态句柄、空间值、标量/枚举/开放文本）。"
+  @spec sem_types() :: [sem_type()]
+  def sem_types, do: @sem_types
+
+  @doc "动态句柄黑名单：L2 `bindings` / `fill_slot` 禁止手填的语义类型，只允许系统候选或 `$result`。"
+  @spec forbidden_binding_sems() :: [sem_type()]
+  def forbidden_binding_sems, do: @forbidden_binding_sems
+
+  @doc "空间/世界值语义类型：L2 允许绑定，L1 经验模板禁止写死字面量。"
+  @spec spatial_value_sems() :: [sem_type()]
+  def spatial_value_sems, do: @spatial_value_sems
+
+  @doc "全部空间与动态句柄语义类型（`forbidden_binding_sems/0 ++ spatial_value_sems/0`）。"
+  @spec spatial_sems() :: [sem_type()]
+  def spatial_sems, do: @forbidden_binding_sems ++ @spatial_value_sems
 
   @doc "通过 groups 与授予条件的条目，顺序固定（Actions、施法、创世、Perception、Route、Attention、Dialogue、Memory、Skills、Selector）。"
   @spec entries(map()) :: [entry()]
@@ -124,6 +177,30 @@ defmodule NpcServer.Abilities do
       }
     end
   end
+
+  @doc """
+  MindCore 投影：从 `entries/1` 实时派生四层心智直接消费的规范原子表。每项包含 `name`、`group`、
+  `en_description`、`parameters`（strict JSON Schema）、`sem`、`result_schema` 与 `read_only?`
+  （只读感知查询即 `group == :sense`）。
+  """
+  @spec atom_specs(map()) :: [map()]
+  def atom_specs(profile) do
+    for entry <- entries(profile) do
+      %{
+        name: entry.name,
+        group: entry.group,
+        en_description: entry.en_description,
+        parameters: schema(entry.params, profile),
+        sem: entry.sem,
+        result_schema: entry.result_schema,
+        read_only?: entry.group == :sense
+      }
+    end
+  end
+
+  @doc "将单条参数规格投影为 strict JSON Schema（供 `result_schema` 与参数 schema 复用同一定义，不重复手抄）。"
+  @spec spec_schema(spec(), map()) :: map()
+  def spec_schema(spec, profile \\ %{}), do: json_schema(spec, profile)
 
   @doc """
   一次调用 → 规范命令（带 `:id`）。命中且译码成功 → `build` 的输出加 `:id`；args 不是 map 或形状不对 →

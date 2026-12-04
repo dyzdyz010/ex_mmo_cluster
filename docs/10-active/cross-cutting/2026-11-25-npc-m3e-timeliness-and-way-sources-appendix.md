@@ -223,6 +223,7 @@ Drop one of my ways when I no longer want to use it: name, based_on (its version
 Note a region under a name not used for another region, by two opposite corners, so that my ways can name it and things in it can be listed. Example: {"name": "the plaza", "x0": 40, "z0": 12, "x1": 52, "z1": 20}
 ```
 用一个没给别的区域用过的名字和两个对角记下一块区域，好让我的做法能用名字指它、能在里面列出东西。例：（见上）。
+（2026-11-27 [M-3f 决策稿](2026-11-27-npc-m3f-idle-thinking-and-value-sources-decision.md) D-2 加注：广场 “the plaza” 登记成启动区域后会被重名拒，例子的名字换成场地里没有的 “the riverbank”，列范围不变；上面原句保留。）
 
 ### B.9 say
 
@@ -331,12 +332,12 @@ Rewrite what I have come to understand, as one text of at most 2000 characters t
   | `state` | 写法 |
   |---|---|
   | `not_rated` | `now: not rated yet` |
-  | `waits_for_thinking` | `now: waits for my thinking about a value of [f12]` |
+  | `waits_for_thinking` | `now: waits for my thinking about a value of [f12]`（2026-11-27 [M-3f 决策稿](2026-11-27-npc-m3f-idle-thinking-and-value-sources-decision.md) D-3 改：不写帧号，写槽名与所属条目 `now: waits for my thinking about a value of region in [t17]`） |
   | `waits_for_time` | `now: waits until day 2, 14:00` |
   | `window_ended` | `now: its time ended at day 2, 10:15, not started`（开始过的不写 `, not started`） |
   | `waits_for_after` | `now: waits for [t3]` |
   | `not_taken_up` | `now: not taken up again (<原因>)`，原因如 `no values were listed for the pile to dig from, day 2, 11:02`、`I judged it needs no more doing`、`a one-time command is run once` |
-  | `started` | `now: being done ([f12])` |
+  | `started` | `now: being done ([f12])`（2026-11-27 [M-3f 决策稿](2026-11-27-npc-m3f-idle-thinking-and-value-sources-decision.md) D-3 改：`now: being done`，不写帧号） |
   | `waits_for_steps` | `now: waits for its open steps` |
   | `can_start` | `now: can be started` |
 
@@ -353,6 +354,7 @@ Rewrite what I have come to understand, as one text of at most 2000 characters t
 ```
 
 - “已开始的调用”一区里指令帧写 `by my one-time command [c40]`。
+- （2026-11-27 [M-3f 决策稿](2026-11-27-npc-m3f-idle-thinking-and-value-sources-decision.md) D-3 加注：被挂起条目的 `now: set aside` 一句（不在上表，原写 `set aside ([f12])`，现不写帧号）定义在 `render.STATE_TEXT`（拟）；“已开始的调用”一区行首改写所属条目 `- [t17] "…" by …`，不再写帧号；前驱段转述前驱状态随之不带帧号。）
 
 ### C.2 新事实的文本（都由决策循环提交，`refs` 带条目 id）
 

@@ -57,7 +57,7 @@ defmodule NpcServer.Body do
   # transient：会话丢失由 Body 自己重新 claim，不经监督者；只有崩溃才重启，被同 cid 顶替（{:shutdown, :replaced}）不重启。
   use GenServer, restart: :transient
   require Logger
-  alias MmoContracts.{Movement, Session, WorldTime}
+  alias MmoContracts.{Movement, Session, Voxel, WorldTime}
   alias VoxelRegion.EditBounds
   alias SceneServer.Movement.{Intent, Path, Player, ToolAction}
   alias VoxelRegion.World
@@ -75,6 +75,10 @@ defmodule NpcServer.Body do
   # 会话丢失或 claim 失败后多久再 claim（毫秒）。
   @reclaim_ms 1_000
   @outcomes 32
+  # 最近受击 / 投射物命中记录上限（有界缓存，供 observe/1 读取）。
+  @recent_hits 16
+  # BodyState 单次生命下降触发 `:body_changed` 的最小阈值。
+  @body_life_drop_threshold 5.0
   # look 的上限：Brain 是外部输入，而快照在 World 进程内逐格求值、冷区域还会触发生成。
   @look_reach NpcServer.Perception.reach()
   # 寻路取盒：起终点包围盒水平外扩 @path_margin 格、上下各 @path_margin 格；单程水平不超过 @look_reach。
@@ -205,6 +209,8 @@ defmodule NpcServer.Body do
        origin: nil,
        sent: 0,
        yaw: 0,
+       # 权威最近一次确认的朝向（Session.State.yaw）；g=6 战斗出招先对齐此朝向再发 0x7D，避免 :facing 误拒。
+       confirmed_yaw: 0,
        position: nil,
        velocity: {0.0, 0.0, 0.0},
        # 已送出、权威还没处理的帧：[{seq, 是否带方向}]；限速用它推算这些帧生效后的速度。
@@ -213,12 +219,18 @@ defmodule NpcServer.Body do
        processed: 0,
        # 本人身体的推导视图（Session.BodyState 原样，转成普通 map）；nil = 本会话还没收到。
        body_state: nil,
+       # 权威移动速度系数（Movement.SpeedScale：%{apply_tick, factor, input_limit}）；nil = 缺省 1.0。
+       speed_scale: nil,
+       # 最近受击与投射物命中记录（新在前，最多 @recent_hits 条）。
+       recent_hits: [],
        entities: %{},
        attention: Attention.new(),
        # 在途移动命令：%{id, verb, target, tolerance, zero_from, path, from, mark}；zero_from = 首个零输入帧的序号，
        # path = :planning | 剩余要走到的水平点（末项恒为 target），from = 当前这一段的起点，
        # mark = {position, tick}：上次挪动超过 @stall_m 时的位置与 tick。
        move: nil,
+       # 等待权威确认转向后发出的 g=6 战斗出招：%{id, tool_id, direction, target_yaw, ready_seq}；nil = 没有。
+       pending_strike: nil,
        # 在途世界事务：id => verb（施法同样登记在这里，终态只按这张表收尾）。
        world: %{},
        # 在途施放的请求：id => request（world 里同一 id 是 :cast_spell）；取消用其中最早提交的那次（同一 client_intent_seq，
@@ -317,18 +329,36 @@ defmodule NpcServer.Body do
         origin: nil,
         sent: 0,
         yaw: 0,
+        # 权威最近一次确认的朝向（Session.State.yaw）；g=6 战斗出招先对齐此朝向再发 0x7D，避免 :facing 误拒。
+        confirmed_yaw: 0,
         position: nil,
         velocity: {0.0, 0.0, 0.0},
         inflight: [],
         processed: 0,
         # 新会话的 Player 入场时会再发一份。
         body_state: nil,
+        speed_scale: nil,
         # 重新入场后实体代次可能已变：关注随已同步实体一起清空，与换场景相同。
         entities: %{},
         attention: Attention.new()
     }
 
     state = lose_replies(state, replies)
+
+    state =
+      case state.pending_strike do
+        nil ->
+          state
+
+        pending ->
+          emit(%{state | pending_strike: nil}, %{
+            id: pending.id,
+            verb: :strike,
+            status: :rejected,
+            reason: :session_lost,
+            data: nil
+          })
+      end
 
     case state.move do
       nil ->
@@ -361,8 +391,12 @@ defmodule NpcServer.Body do
         :entities,
         :attention,
         :balances,
-        :outcomes
+        :outcomes,
+        :body_state,
+        :caster,
+        :speed_scale
       ])
+      |> Map.put(:recent_hits, Enum.reverse(state.recent_hits))
 
     # Runtime 补自己的对话尾部后直接回复调用者，Body 不等待心智/记忆处理。
     send(state.mind, {:observe_body, from, snapshot})
@@ -434,7 +468,8 @@ defmodule NpcServer.Body do
       else: {:noreply, feed(state, ack.state, ack.server_tick, ack.processed_input_seq)}
   end
 
-  # 本人身体的推导视图（与玩家 HUD 同一条下行）：字段原样，结构体转成普通 map 进 Observation。
+  # 本人身体的推导视图（与玩家 HUD 同一条下行）：字段原样，结构体转成普通 map 进 Observation；
+  # 检测到关键跃迁（状态切换、伤病集合/等级变化、单次掉血 ≥ 阈值）时立即通知 Brain。
   def handle_info(
         {:mmo_reliable, identity, 1, %Session.BodyState{} = s},
         %{identity: identity} = state
@@ -443,7 +478,93 @@ defmodule NpcServer.Body do
       Map.take(s, [:life, :recoverable, :status, :core_k, :skin_k, :protein_g])
       |> Map.put(:injuries, Enum.map(s.injuries, &Map.from_struct/1))
 
-    {:noreply, %{state | body_state: body_state}}
+    prev = state.body_state
+    state = %{state | body_state: body_state}
+
+    if body_changed?(prev, body_state),
+      do: {:noreply, think(state, {:body_changed, %{previous: prev, current: body_state}})},
+      else: {:noreply, state}
+  end
+
+  # 工具机械受击回执（control 流）：存入有界最近受击列表并立即通知 Brain。
+  def handle_info(
+        {:mmo_reliable, identity, 1, %Session.ToolState{} = hit},
+        %{identity: identity} = state
+      ) do
+    receipt = hit |> Map.from_struct() |> Map.delete(:identity)
+    state = %{state | recent_hits: Enum.take([receipt | state.recent_hits], @recent_hits)}
+    {:noreply, think(state, {:hit, receipt})}
+  end
+
+  # 投射物热能命中回执（control 流）：存入有界最近受击列表并立即通知 Brain。
+  def handle_info(
+        {:mmo_reliable, identity, 1, %Session.ProjectileHit{} = hit},
+        %{identity: identity} = state
+      ) do
+    receipt = hit |> Map.from_struct() |> Map.delete(:identity)
+    state = %{state | recent_hits: Enum.take([receipt | state.recent_hits], @recent_hits)}
+    {:noreply, think(state, {:projectile_hit, receipt})}
+  end
+
+  # World 推送的 0x83 施法者状态字节：实时刷新 self.caster，解码失败只记日志不崩溃。
+  def handle_info(
+        {:mmo_voxel_bytes, identity, <<0x83, _::binary>> = bytes},
+        %{identity: identity} = state
+      ) do
+    case Voxel.Codec.decode(bytes) do
+      {:ok, {:voxel_caster_state, %{energy_j: _, capacity_j: _, resolution_eff: _} = caster}} ->
+        {:noreply, %{state | caster: Map.take(caster, [:energy_j, :capacity_j, :resolution_eff])}}
+
+      {:error, reason} ->
+        Logger.warning(
+          "npc_caster_state_decode_failed cid=#{state.cid} reason=#{inspect(reason)}"
+        )
+
+        {:noreply, state}
+    end
+  end
+
+  # 服务端权威瞬移（复活回出生点、传送等，voxel 流）：更新本地位置缓存并立即取消在途 move_to，
+  # 防止复活后的 NPC 继续按旧路径走向死亡前目标。
+  def handle_info(
+        {:mmo_reliable, identity, 2, %Voxel.Relocate{} = relocate},
+        %{identity: identity} = state
+      ) do
+    state = %{
+      state
+      | position: relocate.state.position,
+        velocity: relocate.state.velocity,
+        inflight: []
+    }
+
+    case state.move do
+      %{verb: :move_to} = move ->
+        {:noreply,
+         emit(%{state | move: nil}, %{
+           id: move.id,
+           verb: :move_to,
+           status: :rejected,
+           reason: :relocated,
+           data: %{position: relocate.state.position}
+         })}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  # 权威移动速度系数（冻伤 / 施法前摇限速，voxel 流）：缓存供 govern/3 限速与限幅使用。
+  def handle_info(
+        {:mmo_reliable, identity, 2, %Movement.SpeedScale{} = scale},
+        %{identity: identity} = state
+      ) do
+    speed_scale = %{
+      apply_tick: scale.apply_tick,
+      factor: scale.factor,
+      input_limit: scale.input_limit
+    }
+
+    {:noreply, %{state | speed_scale: speed_scale}}
   end
 
   # 台词自带权威发言人身份，不依赖 EntityEnter 的到达顺序；本人回声不作为外界唤醒。
@@ -536,9 +657,17 @@ defmodule NpcServer.Body do
 
     outcome =
       case result do
-        {:ok, %{} = data} -> %{id: id, verb: verb, status: :done, reason: nil, data: data}
-        {:ok, seq} -> %{id: id, verb: verb, status: :done, reason: nil, data: %{seq: seq}}
-        {:error, reason} -> %{id: id, verb: verb, status: :rejected, reason: reason, data: nil}
+        {:ok, %{} = data} ->
+          %{id: id, verb: verb, status: :done, reason: nil, data: data}
+
+        {:ok, seq} ->
+          %{id: id, verb: verb, status: :done, reason: nil, data: %{seq: seq}}
+
+        {:area, seq, receipts} ->
+          %{id: id, verb: verb, status: :done, reason: nil, data: area_data(seq, receipts)}
+
+        {:error, reason} ->
+          %{id: id, verb: verb, status: :rejected, reason: reason, data: nil}
       end
 
     {:noreply,
@@ -697,11 +826,13 @@ defmodule NpcServer.Body do
         state
         | position: session.position,
           velocity: session.velocity,
+          confirmed_yaw: session.yaw,
           tick: server_tick,
           processed: processed,
           inflight: Enum.drop_while(state.inflight, fn {seq, _} -> seq <= processed end)
       }
       |> finish_move()
+      |> finish_pending_strike()
 
     state =
       state
@@ -747,6 +878,7 @@ defmodule NpcServer.Body do
       balances: state.balances,
       pending:
         if(state.move, do: [Map.take(state.move, [:id, :verb])], else: []) ++
+          if(state.pending_strike, do: [%{id: state.pending_strike.id, verb: :strike}], else: []) ++
           for({id, verb} <- Enum.sort(state.world), do: %{id: id, verb: verb})
     }
   end
@@ -860,6 +992,15 @@ defmodule NpcServer.Body do
     end
   end
 
+  defp steering(%{move: nil, pending_strike: %{target_yaw: yaw} = pending} = state, due) do
+    pending =
+      if pending.ready_seq == nil,
+        do: %{pending | ready_seq: max(state.sent, due) + 1},
+        else: pending
+
+    {%{state | pending_strike: pending}, {0, 0, yaw}, 0.0}
+  end
+
   defp steering(state, _due), do: {state, {0, 0, state.yaw}, 0.0}
 
   # 中途点：走近了、或沿这一段的方向已经越过它，就换下一个；末项（target）由 tolerance 判定，不在这里丢。
@@ -879,15 +1020,20 @@ defmodule NpcServer.Body do
   defp flat({x, _, z}), do: {x, z}
 
   # 逐帧限速：按已送未处理的帧推算生效时的水平速度（带方向帧 +acceleration/hz，零输入帧按动量内核地面制动 braking + μ_k·g 减速），
-  # 超过 limit 的帧改成零输入。模型只用来决定夹不夹帧；位置真值始终是权威的 ACK。
+  # 超过 limit 的帧改成零输入。若已缓存权威 SpeedScale，则按 factor * input_limit 折算速度上限与拐弯限速，
+  # 并在 input_limit < 1.0 时按同一比例限幅方向输入。模型只用来决定夹不夹帧；位置真值始终是权威的 ACK。
   defp govern(state, frames, limit) do
     profile = state.profile
     {vx, _, vz} = state.velocity
+    {factor, input_limit} = speed_scale(state.speed_scale)
+    scale = factor * input_limit
+    max_speed = profile.speed * scale
+    effective_limit = limit * scale
     decel = profile.braking + profile.ground_slide_friction * profile.gravity
 
     advance = fn speed, on ->
       if on,
-        do: min(profile.speed, speed + profile.acceleration / profile.fixed_hz),
+        do: min(max_speed, speed + profile.acceleration / profile.fixed_hz),
         else: max(0.0, speed - decel / profile.fixed_hz)
     end
 
@@ -898,13 +1044,42 @@ defmodule NpcServer.Body do
 
     {frames, {_, sent}} =
       Enum.map_reduce(frames, {speed, []}, fn frame, {speed, sent} ->
-        on = (frame.axis_x != 0 or frame.axis_z != 0) and speed < limit
-        frame = if on, do: frame, else: %{frame | axis_x: 0, axis_z: 0}
+        on = (frame.axis_x != 0 or frame.axis_z != 0) and speed < effective_limit
+
+        frame =
+          cond do
+            not on ->
+              %{frame | axis_x: 0, axis_z: 0}
+
+            input_limit < 1.0 ->
+              %{
+                frame
+                | axis_x: round(frame.axis_x * input_limit),
+                  axis_z: round(frame.axis_z * input_limit)
+              }
+
+            true ->
+              frame
+          end
+
         {frame, {advance.(speed, on), [{frame.input_seq, on} | sent]}}
       end)
 
     {frames, state.inflight ++ Enum.reverse(sent)}
   end
+
+  defp speed_scale(nil), do: {1.0, 1.0}
+  defp speed_scale(%{factor: factor, input_limit: limit}), do: {factor, limit}
+
+  defp body_changed?(nil, _curr), do: false
+
+  defp body_changed?(prev, curr) do
+    prev.status != curr.status or
+      prev.life - curr.life >= @body_life_drop_threshold or
+      injury_signature(prev.injuries) != injury_signature(curr.injuries)
+  end
+
+  defp injury_signature(injuries), do: MapSet.new(injuries, &{&1.tag, &1.severity})
 
   defp distance({x, _, z}, {tx, tz}), do: :math.sqrt((tx - x) * (tx - x) + (tz - z) * (tz - z))
 
@@ -1065,6 +1240,55 @@ defmodule NpcServer.Body do
         mark: nil
       })
 
+  # g=6 近战/范围战斗招式：按 target_id（AOI 可见人物）或水平 direction 解出水平单位方向；
+  # 若权威 confirmed_yaw 与目标朝向偏差超过 ~10°，先发零位移转向帧待权威确认后再投递 0x7D g=6（不绕过 AreaTool 朝向校验）。
+  defp apply_command(state, %{id: id, verb: :strike, tool_id: tool} = command)
+       when is_integer(tool) and tool > 0 do
+    case resolve_strike_direction(state, command) do
+      {:ok, {hx, _, hz} = direction} ->
+        target_yaw = yaw_for(hx, hz)
+
+        if state.pending_strike == nil and
+             abs(Session.Codec.yaw_delta(state.confirmed_yaw, target_yaw)) <= 1820 do
+          submit_strike(state, id, tool, direction)
+        else
+          state =
+            case state.pending_strike do
+              nil ->
+                state
+
+              old ->
+                emit(%{state | pending_strike: nil}, %{
+                  id: old.id,
+                  verb: :strike,
+                  status: :rejected,
+                  reason: :replaced,
+                  data: nil
+                })
+            end
+
+          %{
+            state
+            | pending_strike: %{
+                id: id,
+                tool_id: tool,
+                direction: direction,
+                target_yaw: target_yaw,
+                ready_seq: nil
+              }
+          }
+        end
+
+      {:error, :invalid_command} ->
+        log_rejected(state.cid, id, "verb=strike", :invalid_command)
+        invalid(state, command)
+
+      {:error, reason} ->
+        log_rejected(state.cid, id, "verb=strike", reason)
+        emit(state, %{id: id, verb: :strike, status: :rejected, reason: reason, data: nil})
+    end
+  end
+
   # 进入场景时报价就被 World 拒绝的程序（NpcServer.Spells）不再投递：原样回报当时的原因。
   defp apply_command(
          %{spell_check: %{rejected: rejected}} = state,
@@ -1171,6 +1395,73 @@ defmodule NpcServer.Body do
 
   # Brain 是可插拔的外部输入（含 LLM）：不合法的命令回报为拒绝，不让 Body 崩溃。
   defp apply_command(state, command), do: invalid(state, command)
+
+  defp finish_pending_strike(%{pending_strike: nil} = state), do: state
+
+  defp finish_pending_strike(
+         %{pending_strike: %{ready_seq: seq} = pending, processed: processed} = state
+       )
+       when is_integer(seq) and processed >= seq do
+    submit_strike(%{state | pending_strike: nil}, pending.id, pending.tool_id, pending.direction)
+  end
+
+  defp finish_pending_strike(state), do: state
+
+  defp resolve_strike_direction(state, %{target_id: target_id})
+       when is_integer(target_id) and target_id > 0 do
+    cond do
+      state.position == nil ->
+        {:error, :invalid_session}
+
+      entity = Map.get(state.entities, target_id) ->
+        dir =
+          WorldRequest.horizontal_toward(state.position, entity.position) ||
+            Session.Codec.yaw_forward(state.confirmed_yaw)
+
+        {:ok, dir}
+
+      true ->
+        {:error, :target_not_visible}
+    end
+  end
+
+  defp resolve_strike_direction(_state, %{direction: dir}) when dir != nil do
+    case WorldRequest.horizontal_unit(dir) do
+      nil -> {:error, :invalid_command}
+      unit -> {:ok, unit}
+    end
+  end
+
+  defp resolve_strike_direction(_state, _command), do: {:error, :invalid_command}
+
+  defp submit_strike(state, id, tool_id, direction) do
+    context = %{seq: state.request_seq + 1, scene_id: state.scene_id, eye: nil}
+
+    case WorldRequest.build(%{verb: :strike, tool_id: tool_id, direction: direction}, context) do
+      nil ->
+        log_rejected(state.cid, id, "verb=strike", :invalid_command)
+
+        emit(state, %{
+          id: id,
+          verb: :strike,
+          status: :rejected,
+          reason: :invalid_command,
+          data: nil
+        })
+
+      intent ->
+        submit(state, id, intent)
+
+        %{
+          state
+          | request_seq: state.request_seq + 1,
+            world: Map.put(state.world, id, :strike)
+        }
+    end
+  end
+
+  defp yaw_for(hx, hz),
+    do: rem(round(:math.atan2(hz, hx) * 65536 / (2 * :math.pi())) + 65536, 65536)
 
   # 关注命令的结果带本角色的采样版本（自身 tick、场景、会话代次）。
   defp attention_result(state, command, {:ok, attention, data}) do
@@ -1573,7 +1864,11 @@ defmodule NpcServer.Body do
        })}
 
   defp outcome(_intent, {:body, receipt}), do: {:ok, ToolAction.public_receipt(receipt)}
+  defp outcome(_intent, {:area, seq, receipts}), do: {:ok, area_data(seq, receipts)}
   defp outcome(_intent, result), do: result
+
+  defp area_data(seq, receipts),
+    do: %{seq: seq, receipts: Enum.map(receipts, &ToolAction.public_receipt/1)}
 
   # 技能取上下文用：会话的 Player 已结束时如实回 session_lost。
   defp tool_context(player, identity) do

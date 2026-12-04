@@ -59,7 +59,7 @@
   内置 `build`（放已发布定义，`Skills.Build`：先原样 `prefab_place`，权威回 `out_of_reach` 时按 `World.prefab_cells/4` 的足迹（与放置同一几何的定义格，不含附件格；只有附件的定义直接以
   `out_of_reach` 结束）求
   `Blueprint.stands/2` 站位，由近到远经 `Travel.walk/2` 走过去再放；已在射程内不走路，站位都走不到以 `unreachable` 结束）、`design_house`（住宅设计会话，`Skills.HouseDesign`）、
-  `gather`（从作者给定的采石盒取天然格，`Skills.Gather`）、`dig_cell`（从此刻站的位置挖掉一格天然宏格，是 `Gather.mine/3` 的技能壳，`Skills.DigCell`）、`travel`（长途行走：直线分成每段 ≤ reach − 2 米，每段先 survey 段终点列、取离脚下最近的可站层，再带 `y` 一个 Body move_to，`Skills.Travel`；Settler 回工地站位、expand 走向地块与 build 够不着时走向足迹站位都用它。目标也可以是一个角色（`entity_id` +
+  `gather`（从作者给定的采石盒取天然格，`Skills.Gather`）、`dig_cell`（从此刻站的位置挖掉一格天然宏格，先 `look` 判空、已是空气直接完成，非空气走 `Gather.mine/3` 技能壳，`Skills.DigCell`）、`travel`（长途行走：直线分成每段 ≤ reach − 2 米，每段先 survey 段终点列、取离脚下最近的可站层，再带 `y` 一个 Body move_to，`Skills.Travel`；Settler 回工地站位、expand 走向地块与 build 够不着时走向足迹站位都用它。目标也可以是一个角色（`entity_id` +
   `entity_epoch`）：每段开头 `get_target_status` 重读他的位置，水平 2.0 米内算到，否则朝他这一侧 1.5 米的落脚点走一段；段数预算 =
   起步时段数 + 2，用完 `target_moved`，他离开观察 `stale_target`）、`expand`（在作者划定的区域里找地块、地表略有起伏先平整、缺料自己采、放下已发布定义，
   `Skills.Expand`，见下文“持续扩张”）、`wilderness`（荒野逐格施工，驱动纯状态机 `Builder`）。技能内部的一步原子动作统一用
@@ -206,10 +206,10 @@ flowchart LR
     `World.protected_cells/3` 取保护区，按 `SceneServer.Movement.Path.find_with_edits/7` 求三类路线。代价按时间：走一步 `1 / speed` 秒，
     敲一格 ⌈满血 / 每击伤害⌉ × 工具间隔（与 World 同一 `Damage.amount/3`），放一格一个工具间隔（材料另计）；保护区、伤害为 0、
     别人放的、挨液体的格不敲。规划盒有界，搜索穷尽，`no_path` 是确定的“没有”。同一步要敲的几格按离站位眼睛由近到远发出
-    （`Route.dig_order/3`：`dig_cell` 从眼睛瞄格心，上台阶时先敲下格）。回答形状与已知限制见 `Route` moduledoc。
+    （`Route.dig_order/3`：`dig_cell` 从眼睛瞄格心、格心被挡时再试朝向眼睛的面心，上台阶时先敲下格）。回答形状与已知限制见 `Route` moduledoc。
     秒数与击数是估计（字段名 `estimated_*`），只作候选间比较与大脑的参考，不作能不能做的条件、不作执行时限（三循环稿 U-32）。
     一行日志 `npc_find_route cid= start= region= routes= omitted= undiggable= goals= elapsed_ms=`。
-  - `dig_cell{x, y, z, tool_id}`（技能，要在 `profile.skills` 里配 `dig_cell`）：不移动，挖不成以 `blocked` / `foreign` 或权威原因结束。
+  - `dig_cell{x, y, z, tool_id}`（技能，要在 `profile.skills` 里配 `dig_cell`）：不移动；先 `look` 这一格，已是空气时不用工具直接完成（`data` 带 `already_air: true`）；`look` 失败原样返回；非空气走 `Gather.mine/3`，挖不成以 `blocked` / `foreign` 或权威原因结束。
   - `teleport_to_spawn`（`:move` 组）：Body 先按 `stop` 停稳（顶替在途移动），再交给 Player 读条；Player 在瞬移生效那个 tick 回执，
     Body 等 OwnerAck 到达 apply_tick（位置缓存已是落点）才报完成。冷却拒绝 `teleport_cooldown` 的 data 带游戏钟时刻 `ready_at`
     与 `wait_game_minutes`。**已知限制**：冷却只在 Player 里，NPC 会话重建（重新 claim）后清零。日志 `npc_teleport_requested`，
@@ -312,7 +312,7 @@ brain: {NpcServer.Brain.Routine, %{
   `result` 为 nil 的末项是正在做的活动）、最近一次发问失败的原因
   `failure`，以及最近一次问 Jev 的内容 `asked`（`state` 给 Jev 的 state 全文、`recall_queries` 各路召回的描述、`recall_ms` 并行召回的墙钟、
   `candidates` 本轮候选）；
-  `dialogue_turn` 是在途的对话回合（nil 或 `%{phase: :deciding | :speaking, conversation_id:, turn:, speaker_id:, speaker_epoch:, started_ms:}`，见下文“统一形态”的“对话通道”）。日志：`character_intent`、`npc_intent_rejected`、`npc_genesis_edit`、`npc_registry_start`、`npc_session_lost`、`npc_claim_failed`、`npc_skill_outcome`、`npc_settler_idle`、`npc_expand`、`npc_interrupt_check`、
+  `dialogue_turn` 是在途的对话回合（nil 或 `%{phase: :deciding | :speaking, conversation_id:, turn:, speaker_id:, speaker_epoch:, started_ms:}`，见下文“统一形态”的“对话通道”）。日志：`character_intent`、`npc_intent_rejected`、`npc_genesis_edit`、`npc_registry_start`、`npc_session_lost`、`npc_claim_failed`、`npc_skill_outcome`、`npc_settler_idle`、`npc_expand`、`npc_dig_cell`（`npc_dig_cell call= cell= result=already_air`，仅 `dig_cell` 空气短路时打，与 `npc_mine` 区分）、`npc_gather_stand` / `npc_mine` / `npc_gather_end`（采石的站位、逐格与结局，见 `Skills.Gather` 的 moduledoc；`npc_mine call= cell= eye= face= aim= distance= tried= result= cause=` 每格一行，gather、expand 平整、`dig_cell` 共用：`face` 是决定这一格的那一枪——`center` 或朝向眼点的某个面心 `+y` / `-x` 等，`tried` 是按顺序探测过的点，字段见 `Gather.mine/3` 的 `@doc`）、`npc_interrupt_check`、
   `npc_interrupt_check_failed`、`npc_llm_no_tool_call`、`npc_llm_request_failed`、`npc_llm_budget_exhausted`、`npc_select`、`npc_select_failed`（活动选择，见下文“统一形态”）、`npc_dialogue_turn`（对话回合）。日计划的日志是 `npc_plan cid=<cid> event=…`（`start` / `end` / `landed` / `persist_failed` / `crashed` / `skipped`，见下文“日计划”）。
 
 ### 注册表（`Registry`，放置阶段 M1）
@@ -451,7 +451,8 @@ brain: {NpcServer.Brain.Tree, %{
 每个放弃记一行 `npc_settler_idle entity= act= reason= context=<工地>`（材料单取不到时没有 context）；一轮巡完等 `revisit_ticks`。
 主循环零 LLM，进度不存档，以权威为准：Body 重启后从头巡，已建的工地表现为 occupied → 自家锚点 → 跳过。
 作者保证：定义（宏格或 micro 构件均可）占着锚点格；站位离锚点格在工具射程内（不在时 `build` 会自己再走到足迹站位；之后若缺料，`gather` 从足迹站位出发，那里不在“站位两两不超过 reach”的保证内，可能 `too_far`）；各站位与采石盒站位两两水平距离不超过 `Perception.reach()`；
-采石盒是地表以上的料堆或深度不超过 1 层，材料属于生产材料且没有 drop_table。`gather` 只挖采石盒里没有放置记录的天然格，
+采石盒的材料属于生产材料且没有 drop_table（盒子低于四周站位时坑沿会挡射线、寻路也不跳坑，到过站位仍够不着就以 `out_of_reach` 结束，
+不按盒深预先拒绝）。`gather` 只挖采石盒里没有放置记录的天然格，
 探测命中作者 prefab 宏格（owner 不是 `{0, 0}`）也不挖；真正的护栏是作者给定的采石盒。
 
 ### 统一形态（`Trees.npc/1`、`Selector`、`Mind` 与 Life，薄片一 S1-A / S1-B）
@@ -608,9 +609,10 @@ flowchart LR
   与 Selector 历史里的结局；`outcome` 是结构化结局 `:completed | {:failed, 动作, 原因} | {:interrupted, 原因}` 原样，任务层决策稿
   `2026-11-19-npc-long-task-loop-decision.md` K-2；Life 不另存，结局归 Selector 的历史）记一条
   `I did "<候选名>" (<判据>). Result: completed | failed (<动作>: <原因>) | interrupted (<原因>).`（结局文字只由 `Mind.result/1` 渲染，Jev 的
-  Recent activities 与任务推进的“已做步骤的结局”同一写法；实跑出现过的四个失败原因码写成一句直白英文——`exhausted` →
+  Recent activities 与任务推进的“已做步骤的结局”同一写法；五个失败原因码写成一句直白英文——`exhausted` →
   `there was nothing left there that I could cut, and I had less than I set out to gather`、`insufficient_material` → `I did not have enough material for it`、
-  `occupied` → `something else was already in the place where it had to go`、`no_path` → `there was no way for me to walk there`，其余码原样；
+  `occupied` → `something else was already in the place where it had to go`、`no_path` → `there was no way for me to walk there`、
+  `out_of_reach`（gather 与 build 同一个意思：走到过站位但够不着）→ `it was out of my reach from the places I got to stand`，其余码原样；
   映射与依据见 `Mind` 的 `@reason_words`，离线对照见任务层决策稿 §7 “② 失败原因直白英文”），末尾加一句**期间事实**：活动期间 Life 每收到一帧
   观察就记下自己以外每个人到我的最小距离（不加新观察通道），结束时写 `During it: nobody came near.`，或
   `During it: <名字> (actor <cid>) came within <N> m and then moved away.` / `… and was still there at the end.`
@@ -765,7 +767,8 @@ brain: {NpcServer.Brain.Tree, %{
   高度的天然格（含花草）从站位逐格挖掉（`Gather.mine/3`，材料入账），以下的空位（空气或花草）`place` 填石（与玩家同一入口、花自己的
   余额）；要动的格有放置记录 / 细化 / 液体 → 地块不成立。只动足迹内的格。
 - **取料**：`query_balances` 按材料单加填坑石料算缺额；缺的材料在站位周围（区域内、离足迹 ≥ spacing + 2 格）找露天的天然格（地面层
-  或其上的料堆，层自上而下），逐格交给 gather（同一个 `Skills.Gather.run/3`）；附近采不到够用的 → 跳过这块地（`insufficient_material`），不硬建。
+  或其上的料堆，层自上而下），逐格交给 gather（同一个 `Skills.Gather.run/3`；这一格回 `exhausted` / `out_of_reach` / `unreachable` 都换下一格）；
+  附近采不到够用的 → 跳过这块地（`insufficient_material`），不硬建。
 - **放置**：回站位 `prefab_place`（与玩家同一入口）；done `%{anchor_micro, orientation: 0, stand, site_cell, seq, skipped}`。
   判定不过、走不到、够不着、缺料、放置被拒都换下一个候选（`skipped` 按原因计数）。候选用尽时区分：有地块因走不到 / 够不着 / 附近缺料
   被跳过 → `no_reachable_site`（本可成立，换个位置或稍后再试）；否则 → `region_full`（都被占、太挤或地形不成立，可以停）。

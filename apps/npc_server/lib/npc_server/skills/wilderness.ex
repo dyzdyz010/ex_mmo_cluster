@@ -31,12 +31,17 @@ defmodule NpcServer.Skills.Wilderness do
 
     %{
       description: description,
+      en_description:
+        "Cell-by-cell wilderness construction: given a goal such as terrain shaping or road laying, plan and execute cell edits with tool_id, reporting what remains unfinished in the world. Prefer design_house and build for houses. " <>
+          "Done: one final result when it ends (verb is the skill name, data the skill result).",
       parameters: %{
         type: "object",
         properties: properties,
         required: required,
         additionalProperties: false
-      }
+      },
+      sem: %{goal: :open, tool_id: :tool},
+      result_schema: %{}
     }
   end
 
