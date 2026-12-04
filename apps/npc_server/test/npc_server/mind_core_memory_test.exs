@@ -820,5 +820,56 @@ defmodule NpcServer.MindCoreMemoryTest do
 
       assert length(StubHindsight.state(stub_pid).recalled) == recalls_after_first
     end
+
+    test "HS-R3-1: R3 无标签全库主题召回使用 budget=low 且默认 recall 超时提升至 12s；MindCore retain_batch 传 mental_models=false 不建空模型" do
+      {:ok, stub_pid} = StubHindsight.start_link()
+      StubHindsight.set_agent(stub_pid)
+
+      cfg =
+        Memory.config(
+          base_profile(%{
+            cid: 9708,
+            hindsight: %{url: "http://stub.local", adapter: StubHindsight}
+          }),
+          9708
+        )
+
+      assert cfg.recall_timeout_ms == 12_000
+
+      store =
+        Store.new()
+        |> Store.commit!(:boot, :set_boot, %{
+          known: "Terrace.",
+          designs: [],
+          needs: %{},
+          scene_id: "1",
+          regions: [],
+          roles: []
+        })
+
+      obs = %{self: %{entity_id: 9708, position: {14.0, 512.0, 17.0}}, entities: []}
+      routes = Memory.build_recall_queries(store, obs, focus_text: "workshop stones")
+      topic_route = List.last(routes)
+      assert topic_route[:budget] == "low"
+      refute Map.has_key?(topic_route, :tags)
+
+      # retain_batch 透传 mental_models: false 给 Hindsight.ensure
+      capture_cfg = self()
+
+      defmodule CaptureEnsureAdapter do
+        def ensure(hcfg, _who) do
+          send(Process.get(:hs_r3_test_pid), {:captured_ensure_cfg, hcfg})
+          {:ok, %{bank: hcfg.bank}}
+        end
+
+        def retain(_hcfg, eps), do: {:ok, %{retained: length(eps), facts: length(eps)}}
+      end
+
+      Process.put(:hs_r3_test_pid, capture_cfg)
+      cfg2 = %{cfg | adapter: CaptureEnsureAdapter}
+      ep = %{"id" => "ep-1", "text" => "Built stone bench.", "at_ms" => 1_700_000_000_000}
+      assert {:ok, %{ensured: true}} = Memory.retain_batch(cfg2, false, [ep])
+      assert_receive {:captured_ensure_cfg, %{mental_models: false}}, 1_000
+    end
   end
 end

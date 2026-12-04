@@ -884,10 +884,14 @@ defmodule NpcServer.MindCore.Formats do
         strict_obj(%{"way" => %{"type" => "string"}}),
         strict_obj(%{
           "sleep_until" =>
-            strict_obj(%{
-              "day" => day_schema(),
-              "time" => hhmm_schema()
-            })
+            Map.put(
+              strict_obj(%{
+                "day" => day_schema(),
+                "time" => hhmm_schema()
+              }),
+              "description",
+              "Rest/sleep overnight until the given wake time (e.g. tomorrow 06:00)."
+            )
         })
       ]
     }

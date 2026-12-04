@@ -3506,5 +3506,189 @@ defmodule NpcServer.MindCoreLiveWiringTest do
       assert_receive {:sg1_outer, 3, :stuck}, 1_000
     end
 
+    test "MC-RACE-1: 并发 :inner 写入 understanding 与 way_judgments 后，在途旧快照的 :outer 结束不得覆盖归零" do
+      now = %{day: 1, minute: 720}
+
+      profile =
+        base_profile(%{
+          cid: 9703,
+          tier_fn: fn _root, _ctx -> 2 end,
+          jev_fn: fn _kind, _ctx -> :carry_on end,
+          outer_fn: fn store, _reason, _meta, _ctx -> {:ok, store} end
+        })
+
+      state0 = Brain.MindCore.init(profile)
+
+      snapshot_before =
+        state0.store
+        |> Store.commit!(:decide, :append_fact, %{
+          kind: :review,
+          text: "Initial review.",
+          at: now,
+          data: %{"cause" => "cold_start", "day" => 1}
+        })
+        |> Store.commit!(:decide, :set_awaiting_thought, %{
+          reason: :stop_and_think,
+          root: nil,
+          frame_id: nil,
+          requested_at: now
+        })
+
+      # 模拟 :inner 并发先行完成，写入 understanding 与 way_judgments
+      inner_updated =
+        snapshot_before
+        |> Store.commit!(:accept, :set_understanding, %{
+          text: "I finished the workshop roof and noticed Lin Tiao's trail markers."
+        })
+        |> Store.commit!(:accept, :append_way_judgment, %{
+          name: "daydream_or_rest",
+          version: 1,
+          verdict: :judged,
+          note: "good breather",
+          at: now
+        })
+
+      inner_tag = make_ref()
+      outer_tag = make_ref()
+      dummy_inner_pid = spawn(fn -> receive do: (:stop -> :ok) end)
+      dummy_outer_pid = spawn(fn -> receive do: (:stop -> :ok) end)
+
+      on_exit(fn ->
+        send(dummy_inner_pid, :stop)
+        send(dummy_outer_pid, :stop)
+      end)
+
+      # 挂接两个并发在途 worker（:outer 持有空 understanding 的旧快照 snapshot_before）
+      state1 = %{
+        state0
+        | store: snapshot_before,
+          now: now,
+          loaded?: true,
+          workers: %{
+            state0.workers
+            | inner: %{
+                pid: dummy_inner_pid,
+                ref: make_ref(),
+                tag: inner_tag,
+                reason: :daydream,
+                snapshot: snapshot_before
+              },
+              outer: %{
+                pid: dummy_outer_pid,
+                ref: make_ref(),
+                tag: outer_tag,
+                reason: :plan_empty,
+                snapshot: snapshot_before,
+                blocking_key: nil
+              }
+          }
+      }
+
+      # 1) :inner 先完成 -> live.understanding 与 way_judgments 已更新
+      {_cmds, state2} =
+        Brain.MindCore.handle_event(
+          {:mind_core, inner_tag,
+           {:inner_done, {:ok, inner_updated, %{rounds: 1, accepted: 2, rejected: 0}}}},
+          state1
+        )
+
+      assert state2.store.understanding ==
+               "I finished the workshop roof and noticed Lin Tiao's trail markers."
+
+      assert Enum.any?(state2.store.way_judgments, &(&1.name == "daydream_or_rest"))
+
+      # 2) 旧快照的 :outer 后完成（其 updated.understanding 仍为 ""），绝不能抹掉 live.understanding！
+      outer_updated =
+        Store.commit!(snapshot_before, :accept, :append_diary, %{
+          at: now,
+          text: "Checked plaza stones."
+        })
+
+      {_cmds, state3} =
+        Brain.MindCore.handle_event(
+          {:mind_core, outer_tag,
+           {:outer_done,
+            {:ok, outer_updated,
+             %{rounds: 1, accepted: 1, rejected: 0, max_rounds_reached: false}}}},
+          state2
+        )
+
+      assert state3.store.understanding ==
+               "I finished the workshop roof and noticed Lin Tiao's trail markers."
+
+      assert Enum.any?(state3.store.way_judgments, &(&1.name == "daydream_or_rest"))
+      assert length(state3.store.diary) == 1
+    end
+
+    test "DLG-1: 边干边聊模型选择不调 say 工具仅输出纯文本时保持沉默，不把纯文本当发言说出口" do
+      now = %{day: 1, minute: 480}
+
+      request_stub = fn _endpoint, _body ->
+        {:ok,
+         %{
+           "choices" => [
+             %{
+               "message" => %{
+                 "role" => "assistant",
+                 "content" => "No need to reply again, the greeting already wrapped up."
+               },
+               "finish_reason" => "stop"
+             }
+           ],
+           "usage" => %{"prompt_tokens" => 50, "completion_tokens" => 12}
+         }}
+      end
+
+      profile =
+        base_profile(%{
+          cid: 9704,
+          outer_endpoint: %{url: "http://stub.local", key: "k", model: "deepseek-chat"},
+          request: request_stub,
+          tier_fn: fn _root, _ctx -> 2 end,
+          jev_fn: fn :fact_stop, _ctx -> :answer_while_working end
+        })
+
+      store0 =
+        Store.new(experiences: G0.experiences())
+        |> Store.commit!(:boot, :set_boot, %{
+          known: "Terrace.",
+          designs: [],
+          needs: %{},
+          scene_id: "1",
+          regions: [],
+          roles: []
+        })
+        |> Store.commit!(:decide, :append_fact, %{
+          kind: :review,
+          text: "Reviewed.",
+          at: now,
+          data: %{"cause" => "cold_start", "day" => 1}
+        })
+
+      state = %{Brain.MindCore.init(profile) | store: store0, now: now, loaded?: true}
+
+      heard_event =
+        {:heard,
+         %{
+           speaker_id: 9999,
+           speaker_name: "林眺",
+           conversation_id: 12345,
+           turn: 4,
+           text: "好嘞，那我这就去巡逻啦！"
+         }}
+
+      {_cmds, state} = Brain.MindCore.handle_event(heard_event, state)
+
+      assert_receive {:mind_core, _, {:jev, :fact_stop, _, :answer_while_working}} = jev_msg,
+                     1_000
+
+      {_cmds, state} = Brain.MindCore.handle_event(jev_msg, state)
+
+      assert_receive {:mind_core, _, {:dialogue_done, res}} = dlg_msg, 1_000
+      assert res == :silent
+      {cmds, _state} = Brain.MindCore.handle_event(dlg_msg, state)
+      refute Enum.any?(cmds, &(&1.verb == :say))
+    end
+
   end
 end

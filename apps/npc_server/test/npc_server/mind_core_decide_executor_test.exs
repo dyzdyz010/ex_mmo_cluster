@@ -1354,6 +1354,28 @@ defmodule NpcServer.MindCoreDecideExecutorTest do
                Decide.step(store, day3_0005, %{profile: @profile})
     end
 
+    test "CIRC-1: Render.mind 在 # Right now 渲染自然时段与连续清醒时长，并在夜间提示睡眠节律" do
+      store =
+        base_store()
+        |> Store.commit!(:slot, :append_fact, %{
+          kind: :woke_up,
+          text: "Woke up.",
+          at: %{day: 1, minute: 360},
+          data: %{"frame_id" => "f0", "status" => "completed"}
+        })
+
+      rendered =
+        Render.mind(
+          store,
+          %{self: %{entity_id: 1, position: {14.0, 512.0, 17.0}}, entities: [], balances: []},
+          %{day: 1, minute: 22 * 60 + 30},
+          profile: @profile
+        )
+
+      assert rendered =~ "Day 1 22:30 (night)"
+      assert rendered =~ "awake ~16h 30m"
+    end
+
     test "C-3: Render.mind 与 Render.inner_view 合并渲染 # My duties & ongoing concerns 并纯派生 last acted on" do
       store =
         Store.new(experiences: G0.experiences())

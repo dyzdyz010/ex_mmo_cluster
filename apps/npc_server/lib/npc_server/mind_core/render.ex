@@ -38,7 +38,7 @@ defmodule NpcServer.MindCore.Render do
       [
         render_who_i_am(store, observe, opts),
         render_directions(store),
-        render_right_now(observe, norm_now),
+        render_right_now(store, observe, norm_now),
         render_known_place(store),
         render_regions(store),
         render_sources(store),
@@ -72,7 +72,7 @@ defmodule NpcServer.MindCore.Render do
       end
 
     [
-      render_right_now(observe, norm_now),
+      render_right_now(store, observe, norm_now),
       render_directions(store),
       render_recalled(Keyword.get(opts, :recalled)),
       render_recent_facts(recent_facts),
@@ -244,8 +244,8 @@ defmodule NpcServer.MindCore.Render do
     "last acted on: #{format_time(at)} (#{status}: \"#{what}\")"
   end
 
-  # P0-2 核心修复：完整渲染坐标、生存态、施法者状态、受击回执、近期对话、附近人物与非零余额。
-  defp render_right_now(observe, now) do
+  # P0-2 / P1-A：完整渲染自然时段、纯派生连续清醒时长、坐标、生存态、施法者状态、受击回执、近期对话、附近人物与非零余额。
+  defp render_right_now(store, observe, now) do
     pos = get_field(observe, :position) || get_in(observe, [:self, :position])
     body_state = get_field(observe, :body_state) || get_in(observe, [:self, :body_state])
     caster = get_field(observe, :caster) || get_in(observe, [:self, :caster])
@@ -253,9 +253,11 @@ defmodule NpcServer.MindCore.Render do
     dialogue = get_field(observe, :dialogue) || get_field(observe, :heard) || []
     people = normalize_people(observe)
     balances = normalize_nonzero_balances(observe)
+    rest_line = render_rest_status_line(store, now)
 
     lines =
-      ["- Time: #{format_time(now)}"]
+      ["- Time: #{format_time_with_period(now)}"]
+      |> maybe_add(rest_line != nil, rest_line)
       |> maybe_add(pos != nil, "- Position (x, z, y): #{format_position_xzy(pos)}")
       |> Kernel.++(render_body_state_lines(body_state))
       |> Kernel.++(render_caster_lines(caster))
@@ -266,6 +268,48 @@ defmodule NpcServer.MindCore.Render do
 
     "# Right now\n" <> Enum.join(lines, "\n")
   end
+
+  # 从既有事实流纯派生连续清醒时长（零新状态）：在傍晚/夜间或清醒已满 12 游戏小时时呈现，
+  # 让无排班角色自然感知夜色与疲惫并自行决定是否安排 sleep_until。
+  defp render_rest_status_line(%Store{facts: facts}, %{minute: min} = now) do
+    now_min = Store.to_game_minute(now)
+
+    last_woke =
+      facts
+      |> Enum.reverse()
+      |> Enum.find(&(&1.kind == :woke_up))
+
+    since_min =
+      cond do
+        last_woke != nil ->
+          Store.to_game_minute(last_woke.at)
+
+        facts != [] ->
+          Store.to_game_minute(hd(facts).at)
+
+        true ->
+          nil
+      end
+
+    awake_min = if is_integer(since_min), do: max(0, now_min - since_min), else: nil
+    evening_or_night? = min >= 20 * 60 or min < 5 * 60
+
+    cond do
+      is_integer(awake_min) and (awake_min >= 12 * 60 or (evening_or_night? and awake_min >= 60)) ->
+        h = div(awake_min, 60)
+        m = rem(awake_min, 60)
+        suffix = if last_woke == nil, do: " (no sleep recorded yet)", else: " since last sleep"
+        "- Rest / circadian: awake ~#{h}h #{m}m#{suffix}"
+
+      evening_or_night? ->
+        "- Rest / circadian: night hours — consider resting via sleep_until when current work wraps up"
+
+      true ->
+        nil
+    end
+  end
+
+  defp render_rest_status_line(_, _), do: nil
 
   defp render_body_state_lines(nil), do: []
 
@@ -351,8 +395,10 @@ defmodule NpcServer.MindCore.Render do
         sname = get_field(m, :speaker_name) || "actor #{get_field(m, :speaker_id, "?")}"
         sid = get_field(m, :speaker_id, "?")
         conv = get_field(m, :conversation_id, 0)
+        turn = get_field(m, :turn)
+        turn_str = if is_integer(turn), do: ", turn=#{turn}", else: ""
         text = get_field(m, :text, "")
-        "  * #{sname} (speaker_id=#{sid}, conversation_id=#{conv}): \"#{text}\""
+        "  * #{sname} (speaker_id=#{sid}, conversation_id=#{conv}#{turn_str}): \"#{text}\""
       end)
 
     ["- Recent dialogue / heard:"] ++ lines
@@ -810,6 +856,19 @@ defmodule NpcServer.MindCore.Render do
 
   defp format_time(%{day: d, minute: m}), do: "Day #{d} #{format_hhmm(m)}"
   defp format_time(other), do: inspect(other)
+
+  defp format_time_with_period(%{day: d, minute: m}) when is_integer(m) do
+    "Day #{d} #{format_hhmm(m)} (#{time_period(m)})"
+  end
+
+  defp format_time_with_period(other), do: format_time(other)
+
+  defp time_period(m) when m >= 5 * 60 and m < 8 * 60, do: "early morning"
+  defp time_period(m) when m >= 8 * 60 and m < 12 * 60, do: "morning"
+  defp time_period(m) when m >= 12 * 60 and m < 14 * 60, do: "midday"
+  defp time_period(m) when m >= 14 * 60 and m < 18 * 60, do: "afternoon"
+  defp time_period(m) when m >= 18 * 60 and m < 21 * 60, do: "evening"
+  defp time_period(_), do: "night"
 
   defp format_hhmm(min) when is_integer(min) do
     h = div(min, 60)

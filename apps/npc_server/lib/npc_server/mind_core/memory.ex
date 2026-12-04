@@ -25,14 +25,17 @@ defmodule NpcServer.MindCore.Memory do
   alias NpcServer.Mind
   alias NpcServer.MindCore.Store
 
-  @default_recall_timeout_ms 8_000
+  @default_recall_timeout_ms 12_000
   @default_retain_timeout_ms 120_000
   @default_recall_people 2
   @default_place_radius_m 16.0
   @max_focus_text_chars 180
   @recall_common %{prefer_observations: true}
+  # R3 为无标签全库主题检索：随着多日记忆库增长到 500+ 节点，使用 budget="low" 可显著压低全库检索尾延迟，
+  # 避免频繁触发超时（R1/R2 带严格 actor/place 标签保持默认 "mid"）。
+  @topic_recall_common Map.put(@recall_common, :budget, "low")
 
-  @open_concerns Map.merge(@recall_common, %{
+  @open_concerns Map.merge(@topic_recall_common, %{
                    query: "What am I looking forward to, worried about, or have promised to do?",
                    max_tokens: 600
                  })
@@ -316,7 +319,9 @@ defmodule NpcServer.MindCore.Memory do
           | {:error, term(), boolean()}
   def retain_batch(%{adapter: adapter} = cfg, ensured?, episodes)
       when is_boolean(ensured?) and is_list(episodes) and episodes != [] do
-    hcfg = Map.take(cfg, [:url, :bank, :timeout_ms])
+    # MindCore 的认知真值由 Store.understanding（里思考单写者）维护，不消费 Hindsight 的 4 份 legacy mental_models，
+    # 因此 ensure 时透传 mental_models: false，避免冷启动建出 4 份永久为空的闲置文档。
+    hcfg = cfg |> Map.take([:url, :bank, :timeout_ms]) |> Map.put(:mental_models, false)
 
     with {:ok, ensured_now?} <- ensure_if_needed(adapter, hcfg, cfg.who, ensured?) do
       case adapter.retain(hcfg, episodes) do
@@ -579,7 +584,7 @@ defmodule NpcServer.MindCore.Memory do
     if trimmed == "" do
       @open_concerns
     else
-      Map.merge(@recall_common, %{
+      Map.merge(@topic_recall_common, %{
         query: "What do I remember that relates to: #{trimmed}?",
         max_tokens: 600
       })

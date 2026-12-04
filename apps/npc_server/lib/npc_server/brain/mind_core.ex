@@ -641,27 +641,38 @@ defmodule NpcServer.Brain.MindCore do
 
   def handle_event({:mind_core, tag, {:inner_done, result}}, %__MODULE__{} = state) do
     case state.workers.inner do
-      %{tag: ^tag, ref: ref} ->
+      %{tag: ^tag, ref: ref, reason: reason} = worker ->
         Process.demonitor(ref, [:flush])
         state = put_worker(state, :inner, nil)
+        snapshot = Map.get(worker, :snapshot, state.store)
 
         store =
           case result do
-            {:ok, %Store{} = updated, _stats} ->
-              state.store
-              |> merge_inner_store(updated)
-              |> advance_inner_cursor_to_tip()
+            {:ok, %Store{} = updated, stats} ->
+              merged =
+                state.store
+                |> merge_inner_store(snapshot, updated)
+                |> advance_inner_cursor_to_tip()
 
-            {:error, reason, %Store{} = partial, _stats} ->
-              Logger.warning(
-                "npc_mind_core_inner_failed cid=#{inspect(state.cid)} reason=#{inspect(reason)}"
+              Logger.info(
+                "npc_mind_core_inner_finished cid=#{inspect(state.cid)} reason=#{inspect(reason)} " <>
+                  "rounds=#{Map.get(stats || %{}, :rounds, 0)} accepted=#{Map.get(stats || %{}, :accepted, 0)} " <>
+                  "rejected=#{Map.get(stats || %{}, :rejected, 0)} " <>
+                  "understanding_bytes=#{byte_size(merged.understanding || "")} inner_cursor=#{merged.inner_cursor}"
               )
 
-              merge_inner_store(state.store, partial)
+              merged
 
-            {:error, reason} ->
+            {:error, err_reason, %Store{} = partial, _stats} ->
               Logger.warning(
-                "npc_mind_core_inner_failed cid=#{inspect(state.cid)} reason=#{inspect(reason)}"
+                "npc_mind_core_inner_failed cid=#{inspect(state.cid)} reason=#{inspect(err_reason)}"
+              )
+
+              merge_inner_store(state.store, snapshot, partial)
+
+            {:error, err_reason} ->
+              Logger.warning(
+                "npc_mind_core_inner_failed cid=#{inspect(state.cid)} reason=#{inspect(err_reason)}"
               )
 
               state.store
@@ -1634,7 +1645,13 @@ defmodule NpcServer.Brain.MindCore do
         send(owner, {:mind_core, tag, {:inner_done, result}})
       end)
 
-    put_worker(state, :inner, %{pid: pid, ref: ref, tag: tag, reason: reason})
+    put_worker(state, :inner, %{
+      pid: pid,
+      ref: ref,
+      tag: tag,
+      reason: reason,
+      snapshot: snapshot
+    })
   end
 
   defp spawn_dialogue_worker(state, fact) do
@@ -1687,7 +1704,7 @@ defmodule NpcServer.Brain.MindCore do
       if fact.kind == :heard do
         %{
           instructions:
-            "Someone spoke nearby. If the speech is addressed to someone else (NOT to you), prefer carry_on unless it is urgent or directly involves you. Otherwise decide whether to ignore silently (carry_on), reply briefly while continuing the current task without stopping (answer_while_working), or stop the current task right now to think/replan/accept a request (stop_and_think)." <>
+            "Someone spoke nearby. If the speech is addressed to someone else (NOT to you), prefer carry_on unless it is urgent or directly involves you. If the line is merely a brief farewell, acknowledgment, or repeats a greeting you already exchanged, prefer carry_on so the conversation can rest naturally. Otherwise decide whether to ignore silently (carry_on), reply briefly while continuing the current task without stopping (answer_while_working), or stop the current task right now to think/replan/accept a request (stop_and_think)." <>
               design_guard,
           activities: %{
             "carry_on" => "Ignore or defer this speech and keep doing the current task silently.",
@@ -1792,6 +1809,7 @@ defmodule NpcServer.Brain.MindCore do
         system_prompt =
           "You are replying briefly while continuing your current task without stopping. " <>
             "Respond naturally in character using the say tool once (reuse the speaker's conversation_id and target_id). " <>
+            "If the exchange has naturally wrapped up or you already gave the same greeting/farewell, stay silent (do not call say); avoid repeating stock phrasing verbatim. " <>
             "Do not claim to stop working or promise actions you have not planned."
 
         user_prompt =
@@ -1820,9 +1838,6 @@ defmodule NpcServer.Brain.MindCore do
         case DeepSeek.chat_once(endpoint, messages, say_tools, chat_opts) do
           {:ok, %{tool_calls: [%{name: "say", arguments: {:ok, args}} | _]}} ->
             {:ok, args}
-
-          {:ok, %{content: text}} when is_binary(text) ->
-            {:ok, %{"text" => text}}
 
           {:ok, _} ->
             :silent
@@ -2031,7 +2046,7 @@ defmodule NpcServer.Brain.MindCore do
     - During thinking, do NOT execute world-changing actions directly; plan them instead. Only read-only queries (look, survey, inspect, query_balances, read_catalog, find_route, find_places, recall_memory) and say run immediately during thinking.
     - recall_memory: actively search your long-term episodic memory when something you see, hear, or think reminds you of past people, places, or promises (pass null for actor_id or place when not filtering).
     - add_concern / update_concern: maintain your self-chosen long-term directions, promises, or ongoing concerns (title and brief phase/context only — never steps, windows, or how). Fixed [duty: ...] items from boot cannot be modified or closed.
-    - add_plan_item: create a todo (window: null), a schedule item (use window only for time-bound activities; use after for ordering dependencies), or a subgoal (parent). Every leaf item needs how (or subgoals added under it) to run; leaving a leaf with how: null only creates an unexecutable no_way placeholder. Optionally pass for: "<duty_id or concern_id>" to link the item to a duty or active concern. Pass bindings: [] to let the runtime bind parameters, or [{"param": ..., "value": ...}] to pre-bind non-handle slots.
+    - add_plan_item: create a todo (window: null), a schedule item (use window only for time-bound activities; use after for ordering dependencies), or a subgoal (parent). Every leaf item needs how (or subgoals added under it) to run; leaving a leaf with how: null only creates an unexecutable no_way placeholder. At night or after a long day awake, you can rest overnight by setting how: {"sleep_until": {"day": "tomorrow", "time": "06:00"}} (or {"day": "today", "time": "06:00"} after midnight). Optionally pass for: "<duty_id or concern_id>" to link the item to a duty or active concern. Pass bindings: [] to let the runtime bind parameters, or [{"param": ..., "value": ...}] to pre-bind non-handle slots.
     - close_plan_item: close an item as done or given_up with a short note.
     - fill_slot: answer an open slot on a waiting plan item using pick ("v1".."vN") or direct values (never both). Runtime handle slots (target_handle, instance) are pick-only.
     - write_experience / retire_experience: author or retire reusable ways built from basic world actions, using {"$param": name} for parameters and {"$result": ref, "path": [...]} to pass step outputs.
@@ -2145,18 +2160,19 @@ defmodule NpcServer.Brain.MindCore do
   # 里思考按触发语境（睡眠反思 / 白天短发呆反思）区分系统提示，严格遵守 U-17（仅可沉淀理解或评估/退役方式，不可改计划树）。
   defp inner_system_prompt(:daydream) do
     "You are the quiet reflective inner mind of an NPC resident taking a brief daytime daydream or cozy pause. " <>
-      "Reflect on what has happened since your last reflection, optionally use recall_memory to connect past memories, " <>
-      "and update understanding or evaluate/retire ways if something genuinely became clearer. Do not invent plans."
+      "Reflect on what has happened since your last reflection and optionally use recall_memory to connect past memories. " <>
+      "Plain-text replies are NOT saved; to record insights, ongoing context, or lessons learned (especially if understanding is still empty), call write_understanding, and optionally call evaluate_experience to evaluate or retire ways. Do not invent plans."
   end
 
   defp inner_system_prompt(_sleep_or_other) do
     "You are the reflective inner mind of an NPC resident during sleep. " <>
-      "Review recent facts and ways, optionally use recall_memory to check past patterns, and evaluate or retire ways or update understanding."
+      "Review recent facts and ways, optionally use recall_memory to check past patterns, call write_understanding to persist your updated understanding (plain text is not saved), and call evaluate_experience when a way deserves evaluation or retirement."
   end
 
   # ---------------------------------------------------------------- Store 合并与持久化
 
-  # 合并表思考结果回实时 Store：保留表思考独占栏位并重放新增 :said 事实，不覆盖在途期间并发到达的感知事实与游标。
+  # 合并表思考结果回实时 Store：仅写表思考拥有权限的栏位并重放新增 :said 事实；
+  # 严格保留并发 :inner 独占写入的 understanding / way_judgments，对共享栏位 experiences 做三路合并（修 2026-12-04 竞态丢写）。
   defp merge_outer_store(live, snapshot, updated) do
     new_said_facts =
       Enum.filter(updated.facts, fn f ->
@@ -2179,10 +2195,9 @@ defmodule NpcServer.Brain.MindCore do
       | version: max(live.version, updated.version) + 1,
         tree: updated.tree,
         not_before_planned: updated.not_before_planned,
-        experiences: updated.experiences,
-        way_judgments: updated.way_judgments,
+        experiences:
+          merge_experiences_3way(live.experiences, snapshot.experiences, updated.experiences),
         diary: updated.diary,
-        understanding: updated.understanding,
         regions_noted: updated.regions_noted,
         sources_noted: updated.sources_noted,
         concerns: updated.concerns,
@@ -2200,14 +2215,23 @@ defmodule NpcServer.Brain.MindCore do
     end)
   end
 
-  defp merge_inner_store(live, updated) do
+  defp merge_inner_store(live, snapshot, updated) do
     %{
       live
       | version: max(live.version, updated.version) + 1,
         understanding: updated.understanding,
-        experiences: updated.experiences,
+        experiences:
+          merge_experiences_3way(live.experiences, snapshot.experiences, updated.experiences),
         way_judgments: updated.way_judgments
     }
+  end
+
+  # experiences 同时允许 :outer（write_experience）与 :inner（evaluate_experience 退役）写入；
+  # 按相对 snapshot 的差集三路合并，避免并发完成时互相覆盖。
+  defp merge_experiences_3way(live_exp, snap_exp, updated_exp) do
+    Enum.reduce(updated_exp, live_exp, fn {name, exp}, acc ->
+      if Map.get(snap_exp, name) == exp, do: acc, else: Map.put(acc, name, exp)
+    end)
   end
 
   defp advance_inner_cursor_to_tip(%Store{seq: %{fact: tip}, inner_cursor: cur} = store)

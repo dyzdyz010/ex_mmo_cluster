@@ -58,7 +58,7 @@ defmodule NpcServer.Life.Hindsight do
                           "Write in English."
 
   # 召回描述里可选的请求字段；值为 nil 的不进请求体。
-  @recall_options [:tags, :tags_match, :types, :prefer_observations, :max_tokens]
+  @recall_options [:budget, :tags, :tags_match, :types, :prefer_observations, :max_tokens]
   @default_recall_max_tokens 2048
   @queries [
     {"self", "What kind of builder am I, and what lessons have I learned from my experiences?"},
@@ -101,10 +101,15 @@ defmodule NpcServer.Life.Hindsight do
                observations_mission: @observations_mission
              }
            }),
-         {:ok, _} <- collect(@queries, fn {id, query} -> ensure_model(config, id, query) end) do
+         {:ok, _} <- ensure_models_if_enabled(config) do
       {:ok, %{bank: config.bank}}
     end
   end
+
+  defp ensure_models_if_enabled(%{mental_models: false}), do: {:ok, []}
+
+  defp ensure_models_if_enabled(config),
+    do: collect(@queries, fn {id, query} -> ensure_model(config, id, query) end)
 
   @doc """
   把纯心智经历 id/text/at_ms 映射为稳定文档，单次批量抽取后检查每份文档的 facts。
