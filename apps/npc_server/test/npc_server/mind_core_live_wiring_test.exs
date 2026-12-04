@@ -3411,5 +3411,100 @@ defmodule NpcServer.MindCoreLiveWiringTest do
       assert Brain.MindCore.observe(restarted_after).active_frame != nil
     end
 
+    test "SG-1: 2c 阻碍键按 collision_revision 立即解封，无外部事件时也在游戏时间 TTL 到期后自动解封且 observe 诚实报告 stuck_suppressed?" do
+      test_pid = self()
+      outer_calls = :counters.new(1, [:atomics])
+      now = %{day: 2, minute: 420}
+
+      profile =
+        base_profile(%{
+          cid: 9702,
+          stuck_gate_ttl_minutes: 90,
+          tier_fn: fn _root, _ctx -> 2 end,
+          jev_fn: fn _kind, _ctx -> :carry_on end,
+          outer_fn: fn store, reason, _meta, _ctx ->
+            :counters.add(outer_calls, 1, 1)
+            send(test_pid, {:sg1_outer, :counters.get(outer_calls, 1), reason})
+            {:ok, store}
+          end
+        })
+
+      # 构造已回顾完毕且存在 1 条失败根（no_path）的 Store
+      store0 =
+        Store.new(experiences: G0.experiences())
+        |> Store.commit!(:boot, :set_boot, %{
+          known: "Village terrace.",
+          designs: [],
+          needs: %{},
+          scene_id: "1",
+          regions: [],
+          roles: []
+        })
+        |> Store.commit!(:decide, :append_fact, %{
+          kind: :review,
+          text: "Morning review.",
+          at: %{day: 2, minute: 360},
+          data: %{"cause" => "woke_up", "day" => 2}
+        })
+
+      {store1, _nid1} = seed_failed_move_command(store0, "1", {19.0, 21.0}, "no_path", now)
+      state = %{Brain.MindCore.init(profile) | store: store1, now: now, loaded?: true}
+
+      obs_rev10 = %{
+        world_time: %{day: 2, minute_of_day: 420},
+        collision_revision: 10,
+        world_seq: 100,
+        self: %{entity_id: 9702, scene_id: 1, position: {27.1, 514.9, 20.8}},
+        entities: [],
+        balances: []
+      }
+
+      # 第 1 次 :stuck 唤醒 outer（主动停笔无进展）-> 记录 stuck_blocked_keys（含 collision_revision=10）
+      {_cmds, state} = Brain.MindCore.handle_event({:observation, obs_rev10}, state)
+      assert_receive {:sg1_outer, 1, :stuck}, 1_000
+      assert_receive {:mind_core, _, {:outer_done, _}} = od1, 1_000
+      {_cmds, state} = Brain.MindCore.handle_event(od1, state)
+
+      # 同位置、同 collision_revision 下新失败根命中同一阻碍键 -> 抑制空转且 observe 诚实报告 stuck_suppressed?: true
+      {store2, _nid2} =
+        seed_failed_move_command(state.store, "2", {19.0, 21.0}, "no_path", %{day: 2, minute: 425})
+
+      state = %{state | store: store2, outer_backoff_until_ms: nil, plan_empty_settled_sig: nil}
+
+      {_cmds, state} =
+        Brain.MindCore.handle_event(
+          {:observation, %{obs_rev10 | world_time: %{day: 2, minute_of_day: 430}}},
+          state
+        )
+
+      refute_receive {:sg1_outer, 2, _}, 100
+      obs_info = Brain.MindCore.observe(state)
+      assert obs_info.stuck_blocked_keys == 1
+      assert obs_info.stuck_suppressed? == true
+
+      # 场景 A：游戏时间推进达到 TTL（+90m -> minute 510），即使零外部事件也必须自动解封并重新唤醒
+      {_cmds, state_ttl} =
+        Brain.MindCore.handle_event(
+          {:observation, %{obs_rev10 | world_time: %{day: 2, minute_of_day: 510}}},
+          state
+        )
+
+      assert Brain.MindCore.observe(state_ttl).stuck_blocked_keys == 0
+      assert_receive {:sg1_outer, 2, :stuck}, 1_000
+      assert_receive {:mind_core, _, {:outer_done, _}} = od2, 1_000
+      {_cmds, _} = Brain.MindCore.handle_event(od2, state_ttl)
+
+      # 场景 B：在 TTL 之前若局部碰撞几何 revision 变化（10 -> 11），立即解封（无需等 TTL）
+      {_cmds, state_rev} =
+        Brain.MindCore.handle_event(
+          {:observation,
+           %{obs_rev10 | world_time: %{day: 2, minute_of_day: 435}, collision_revision: 11}},
+          state
+        )
+
+      assert Brain.MindCore.observe(state_rev).stuck_blocked_keys == 0
+      assert_receive {:sg1_outer, 3, :stuck}, 1_000
+    end
+
   end
 end

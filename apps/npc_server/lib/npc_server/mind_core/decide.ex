@@ -488,9 +488,11 @@ defmodule NpcServer.MindCore.Decide do
         f.kind == :woke_up and f.at.day == today
       end)
 
+    # 仅按前一日实际入睡（:fell_asleep）判定前夜是否睡过；前一日清晨的 :woke_up 结束的是更早一夜的睡眠，
+    # 不得用来抑制今日的 day_rollover（2026-12-04 48h 体检暴露的 Day 2->Day 3 漏触缺陷）。
     slept_prev_day? =
       Enum.any?(store.facts, fn f ->
-        f.kind in [:fell_asleep, :woke_up] and f.at.day == prev_day
+        f.kind == :fell_asleep and f.at.day == prev_day
       end)
 
     if not reviewed_today? and not woke_today? and not slept_prev_day? and

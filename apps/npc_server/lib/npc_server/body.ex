@@ -219,6 +219,10 @@ defmodule NpcServer.Body do
        inflight: [],
        tick: 0,
        processed: 0,
+       # 权威体素事务序号（SessionStart / InputStart / TimelineFence）与本窗口碰撞几何修订号（另含 OwnerAck），
+       # 供 Brain（如 2c 阻碍键门禁）感知局部地形变化。
+       world_seq: nil,
+       collision_revision: nil,
        # 本人身体的推导视图（Session.BodyState 原样，转成普通 map）；nil = 本会话还没收到。
        body_state: nil,
        # 权威移动速度系数（Movement.SpeedScale：%{apply_tick, factor, input_limit}）；nil = 缺省 1.0。
@@ -338,6 +342,8 @@ defmodule NpcServer.Body do
         embedded: false,
         inflight: [],
         processed: 0,
+        world_seq: nil,
+        collision_revision: nil,
         # 新会话的 Player 入场时会再发一份。
         body_state: nil,
         speed_scale: nil,
@@ -446,7 +452,13 @@ defmodule NpcServer.Body do
       start.collision_revision
     )
 
-    {:noreply, %{state | profile: start.profile}}
+    {:noreply,
+     %{
+       state
+       | profile: start.profile,
+         world_seq: start.baseline_transaction_seq,
+         collision_revision: start.collision_revision
+     }}
   end
 
   # InputStart 只在 Player ready 之后下发：此时起进入场景的法术报价校验（P10，NpcServer.Spells.check/4），结果异步回来。
@@ -456,8 +468,25 @@ defmodule NpcServer.Body do
       ) do
     session = Map.take(state, [:player, :identity, :world_ref, :cid, :scene_id])
     used = Spells.check(state.spell_check, self(), session, state.request_seq + 1)
-    state = %{state | origin: start.origin_tick, request_seq: state.request_seq + used}
+
+    state = %{
+      state
+      | origin: start.origin_tick,
+        request_seq: state.request_seq + used,
+        world_seq: start.transaction_seq,
+        collision_revision: start.collision_revision
+    }
+
     {:noreply, feed(state, start.state, start.anchor_tick, 0)}
+  end
+
+  # 流送时间线围栏（20 Hz 下发）：同步本窗口最新体素事务序号与碰撞修订号。
+  def handle_info(
+        {:mmo_reliable, identity, 2, %Voxel.TimelineFence{} = fence},
+        %{identity: identity} = state
+      ) do
+    {:noreply,
+     %{state | world_seq: fence.transaction_seq, collision_revision: fence.collision_revision}}
   end
 
   def handle_info(
@@ -466,6 +495,7 @@ defmodule NpcServer.Body do
       )
       when origin != nil do
     due = ack.server_tick - origin + 1
+    state = %{state | collision_revision: ack.collision_revision}
 
     if due - ack.processed_input_seq > @backlog,
       do: {:noreply, lose_session(state, {:input_backlog, due, ack.processed_input_seq})},
@@ -913,6 +943,8 @@ defmodule NpcServer.Body do
   defp observation(state, session) do
     %{
       observed_at_ms: System.system_time(:millisecond),
+      world_seq: state.world_seq,
+      collision_revision: state.collision_revision,
       self: %{
         entity_id: state.cid,
         scene_id: state.scene_id,

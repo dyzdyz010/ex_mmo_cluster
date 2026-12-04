@@ -724,4 +724,46 @@ defmodule NpcServer.NpcBodyEventsTest do
       assert {:message_queue_len, 0} == Process.info(llm, :message_queue_len)
     end
   end
+
+  describe "P0-B Body 观测世界序号透传" do
+    test "B-WS-1: Body 将 SessionStart / OwnerAck / TimelineFence 中的 world_seq 与 collision_revision 透传到 {:observation, obs}",
+         %{body: body, player: player} do
+      {:brain_event, {:observation, obs0}} =
+        start_input_loop(body, player, {10.5, 512.91, 10.5})
+
+      # 首帧 InputStart 观测应带入 baseline_transaction_seq 与 collision_revision
+      assert obs0.world_seq == 1
+      assert obs0.collision_revision == 1
+
+      # 收到 Voxel.TimelineFence 更新 world_seq 与 collision_revision
+      send(
+        body,
+        {:mmo_reliable, @identity, 2,
+         %Voxel.TimelineFence{
+           identity: @identity,
+           server_tick: 12,
+           transaction_seq: 42,
+           collision_revision: 7
+         }}
+      )
+
+      # 收到 OwnerAck 带更新后的 collision_revision 并推动新观测
+      send(
+        body,
+        {:mmo_datagram, @identity,
+         %Movement.OwnerAck{
+           identity: @identity,
+           server_tick: 13,
+           processed_input_seq: 1,
+           substituted_through_seq: 0,
+           collision_revision: 9,
+           state: session_state({10.5, 512.91, 10.5})
+         }}
+      )
+
+      assert_receive {:brain_event, {:observation, obs1}}, 2_000
+      assert obs1.world_seq == 42
+      assert obs1.collision_revision == 9
+    end
+  end
 end

@@ -1325,6 +1325,35 @@ defmodule NpcServer.MindCoreDecideExecutorTest do
       assert {^store_slept, []} = Decide.step(store_slept, day2_0005, %{profile: @profile})
     end
 
+    test "DR-1: 前日清晨 :woke_up 结束的是更早一夜的睡眠，不抑制次日 :day_rollover" do
+      # Day 1 23:00 入睡 -> Day 2 06:00 醒来（:woke_up 记在 Day 2）-> Day 2 整夜未睡 -> Day 3 00:05 必须触发 day_rollover
+      store =
+        base_store()
+        |> Store.commit!(:slot, :append_fact, %{
+          kind: :fell_asleep,
+          text: "Fell asleep on Day 1.",
+          at: %{day: 1, minute: 23 * 60},
+          data: %{"frame_id" => "f1"}
+        })
+        |> Store.commit!(:slot, :append_fact, %{
+          kind: :woke_up,
+          text: "Woke up on Day 2 morning.",
+          at: %{day: 2, minute: 6 * 60},
+          data: %{"frame_id" => "f1", "status" => "completed"}
+        })
+        |> Store.commit!(:decide, :append_fact, %{
+          kind: :review,
+          text: "Woke up review on Day 2.",
+          at: %{day: 2, minute: 6 * 60},
+          data: %{"cause" => "woke_up", "day" => 2, "woke_up_fact_id" => 2}
+        })
+
+      day3_0005 = %{day: 3, minute: 5}
+
+      assert {_store1, [{:request_outer, :review, %{cause: :day_rollover, day: 3, prev_day: 2}}]} =
+               Decide.step(store, day3_0005, %{profile: @profile})
+    end
+
     test "C-3: Render.mind 与 Render.inner_view 合并渲染 # My duties & ongoing concerns 并纯派生 last acted on" do
       store =
         Store.new(experiences: G0.experiences())

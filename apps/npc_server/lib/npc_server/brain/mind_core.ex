@@ -52,6 +52,7 @@ defmodule NpcServer.Brain.MindCore do
   @default_retain_debounce_ms 45_000
   @default_memory_retry_base_ms 5_000
   @max_memory_retry_ms 60_000
+  @default_stuck_gate_ttl_minutes 90
   @max_pump_steps 8
   @max_recent_hits 16
   @memory_kind "mind_core"
@@ -88,6 +89,7 @@ defmodule NpcServer.Brain.MindCore do
     idle_gap_settled_sig: nil,
     stuck_blocked_keys: MapSet.new(),
     stuck_external_watermark: nil,
+    stuck_gate_expires_at: nil,
     memory_bank_ensured?: false,
     memory_failures: 0,
     memory_backoff_until_ms: nil,
@@ -183,6 +185,8 @@ defmodule NpcServer.Brain.MindCore do
       idle_gap_next: qv.idle_gap_next,
       idle_gap_suppressed?: idle_gap_suppressed?(state, qv),
       stuck_blocked_keys: MapSet.size(state.stuck_blocked_keys),
+      stuck_roots: length(qv.stuck_roots),
+      stuck_suppressed?: stuck_suppressed?(state, qv),
       paused_observation_lost: state.paused_observation_lost,
       next_timer: state.timer_target,
       outer_failures: state.outer_failures,
@@ -624,6 +628,7 @@ defmodule NpcServer.Brain.MindCore do
               plan_empty_settled_sig: settled_sig,
               idle_gap_settled_sig: idle_gap_sig
           }
+          |> maybe_clear_stuck_gate_on_review(trigger_reason)
           |> maybe_record_stuck_blocking_key(record_stuck_key?, blocking_key)
           |> persist_if_changed()
 
@@ -2457,7 +2462,8 @@ defmodule NpcServer.Brain.MindCore do
   end
 
   defp schedule_next_timer(state) do
-    target = QueueView.next_timer(state.store, state.now)
+    queue_target = QueueView.next_timer(state.store, state.now)
+    target = earliest_timer_target(queue_target, stuck_gate_timer_target(state))
 
     cond do
       target == state.timer_target and state.timer_ref != nil ->
@@ -2623,40 +2629,122 @@ defmodule NpcServer.Brain.MindCore do
      closed_count}
   end
 
-  # 2c 外部事实进展不变量：没有新外部事实（来话/受击/身体变化/世界事件/醒来/动作完成/姿态格/世界 seq/余额变化）
+  # 2c 外部事实进展不变量：没有新外部事实（来话/受击/身体变化/世界事件/醒来/动作完成/姿态格/局部碰撞修订/世界 seq/余额变化）
   # 时，不为同一阻碍键再次付费唤醒 :stuck outer。改树、换节点名、关旧建新不构成外部事实。
+  # 为防止安静角落零外部事件时跨日静默冻结（2026-12-04 48h 体检暴露的 18h/7.6h 停摆），门禁同时受有界游戏分钟 TTL 与自然换日约束。
   defp maybe_record_stuck_blocking_key(state, true, key) when key != nil do
     keys = MapSet.put(state.stuck_blocked_keys, key)
     wm = external_watermark(state)
+    expires_at = Store.to_game_minute(state.now) + stuck_gate_ttl_minutes(state.profile)
 
     Logger.info(
-      "npc_mind_core_stuck_key_recorded cid=#{inspect(state.cid)} keys=#{MapSet.size(keys)} key=#{inspect(key)}"
+      "npc_mind_core_stuck_key_recorded cid=#{inspect(state.cid)} keys=#{MapSet.size(keys)} key=#{inspect(key)} ttl_min=#{stuck_gate_ttl_minutes(state.profile)}"
     )
 
-    %{state | stuck_blocked_keys: keys, stuck_external_watermark: wm}
+    %{
+      state
+      | stuck_blocked_keys: keys,
+        stuck_external_watermark: wm,
+        stuck_gate_expires_at: expires_at
+    }
   end
 
   defp maybe_record_stuck_blocking_key(state, _, _), do: state
+
+  defp maybe_clear_stuck_gate_on_review(%{stuck_blocked_keys: keys} = state, :review) do
+    if MapSet.size(keys) > 0 do
+      Logger.info(
+        "npc_mind_core_stuck_gate_cleared cid=#{inspect(state.cid)} prev_keys=#{MapSet.size(keys)} reason=review"
+      )
+
+      %{
+        state
+        | stuck_blocked_keys: MapSet.new(),
+          stuck_external_watermark: external_watermark(state),
+          stuck_gate_expires_at: nil
+      }
+    else
+      state
+    end
+  end
+
+  defp maybe_clear_stuck_gate_on_review(state, _reason), do: state
 
   defp refresh_stuck_gate(%{stuck_blocked_keys: keys} = state) do
     if MapSet.size(keys) == 0 do
       state
     else
       wm = external_watermark(state)
+      now_min = Store.to_game_minute(state.now)
+      expired? = state.stuck_gate_expires_at != nil and now_min >= state.stuck_gate_expires_at
 
-      if state.stuck_external_watermark != nil and wm != state.stuck_external_watermark do
-        Logger.info(
-          "npc_mind_core_stuck_gate_cleared cid=#{inspect(state.cid)} prev_keys=#{MapSet.size(keys)}"
-        )
+      cond do
+        state.stuck_external_watermark != nil and wm != state.stuck_external_watermark ->
+          Logger.info(
+            "npc_mind_core_stuck_gate_cleared cid=#{inspect(state.cid)} prev_keys=#{MapSet.size(keys)} reason=watermark"
+          )
 
-        %{state | stuck_blocked_keys: MapSet.new(), stuck_external_watermark: wm}
-      else
-        state
+          %{
+            state
+            | stuck_blocked_keys: MapSet.new(),
+              stuck_external_watermark: wm,
+              stuck_gate_expires_at: nil
+          }
+
+        expired? ->
+          Logger.info(
+            "npc_mind_core_stuck_gate_cleared cid=#{inspect(state.cid)} prev_keys=#{MapSet.size(keys)} reason=ttl_expired"
+          )
+
+          %{
+            state
+            | stuck_blocked_keys: MapSet.new(),
+              stuck_external_watermark: wm,
+              stuck_gate_expires_at: nil
+          }
+
+        true ->
+          state
       end
     end
   end
 
-  defp external_watermark(%__MODULE__{store: store, observation: obs}) do
+  defp stuck_gate_ttl_minutes(profile) when is_map(profile) do
+    case Map.get(profile, :stuck_gate_ttl_minutes) do
+      n when is_integer(n) and n > 0 -> n
+      _ -> @default_stuck_gate_ttl_minutes
+    end
+  end
+
+  defp stuck_gate_ttl_minutes(_), do: @default_stuck_gate_ttl_minutes
+
+  defp stuck_gate_timer_target(%{stuck_blocked_keys: keys, stuck_gate_expires_at: exp})
+       when is_integer(exp) do
+    if MapSet.size(keys) > 0 do
+      %{day: div(exp, 1440) + 1, minute: rem(exp, 1440), kind: :stuck_gate_ttl}
+    else
+      nil
+    end
+  end
+
+  defp stuck_gate_timer_target(_), do: nil
+
+  defp earliest_timer_target(nil, b), do: b
+  defp earliest_timer_target(a, nil), do: a
+
+  defp earliest_timer_target(a, b) do
+    if Store.to_game_minute(a) <= Store.to_game_minute(b), do: a, else: b
+  end
+
+  defp stuck_suppressed?(state, qv) do
+    qv.stuck_roots != [] and
+      Enum.all?(qv.stuck_roots, fn sr ->
+        key = stuck_blocking_key(state.store, state.observation, sr)
+        key != nil and MapSet.member?(state.stuck_blocked_keys, key)
+      end)
+  end
+
+  defp external_watermark(%__MODULE__{store: store, observation: obs, now: now}) do
     last_external_fact_id =
       store.facts
       |> Enum.reverse()
@@ -2677,7 +2765,8 @@ defmodule NpcServer.Brain.MindCore do
       last_external_fact_id: last_external_fact_id,
       pose_cell: observation_pose_cell(obs),
       world_seq: observation_world_seq(obs),
-      balances: observation_balances_sig(obs)
+      balances: observation_balances_sig(obs),
+      day: Map.get(now || %{}, :day)
     }
   end
 
@@ -2728,8 +2817,11 @@ defmodule NpcServer.Brain.MindCore do
 
   defp observation_pose_cell(_), do: nil
 
+  # 优先消费本窗口局部碰撞几何修订号（collision_revision：仅在本窗口实际发生碰撞变更时递增），
+  # 缺省回退到通用 world_seq / world.seq（兼容单测合成 obs）。
   defp observation_world_seq(obs) when is_map(obs) do
-    Map.get(obs, :world_seq) || Map.get(obs, "world_seq") ||
+    Map.get(obs, :collision_revision) || Map.get(obs, "collision_revision") ||
+      Map.get(obs, :world_seq) || Map.get(obs, "world_seq") ||
       case Map.get(obs, :world) || Map.get(obs, "world") do
         %{} = w -> Map.get(w, :seq) || Map.get(w, "seq")
         _ -> nil
