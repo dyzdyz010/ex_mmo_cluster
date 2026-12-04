@@ -101,10 +101,12 @@ defmodule NpcServer.MindCore.Memory do
         end
       end)
 
+    diary_drop = max(0, store.retain_diary_cursor - store.diary_dropped)
+
     diary_episodes =
       store.diary
-      |> Enum.with_index()
-      |> Enum.drop(store.retain_diary_cursor)
+      |> Enum.with_index(store.diary_dropped)
+      |> Enum.drop(diary_drop)
       |> Enum.flat_map(fn {entry, idx} ->
         case diary_to_episode(entry, idx, cid, now_ms, place_tag) do
           nil -> []
@@ -117,7 +119,7 @@ defmodule NpcServer.MindCore.Memory do
     if episodes == [] do
       {[], store.retain_cursor, store.retain_diary_cursor}
     else
-      {episodes, store.seq.fact, length(store.diary)}
+      {episodes, store.seq.fact, Store.diary_total(store)}
     end
   end
 

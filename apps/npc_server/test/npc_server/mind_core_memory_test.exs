@@ -871,5 +871,38 @@ defmodule NpcServer.MindCoreMemoryTest do
       assert {:ok, %{ensured: true}} = Memory.retain_batch(cfg2, false, [ep])
       assert_receive {:captured_ensure_cfg, %{mental_models: false}}, 1_000
     end
+
+    test "COMP-2: Store.compact 截断已写入日记前缀后，Memory.pending_episodes 仍保持严格单调的日记文档 ID 与游标" do
+      day1 = %{day: 1, minute: 480}
+      day5 = %{day: 5, minute: 480}
+
+      store =
+        Enum.reduce(1..8, Store.new(), fn i, acc ->
+          Store.commit!(acc, :accept, :append_diary, %{text: "Entry #{i}", at: day1})
+        end)
+        |> Store.commit!(:memory, :advance_retain_diary_cursor, %{to: 8})
+
+      {compacted, stats} =
+        Store.compact(store, day5, keep_recent_diary: 3, retain_enabled?: true)
+
+      assert stats.pruned_diary == 5
+      assert compacted.diary_dropped == 5
+
+      # 压缩后尚未新增日记 -> pending_episodes 为空，不重复写入旧条目
+      assert {[], 0, 8} = Memory.pending_episodes(compacted, 9709)
+
+      # 再新增 1 条日记（全局第 9 条，0-based 序号 8）-> 文档 ID 必须为 mc-9709-d8 且 next_diary_cursor == 9
+      store2 =
+        Store.commit!(compacted, :accept, :append_diary, %{text: "Fresh Day 5 note", at: day5})
+
+      {eps, _fc, next_dc} = Memory.pending_episodes(store2, 9709)
+      assert length(eps) == 1
+      assert hd(eps)["id"] == "mc-9709-d8"
+      assert next_dc == 9
+
+      store3 = Store.commit!(store2, :memory, :advance_retain_diary_cursor, %{to: next_dc})
+      assert store3.retain_diary_cursor == 9
+      assert {[], 0, 9} = Memory.pending_episodes(store3, 9709)
+    end
   end
 end

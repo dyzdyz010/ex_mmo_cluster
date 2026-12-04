@@ -1438,5 +1438,203 @@ defmodule NpcServer.MindCoreStoreQueueTest do
       assert elapsed_us < 10_000,
              "QueueView.compute/2 took #{elapsed_us}us on 122-node store (limit 10_000us)"
     end
+
+    test "COMP-1: Store.compact/3 清理超龄终态树/旧帧/旧事实/旧日记，同时严格保护 last_acted_on、after 依赖、未消费游标与跨日回顾锚点" do
+      day1_0800 = %{day: 1, minute: 8 * 60}
+      day1_0900 = %{day: 1, minute: 9 * 60}
+      day4_1000 = %{day: 4, minute: 10 * 60}
+      day5_0800 = %{day: 5, minute: 8 * 60}
+      day5_1000 = %{day: 5, minute: 10 * 60}
+
+      store =
+        Store.new()
+        |> Store.commit!(:boot, :set_boot, %{
+          known: "Terrace",
+          designs: [],
+          needs: %{},
+          scene_id: "1",
+          regions: [],
+          roles: [%{id: "watch", title: "Terrace Watch", description: "Patrol terrace"}]
+        })
+        |> Store.commit!(:accept, :add_concern, %{
+          id: "k_keep",
+          title: "East markers",
+          note: "Keep trail clear",
+          status: :active,
+          at: day1_0800
+        })
+
+      # 1) 可被清理的 4 天前终态根（无 for、无 after 被依赖）+ 关联终态帧
+      store =
+        store
+        |> add_todo(%{id: "t_old_drop", what: "Old disposable", created_at: day1_0800})
+        |> rate("t_old_drop", 2)
+        |> Store.commit!(:decide, :open_frame, %{
+          id: "f_old_drop",
+          node: "t_old_drop",
+          way: "stay_a_while",
+          way_version: 1,
+          params: [],
+          bound: %{},
+          started_at: day1_0800
+        })
+        |> Store.commit!(:slot, :run_frame, %{
+          frame_id: "f_old_drop",
+          step: 0,
+          updated_at: day1_0800
+        })
+        |> Store.commit!(:slot, :end_frame, %{
+          frame_id: "f_old_drop",
+          status: :completed,
+          updated_at: day1_0900
+        })
+        |> Store.commit!(:slot, :set_last_run, %{
+          node_id: "t_old_drop",
+          frame_id: "f_old_drop",
+          status: :completed,
+          reason: nil,
+          at: day1_0900
+        })
+
+      # 2) 4 天前终态根，但是 boot.role "watch" 的唯一最近履职记录 -> 必须保留以护住 last_acted_on
+      store =
+        store
+        |> add_todo(%{id: "t_old_role", what: "Old patrol", for: "watch", created_at: day1_0800})
+        |> rate("t_old_role", 3)
+        |> Store.commit!(:slot, :set_last_run, %{
+          node_id: "t_old_role",
+          frame_id: "f_old_role",
+          status: :completed,
+          reason: nil,
+          at: day1_0900
+        })
+
+      # 3) 4 天前终态根，但被活跃根 t_live 通过 after 依赖 -> 必须保留以护住 DAG 不悬空
+      store =
+        store
+        |> add_todo(%{id: "t_old_dep", what: "Foundation done", created_at: day1_0800})
+        |> rate("t_old_dep", 2)
+        |> Store.commit!(:slot, :set_last_run, %{
+          node_id: "t_old_dep",
+          frame_id: "f_old_dep",
+          status: :completed,
+          reason: nil,
+          at: day1_0900
+        })
+        |> add_todo(%{
+          id: "t_live",
+          what: "Build roof after foundation",
+          after: ["t_old_dep"],
+          created_at: day5_0800
+        })
+        |> rate("t_live", 2)
+
+      # 4) 1 天前的终态根（在 48h 保留窗内）-> 必须保留
+      store =
+        store
+        |> add_todo(%{id: "t_recent_done", what: "Yesterday work", created_at: day4_1000})
+        |> rate("t_recent_done", 2)
+        |> Store.commit!(:slot, :set_last_run, %{
+          node_id: "t_recent_done",
+          frame_id: "f_recent",
+          status: :completed,
+          reason: nil,
+          at: day4_1000
+        })
+
+      # 5) 写入 Day 1 回顾锚点 + 15 条旧事实 + Day 4 入睡事实 + 2 条未消费新事实
+      store =
+        store
+        |> Store.commit!(:decide, :append_fact, %{
+          kind: :review,
+          text: "Day 1 review anchor",
+          at: day1_0800,
+          data: %{"cause" => "cold_start", "day" => 1}
+        })
+
+      store =
+        Enum.reduce(1..15, store, fn i, acc ->
+          Store.commit!(acc, :slot, :append_fact, %{
+            kind: :world_event,
+            text: "Old event #{i}",
+            at: day1_0900,
+            data: %{"event" => "noop"}
+          })
+        end)
+        |> Store.commit!(:slot, :append_fact, %{
+          kind: :fell_asleep,
+          text: "Slept Day 4",
+          at: %{day: 4, minute: 22 * 60},
+          data: %{"frame_id" => "f_sleep"}
+        })
+        |> Store.commit!(:slot, :append_fact, %{
+          kind: :world_event,
+          text: "Unretained event",
+          at: day5_0800,
+          data: %{"event" => "fresh"}
+        })
+
+      # 推进游标至倒数第 2 条（保留最后 1 条未 retain）
+      tip = store.seq.fact
+
+      store =
+        store
+        |> Store.commit!(:decide, :advance_decide_cursor, %{to: tip - 1})
+        |> Store.commit!(:inner, :advance_inner_cursor, %{to: tip - 1})
+        |> Store.commit!(:memory, :advance_retain_cursor, %{to: tip - 1})
+
+      # 6) 写入 10 条日记并标记前 8 条已 retain
+      store =
+        Enum.reduce(1..10, store, fn i, acc ->
+          Store.commit!(acc, :accept, :append_diary, %{text: "Diary #{i}", at: day1_0900})
+        end)
+        |> Store.commit!(:memory, :advance_retain_diary_cursor, %{to: 8})
+
+      qv = QueueView.compute(store, day5_1000)
+
+      {compacted, stats} =
+        Store.compact(store, day5_1000,
+          statuses: qv.statuses,
+          tree_retention_minutes: 48 * 60,
+          keep_recent_facts: 4,
+          keep_recent_diary: 4,
+          retain_enabled?: true
+        )
+
+      # 可清理项已被回收
+      assert stats.pruned_nodes == 1
+      assert stats.pruned_frames >= 1
+      assert stats.pruned_facts > 0
+      assert stats.pruned_diary == 6
+      refute Map.has_key?(compacted.tree, "t_old_drop")
+      refute Map.has_key?(compacted.tier, "t_old_drop")
+      refute Map.has_key?(compacted.last_run, "t_old_drop")
+      refute Map.has_key?(compacted.frame_binding, "f_old_drop")
+
+      # 受保护项完整保留
+      assert Map.has_key?(compacted.tree, "t_old_role")
+      assert Store.last_acted_on(compacted, "watch").node_id == "t_old_role"
+      assert Map.has_key?(compacted.tree, "t_old_dep")
+      assert Map.has_key?(compacted.tree, "t_live")
+      assert Map.has_key?(compacted.tree, "t_recent_done")
+      assert Enum.any?(compacted.facts, &(&1.kind == :review))
+      assert Enum.any?(compacted.facts, &(&1.kind == :fell_asleep and &1.at.day == 4))
+      assert Enum.any?(compacted.facts, &(&1.id == tip))
+
+      # 日记偏移量与总数保持严格单调，且未 retain 的第 9、10 条完好
+      assert compacted.diary_dropped == 6
+      assert length(compacted.diary) == 4
+      assert Store.diary_total(compacted) == 10
+      assert Enum.map(compacted.diary, & &1.text) == ["Diary 7", "Diary 8", "Diary 9", "Diary 10"]
+
+      # 序列号绝不回退，且 JSON 往返无损（含旧快照缺 diary_dropped 兼容）
+      assert compacted.seq == store.seq
+      assert compacted.version == store.version + 1
+      encoded = Store.to_map(compacted)
+      assert {:ok, decoded} = Store.from_map(encoded)
+      assert decoded == compacted
+      assert {:ok, legacy} = Store.from_map(Map.delete(encoded, "diary_dropped"))
+      assert legacy.diary_dropped == 0
+    end
   end
 end

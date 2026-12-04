@@ -15,9 +15,9 @@
     - **P0-B**：48h 全员 `≥180m` 停摆 **`5 → 0`**（Day 2 最长空档 `288m/456m/1,080m → 0m/24m/0m`，Day 2 清醒空转 `21.3%/91.8%/93.9% → 3.1%/12.5%/5.9%`），2c 解封 49 次（`watermark=47`, `ttl_expired=2`）；
     - **P1**：石砚自主入睡 **2 夜**（`47.1%`），终态 `understanding` **`0B → 1,052B`**（林眺 `452B` / 柳莺 `321B`），`inner_started/finished=128/128`；Hindsight `recall timeout` `93 → 15`（-83.9%）、`retain_failed` `102 → 15`（-85.3%）、`mental_models=0/0/0`、内存 `1.47 GiB → 1.108 GiB`；对话 `73 → 38` 自然收尾无复读。
   - **当前推进计划（用户已批准：先本地长测，最终进青岚线上服）**：
-    1. 实施 **P1 #7（`Store` 窗口化截断 + F-H-3 终态显示窗）** 消除跨周线性增长；
-    2. 执行本地多 NPC（10+）与长周期压测；
-    3. 切回生产 LLM 通道实跑 + 真实 UE 双端联机冒烟 + 按 `../Voxim/Docs/Testing.md` §4.3 推进青岚线上服版本化发布。详见 [2026-12-02-npc-autonomy-and-long-term-direction-decision.md](./2026-12-02-npc-autonomy-and-long-term-direction-decision.md)。
+    1. **已完成**：**P1 #7（`Store.compact/3` 窗口化截断 + F-H-3 12h 终态显示窗 + `diary_dropped` 单调偏移）**，MindCore + Registry **133/133 全绿**（`FH3-1`、`COMP-1`～`COMP-3` 先红后绿），30 游戏日 × 12 重载 NPC 离线稳态证明 Day 2→Day 30 全项走平（`nodes=140 / facts=120 / diary=48 / prompt≈7.9KB / json≈144KB / qv≈0.4ms`，`last_acted_on` 与 12,600 条 Hindsight 日记 ID 零失真）；
+    2. **进行中**：重建 WSL prod release 并执行本地多 NPC 并发实测；
+    3. **后续**：切回生产 LLM 通道实跑 + 真实 UE 双端联机冒烟 + 按 `../Voxim/Docs/Testing.md` §4.3 推进青岚线上服版本化发布。详见 [2026-12-02-npc-autonomy-and-long-term-direction-decision.md](./2026-12-02-npc-autonomy-and-long-term-direction-decision.md)。
 - **前序已完成（2026-12-03）**：**两项 MindCore 机制收口（`no_way` 占位阻塞收口 + 开局结构化初始 `concerns`）**：
   - 生产改动：`apps/npc_server/lib/npc_server/mind_core/{queue_view.ex,store.ex}`、`apps/npc_server/lib/npc_server/{registry.ex,brain/mind_core.ex}`；
   - 测试改动：`apps/npc_server/test/npc_server/{mind_core_store_queue_test.exs,mind_core_decide_executor_test.exs,mind_core_live_wiring_test.exs}`（新增 `NW-1`～`NW-3`、`IC-1`～`IC-2` 先 RED 后 GREEN）；

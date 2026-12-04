@@ -53,6 +53,10 @@ defmodule NpcServer.Brain.MindCore do
   @default_memory_retry_base_ms 5_000
   @max_memory_retry_ms 60_000
   @default_stuck_gate_ttl_minutes 90
+  @compact_min_nodes 64
+  @compact_min_facts 160
+  @compact_min_diary 64
+  @compact_min_frames 96
   @max_pump_steps 8
   @max_recent_hits 16
   @memory_kind "mind_core"
@@ -100,7 +104,8 @@ defmodule NpcServer.Brain.MindCore do
     last_retain_error: nil,
     paused_observation_lost: false,
     cmd_seq: 1,
-    persisted_version: -1
+    persisted_version: -1,
+    last_compacted_hour: nil
   ]
 
   @type t :: %__MODULE__{}
@@ -940,10 +945,57 @@ defmodule NpcServer.Brain.MindCore do
   defp finish_pump(state) do
     state
     |> prune_suspended_executors()
+    |> maybe_compact_store()
     |> persist_if_changed()
     |> schedule_next_timer()
     |> maybe_schedule_memory_retain(false)
   end
+
+  # P1 #7：仅在全部持有 Store 快照的异步 worker（outer / inner / memory）均空闲时、每游戏小时至多触发一次窗口化压缩，
+  # 彻底杜绝与在途快照的并发竞态，并把多日/跨周常驻下的 Store 内存与 PG 快照体积压在稳态上界内。
+  defp maybe_compact_store(
+         %{
+           workers: %{outer: nil, inner: nil, memory: nil},
+           store: %Store{} = store,
+           now: now,
+           last_compacted_hour: last_hour
+         } = state
+       ) do
+    cur_hour = div(Store.to_game_minute(now), 60)
+
+    over_threshold? =
+      map_size(store.tree) > @compact_min_nodes or
+        length(store.facts) > @compact_min_facts or
+        length(store.diary) > @compact_min_diary or
+        map_size(store.frame_binding) > @compact_min_frames
+
+    if over_threshold? and cur_hour != last_hour do
+      qv = QueueView.compute(store, now)
+      retain_enabled? = Memory.config(state.profile, state.cid) != nil
+
+      {compacted, stats} =
+        Store.compact(store, now,
+          statuses: qv.statuses,
+          retain_enabled?: retain_enabled?
+        )
+
+      if compacted.version != store.version do
+        Logger.info(
+          "npc_mind_core_store_compacted cid=#{inspect(state.cid)} " <>
+            "pruned_nodes=#{stats.pruned_nodes} pruned_frames=#{stats.pruned_frames} " <>
+            "pruned_facts=#{stats.pruned_facts} pruned_diary=#{stats.pruned_diary} " <>
+            "pruned_judgments=#{stats.pruned_judgments} pruned_concerns=#{stats.pruned_concerns} " <>
+            "nodes=#{map_size(compacted.tree)} facts=#{length(compacted.facts)} diary=#{length(compacted.diary)}"
+        )
+      end
+
+      %{state | store: compacted, last_compacted_hour: cur_hour}
+    else
+      state
+    end
+  end
+
+  defp maybe_compact_store(state), do: state
 
   # 回收已作废/终结/关闭的挂起执行器，避免长时间运行中 suspended_executors 残留无主 %Executor{}。
   defp prune_suspended_executors(%{suspended_executors: susp} = state) when map_size(susp) == 0,
@@ -3113,7 +3165,7 @@ defmodule NpcServer.Brain.MindCore do
         store
       end
 
-    if is_integer(dc) and dc > store1.retain_diary_cursor and dc <= length(store1.diary) do
+    if is_integer(dc) and dc > store1.retain_diary_cursor and dc <= Store.diary_total(store1) do
       Store.commit!(store1, :memory, :advance_retain_diary_cursor, %{to: dc})
     else
       store1

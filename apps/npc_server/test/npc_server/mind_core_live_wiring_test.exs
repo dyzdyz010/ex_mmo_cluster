@@ -3755,5 +3755,95 @@ defmodule NpcServer.MindCoreLiveWiringTest do
       {_cmds, next_state} = Brain.MindCore.handle_event({:observation, obs}, state)
       assert next_state.suspended_executors == %{}
     end
+
+    test "COMP-3: Brain.MindCore 在异步 worker 全部空闲且超阈值时自动压缩 Store 并持久化，有在途 outer 时不触发防快照竞态" do
+      day1 = %{day: 1, minute: 480}
+      day5 = %{day: 5, minute: 600}
+      {:ok, mem_agent} = Agent.start_link(fn -> %{} end)
+
+      profile =
+        base_profile(%{
+          cid: 9706,
+          memory_store: mem_agent,
+          tier_fn: fn _root, _ctx -> 2 end,
+          jev_fn: fn _kind, _ctx -> :carry_on end,
+          outer_fn: fn store, _reason, _meta, _ctx -> {:ok, store} end
+        })
+
+      store0 =
+        Brain.MindCore.init(profile).store
+        |> Store.commit!(:decide, :append_fact, %{
+          kind: :review,
+          text: "Day 5 reviewed.",
+          at: day5,
+          data: %{"cause" => "woke_up", "day" => 5}
+        })
+
+      # 构造 70 个 4 天前已完成的终态根（超过 64 节点触发阈值）
+      store_big =
+        Enum.reduce(1..70, store0, fn i, acc ->
+          nid = "t_old_#{i}"
+
+          acc
+          |> Store.commit!(:accept, :add_node, %{
+            id: nid,
+            kind: :todo,
+            what: "Old work #{i}",
+            why: "test",
+            how: %{way: "stay_a_while"},
+            created_at: day1
+          })
+          |> Store.commit!(:importance, :set_tier, %{node_id: nid, tier: 2})
+          |> Store.commit!(:slot, :set_last_run, %{
+            node_id: nid,
+            frame_id: "f_old_#{i}",
+            status: :completed,
+            reason: nil,
+            at: day1
+          })
+        end)
+
+      obs_day5 = %{
+        world_time: %{day: 5, minute_of_day: 600},
+        self: %{entity_id: 9706, scene_id: 1, position: {14.0, 512.0, 17.0}},
+        entities: [],
+        balances: []
+      }
+
+      dummy_pid = spawn(fn -> receive do: (:stop -> :ok) end)
+      on_exit(fn -> send(dummy_pid, :stop) end)
+
+      # 1) 有在途 :outer worker 时不得压缩，避免与旧快照竞态
+      state_busy = %{
+        Brain.MindCore.init(profile)
+        | store: store_big,
+          now: day5,
+          loaded?: true,
+          plan_empty_settled_sig: {0, 70, 0},
+          workers: %{
+            Brain.MindCore.init(profile).workers
+            | outer: %{
+                pid: dummy_pid,
+                ref: make_ref(),
+                tag: make_ref(),
+                reason: :plan_empty,
+                snapshot: store_big,
+                blocking_key: nil
+              }
+          }
+      }
+
+      {_cmds, after_busy} = Brain.MindCore.handle_event({:observation, obs_day5}, state_busy)
+      assert map_size(after_busy.store.tree) == 70
+
+      # 2) 所有异步 worker 空闲时，finish_pump 自动压缩并写入持久化存储
+      state_idle = %{after_busy | workers: %{after_busy.workers | outer: nil}}
+      {_cmds, after_idle} = Brain.MindCore.handle_event({:observation, obs_day5}, state_idle)
+      assert map_size(after_idle.store.tree) == 0
+
+      persisted = Agent.get(mem_agent, &Map.get(&1, 9706))
+      assert is_map(persisted)
+      assert persisted["tree"] == %{}
+    end
   end
 end

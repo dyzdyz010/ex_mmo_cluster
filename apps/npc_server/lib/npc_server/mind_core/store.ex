@@ -19,6 +19,12 @@ defmodule NpcServer.MindCore.Store do
   @max_boot_roles 8
   @max_direction_title_chars 120
   @max_direction_note_chars 300
+  @default_tree_retention_minutes 48 * 60
+  @default_keep_recent_facts 120
+  @default_keep_recent_diary 48
+  @default_keep_recent_judgments 64
+  @default_max_closed_concerns 16
+  @natural_terminal_states [:done, :failed, :expired, :upstream_failed]
   @role_id_regex ~r/^[a-z][a-z0-9_]{0,30}$/
   @minutes_per_day 1440
 
@@ -172,7 +178,7 @@ defmodule NpcServer.MindCore.Store do
     "boot",
     "seq"
   ]
-  @optional_map_keys ["retain_cursor", "retain_diary_cursor", "concerns"]
+  @optional_map_keys ["retain_cursor", "retain_diary_cursor", "diary_dropped", "concerns"]
 
   @type game_time :: %{day: integer(), minute: non_neg_integer()}
   @type window :: %{day: integer(), from: non_neg_integer(), to: non_neg_integer()}
@@ -200,6 +206,7 @@ defmodule NpcServer.MindCore.Store do
           experience_stats: %{optional({String.t(), pos_integer()}) => map()},
           way_judgments: [map()],
           diary: [map()],
+          diary_dropped: non_neg_integer(),
           understanding: String.t(),
           regions_noted: %{optional(String.t()) => map()},
           regions_queried: [map()],
@@ -227,6 +234,7 @@ defmodule NpcServer.MindCore.Store do
             experience_stats: %{},
             way_judgments: [],
             diary: [],
+            diary_dropped: 0,
             understanding: "",
             regions_noted: %{},
             regions_queried: [],
@@ -715,6 +723,94 @@ defmodule NpcServer.MindCore.Store do
     end
   end
 
+  @doc "返回自创角以来累计写入的日记总条数（已压缩前缀偏移 `diary_dropped` + 当前保留条目数）。"
+  @spec diary_total(t()) :: non_neg_integer()
+  def diary_total(%__MODULE__{diary: diary, diary_dropped: dropped}), do: dropped + length(diary)
+
+  @doc """
+  窗口化压缩（P1 #7）：在严格守住全部运行时与长期记忆不变量的前提下，回收跨日/跨周累积的超龄历史数据，
+  使内存、Prompt 渲染与 PG 持久化快照体积有上界。
+
+  返回 `{new_store, stats}`；若未回收任何条目，原样返回 `{store, stats}`（不递增 `version`）。
+
+  保护的不变量：
+  - `seq` 全部单调计数器绝不回退；
+  - 仅按整根原子清理终态计划树，绝不剪断父子谱系、活跃帧、`awaiting_thought`、被活跃节点 `after` 依赖的祖先根，
+    以及各 `boot.roles` / `concerns` 的最新 `last_acted_on` 履职记录；
+  - 绝不丢弃尚未被 `decide_cursor` / `inner_cursor` /（启用时）`retain_cursor` 消费的事实，
+    以及昨日/今日事实、最新 `:review`/`:woke_up`/`:fell_asleep` 锚点和仍指向存活树节点的 `:cannot_start`/`:stuck` 事实；
+  - 截断 `diary` 前缀时仅清理已写入 Hindsight 的部分（启用时），并同步推进 `diary_dropped` 以保证日记文档 ID 严格单调。
+  """
+  @spec compact(t(), map(), keyword()) :: {t(), map()}
+  def compact(%__MODULE__{} = store, now, opts \\ []) do
+    norm_now = normalize_time(now)
+    now_abs = to_game_minute(norm_now)
+    statuses = Keyword.get(opts, :statuses)
+    tree_retention = Keyword.get(opts, :tree_retention_minutes, @default_tree_retention_minutes)
+    keep_facts = Keyword.get(opts, :keep_recent_facts, @default_keep_recent_facts)
+    keep_diary = Keyword.get(opts, :keep_recent_diary, @default_keep_recent_diary)
+    keep_judgments = Keyword.get(opts, :keep_recent_judgments, @default_keep_recent_judgments)
+    max_closed_concerns = Keyword.get(opts, :max_closed_concerns, @default_max_closed_concerns)
+    retain_enabled? = Keyword.get(opts, :retain_enabled?, false)
+
+    cutoff_abs = now_abs - tree_retention
+
+    {new_tree, new_tier, new_last_run, new_not_before, pruned_nodes} =
+      compact_tree(store, statuses, cutoff_abs)
+
+    surviving_nodes = MapSet.new(Map.keys(new_tree))
+
+    {new_fb, new_fp, new_slot_answers, pruned_frames} =
+      compact_frames(store, surviving_nodes, new_last_run, cutoff_abs)
+
+    {new_facts, pruned_facts} =
+      compact_facts(store, norm_now, surviving_nodes, keep_facts, retain_enabled?)
+
+    {new_diary, new_diary_dropped, pruned_diary} =
+      compact_diary(store, keep_diary, retain_enabled?)
+
+    {new_judgments, pruned_judgments} = compact_way_judgments(store.way_judgments, keep_judgments)
+
+    {new_concerns, pruned_concerns} =
+      compact_concerns(store.concerns, new_tree, max_closed_concerns)
+
+    stats = %{
+      pruned_nodes: pruned_nodes,
+      pruned_frames: pruned_frames,
+      pruned_facts: pruned_facts,
+      pruned_diary: pruned_diary,
+      pruned_judgments: pruned_judgments,
+      pruned_concerns: pruned_concerns
+    }
+
+    total_pruned =
+      pruned_nodes + pruned_frames + pruned_facts + pruned_diary + pruned_judgments +
+        pruned_concerns
+
+    if total_pruned == 0 do
+      {store, stats}
+    else
+      updated = %{
+        store
+        | version: store.version + 1,
+          tree: new_tree,
+          tier: new_tier,
+          last_run: new_last_run,
+          not_before_planned: new_not_before,
+          frame_binding: new_fb,
+          frame_progress: new_fp,
+          slot_answers: new_slot_answers,
+          facts: new_facts,
+          diary: new_diary,
+          diary_dropped: new_diary_dropped,
+          way_judgments: new_judgments,
+          concerns: new_concerns
+      }
+
+      {updated, stats}
+    end
+  end
+
   # ---------------------------------------------------------------- JSON 持久化往返
 
   @doc "将心智存储编码为纯 JSON 安全 map（全部字符串键、元组键编码为二元列表）。"
@@ -740,6 +836,7 @@ defmodule NpcServer.MindCore.Store do
         end),
       "way_judgments" => Enum.map(store.way_judgments, &encode_way_judgment/1),
       "diary" => Enum.map(store.diary, &encode_diary_entry/1),
+      "diary_dropped" => store.diary_dropped,
       "understanding" => store.understanding,
       "regions_noted" =>
         Map.new(store.regions_noted, fn {name, r} -> {name, encode_region_noted(r)} end),
@@ -794,6 +891,8 @@ defmodule NpcServer.MindCore.Store do
              {:ok, judgments} <-
                decode_list(map["way_judgments"], &decode_way_judgment/1, :way_judgments),
              {:ok, diary} <- decode_list(map["diary"], &decode_diary_entry/1, :diary),
+             {:ok, diary_dropped} <-
+               decode_non_neg_int(Map.get(map, "diary_dropped", 0), :diary_dropped),
              {:ok, understanding} <- decode_string(map["understanding"], :understanding),
              {:ok, regions_noted} <-
                decode_map_values(map["regions_noted"], &decode_region_noted/1, :regions_noted),
@@ -830,6 +929,7 @@ defmodule NpcServer.MindCore.Store do
              experience_stats: exp_stats,
              way_judgments: judgments,
              diary: diary,
+             diary_dropped: diary_dropped,
              understanding: understanding,
              regions_noted: regions_noted,
              regions_queried: regions_queried,
@@ -1603,7 +1703,7 @@ defmodule NpcServer.MindCore.Store do
   end
 
   defp apply_op(store, :advance_retain_diary_cursor, %{to: target}) do
-    max_len = length(store.diary)
+    max_len = diary_total(store)
 
     if is_integer(target) and target >= store.retain_diary_cursor and target <= max_len do
       {:ok, %{store | version: store.version + 1, retain_diary_cursor: target}}
@@ -2729,6 +2829,321 @@ defmodule NpcServer.MindCore.Store do
   end
 
   defp decode_seq(_), do: {:error, :invalid_seq}
+
+  # ---------------------------------------------------------------- 窗口化压缩辅助（P1 #7）
+
+  defp compact_tree(%__MODULE__{tree: tree} = store, _statuses, _cutoff_abs)
+       when map_size(tree) == 0 do
+    {tree, store.tier, store.last_run, store.not_before_planned, 0}
+  end
+
+  defp compact_tree(%__MODULE__{tree: tree} = store, statuses, cutoff_abs) do
+    root_of_node = Map.new(tree, fn {nid, _} -> {nid, root_of(store, nid)} end)
+
+    nodes_by_root =
+      Enum.reduce(root_of_node, %{}, fn {nid, rid}, acc ->
+        Map.update(acc, rid, [nid], &[nid | &1])
+      end)
+
+    live_frame_nodes =
+      store.frame_binding
+      |> Enum.reduce(MapSet.new(), fn {fid, f}, acc ->
+        if frame_state(store, fid) not in @terminal_frame_states do
+          MapSet.put(acc, f.node)
+        else
+          acc
+        end
+      end)
+
+    direction_pinned_roots =
+      store
+      |> directions()
+      |> Enum.reduce(MapSet.new(), fn d, acc ->
+        case last_acted_on(store, d.id) do
+          %{node_id: nid} ->
+            case Map.get(root_of_node, nid) do
+              nil -> acc
+              rid -> MapSet.put(acc, rid)
+            end
+
+          nil ->
+            acc
+        end
+      end)
+
+    awaiting_root = store.awaiting_thought && store.awaiting_thought.root
+
+    initial_pinned =
+      Enum.reduce(nodes_by_root, MapSet.new(), fn {rid, nids}, acc ->
+        pinned? =
+          rid == awaiting_root or
+            MapSet.member?(direction_pinned_roots, rid) or
+            Enum.any?(nids, fn nid ->
+              MapSet.member?(live_frame_nodes, nid) or
+                not node_terminal_for_compaction?(store, nid, statuses) or
+                node_latest_activity_abs(store, nid, statuses) >= cutoff_abs
+            end)
+
+        if pinned?, do: MapSet.put(acc, rid), else: acc
+      end)
+
+    pinned_roots = close_after_dependencies(tree, root_of_node, nodes_by_root, initial_pinned)
+
+    pruned_nids =
+      Enum.reduce(root_of_node, MapSet.new(), fn {nid, rid}, acc ->
+        if MapSet.member?(pinned_roots, rid), do: acc, else: MapSet.put(acc, nid)
+      end)
+
+    pruned_count = MapSet.size(pruned_nids)
+
+    if pruned_count == 0 do
+      {tree, store.tier, store.last_run, store.not_before_planned, 0}
+    else
+      keep_fn = fn {nid, _} -> not MapSet.member?(pruned_nids, nid) end
+
+      {
+        Map.filter(tree, keep_fn),
+        Map.filter(store.tier, keep_fn),
+        Map.filter(store.last_run, keep_fn),
+        Map.filter(store.not_before_planned, keep_fn),
+        pruned_count
+      }
+    end
+  end
+
+  defp node_terminal_for_compaction?(store, nid, statuses) do
+    cond do
+      closed_by(store, nid) != nil ->
+        true
+
+      is_map(statuses) ->
+        case Map.get(statuses, nid) do
+          %{state: st} when st in @natural_terminal_states -> true
+          _ -> false
+        end
+
+      true ->
+        false
+    end
+  end
+
+  defp node_latest_activity_abs(store, nid, statuses) do
+    node = Map.fetch!(store.tree, nid)
+    st = if is_map(statuses), do: Map.get(statuses, nid), else: nil
+    run = Map.get(store.last_run, nid)
+
+    times =
+      [
+        to_game_minute(node.created_at),
+        if(node.closed_at, do: to_game_minute(node.closed_at), else: nil),
+        if(node.window, do: elem(window_bounds(node.window), 1), else: nil),
+        if(st && st.at, do: to_game_minute(st.at), else: nil),
+        if(run && run.at, do: to_game_minute(run.at), else: nil)
+      ]
+      |> Enum.reject(&is_nil/1)
+
+    Enum.max(times)
+  end
+
+  defp close_after_dependencies(tree, root_of_node, nodes_by_root, pinned_roots) do
+    newly_pinned =
+      Enum.reduce(pinned_roots, MapSet.new(), fn rid, acc ->
+        nids = Map.get(nodes_by_root, rid, [])
+
+        Enum.reduce(nids, acc, fn nid, acc2 ->
+          node = Map.fetch!(tree, nid)
+
+          Enum.reduce(node.after, acc2, fn dep_id, acc3 ->
+            case Map.get(root_of_node, dep_id) do
+              nil ->
+                acc3
+
+              dep_rid ->
+                if MapSet.member?(pinned_roots, dep_rid),
+                  do: acc3,
+                  else: MapSet.put(acc3, dep_rid)
+            end
+          end)
+        end)
+      end)
+
+    if MapSet.size(newly_pinned) == 0 do
+      pinned_roots
+    else
+      close_after_dependencies(
+        tree,
+        root_of_node,
+        nodes_by_root,
+        MapSet.union(pinned_roots, newly_pinned)
+      )
+    end
+  end
+
+  defp compact_frames(store, surviving_nodes, surviving_last_run, cutoff_abs) do
+    awaiting_fid = store.awaiting_thought && store.awaiting_thought.frame_id
+
+    referenced_fids =
+      surviving_last_run
+      |> Map.values()
+      |> Enum.reduce(MapSet.new(), fn r, acc ->
+        if is_binary(r.frame_id), do: MapSet.put(acc, r.frame_id), else: acc
+      end)
+
+    kept_fb =
+      Map.filter(store.frame_binding, fn {fid, binding} ->
+        st = frame_state(store, fid)
+
+        cond do
+          st not in @terminal_frame_states ->
+            true
+
+          fid == awaiting_fid ->
+            true
+
+          not MapSet.member?(surviving_nodes, binding.node) ->
+            false
+
+          MapSet.member?(referenced_fids, fid) ->
+            true
+
+          true ->
+            prog = Map.get(store.frame_progress, fid)
+            at = (prog && prog.updated_at) || binding.started_at
+            to_game_minute(at) >= cutoff_abs
+        end
+      end)
+
+    pruned_frames = map_size(store.frame_binding) - map_size(kept_fb)
+
+    if pruned_frames == 0 do
+      {store.frame_binding, store.frame_progress, store.slot_answers, 0}
+    else
+      kept_fp = Map.filter(store.frame_progress, fn {fid, _} -> Map.has_key?(kept_fb, fid) end)
+
+      kept_sa =
+        Map.filter(store.slot_answers, fn {{fid, _slot}, _} -> Map.has_key?(kept_fb, fid) end)
+
+      {kept_fb, kept_fp, kept_sa, pruned_frames}
+    end
+  end
+
+  defp compact_facts(store, norm_now, surviving_nodes, keep_recent, retain_enabled?) do
+    base_cursor = min(store.decide_cursor, store.inner_cursor)
+    safe_cursor = if retain_enabled?, do: min(base_cursor, store.retain_cursor), else: base_cursor
+
+    tail_ids =
+      store.facts
+      |> Enum.take(-keep_recent)
+      |> MapSet.new(& &1.id)
+
+    anchor_ids =
+      [:review, :woke_up, :fell_asleep]
+      |> Enum.reduce(MapSet.new(), fn kind, acc ->
+        case store.facts |> Enum.reverse() |> Enum.find(&(&1.kind == kind)) do
+          %{id: id} -> MapSet.put(acc, id)
+          nil -> acc
+        end
+      end)
+
+    min_day = norm_now.day - 1
+
+    kept =
+      Enum.filter(store.facts, fn f ->
+        f.id > safe_cursor or
+          MapSet.member?(tail_ids, f.id) or
+          f.at.day >= min_day or
+          MapSet.member?(anchor_ids, f.id) or
+          (f.kind == :cannot_start and MapSet.member?(surviving_nodes, f.data["node_id"])) or
+          (f.kind == :stuck and MapSet.member?(surviving_nodes, f.data["root"]))
+      end)
+
+    {kept, length(store.facts) - length(kept)}
+  end
+
+  defp compact_diary(store, keep_recent, retain_enabled?) do
+    len = length(store.diary)
+
+    if len <= keep_recent do
+      {store.diary, store.diary_dropped, 0}
+    else
+      excess = len - keep_recent
+
+      droppable =
+        if retain_enabled? do
+          min(excess, max(0, store.retain_diary_cursor - store.diary_dropped))
+        else
+          excess
+        end
+
+      if droppable <= 0 do
+        {store.diary, store.diary_dropped, 0}
+      else
+        {Enum.drop(store.diary, droppable), store.diary_dropped + droppable, droppable}
+      end
+    end
+  end
+
+  defp compact_way_judgments(judgments, keep_recent) do
+    len = length(judgments)
+
+    if len <= keep_recent do
+      {judgments, 0}
+    else
+      indexed = Enum.with_index(judgments)
+      cutoff_idx = len - keep_recent
+
+      latest_by_way =
+        Enum.reduce(indexed, %{}, fn {j, idx}, acc ->
+          Map.put(acc, {j.name, j.version}, idx)
+        end)
+
+      latest_indices = MapSet.new(Map.values(latest_by_way))
+
+      kept =
+        indexed
+        |> Enum.filter(fn {_j, idx} ->
+          idx >= cutoff_idx or MapSet.member?(latest_indices, idx)
+        end)
+        |> Enum.map(&elem(&1, 0))
+
+      {kept, len - length(kept)}
+    end
+  end
+
+  defp compact_concerns(concerns, surviving_tree, max_closed) do
+    closed =
+      concerns
+      |> Enum.filter(fn {_id, c} -> c.status not in @active_concern_statuses end)
+
+    if length(closed) <= max_closed do
+      {concerns, 0}
+    else
+      referenced_for =
+        surviving_tree
+        |> Map.values()
+        |> Enum.reduce(MapSet.new(), fn n, acc ->
+          case Map.get(n, :for) do
+            id when is_binary(id) -> MapSet.put(acc, id)
+            _ -> acc
+          end
+        end)
+
+      newest_closed_ids =
+        closed
+        |> Enum.sort_by(fn {id, c} -> {to_game_minute(c.updated_at), id} end, :desc)
+        |> Enum.take(max_closed)
+        |> MapSet.new(&elem(&1, 0))
+
+      kept =
+        Map.filter(concerns, fn {id, c} ->
+          c.status in @active_concern_statuses or
+            MapSet.member?(referenced_for, id) or
+            MapSet.member?(newest_closed_ids, id)
+        end)
+
+      {kept, map_size(concerns) - map_size(kept)}
+    end
+  end
 
   defp decode_tier_map(map) when is_map(map) do
     Enum.reduce_while(map, {:ok, %{}}, fn {k, v}, {:ok, acc} ->

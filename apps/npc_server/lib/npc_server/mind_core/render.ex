@@ -17,6 +17,8 @@ defmodule NpcServer.MindCore.Render do
 
   @max_facts 20
   @max_diary 24
+  @terminal_display_window_minutes 12 * 60
+  @natural_terminal_states [:done, :failed, :expired, :upstream_failed]
   @kelvin_offset 273.15
 
   @doc """
@@ -48,7 +50,7 @@ defmodule NpcServer.MindCore.Render do
         render_understanding(store.understanding),
         render_journal(store.diary),
         render_today_schedule(store, qv, norm_now),
-        render_plan_items(store, qv),
+        render_plan_items(store, qv, norm_now),
         render_active_calls(store),
         render_ways(store, profile),
         if(Keyword.get(opts, :with_atoms, false), do: render_atoms(profile), else: nil)
@@ -595,11 +597,17 @@ defmodule NpcServer.MindCore.Render do
     "# My schedule for today\n" <> body
   end
 
-  defp render_plan_items(store, qv) do
+  # F-H-3：终态节点在终态后 12 游戏小时内照旧显示并附终态时刻，超过 12 游戏小时后不再渲染进推送心智（底层 Store 数据照留）。
+  defp render_plan_items(store, qv, norm_now) do
+    now_abs = Store.to_game_minute(norm_now)
+
     open_nodes =
       store.tree
       |> Map.values()
-      |> Enum.filter(&(Store.closed_by(store, &1.id) == nil))
+      |> Enum.filter(fn n ->
+        Store.closed_by(store, n.id) == nil and
+          within_terminal_display_window?(Map.get(qv.statuses, n.id), now_abs)
+      end)
       |> Enum.sort_by(& &1.order)
 
     body =
@@ -610,7 +618,7 @@ defmodule NpcServer.MindCore.Render do
         list ->
           Enum.map_join(list, "\n", fn n ->
             st = Map.get(qv.statuses, n.id)
-            state_str = if st, do: Atom.to_string(st.state), else: "unknown"
+            state_str = format_node_state(st)
             tier = Store.tier_of(store, n.id)
             tier_str = if tier, do: "T#{tier}", else: "unrated"
             how_str = format_how(n)
@@ -640,6 +648,21 @@ defmodule NpcServer.MindCore.Render do
 
     "# Things I mean to do\n" <> body
   end
+
+  defp within_terminal_display_window?(%{state: state, at: %{day: _, minute: _} = at}, now_abs)
+       when state in @natural_terminal_states do
+    now_abs - Store.to_game_minute(at) <= @terminal_display_window_minutes
+  end
+
+  defp within_terminal_display_window?(_st, _now_abs), do: true
+
+  defp format_node_state(%{state: state, at: %{day: _, minute: _} = at})
+       when state in @natural_terminal_states do
+    "#{state} at #{format_time(at)}"
+  end
+
+  defp format_node_state(%{state: state}), do: Atom.to_string(state)
+  defp format_node_state(_), do: "unknown"
 
   defp render_active_calls(store) do
     live_frames =

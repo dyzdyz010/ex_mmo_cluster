@@ -1867,5 +1867,74 @@ defmodule NpcServer.MindCoreDecideExecutorTest do
       assert store_bound.frame_binding["f_bind2"].bound["seconds"] == %{"seconds" => 120}
       assert slot_actions == []
     end
+
+    test "FH3-1: Render.mind 终态节点在 12 游戏小时内显示终态与时刻，超过 12 游戏小时后不再渲染进推送心智" do
+      day1_0800 = %{day: 1, minute: 8 * 60}
+      day1_0900 = %{day: 1, minute: 9 * 60}
+      day1_1500 = %{day: 1, minute: 15 * 60}
+      day1_2101 = %{day: 1, minute: 21 * 60 + 1}
+
+      store =
+        base_store()
+        |> Store.commit!(:accept, :add_node, %{
+          id: "t_old_done",
+          kind: :todo,
+          what: "Old completed masonry",
+          why: "build",
+          how: %{way: "stay_a_while"},
+          created_at: day1_0800
+        })
+        |> Store.commit!(:importance, :set_tier, %{node_id: "t_old_done", tier: 2})
+        |> Store.commit!(:slot, :set_last_run, %{
+          node_id: "t_old_done",
+          frame_id: "f_old",
+          status: :completed,
+          reason: nil,
+          at: day1_0900
+        })
+        |> Store.commit!(:accept, :add_node, %{
+          id: "t_recent_fail",
+          kind: :todo,
+          what: "Recent failed walk",
+          why: "patrol",
+          how: %{way: "stay_a_while"},
+          created_at: day1_1500
+        })
+        |> Store.commit!(:importance, :set_tier, %{node_id: "t_recent_fail", tier: 2})
+        |> Store.commit!(:slot, :set_last_run, %{
+          node_id: "t_recent_fail",
+          frame_id: "f_fail",
+          status: :failed,
+          reason: "no_path",
+          at: day1_1500
+        })
+        |> Store.commit!(:accept, :add_node, %{
+          id: "t_open",
+          kind: :todo,
+          what: "Still pending task",
+          why: "duty",
+          how: %{way: "stay_a_while"},
+          created_at: day1_0800
+        })
+        |> Store.commit!(:importance, :set_tier, %{node_id: "t_open", tier: 2})
+
+      obs = %{self: %{entity_id: 1, position: {14.0, 512.0, 17.0}}, entities: [], balances: []}
+
+      # 1) 刚满 12 小时前（20:59，距 09:00 为 11h59m）：t_old_done 与 t_recent_fail 均应显示并附带终态时刻
+      within = Render.mind(store, obs, %{day: 1, minute: 20 * 60 + 59}, profile: @profile)
+      assert within =~ "t_old_done"
+      assert within =~ "done at Day 1 09:00"
+      assert within =~ "t_recent_fail"
+      assert within =~ "failed at Day 1 15:00"
+      assert within =~ "t_open"
+
+      # 2) 超过 12 游戏小时（21:01，距 09:00 为 12h01m）：t_old_done 隐藏，t_recent_fail（6h01m）与 t_open 照常显示
+      after_window = Render.mind(store, obs, day1_2101, profile: @profile)
+      refute after_window =~ "t_old_done"
+      assert after_window =~ "t_recent_fail"
+      assert after_window =~ "t_open"
+      # 底层 Store 数据照留，不因渲染过滤而丢失
+      assert Map.has_key?(store.tree, "t_old_done")
+    end
   end
 end
