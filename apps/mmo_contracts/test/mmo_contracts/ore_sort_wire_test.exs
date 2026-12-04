@@ -61,21 +61,23 @@ defmodule MmoContracts.OreSortWireTest do
     assert {:error, :invalid_message} = Voxel.Codec.decode(head <> <<8>> <> rest)
   end
 
-  test "Hello 54：Hello 43/44/45/48/49/53 在线边界拒绝" do
-    assert Session.Codec.protocol_version() == 54
+  test "Hello 56：Hello 43/44/45/48/49/53/54/55 在线边界拒绝" do
+    assert Session.Codec.protocol_version() == 56
 
     {:ok, packet} =
       Session.Codec.encode(%Session.Hello{
-        protocol_version: 54,
+        protocol_version: 56,
         kernel_id: <<1::256>>,
         profile_id: <<2::256>>
       })
 
-    <<prefix::binary-size(9), 0x00, 0x36, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), 0x00, 0x38, tail::binary>> = IO.iodata_to_binary(packet)
 
-    assert {:ok, %Session.Hello{protocol_version: 54}} =
-             Session.Codec.decode(prefix <> <<54::16>> <> tail)
+    assert {:ok, %Session.Hello{protocol_version: 56}} =
+             Session.Codec.decode(prefix <> <<56::16>> <> tail)
 
+    assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<55::16>> <> tail)
+    assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<54::16>> <> tail)
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<49::16>> <> tail)
     assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<48::16>> <> tail)
 

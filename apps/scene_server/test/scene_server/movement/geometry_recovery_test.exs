@@ -30,7 +30,9 @@ defmodule SceneServer.Movement.GeometryRecoveryTest do
     defdelegate new_world(), to: Physics
     defdelegate set_chunks(world, operations), to: Physics
     defdelegate apply_updates(world, chunk_ops, solid_ops), to: Physics
+    defdelegate kinematic_dv_bound(world), to: Physics
     defdelegate query_bounds(profile, state, impulse_dv_bound), to: Physics
+    defdelegate query_bounds(profile, state, impulse_dv_bound, kinematic_dv_bound), to: Physics
     defdelegate constrain_travel(previous, next, travel), to: Physics
     defdelegate find_spawn(world, profile, probe, min_y), to: Physics
 

@@ -851,11 +851,14 @@ defmodule VoxelRegion.World.Casting do
 
     case Structures.launch(state, launch_actor, request, group, checked.effect.target, quote, state.magic) do
       {:ok, launch, state} ->
-        s = Structure.new({seq, 0}, group, quote, Structures.commit_tick(state))
         body =
           Structures.body(group, state.magic, Map.take(actor, [:cid, :controller]), launch,
             MmoContracts.ServerTime.server_us(state.server_clock), Map.get(actor, :combat_scope))
           |> Structures.sampled(actor)
+
+        s =
+          Structure.new({seq, 0}, group, quote, Structures.commit_tick(state))
+          |> Structures.bind_hinge(body, launch)
 
         entry = Structures.entry(s, body, quote)
         created_mj = Structures.stored_mj(%{s.id => entry})

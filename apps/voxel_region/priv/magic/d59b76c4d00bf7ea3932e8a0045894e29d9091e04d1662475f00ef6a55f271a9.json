@@ -1,0 +1,1663 @@
+{
+  "anima": {
+    "background_j_per_m3": 2000,
+    "draw_efficiency": 0.9,
+    "gather_power_w": 20000,
+    "gather_radius_m": 4,
+    "recovery_s": 600,
+    "snap_j": 1
+  },
+  "caster": {
+    "capacity_j": 5000000,
+    "draw_efficiency": 0.95,
+    "max_power_w": 1000000,
+    "resolution_omega": 16
+  },
+  "construction": {
+    "alpha": 1.5,
+    "b0_w": 1000,
+    "b_floor": 1,
+    "e_ref_j": 1000000,
+    "eta_j_s_per_rad2": 18,
+    "release_lead_s": 0.3,
+    "rest_pose": [
+      150,
+      -120,
+      -120,
+      30,
+      120,
+      120
+    ]
+  },
+  "group_signature": {
+    "requires_all": [
+      "form:semblance",
+      "energy:load"
+    ]
+  },
+  "knobs": [
+    {
+      "adjust_dissipation_j": 500,
+      "callable_by": [
+        "rule",
+        "caster_adjust"
+      ],
+      "class": "dec",
+      "code": 0,
+      "cooldown_cs": 200,
+      "id": "glow.power",
+      "max": 500000,
+      "min": 1,
+      "pose": [
+        -60,
+        -45,
+        10,
+        30,
+        85,
+        5
+      ],
+      "precision": 0,
+      "provider_tags": [
+        "coupling:glow"
+      ],
+      "unit": "W",
+      "units": 0.5,
+      "value_type": "numeric"
+    },
+    {
+      "adjust_dissipation_j": 500,
+      "callable_by": [
+        "rule",
+        "caster_adjust"
+      ],
+      "class": "dec",
+      "code": 1,
+      "cooldown_cs": 200,
+      "id": "rate.k",
+      "max": 40000,
+      "min": 2000,
+      "pose": [
+        -60,
+        -45,
+        10,
+        -30,
+        95,
+        45
+      ],
+      "precision": 0,
+      "provider_tags": [
+        "coupling:rate"
+      ],
+      "unit": "bp",
+      "units": 1,
+      "value_type": "numeric"
+    },
+    {
+      "adjust_dissipation_j": 500,
+      "callable_by": [
+        "rule",
+        "caster_adjust"
+      ],
+      "class": "dec",
+      "code": 2,
+      "cooldown_cs": 200,
+      "id": "thermal.enabled",
+      "max": 1,
+      "min": 0,
+      "pose": [
+        -60,
+        -45,
+        10,
+        0,
+        85,
+        25
+      ],
+      "precision": 0,
+      "provider_tags": [
+        "coupling:thermal"
+      ],
+      "unit": null,
+      "units": 1,
+      "value_type": "bool"
+    },
+    {
+      "adjust_dissipation_j": 500,
+      "callable_by": [
+        "rule",
+        "caster_adjust"
+      ],
+      "class": "dec",
+      "code": 3,
+      "cooldown_cs": 200,
+      "id": "contact.enabled",
+      "max": 1,
+      "min": 0,
+      "pose": [
+        -60,
+        -45,
+        10,
+        45,
+        75,
+        -15
+      ],
+      "precision": 0,
+      "provider_tags": [
+        "coupling:contact"
+      ],
+      "unit": null,
+      "units": 1,
+      "value_type": "bool"
+    },
+    {
+      "adjust_dissipation_j": 500,
+      "callable_by": [
+        "rule",
+        "caster_adjust"
+      ],
+      "class": "dec",
+      "code": 4,
+      "cooldown_cs": 200,
+      "id": "hinge.target_angle",
+      "max": 18000,
+      "min": 0,
+      "pose": [
+        -60,
+        -45,
+        10,
+        -25,
+        70,
+        50
+      ],
+      "precision": 0,
+      "provider_tags": [
+        "capability:hinge"
+      ],
+      "unit": "cdeg",
+      "units": 1,
+      "value_type": "numeric"
+    }
+  ],
+  "limits": {
+    "backup_modes": [
+      0
+    ],
+    "cast_interval_ms": 500,
+    "counts": {
+      "n_act": 1,
+      "n_energy": 1,
+      "n_grp": 1,
+      "n_motion": 1,
+      "n_qual": 4,
+      "n_read": 2,
+      "n_ref": 0,
+      "n_resp": 2,
+      "n_rule": 4,
+      "n_shape": 2
+    },
+    "local_domain_m": 6,
+    "program_max_bytes": 512,
+    "range_m": 30
+  },
+  "presets": [
+    {
+      "id": "draw_1mj",
+      "name": "取能 1 MJ",
+      "program_hex": "020001000033e8"
+    },
+    {
+      "id": "draw_2mj",
+      "name": "取能 2 MJ",
+      "program_hex": "020001000037d0"
+    },
+    {
+      "id": "lamp",
+      "name": "灯",
+      "program_hex": "020101000700010002000096000000000000010010006401001b21f40000"
+    },
+    {
+      "id": "fireball",
+      "name": "火球",
+      "program_hex": "0201010007000100020000fa0000000001f401000f4e200101001b17d001001e2ee0010001002201002c00"
+    },
+    {
+      "id": "hot_throw",
+      "name": "炽热投掷",
+      "program_hex": "0201010007000100020001900000000007d001000f4e200101001b24b001001e2ee000"
+    },
+    {
+      "id": "scorch",
+      "name": "灼点",
+      "program_hex": "0201010008ff000100020000fa00000000029401000f3a980101001b15dc0000"
+    },
+    {
+      "id": "dispel_pulse",
+      "name": "驱散脉冲",
+      "program_hex": "0201010008ff000100020000c800000000000001003623e80bb801001b22580000"
+    },
+    {
+      "id": "timed_ember",
+      "name": "定时火种",
+      "program_hex": "0201010008ff000100020100960096009600000001001b27d00001000100230bb8ff01002c00"
+    },
+    {
+      "id": "guarded_fireball",
+      "name": "过热保险火球",
+      "program_hex": "0201010007000100020000fa0000000001f401000f4e200101001b17d001001e2ee0020001002201002c00010100240101138801002c00"
+    },
+    {
+      "id": "gather_50kj",
+      "name": "聚气 50 kJ",
+      "program_hex": "020001003d21f4"
+    },
+    {
+      "id": "explosion",
+      "name": "爆裂",
+      "program_hex": "0201010008ff000100020002bc0000000009c402000f61a801001027d001001b3320000100010023000aff01002c00"
+    },
+    {
+      "id": "sky_pillar",
+      "name": "天火柱",
+      "program_hex": "0201010008ff000100020101c207d001c200000200101fa0003e019c4001001b34b00001000100230096ff010040002fa000"
+    },
+    {
+      "id": "contact_shield",
+      "name": "拟态护盾",
+      "program_hex": "02010100070001000201001e044c03200000020010003c001321f400320101001b31c20000"
+    },
+    {
+      "id": "kinetic_boulder",
+      "name": "破盾石弹",
+      "program_hex": "0201010007000100020000fa0000000011f4020010002800131fa000280101001b225801001e5dc0010001003f05000000ff01002c00"
+    },
+    {
+      "id": "viscous_field",
+      "name": "黏滞减速场",
+      "program_hex": "0201010008ff0001000201025803e8025800000200100028003e029c4001001b31f40000"
+    },
+    {
+      "id": "semblance_bridge",
+      "name": "形影桥",
+      "program_hex": "0201010008ff000100020207d00320002800000200100032001323e800500101001b325800020001003f060101f4ff0100400003e8000101003f06050064ff01004000003200"
+    },
+    {
+      "id": "hinge_pusher",
+      "name": "铰链推门",
+      "program_hex": "02010100070002000201003c03e8032000000005000023285dc001001323e800320101001b31f400020001003f070201f4ff010040041384000101002300faff01004004000000"
+    },
+    {
+      "id": "sky_lift_plate",
+      "name": "浮升平台",
+      "program_hex": "0201010007000200020203e803e8003200000005010017700bb801001323e800320101001b31f400020001003f060101f4ff010040041258000101003f06050064ff01004004000000"
+    },
+    {
+      "id": "dash_glider_plate",
+      "name": "冲刺滑板",
+      "program_hex": "0201010007000200020203e803e8003200000005010127101b5801001323e800320101001b31f400020001003f060101f4ff0100400413e8000101003f0701251cff01004004000000"
+    }
+  ],
+  "quotas": {
+    "awake_thermal_nodes_per_region": 16,
+    "fair_share_ratio": 0.75,
+    "flights_per_caster": 3,
+    "folded_per_caster": 3,
+    "npc_budget_ratio": 0.25,
+    "present_floor_structures": 1,
+    "quotes_per_caster_per_s": 4,
+    "region_budget_units": 256,
+    "region_flight_slots_base": 16,
+    "region_flight_slots_per_present": 1,
+    "region_reserve_units": 32,
+    "structure_weight_awake_thermal_node": 2,
+    "structure_weight_base": 1,
+    "structure_weight_per_rule": 0.5,
+    "structure_weight_per_sensing_coupling": 0.5,
+    "structures_per_caster": 6,
+    "structures_per_npc": 4,
+    "triggers_per_caster_tick": 8,
+    "triggers_per_region_tick": 64
+  },
+  "rate_modulation": {
+    "default_adjust_dissipation_j": 500,
+    "default_cooldown_cs": 200,
+    "disturbance_per_kw": 0.005,
+    "max_cells": 27,
+    "rate_k_bp_max": 40000,
+    "rate_k_bp_min": 2000
+  },
+  "reserved_symbols": [
+    {
+      "id": "act.adjust",
+      "index": 1
+    },
+    {
+      "id": "geo.vent",
+      "index": 3
+    },
+    {
+      "id": "geo.segment",
+      "index": 4
+    },
+    {
+      "id": "geo.tooth",
+      "index": 6
+    },
+    {
+      "id": "anchor.item",
+      "index": 9
+    },
+    {
+      "id": "anchor.body",
+      "index": 10
+    },
+    {
+      "id": "anchor.target",
+      "index": 11
+    },
+    {
+      "id": "anchor.alt",
+      "index": 12
+    },
+    {
+      "id": "proto.material",
+      "index": 13
+    },
+    {
+      "id": "dev.override",
+      "index": 14
+    },
+    {
+      "id": "cpl.appearance",
+      "index": 17
+    },
+    {
+      "id": "cpl.flow",
+      "index": 18
+    },
+    {
+      "id": "cpl.anima",
+      "index": 20
+    },
+    {
+      "id": "cpl.receive",
+      "index": 21
+    },
+    {
+      "id": "cpl.key",
+      "index": 22
+    },
+    {
+      "id": "cpl.harvest",
+      "index": 24
+    },
+    {
+      "id": "cpl.conduct",
+      "index": 25
+    },
+    {
+      "id": "cpl.mass",
+      "index": 26
+    },
+    {
+      "id": "feed.chain",
+      "index": 28
+    },
+    {
+      "id": "feed.stream",
+      "index": 29
+    },
+    {
+      "id": "move.transmit",
+      "index": 31
+    },
+    {
+      "id": "move.fold",
+      "index": 32
+    },
+    {
+      "id": "move.track",
+      "index": 33
+    },
+    {
+      "id": "cond.memo",
+      "index": 43
+    },
+    {
+      "id": "resp.split",
+      "index": 45
+    },
+    {
+      "id": "resp.backup",
+      "index": 53
+    },
+    {
+      "id": "real.ascend",
+      "index": 60
+    }
+  ],
+  "retired_symbols": [
+    {
+      "id": "cond.heat",
+      "index": 37
+    },
+    {
+      "id": "cond.light",
+      "index": 38
+    },
+    {
+      "id": "cond.stir",
+      "index": 39
+    },
+    {
+      "id": "cond.anima",
+      "index": 40
+    },
+    {
+      "id": "cond.arrive",
+      "index": 41
+    },
+    {
+      "id": "cond.press",
+      "index": 42
+    },
+    {
+      "id": "resp.vent",
+      "index": 46
+    },
+    {
+      "id": "resp.fold",
+      "index": 47
+    },
+    {
+      "id": "resp.unfold",
+      "index": 48
+    },
+    {
+      "id": "resp.toggle",
+      "index": 49
+    },
+    {
+      "id": "resp.signal",
+      "index": 50
+    },
+    {
+      "id": "resp.steer",
+      "index": 51
+    },
+    {
+      "id": "resp.select",
+      "index": 52
+    },
+    {
+      "id": "int.cut",
+      "index": 55
+    },
+    {
+      "id": "int.absorb",
+      "index": 56
+    },
+    {
+      "id": "int.reflect",
+      "index": 57
+    },
+    {
+      "id": "int.charge",
+      "index": 58
+    },
+    {
+      "id": "int.strike",
+      "index": 59
+    }
+  ],
+  "runtime": {
+    "storage_density_j_per_m3": 16000000,
+    "scratch_unit_step": 0.5,
+    "env_temperature_ref_k": 300,
+    "thermal_check_temperature_k": 2500,
+    "env_temperature_scale_k": 100,
+    "release_heat_fraction": 0.5,
+    "thermal_sleep_delta_k": 5,
+    "env_embedded_gain": 0.5,
+    "env_neighbor_radius_m": 8,
+    "min_energy_per_complexity_j": 250,
+    "disruption_load_gain": 4,
+    "coherence_loss_per_debt": 1,
+    "quote_life_slices": 32,
+    "overline_leak_factor": 2,
+    "dropout_max": 0.5,
+    "env_neighbor_max": 16,
+    "dropout_debt_scale": 0.5,
+    "disruption_rate_per_s": 0.02,
+    "release_dose_radius_m": 3,
+    "thermal_step_min_ms": 25,
+    "leak_deposit_max_j": 10000,
+    "env_temperature_gain": 0.5,
+    "reference_volume_m3": 0.05,
+    "thermal_sleep_power_w": 100,
+    "windup_interrupt_dose": 0.3,
+    "coherence_min": 0.3,
+    "run_loss_ratio": 0.05,
+    "throughput_density_w_per_m2": 200000,
+    "grade_multipliers": [
+      1,
+      1.75,
+      2.5
+    ],
+    "env_neighbor_gain": 0.3,
+    "repair_unit_cost_j": 4000,
+    "repair_quality": [
+      1.0,
+      0.85,
+      0.7
+    ],
+    "disruption_dose_gain": 1.0,
+    "repair_rate_per_s": 0.05,
+    "leak_deposit_temperature_k": 2,
+    "leak_heat_fraction": 0.5,
+    "segment_debt_limit": 0.5,
+    "scratch_precision_step": 0.25,
+    "release_dose_ratio": 0.3
+  },
+  "semblance": {
+    "specific_heat_j_per_kg_k": 500,
+    "thermal_conductivity_w_per_m_k": 400
+  },
+  "signals": [
+    {
+      "class": "lin16",
+      "code": 0,
+      "id": "load.ratio",
+      "max": 10000,
+      "min": 0,
+      "ops": [
+        "gt",
+        "lt",
+        "rise",
+        "fall"
+      ],
+      "pose": [
+        130,
+        -45,
+        10,
+        -20,
+        55,
+        100
+      ],
+      "precision": 0,
+      "provider_tags": [],
+      "reading_source": "self",
+      "unit": "bp",
+      "units": 1
+    },
+    {
+      "class": "lin16",
+      "code": 1,
+      "id": "coherence.ratio",
+      "max": 10000,
+      "min": 0,
+      "ops": [
+        "gt",
+        "lt",
+        "rise",
+        "fall"
+      ],
+      "pose": [
+        130,
+        -45,
+        10,
+        -15,
+        60,
+        95
+      ],
+      "precision": 0,
+      "provider_tags": [],
+      "reading_source": "self",
+      "unit": "bp",
+      "units": 1
+    },
+    {
+      "class": "lin16",
+      "code": 2,
+      "id": "thermal.contact",
+      "max": 1,
+      "min": 0,
+      "ops": [
+        "trigger"
+      ],
+      "pose": [
+        130,
+        -45,
+        10,
+        45,
+        45,
+        0
+      ],
+      "precision": 0,
+      "provider_tags": [
+        "coupling:thermal"
+      ],
+      "reading_source": "external",
+      "unit": null,
+      "units": 1
+    },
+    {
+      "class": "lin16",
+      "code": 3,
+      "id": "glow.power",
+      "max": 65535,
+      "min": 0,
+      "ops": [
+        "gt",
+        "lt",
+        "eq"
+      ],
+      "pose": [
+        130,
+        -45,
+        10,
+        30,
+        85,
+        5
+      ],
+      "precision": 0,
+      "provider_tags": [
+        "coupling:glow"
+      ],
+      "reading_source": "self",
+      "unit": "W",
+      "units": 1
+    },
+    {
+      "class": "lin16",
+      "code": 4,
+      "id": "rate.k",
+      "max": 40000,
+      "min": 2000,
+      "ops": [
+        "gt",
+        "lt",
+        "eq"
+      ],
+      "pose": [
+        130,
+        -45,
+        10,
+        -30,
+        95,
+        45
+      ],
+      "precision": 0,
+      "provider_tags": [
+        "coupling:rate"
+      ],
+      "reading_source": "self",
+      "unit": "bp",
+      "units": 1
+    },
+    {
+      "class": "lin16",
+      "code": 5,
+      "id": "contact.hit",
+      "max": 1,
+      "min": 0,
+      "ops": [
+        "trigger"
+      ],
+      "pose": [
+        130,
+        -45,
+        10,
+        55,
+        50,
+        -20
+      ],
+      "precision": 0,
+      "provider_tags": [
+        "coupling:contact"
+      ],
+      "reading_source": "external",
+      "unit": null,
+      "units": 1
+    },
+    {
+      "class": "lin16",
+      "code": 6,
+      "id": "contact.pressure",
+      "max": 65535,
+      "min": 0,
+      "ops": [
+        "gt",
+        "lt",
+        "eq",
+        "rise",
+        "fall"
+      ],
+      "pose": [
+        130,
+        -45,
+        10,
+        60,
+        55,
+        -25
+      ],
+      "precision": 0,
+      "provider_tags": [
+        "coupling:contact"
+      ],
+      "reading_source": "external",
+      "unit": "N",
+      "units": 1
+    },
+    {
+      "class": "lin16",
+      "code": 7,
+      "id": "hinge.angle",
+      "max": 35999,
+      "min": 0,
+      "ops": [
+        "gt",
+        "lt",
+        "eq",
+        "rise",
+        "fall"
+      ],
+      "pose": [
+        130,
+        -45,
+        10,
+        -25,
+        70,
+        50
+      ],
+      "precision": 0,
+      "provider_tags": [
+        "capability:hinge"
+      ],
+      "reading_source": "self",
+      "unit": "cdeg",
+      "units": 1
+    }
+  ],
+  "symbols": [
+    {
+      "id": "energy.draw",
+      "index": 0,
+      "numeric_checks": [
+        "domain"
+      ],
+      "params": [
+        {
+          "class": "dec",
+          "max": 2000000,
+          "min": 1000,
+          "name": "energy_j",
+          "unit": "J"
+        }
+      ],
+      "phase": 1,
+      "pose": [
+        155,
+        -90,
+        -95,
+        25,
+        90,
+        95
+      ],
+      "precision": 0,
+      "section": "caster_action",
+      "units": 1
+    },
+    {
+      "id": "form.semblance",
+      "index": 2,
+      "max_per_group": 1,
+      "params": [
+        {
+          "class": "enum8",
+          "enum": [
+            {
+              "code": 0,
+              "name": "sphere"
+            },
+            {
+              "code": 1,
+              "name": "block"
+            },
+            {
+              "code": 2,
+              "name": "plate"
+            }
+          ],
+          "name": "shape"
+        },
+        {
+          "class": "lin16",
+          "name": "size1_mm",
+          "unit": "mm"
+        },
+        {
+          "class": "lin16",
+          "name": "size2_mm",
+          "unit": "mm"
+        },
+        {
+          "class": "lin16",
+          "name": "size3_mm",
+          "unit": "mm"
+        },
+        {
+          "class": "dec",
+          "max": 50000,
+          "min": 10,
+          "name": "mass_g",
+          "unit": "g",
+          "zero_means_absent": true
+        }
+      ],
+      "phase": 1,
+      "pose": [
+        115,
+        -90,
+        -85,
+        25,
+        90,
+        35
+      ],
+      "precision": 0,
+      "provides": [
+        "form:semblance"
+      ],
+      "provides_by_param": {
+        "mass_g": {
+          "present": [
+            "mass"
+          ]
+        }
+      },
+      "ranges_by_param": {
+        "shape": {
+          "block": {
+            "size1_mm": [
+              20,
+              2000
+            ],
+            "size2_mm": [
+              50,
+              4000
+            ],
+            "size3_mm": [
+              20,
+              2000
+            ]
+          },
+          "plate": {
+            "size1_mm": [
+              50,
+              3000
+            ],
+            "size2_mm": [
+              50,
+              3000
+            ],
+            "size3_mm": [
+              10,
+              200
+            ]
+          },
+          "sphere": {
+            "size1_mm": [
+              50,
+              1500
+            ],
+            "size2_mm": [
+              0,
+              0
+            ],
+            "size3_mm": [
+              0,
+              0
+            ]
+          }
+        }
+      },
+      "section": "shape",
+      "units": 1
+    },
+    {
+      "id": "geo.hinge",
+      "index": 5,
+      "max_per_group": 1,
+      "params": [
+        {
+          "class": "enum8",
+          "enum": [
+            {
+              "code": 0,
+              "name": "revolute"
+            },
+            {
+              "code": 1,
+              "name": "slider"
+            }
+          ],
+          "name": "motion_kind"
+        },
+        {
+          "class": "enum8",
+          "enum": [
+            {
+              "code": 0,
+              "name": "yaw"
+            },
+            {
+              "code": 1,
+              "name": "pitch"
+            },
+            {
+              "code": 2,
+              "name": "roll"
+            }
+          ],
+          "name": "axis"
+        },
+        {
+          "class": "lin16",
+          "max": 18000,
+          "min": 1000,
+          "name": "travel_cdeg",
+          "unit": "cdeg"
+        },
+        {
+          "class": "lin16",
+          "max": 36000,
+          "min": 500,
+          "name": "speed_cdeg_s",
+          "unit": "cdeg"
+        }
+      ],
+      "phase": 4,
+      "pose": [
+        115,
+        -90,
+        -85,
+        -20,
+        75,
+        45
+      ],
+      "precision": 0.1,
+      "provides": [
+        "capability:hinge"
+      ],
+      "requires_all": [
+        "coupling:contact"
+      ],
+      "section": "shape",
+      "units": 1
+    },
+    {
+      "id": "anchor.hand",
+      "index": 7,
+      "params": [],
+      "phase": 1,
+      "pose": [
+        165,
+        -80,
+        -150,
+        40,
+        115,
+        90
+      ],
+      "precision": 0,
+      "provides": [
+        "anchor:form#hand"
+      ],
+      "section": "anchor.form",
+      "units": 0
+    },
+    {
+      "id": "anchor.surface",
+      "index": 8,
+      "numeric_checks": [
+        "domain"
+      ],
+      "params": [
+        {
+          "class": "ref8",
+          "name": "to_group",
+          "refs_enabled": false
+        }
+      ],
+      "phase": 1,
+      "pose": [
+        165,
+        -80,
+        -150,
+        5,
+        95,
+        85
+      ],
+      "precision": 0,
+      "provides": [
+        "anchor:form#surface"
+      ],
+      "refs": [
+        {
+          "kind": "group",
+          "must_be": "earlier",
+          "param": "to_group"
+        }
+      ],
+      "section": "anchor.form",
+      "units": 0
+    },
+    {
+      "id": "cpl.thermal",
+      "index": 15,
+      "max_per_group": 1,
+      "numeric_checks": [
+        "capacity",
+        "ambient_floor",
+        "thermal_step"
+      ],
+      "params": [
+        {
+          "class": "lin16",
+          "max": 25000,
+          "min": 1000,
+          "name": "t0_dk",
+          "unit": "dK"
+        },
+        {
+          "class": "u8",
+          "max": 1,
+          "min": 1,
+          "name": "phi_grade"
+        }
+      ],
+      "phase": 1,
+      "pose": [
+        60,
+        -85,
+        -45,
+        0,
+        85,
+        25
+      ],
+      "precision": 0,
+      "property_class": "thermal",
+      "provides": [
+        "coupling:thermal"
+      ],
+      "requires_all": [
+        "mass"
+      ],
+      "section": "quality",
+      "units": 1
+    },
+    {
+      "id": "cpl.glow",
+      "index": 16,
+      "max_per_group": 1,
+      "numeric_checks": [
+        "capacity"
+      ],
+      "params": [
+        {
+          "class": "dec",
+          "max": 500000,
+          "min": 1,
+          "name": "power_w",
+          "unit": "W"
+        }
+      ],
+      "phase": 1,
+      "pose": [
+        60,
+        -85,
+        -45,
+        30,
+        85,
+        5
+      ],
+      "precision": 0,
+      "property_class": "emission",
+      "provides": [
+        "coupling:glow"
+      ],
+      "section": "quality",
+      "units": 1
+    },
+    {
+      "id": "cpl.contact",
+      "index": 19,
+      "max_per_group": 1,
+      "params": [
+        {
+          "class": "dec",
+          "max": 500000000,
+          "min": 1000,
+          "name": "load_cap_j",
+          "unit": "J"
+        },
+        {
+          "class": "lin16",
+          "max": 500,
+          "min": 5,
+          "name": "thickness_mm",
+          "unit": "mm"
+        },
+        {
+          "class": "enum8",
+          "enum": [
+            {
+              "code": 0,
+              "name": "off"
+            },
+            {
+              "code": 1,
+              "name": "on"
+            }
+          ],
+          "name": "enabled_init"
+        }
+      ],
+      "phase": 4,
+      "pose": [
+        55,
+        -70,
+        -30,
+        -45,
+        70,
+        35
+      ],
+      "precision": 0.5,
+      "property_class": "mechanical",
+      "provides": [
+        "coupling:contact"
+      ],
+      "section": "quality",
+      "units": 2
+    },
+    {
+      "id": "cpl.capacity",
+      "index": 23,
+      "max_per_group": 2,
+      "params": [
+        {
+          "class": "enum8",
+          "enum": [
+            {
+              "code": 0,
+              "name": "storage"
+            },
+            {
+              "code": 2,
+              "name": "repair"
+            }
+          ],
+          "name": "cap_kind"
+        },
+        {
+          "class": "u8",
+          "max": 3,
+          "min": 2,
+          "name": "grade"
+        }
+      ],
+      "phase": 1,
+      "pose": [
+        60,
+        -85,
+        -45,
+        20,
+        115,
+        20
+      ],
+      "precision": 0,
+      "section": "quality",
+      "unique_by": [
+        "cap_kind"
+      ],
+      "units": 1,
+      "units_by_param": {
+        "grade": {
+          "2": 1,
+          "3": 2
+        }
+      }
+    },
+    {
+      "id": "energy.load",
+      "index": 27,
+      "max_per_group": 1,
+      "numeric_checks": [
+        "capacity",
+        "first_tick"
+      ],
+      "params": [
+        {
+          "class": "dec",
+          "max": 5000000,
+          "min": 1,
+          "name": "energy_j",
+          "unit": "J"
+        }
+      ],
+      "phase": 1,
+      "pose": [
+        120,
+        -135,
+        5,
+        10,
+        75,
+        10
+      ],
+      "precision": 0,
+      "provides": [
+        "energy:load"
+      ],
+      "section": "energy",
+      "units": 0
+    },
+    {
+      "id": "act.throw",
+      "index": 30,
+      "max_per_group": 1,
+      "params": [
+        {
+          "class": "lin16",
+          "max": 30000,
+          "min": 1000,
+          "name": "speed_mmps",
+          "unit": "mm/s"
+        }
+      ],
+      "phase": 1,
+      "pose": [
+        125,
+        -95,
+        5,
+        5,
+        55,
+        0
+      ],
+      "precision": 0,
+      "provides": [
+        "motion:throw"
+      ],
+      "section": "motion",
+      "units": 1
+    },
+    {
+      "id": "cond.contact",
+      "index": 34,
+      "max_per_rule": 1,
+      "params": [],
+      "phase": 1,
+      "pose": [
+        130,
+        -45,
+        10,
+        45,
+        45,
+        0
+      ],
+      "precision": 0,
+      "provides": [
+        "reading:contact"
+      ],
+      "reading_source": "external",
+      "requires_any": [
+        [
+          "coupling:contact"
+        ],
+        [
+          "coupling:thermal"
+        ],
+        [
+          "motion:throw"
+        ],
+        [
+          "motion:transmit"
+        ]
+      ],
+      "section": "rule.reading",
+      "units": 1
+    },
+    {
+      "id": "cond.timer",
+      "index": 35,
+      "max_per_rule": 1,
+      "params": [
+        {
+          "class": "lin16",
+          "max": 60000,
+          "min": 10,
+          "name": "duration_cs",
+          "unit": "cs"
+        },
+        {
+          "class": "ref8",
+          "name": "from",
+          "refs_enabled": false
+        }
+      ],
+      "phase": 1,
+      "pose": [
+        130,
+        -45,
+        10,
+        -10,
+        -5,
+        -45
+      ],
+      "precision": 0,
+      "provides": [
+        "reading:timer"
+      ],
+      "reading_source": "self",
+      "refs": [
+        {
+          "kind": "rule",
+          "must_be": "earlier",
+          "param": "from"
+        }
+      ],
+      "section": "rule.reading",
+      "units": 1
+    },
+    {
+      "id": "cond.load",
+      "index": 36,
+      "params": [
+        {
+          "class": "enum8",
+          "enum": [
+            {
+              "code": 0,
+              "name": "load"
+            },
+            {
+              "code": 1,
+              "name": "coherence"
+            }
+          ],
+          "name": "quantity"
+        },
+        {
+          "class": "enum8",
+          "enum": [
+            {
+              "code": 0,
+              "name": "above"
+            },
+            {
+              "code": 1,
+              "name": "below"
+            }
+          ],
+          "name": "dir"
+        },
+        {
+          "class": "lin16",
+          "max": 9999,
+          "min": 1,
+          "name": "threshold_bp",
+          "unit": "bp"
+        }
+      ],
+      "phase": 1,
+      "pose": [
+        130,
+        -45,
+        10,
+        -20,
+        55,
+        100
+      ],
+      "precision": 0,
+      "provides": [
+        "reading:load"
+      ],
+      "reading_source": "self",
+      "section": "rule.reading",
+      "units": 1
+    },
+    {
+      "id": "resp.release",
+      "index": 44,
+      "params": [],
+      "phase": 1,
+      "pose": [
+        -60,
+        -45,
+        10,
+        5,
+        30,
+        15
+      ],
+      "precision": 0,
+      "section": "rule.response",
+      "units": 0
+    },
+    {
+      "id": "int.disrupt",
+      "index": 54,
+      "max_per_group": 1,
+      "params": [
+        {
+          "class": "dec",
+          "max": 500000,
+          "min": 1000,
+          "name": "activity_w",
+          "unit": "W"
+        },
+        {
+          "class": "lin16",
+          "max": 4000,
+          "min": 500,
+          "name": "radius_mm",
+          "unit": "mm"
+        }
+      ],
+      "phase": 1,
+      "pose": [
+        80,
+        -130,
+        -35,
+        15,
+        80,
+        20
+      ],
+      "precision": 0,
+      "provides": [
+        "intervention:disrupt"
+      ],
+      "section": "quality",
+      "units": 1
+    },
+    {
+      "id": "energy.gather",
+      "index": 61,
+      "params": [
+        {
+          "class": "dec",
+          "max": 500000,
+          "min": 1000,
+          "name": "energy_j",
+          "unit": "J"
+        }
+      ],
+      "phase": 1,
+      "pose": [
+        155,
+        -90,
+        -95,
+        -45,
+        -90,
+        135
+      ],
+      "precision": 0,
+      "section": "caster_action",
+      "units": 1
+    },
+    {
+      "id": "cpl.rate",
+      "index": 62,
+      "max_per_group": 2,
+      "params": [
+        {
+          "class": "enum8",
+          "enum": [
+            {
+              "code": 0,
+              "name": "thermal_transport"
+            },
+            {
+              "code": 1,
+              "name": "combustion_chem"
+            },
+            {
+              "code": 2,
+              "name": "mech_dissipation"
+            }
+          ],
+          "name": "block"
+        },
+        {
+          "class": "lin16",
+          "max": 40000,
+          "min": 2000,
+          "name": "rate_k_bp",
+          "unit": "bp"
+        }
+      ],
+      "phase": 2,
+      "pose": [
+        60,
+        -85,
+        -45,
+        -30,
+        95,
+        45
+      ],
+      "precision": 0.5,
+      "property_class": "rate_modulation",
+      "provides": [
+        "coupling:rate"
+      ],
+      "section": "quality",
+      "unique_by": [
+        "block"
+      ],
+      "units": 2
+    },
+    {
+      "id": "cond.read",
+      "index": 63,
+      "params": [
+        {
+          "class": "u8",
+          "max": 255,
+          "min": 0,
+          "name": "signal"
+        },
+        {
+          "class": "enum8",
+          "enum": [
+            {
+              "code": 0,
+              "name": "trigger"
+            },
+            {
+              "code": 1,
+              "name": "gt"
+            },
+            {
+              "code": 2,
+              "name": "lt"
+            },
+            {
+              "code": 3,
+              "name": "eq"
+            },
+            {
+              "code": 4,
+              "name": "rise"
+            },
+            {
+              "code": 5,
+              "name": "fall"
+            }
+          ],
+          "name": "op"
+        },
+        {
+          "class": "lin16",
+          "name": "threshold_raw",
+          "unit": "raw"
+        },
+        {
+          "class": "ref8",
+          "name": "from_rule",
+          "refs_enabled": true
+        }
+      ],
+      "phase": 2,
+      "pose": [
+        130,
+        -45,
+        10,
+        15,
+        65,
+        30
+      ],
+      "precision": 0,
+      "provides": [
+        "reading:signal"
+      ],
+      "reading_source": "dynamic",
+      "refs": [
+        {
+          "kind": "rule",
+          "must_be": "earlier",
+          "param": "from_rule"
+        }
+      ],
+      "section": "rule.reading",
+      "units": 1
+    },
+    {
+      "id": "resp.adjust",
+      "index": 64,
+      "params": [
+        {
+          "class": "u8",
+          "max": 255,
+          "min": 0,
+          "name": "knob"
+        },
+        {
+          "class": "dec",
+          "name": "value_raw",
+          "unit": "raw"
+        }
+      ],
+      "phase": 2,
+      "pose": [
+        -60,
+        -45,
+        10,
+        25,
+        55,
+        40
+      ],
+      "precision": 0,
+      "provides": [
+        "response:adjust"
+      ],
+      "section": "rule.response",
+      "units": 1
+    }
+  ],
+  "version": 6
+}

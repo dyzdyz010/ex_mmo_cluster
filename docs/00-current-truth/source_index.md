@@ -81,6 +81,7 @@ flowchart TD
 | LOD 分层与技术选型（历史） | [`docs/20-archive/voxel-far-field/2026-07-06-voxia-lod-layering-and-technology-design.md`](../20-archive/voxel-far-field/2026-07-06-voxia-lod-layering-and-technology-design.md) | 历史分层选型与预算证据；当前空间与切流契约以纯 3D 作战主线为准 |
 | 数据源终态裁决 | [`docs/30-reference/contracts/2026-07-06-projection-route-final-decision.md`](../30-reference/contracts/2026-07-06-projection-route-final-decision.md) | 投影路线为终态；同构路线降格为定向优化选项；客户端 WorldGen 永久 preview/fixture 定位 |
 | 体素数据链路术语表 | [`docs/30-reference/protocol/glossary.md`](../30-reference/protocol/glossary.md) | base / delta / overlay / truth / snapshot 统一口径；Online 客户端 snapshot/delta-only 推论；远区修改回流回路 |
+| 流通与经济系统 | [`docs/10-active/economy/2026-11-26-circulation-and-economy-design.md`](../10-active/economy/2026-11-26-circulation-and-economy-design.md) · [`E4`](../10-active/economy/2026-12-02-economy-e4-reputation-and-contracts-design.md) | 货币复式记账（E1）、面对面安全交易（E2）、区域订单簿市集（E3）已上线青岚；E4 声望费率、公会分润与多物料打包合约（Hello 55）已完成双端实现与自动化实跑 |
 | Field roadmap | [`docs/10-active/field-emergence/2026-05-16-phase7-local-field-runtime-roadmap.md`](../10-active/field-emergence/2026-05-16-phase7-local-field-runtime-roadmap.md) | Phase 7+ 局部场当前推进基准 |
 | Field kernel | [`docs/10-active/field-emergence/2026-05-14-phase7-field-kernel-architecture.md`](../10-active/field-emergence/2026-05-14-phase7-field-kernel-architecture.md) | FieldKernel / FieldRegion / FieldLayer / FieldEffect 架构背景 |
 

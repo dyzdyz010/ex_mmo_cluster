@@ -8,7 +8,7 @@
 
 - 唯一服务端 release 是 `voxim_server`，由根 `config/runtime.exs` 与各 app 的 `Application` 组合。专用 probe 与作者工具不成为第二条生产路径。
 - `VoxelRegion.Application` 在配置 root / manifest 后先完成 Bake，再启动唯一 `VoxelRegion.World`。显式生成基底与持久化 overlay 构成 canonical 真值；World 拥有体素、材料、库存、损伤、热、燃烧、相变、电路与魔法世界效果的接纳和提交。只读 `Replica` 消费权威结果，不能补造缺失真值。
-- `WorldServer` 负责路由与受控移交；`SceneServer.Movement.Scene`、`Player`、`Replication` 分别负责场景成员、每玩家移动／身体／动作与碰撞历史、AOI。碰撞派生物从 canonical World 或本地只读副本建立，不拥有第二份可写体素世界。
+- `WorldServer` 负责路由与受控移交，同时拥有跨 World 货币/材料幂等结算编排与超时恢复（`WorldServer.Economy` / `Reconciler`）及区域订单簿市集枢纽与种子补货（`WorldServer.Market` / `Maintainer`）；`SceneServer.Movement.Scene`、`Player`、`Replication` 与 `SceneServer.Trade` 分别负责场景成员、每玩家移动／身体／动作与碰撞历史、AOI 与面对面交易会话。货币复式账本与订单簿/待领箱真值由 `DataService.{Economy,Market}` 在 PostgreSQL 拥有，材料余额与幂等交易收据仍由 `VoxelRegion.World` 拥有（详见 [流通与经济系统设计](../../../10-active/economy/2026-11-26-circulation-and-economy-design.md)）。碰撞派生物从 canonical World 或本地只读副本建立，不拥有第二份可写体素世界。
 - `NpcServer.Application` 是与 Gate 平级的常驻自治行为组合根，随 release 启停。玩家与 NPC 共用 `WorldServer.Session` 会话占用与移交，编辑边界共用 `VoxelRegion.EditBounds`；NPC 不依赖 Gate 生命周期。详见 [NPC 应用](../../../../apps/npc_server/README.md)。
 - `GateServer.Transport.QuicListener` 与 `Session.QuicConnection` 是正式网络入口。Hello / Join、鉴权、身份 epoch、Ready、可靠流与 DATAGRAM 已实现。TCP / WS 与 `VOXIM_TRANSPORT` / `legacy_reference` 选择已删除。
 - `MmoContracts.Session`、`Movement`、`Voxel` 是当前字节契约。Hello 版本直接读取 [Session codec](../../../../apps/mmo_contracts/lib/mmo_contracts/session/codec.ex)，本页不维护第二份版本号。CanonicalBootstrap 的完整 L0 payload 进入客户端既有 canonical 管线，规定 L0 驻留、初始 collider 建好且同 T/N/R 的 TimelineFence 已接纳后才 Ready。

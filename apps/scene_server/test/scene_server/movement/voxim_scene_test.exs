@@ -146,8 +146,13 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
       end
     end
 
+    def kinematic_dv_bound({world, _observer}), do: Native.kinematic_dv_bound(world)
+
     def query_bounds(profile, state, impulse_dv_bound),
       do: Native.query_bounds(profile, state, impulse_dv_bound)
+
+    def query_bounds(profile, state, impulse_dv_bound, kinematic_dv_bound),
+      do: Native.query_bounds(profile, state, impulse_dv_bound, kinematic_dv_bound)
 
     defdelegate constrain_travel(previous, next, bounds), to: Native
 

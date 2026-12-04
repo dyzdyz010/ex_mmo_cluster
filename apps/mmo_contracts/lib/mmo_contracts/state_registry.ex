@@ -59,6 +59,20 @@ defmodule MmoContracts.StateRegistry do
       note: "区域订单簿市场挂单与待领交付箱（PostgreSQL 真值）"
     },
     %{
+      holder: DataService.Reputation,
+      state_class: :durable_authoritative,
+      app: :data_service,
+      spec: "流通与经济系统决策稿 E4a / Factions.md §4",
+      note: "角色对 NPC/枢纽势力的个人声望流水与聚合分（PostgreSQL 真值）"
+    },
+    %{
+      holder: DataService.Contracts,
+      state_class: :durable_authoritative,
+      app: :data_service,
+      spec: "流通与经济系统决策稿 E4b",
+      note: "区域枢纽多物料打包合约（公开/定向、托管与交割，PostgreSQL 真值）"
+    },
+    %{
       holder: DataService.CharacterSpells,
       state_class: :durable_authoritative,
       app: :data_service,

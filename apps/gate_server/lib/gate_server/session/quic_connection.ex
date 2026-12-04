@@ -37,6 +37,7 @@ defmodule GateServer.Session.QuicConnection do
             economy_wallet_reader: &DataService.Economy.wallet_state/1,
             economy_settler: &WorldServer.Economy.settle/1,
             market_mod: WorldServer.Market,
+            contracts_mod: WorldServer.Contracts,
             spell_book_mod: DataService.CharacterSpells,
             world_mod: VoxelRegion.World,
             streams: %{},
@@ -87,6 +88,7 @@ defmodule GateServer.Session.QuicConnection do
          Keyword.get(opts, :economy_wallet_reader, &DataService.Economy.wallet_state/1),
        economy_settler: Keyword.get(opts, :economy_settler, &WorldServer.Economy.settle/1),
        market_mod: Keyword.get(opts, :market_mod, WorldServer.Market),
+       contracts_mod: Keyword.get(opts, :contracts_mod, WorldServer.Contracts),
        spell_book_mod: Keyword.get(opts, :spell_book_mod, DataService.CharacterSpells),
        world_mod: Keyword.get(opts, :world_mod, VoxelRegion.World),
        reliable: %{1 => :queue.new(), 2 => :queue.new()},
@@ -283,7 +285,8 @@ defmodule GateServer.Session.QuicConnection do
         processed_input_seq: pending.processed_input_seq,
         transaction_seq: pending.transaction_seq,
         collision_revision: pending.collision_revision,
-        state: artifact.state
+        state: artifact.state,
+        timeline_origin_us: Map.get(artifact, :timeline_origin_us, 0)
       }
 
       # Player 在 seal 回复前已把最后的倍率与 fence 发入本邮箱；排到其后，不能直接越过邮箱写流。
@@ -722,6 +725,7 @@ defmodule GateServer.Session.QuicConnection do
       economy_wallet_reader: state.economy_wallet_reader,
       economy_settler: state.economy_settler,
       market_mod: state.market_mod,
+      contracts_mod: state.contracts_mod,
       spell_book_mod: state.spell_book_mod,
       world_mod: state.world_mod,
       identity: state.identity,
@@ -958,6 +962,44 @@ defmodule GateServer.Session.QuicConnection do
       })
     else
       enqueue_edit(state, {:market_action, request})
+    end
+  end
+
+  defp control(%{identity: identity} = state, %Session.ContractQuery{} = request)
+       when identity != nil do
+    cond do
+      request.identity != identity ->
+        %{state | stale_identity: state.stale_identity + 1}
+
+      state.pending_transfer != nil ->
+        state
+
+      true ->
+        enqueue_edit(state, {:contract_query, request})
+    end
+  end
+
+  defp control(%{identity: identity} = state, %Session.ContractAction{} = request)
+       when identity != nil do
+    reason =
+      cond do
+        request.identity != identity -> "invalid_session"
+        state.pending_transfer != nil -> "transfer_in_progress"
+        true -> nil
+      end
+
+    if reason do
+      send_message(state, 1, %Session.ContractResult{
+        identity: identity,
+        request_id: request.request_id,
+        status: 1,
+        reason: reason,
+        contract_id: 0,
+        balance: 0,
+        world_seq: 0
+      })
+    else
+      enqueue_edit(state, {:contract_action, request})
     end
   end
 

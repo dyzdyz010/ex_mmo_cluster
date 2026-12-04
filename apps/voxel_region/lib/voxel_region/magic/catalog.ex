@@ -244,7 +244,7 @@ defmodule VoxelRegion.Magic.Catalog do
     leak_heat_fraction release_heat_fraction thermal_sleep_delta_k thermal_sleep_power_w quote_life_slices
     scratch_unit_step scratch_precision_step)a
 
-  @published_digest "8d44dedb28a496e7800d24b5b8562f5a2a4554150aea17fe68c83a2659b00732"
+  @published_digest "d59b76c4d00bf7ea3932e8a0045894e29d9091e04d1662475f00ef6a55f271a9"
 
   @doc "当前正式发布目录（v6）的 sha256 十六进制摘要。"
   def published_digest, do: @published_digest
@@ -862,8 +862,16 @@ defmodule VoxelRegion.Magic.Catalog do
                 fail!("#{at}.unit", "未知单位 #{inspect(entry["unit"])}")
 
             check!(unit_class == class, "#{at}.unit", "单位 #{entry["unit"]} 不属于 #{entry["class"]}")
-            check!(String.ends_with?(name, suffix), at, "槽名须以单位后缀 #{suffix} 结尾（N7）")
-            key = String.replace_suffix(name, suffix, key_suffix)
+
+            rate_cdeg? = entry["unit"] == "cdeg" and String.ends_with?(name, "_cdeg_s")
+
+            check!(
+              String.ends_with?(name, suffix) or rate_cdeg?,
+              at,
+              "槽名须以单位后缀 #{suffix} 结尾（N7）"
+            )
+
+            key = if rate_cdeg?, do: name, else: String.replace_suffix(name, suffix, key_suffix)
             %{slot | unit: entry["unit"], scale: scale, key: key}
           end
 
@@ -880,7 +888,15 @@ defmodule VoxelRegion.Magic.Catalog do
         {true, true} ->
           check!(class in [:dec, :lin16, :u8], at, "#{entry["class"]} 槽不带区间")
           {min, max} = interval!([entry["min"], entry["max"]], class, at)
-          check!(slot.unit != "cdeg" or max <= 35_999, "#{at}.max", "角度上限须 < 36000（N6）")
+
+          cdeg_limit = if String.ends_with?(slot.name, "_cdeg_s"), do: 36_000, else: 35_999
+
+          check!(
+            slot.unit != "cdeg" or max <= cdeg_limit,
+            "#{at}.max",
+            "角度上限须 ≤ #{cdeg_limit}（N6）"
+          )
+
           %{slot | min: min, max: max}
 
         _ ->

@@ -538,7 +538,7 @@ defmodule VoxelRegion.World.Observation do
     end
   end
 
-  @doc "比较前后静止接触碰撞体表，产出按 `{seq, n}` 严格升序排列的最小 `SolidOp` 增量列表。"
+  @doc "比较前后接触碰撞体表（含静态与运动学），产出按 `{seq, n}` 严格升序排列的最小 `SolidOp` 增量列表。"
   def diff_contact_solids(prev, curr) when prev == curr, do: []
 
   def diff_contact_solids(prev, curr) do
@@ -549,8 +549,24 @@ defmodule VoxelRegion.World.Observation do
         {same, same} ->
           []
 
-        {_, %SolidCollider{center_m: c, half_m: h}} ->
-          [%SolidOp{op: :set, seq: seq, n: n, center_m: c, half_m: h}]
+        {_, %SolidCollider{} = s} ->
+          [
+            %SolidOp{
+              op: :set,
+              seq: seq,
+              n: n,
+              center_m: s.center_m,
+              half_m: s.half_m,
+              motion_kind: s.motion_kind,
+              vel_mps: s.vel_mps,
+              arm_m: s.arm_m,
+              axis: s.axis,
+              angle0_rad: s.angle0_rad,
+              omega_rad_s: s.omega_rad_s,
+              t0_us: s.t0_us,
+              t1_us: s.t1_us
+            }
+          ]
 
         {%SolidCollider{}, nil} ->
           [%SolidOp{op: :remove, seq: seq, n: n}]
@@ -558,14 +574,14 @@ defmodule VoxelRegion.World.Observation do
     end)
   end
 
-  @doc "按订阅窗口 `box` 投影静止接触碰撞体增量，保持 `{seq, n}` 严格升序且不向无关窗口广播移除。"
+  @doc "按订阅窗口 `box` 投影接触碰撞体增量（扫掠 AABB 判交），保持 `{seq, n}` 严格升序且不向无关窗口广播移除。"
   def project_solid_ops([], _prev_solids, _box), do: []
 
   def project_solid_ops(ops, prev_solids, box) do
     Enum.flat_map(ops, fn
-      %SolidOp{op: :set, seq: seq, n: n, center_m: center} = op ->
+      %SolidOp{op: :set, seq: seq, n: n} = op ->
         cond do
-          VoxelRegion.PropertyObservation.solid_point_in_window?(center, box) ->
+          VoxelRegion.PropertyObservation.solid_in_window?(op, box) ->
             [op]
 
           match?(%SolidCollider{}, Map.get(prev_solids, {seq, n})) and

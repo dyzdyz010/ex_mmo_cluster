@@ -174,8 +174,8 @@ defmodule VoxelRegion.MomentumSlice3bTest do
     assert {:ok, restored} = Structure.from_record(rec, catalog)
     assert restored == s1
 
-    # 旧 25 键记录缺失 contact_layer / failed_segments 仍向后兼容
-    old_v6 = Map.drop(rec, [:contact_layer, :failed_segments])
+    # 旧 25 键记录缺失 contact_layer / failed_segments / hinge 仍向后兼容
+    old_v6 = Map.drop(rec, [:contact_layer, :failed_segments, :hinge])
     assert {:ok, legacy} = Structure.from_record(old_v6, catalog)
     assert legacy.contact_layer == nil
     assert legacy.failed_segments == 0

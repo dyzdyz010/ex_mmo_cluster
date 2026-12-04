@@ -1,12 +1,58 @@
 defmodule VoxelRegion.PropertyObservation do
   @moduledoc "全局系统功能：按 canonical 窗口投影不可变属性观察；不持有世界或模拟状态。"
+  alias MmoContracts.Voxel.Payload
   alias VoxelRegion.{CollisionSource, Damage}
+
+  @region_m Payload.extent() - 2
 
   @doc "宏格是否位于完整 XYZ tile 窗口。"
   def contains?(cell, box), do: CollisionSource.in_box?(CollisionSource.chunk_coord(cell), box)
 
-  @doc "静止结构运动学碰撞体中心是否位于完整 XYZ tile 窗口（与 `in_window?/2` 同一宏格判据）。"
+  @doc """
+  结构运动学碰撞体（`SolidCollider` 或 `SolidOp(op: :set)`）的扫掠包围盒是否与完整 XYZ tile 窗口相交。
+  - `:static`：静止 AABB `[center - half, center + half]`；
+  - `:linear`：起点与终点 AABB 之并集；
+  - `:revolute`：以 `pivot_m`（`center_m`）为心、半径 `|arm_m| + |half_m|` 的保守包围盒。
+  """
+  def solid_in_window?(%{center_m: _, half_m: _} = solid, {{x0, y0, z0}, {x1, y1, z1}}) do
+    if x0 < x1 and y0 < y1 and z0 < z1 do
+      {{lo_x, lo_y, lo_z}, {hi_x, hi_y, hi_z}} = solid_swept_aabb(solid)
+
+      hi_x >= x0 * @region_m and lo_x < x1 * @region_m and
+        hi_y >= y0 * @region_m and lo_y < y1 * @region_m and
+        hi_z >= z0 * @region_m and lo_z < z1 * @region_m
+    else
+      false
+    end
+  end
+
   def solid_in_window?(%{center_m: center}, box), do: solid_point_in_window?(center, box)
+
+  @doc "计算结构运动学碰撞体的保守扫掠 AABB `{min_m, max_m}`（米制）。"
+  def solid_swept_aabb(%{motion_kind: :linear, center_m: {cx, cy, cz}, half_m: {hx, hy, hz}} = s) do
+    {vx, vy, vz} = Map.get(s, :vel_mps, {0.0, 0.0, 0.0})
+    t0 = Map.get(s, :t0_us, 0)
+    t1 = Map.get(s, :t1_us, t0)
+    dt_s = max(0, t1 - t0) / 1_000_000.0
+    cx1 = cx + vx * dt_s
+    cy1 = cy + vy * dt_s
+    cz1 = cz + vz * dt_s
+
+    {
+      {min(cx, cx1) - hx, min(cy, cy1) - hy, min(cz, cz1) - hz},
+      {max(cx, cx1) + hx, max(cy, cy1) + hy, max(cz, cz1) + hz}
+    }
+  end
+
+  def solid_swept_aabb(%{motion_kind: :revolute, center_m: {px, py, pz}, half_m: {hx, hy, hz}} = s) do
+    {rx, ry, rz} = Map.get(s, :arm_m, {0.0, 0.0, 0.0})
+    r = :math.sqrt(rx * rx + ry * ry + rz * rz) + :math.sqrt(hx * hx + hy * hy + hz * hz)
+    {{px - r, py - r, pz - r}, {px + r, py + r, pz + r}}
+  end
+
+  def solid_swept_aabb(%{center_m: {cx, cy, cz}, half_m: {hx, hy, hz}}) do
+    {{cx - hx, cy - hy, cz - hz}, {cx + hx, cy + hy, cz + hz}}
+  end
 
   @doc "米制坐标点所在宏格是否位于完整 XYZ tile 窗口。"
   def solid_point_in_window?(point, box),

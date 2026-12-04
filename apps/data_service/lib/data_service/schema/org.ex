@@ -8,16 +8,19 @@ defmodule DataService.Schema.Org do
     field(:kind, :string)
     field(:name, :string)
     field(:nation_id, :id)
+    field(:tax_bps, :integer, default: 0)
 
     timestamps()
   end
 
   def changeset(org, attrs) do
     org
-    |> cast(attrs, [:kind, :name, :nation_id])
+    |> cast(attrs, [:kind, :name, :nation_id, :tax_bps])
     |> validate_required([:kind, :name])
     |> validate_inclusion(:kind, ["nation", "guild"])
+    |> validate_number(:tax_bps, greater_than_or_equal_to: 0, less_than_or_equal_to: 2_000)
     |> check_constraint(:nation_id, name: :nation_has_no_nation)
+    |> check_constraint(:tax_bps, name: :orgs_valid_tax_bps)
     |> unique_constraint(:name)
   end
 end

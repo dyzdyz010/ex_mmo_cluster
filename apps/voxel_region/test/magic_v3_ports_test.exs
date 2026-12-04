@@ -77,13 +77,13 @@ defmodule VoxelRegion.MagicV3PortsTest do
 
     assert c.v6.version == 6
     assert Base.encode16(c.v6.digest, case: :lower) == @v6_digest
-    assert map_size(c.v6.symbols) == 19
-    assert map_size(c.v6.reserved) == 28
+    assert map_size(c.v6.symbols) == 20
+    assert map_size(c.v6.reserved) == 27
     assert map_size(c.v6.retired) == 18
     assert length(@retired_indices) == 18
     assert c.v6.limits.counts.n_rule == 4
 
-    # 19 已发布 + 28 预留 + 18 封存 = 65，恰好覆盖 0..64 无空洞。
+    # 20 已发布 + 27 预留 + 18 封存 = 65，恰好覆盖 0..64 无空洞。
     all_indices =
       (Map.keys(c.v6.symbols) ++ Map.keys(c.v6.reserved) ++ Map.keys(c.v6.retired))
       |> Enum.sort()
@@ -278,7 +278,7 @@ defmodule VoxelRegion.MagicV3PortsTest do
     lamp_s = Structure.new({1, 0}, lamp_grp, Cost.quote_structure(lamp_prog, c.v5, @site), 0)
     legacy_rec =
       Structure.to_record(lamp_s)
-      |> Map.drop([:rate_mods, :knob_cooldowns, :thermal_enabled, :contact_layer, :failed_segments])
+      |> Map.drop([:rate_mods, :knob_cooldowns, :thermal_enabled, :contact_layer, :failed_segments, :hinge])
     assert {:ok, ^lamp_s} = Structure.from_record(legacy_rec, c.v5)
   end
 

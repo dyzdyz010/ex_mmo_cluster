@@ -9,7 +9,11 @@ defmodule MmoContracts.Session.Codec do
   #           Voxel.CanonicalBootstrap 与 Voxel.CollisionWindow 末尾追加 `solids`（LE 60 B `SolidCollider` 数组）。
   # Hello 54：合并 master 云端法术书与 9 格战斗技能栏帧（control 流 kind 27..29：SpellBookState / SpellBookAction / SpellBookResult），
   #           与动量切片 Hello 50..53 全量线契约并存。
-  @protocol_version 54
+  # Hello 55：动量切片 4b（C5）——SessionStart 与 Transfer 尾部追加 timeline_origin_us:u64（+8 B BE）；
+  #           SolidCollider / SolidOp（LE）扩展 motion_kind:u8（0=static 61 B / 1=linear 101 B / 2=revolute 141 B）。
+  # Hello 56：经济切片 E4——新增 control 流 kind 30..33（ContractQuery / ContractView / ContractAction / ContractResult）
+  #           承载阵营声望/费率/金库摘要与 EVE 式多物料打包合约；MarketDeliveryEntry.source_kind 开放 5..7 承载合约交割与退货。
+  @protocol_version 56
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
   def protocol_version, do: @protocol_version
@@ -52,6 +56,20 @@ defmodule MmoContracts.Session.Codec do
                             source_kind: :u8
                           ]}
   @max_market_entries 64
+  @contract_entry {:struct, Session.ContractEntry,
+                   [
+                     contract_id: :u64,
+                     status: :u8,
+                     issuer_cid: :u64,
+                     issuer_name: :utf8,
+                     assignee_cid: :u64,
+                     offer_currency: :u64,
+                     ask_currency: :u64,
+                     offer_assets: {:array, :u16, @trade_asset},
+                     ask_assets: {:array, :u16, @trade_asset},
+                     expires_at_ms: :u64
+                   ]}
+  @max_contract_entries 32
 
   @m1_messages %{
     1 =>
@@ -75,7 +93,8 @@ defmodule MmoContracts.Session.Codec do
          collision_revision: :u64,
          baseline_transaction_seq: :u64,
          state: :state,
-         profile: :profile
+         profile: :profile,
+         timeline_origin_us: :u64
        ]},
     4 =>
       {Session.Ready,
@@ -140,7 +159,8 @@ defmodule MmoContracts.Session.Codec do
          processed_input_seq: :u32,
          transaction_seq: :u64,
          collision_revision: :u64,
-         state: :state
+         state: :state,
+         timeline_origin_us: :u64
        ]},
     # 魔法增量 4（Hello 26）：本人身体的推导视图，有变化才发（Voxim Docs/Magic.md §6）。
     # 生命 0..100、状态 0 存活 / 1 濒死 / 2 死亡、核心与皮肤温度 K、伤病 [标签 utf8, 严重度 u8, 愈合进度 u8 0..100 %]、
@@ -346,6 +366,57 @@ defmodule MmoContracts.Session.Codec do
          reason: :utf8,
          spell_id: :u64,
          updated_at_ms: :u64
+       ]},
+    # 经济 E4（Hello 56）：阵营声望/费率/金库摘要与多物料打包合约（公开/定向、创建/承接/撤销）。
+    30 =>
+      {Session.ContractQuery,
+       [
+         identity: :identity,
+         request_id: :u64,
+         hub_id: :utf8,
+         scope: :u8
+       ]},
+    31 =>
+      {Session.ContractView,
+       [
+         identity: :identity,
+         request_id: :u64,
+         hub_id: :utf8,
+         reputation_score: :i32,
+         standing_tier: :u8,
+         broker_fee_bps: :u16,
+         sales_tax_bps: :u16,
+         guild_tax_bps: :u16,
+         hub_org_share_bps: :u16,
+         hub_org_balance: :u64,
+         guild_org_balance: :u64,
+         contracts: {:array, :u16, @contract_entry}
+       ]},
+    32 =>
+      {Session.ContractAction,
+       [
+         identity: :identity,
+         request_id: :u64,
+         hub_id: :utf8,
+         action: :u8,
+         contract_id: :u64,
+         assignee_cid: :u64,
+         offer_currency: :u64,
+         ask_currency: :u64,
+         offer_assets: {:array, :u16, @trade_asset},
+         ask_assets: {:array, :u16, @trade_asset},
+         ttl_hours: :u32
+       ]},
+    33 =>
+      {Session.ContractResult,
+       [
+         identity: :identity,
+         request_id: :u64,
+         status: :u8,
+         reason: :utf8,
+         contract_id: :u64,
+         balance: :u64,
+         world_seq: :u64
        ]}
   }
 
@@ -658,7 +729,65 @@ defmodule MmoContracts.Session.Codec do
     :ok
   end
 
+  defp accept_m1(%Session.ContractQuery{hub_id: hub_id, scope: scope}) do
+    true = byte_size(hub_id) > 0 and byte_size(hub_id) <= 64 and scope in 0..3
+    :ok
+  end
+
+  defp accept_m1(%Session.ContractView{
+         hub_id: hub_id,
+         standing_tier: tier,
+         broker_fee_bps: broker_bps,
+         sales_tax_bps: tax_bps,
+         guild_tax_bps: guild_bps,
+         hub_org_share_bps: org_share_bps,
+         contracts: contracts
+       }) do
+    true =
+      byte_size(hub_id) > 0 and byte_size(hub_id) <= 64 and
+        tier in 0..5 and broker_bps <= 5000 and tax_bps <= 5000 and
+        guild_bps <= 2000 and org_share_bps <= 10_000 and
+        length(contracts) <= @max_contract_entries
+
+    Enum.each(contracts, &valid_contract_entry!/1)
+    :ok
+  end
+
+  defp accept_m1(%Session.ContractAction{
+         hub_id: hub_id,
+         action: action,
+         offer_assets: offer_assets,
+         ask_assets: ask_assets,
+         ttl_hours: ttl_hours
+       }) do
+    true =
+      byte_size(hub_id) > 0 and byte_size(hub_id) <= 64 and
+        action in 1..3 and ttl_hours <= 168
+
+    valid_trade_assets!(offer_assets)
+    valid_trade_assets!(ask_assets)
+    :ok
+  end
+
+  defp accept_m1(%Session.ContractResult{status: status}) do
+    true = status in 0..2
+    :ok
+  end
+
   defp accept_m1(_), do: :ok
+
+  defp valid_contract_entry!(%Session.ContractEntry{
+         contract_id: id,
+         status: status,
+         issuer_cid: issuer,
+         issuer_name: name,
+         offer_assets: offer_assets,
+         ask_assets: ask_assets
+       }) do
+    true = id > 0 and status in 1..4 and issuer > 0 and byte_size(name) <= 64
+    valid_trade_assets!(offer_assets)
+    valid_trade_assets!(ask_assets)
+  end
 
   defp valid_spell_entry?(%Session.SpellEntry{
          spell_id: spell_id,
@@ -733,7 +862,7 @@ defmodule MmoContracts.Session.Codec do
                                  amount: amount,
                                  source_kind: sk
                                } ->
-        id > 0 and ak == 1 and aid > 0 and amount > 0 and sk in 1..4
+        id > 0 and ak == 1 and aid > 0 and amount > 0 and sk in 1..7
       end)
   end
 

@@ -5,15 +5,37 @@ defmodule MmoContracts.Voxel.ChunkOccupancy do
 end
 
 defmodule MmoContracts.Voxel.SolidCollider do
-  @moduledoc "静止结构运动学碰撞体（Hello 53）：唯一权威结构 id (seq, n) 与米制中心/半尺寸。"
+  @moduledoc "结构运动学碰撞体（Hello 55）：唯一权威结构 id (seq, n)、米制中心/半尺寸与运动学轨迹（:static / :linear / :revolute）。"
   @enforce_keys [:seq, :n, :center_m, :half_m]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++
+              [
+                motion_kind: :static,
+                vel_mps: {0.0, 0.0, 0.0},
+                arm_m: {0.0, 0.0, 0.0},
+                axis: {0.0, 1.0, 0.0},
+                angle0_rad: 0.0,
+                omega_rad_s: 0.0,
+                t0_us: 0,
+                t1_us: 0
+              ]
 end
 
 defmodule MmoContracts.Voxel.SolidOp do
-  @moduledoc "静止结构运动学碰撞体增量操作（Hello 53）：op 为 :remove (0) 或 :set (1)。"
+  @moduledoc "结构运动学碰撞体增量操作（Hello 55）：op 为 :remove (0) 或 :set (1)。"
   @enforce_keys [:op, :seq, :n]
-  defstruct @enforce_keys ++ [center_m: nil, half_m: nil]
+  defstruct @enforce_keys ++
+              [
+                center_m: nil,
+                half_m: nil,
+                motion_kind: :static,
+                vel_mps: {0.0, 0.0, 0.0},
+                arm_m: {0.0, 0.0, 0.0},
+                axis: {0.0, 1.0, 0.0},
+                angle0_rad: 0.0,
+                omega_rad_s: 0.0,
+                t0_us: 0,
+                t1_us: 0
+              ]
 end
 
 defmodule MmoContracts.Voxel.CanonicalSnapshot do

@@ -56,7 +56,7 @@ defmodule MmoContracts.Session.Join do
 end
 
 defmodule MmoContracts.Session.SessionStart do
-  @moduledoc "M1 SessionStart 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2。"
+  @moduledoc "M1 SessionStart 不可变契约值；字段顺序与单位见 Voxim Docs/M1/plan.md §2；Hello 55 尾部追加 timeline_origin_us。"
   @enforce_keys [
     :identity,
     :entity_id,
@@ -69,7 +69,7 @@ defmodule MmoContracts.Session.SessionStart do
     :state,
     :profile
   ]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [timeline_origin_us: 0]
 end
 
 defmodule MmoContracts.Session.Ready do
@@ -138,7 +138,7 @@ defmodule MmoContracts.Session.EntityLeave do
 end
 
 defmodule MmoContracts.Session.Transfer do
-  @moduledoc "同一角色在公共时间线上移交的不可变切点。"
+  @moduledoc "同一角色在公共时间线上移交的不可变切点；Hello 55 尾部追加 timeline_origin_us。"
   @enforce_keys [
     :identity,
     :next_identity,
@@ -148,7 +148,7 @@ defmodule MmoContracts.Session.Transfer do
     :collision_revision,
     :state
   ]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [timeline_origin_us: 0]
 end
 
 defmodule MmoContracts.Session.SessionEnd do
@@ -325,8 +325,9 @@ end
 
 defmodule MmoContracts.Session.MarketDeliveryEntry do
   @moduledoc """
-  全局经济 Hello48：区域市集待领交付箱单条条目。
-  source_kind: 1=buy_fill, 2=sell_cancel, 3=sell_expired, 4=sell_refund。
+  全局经济 Hello48 / Hello56：区域市集与打包合约共用待领交付箱单条条目。
+  source_kind: 1=buy_fill, 2=sell_cancel, 3=sell_expired, 4=sell_refund,
+               5=contract_offer, 6=contract_ask, 7=contract_refund。
   """
   @enforce_keys [:delivery_id, :asset_kind, :asset_id, :amount, :source_kind]
   defstruct @enforce_keys
@@ -436,5 +437,86 @@ defmodule MmoContracts.Session.SpellBookResult do
   action: 0..4；status: 0=ok, 1=rejected。
   """
   @enforce_keys [:identity, :request_id, :action, :status, :reason, :spell_id, :updated_at_ms]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.ContractEntry do
+  @moduledoc """
+  全局经济 Hello56（切片 E4b）：单条多物料打包合约快照。
+  status: 1=open, 2=completed, 3=cancelled, 4=expired；assignee_cid=0 表示公开合约。
+  """
+  @enforce_keys [
+    :contract_id,
+    :status,
+    :issuer_cid,
+    :issuer_name,
+    :assignee_cid,
+    :offer_currency,
+    :ask_currency,
+    :offer_assets,
+    :ask_assets,
+    :expires_at_ms
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.ContractQuery do
+  @moduledoc """
+  全局经济 Hello56（切片 E4）：查询指定枢纽的可见合约列表与声望/费率/金库摘要。
+  scope: 0=all_visible, 1=public, 2=mine, 3=assigned_to_me。
+  """
+  @enforce_keys [:identity, :request_id, :hub_id, :scope]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.ContractView do
+  @moduledoc """
+  全局经济 Hello56（切片 E4）：指定枢纽的声望档位、有效费率、公会税、金库余额与可见合约快照。
+  standing_tier: 0=hostile, 1=unfriendly, 2=neutral, 3=amiable, 4=friendly, 5=honored。
+  """
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :hub_id,
+    :reputation_score,
+    :standing_tier,
+    :broker_fee_bps,
+    :sales_tax_bps,
+    :guild_tax_bps,
+    :hub_org_share_bps,
+    :hub_org_balance,
+    :guild_org_balance,
+    :contracts
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.ContractAction do
+  @moduledoc """
+  全局经济 Hello56（切片 E4b）：多物料打包合约上行操作。
+  action: 1=create, 2=accept, 3=cancel。
+  """
+  @enforce_keys [
+    :identity,
+    :request_id,
+    :hub_id,
+    :action,
+    :contract_id,
+    :assignee_cid,
+    :offer_currency,
+    :ask_currency,
+    :offer_assets,
+    :ask_assets,
+    :ttl_hours
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.ContractResult do
+  @moduledoc """
+  全局经济 Hello56（切片 E4b）：与 ContractAction/ContractQuery.request_id 关联的受理回执。
+  status: 0=ok, 1=rejected, 2=failed。
+  """
+  @enforce_keys [:identity, :request_id, :status, :reason, :contract_id, :balance, :world_seq]
   defstruct @enforce_keys
 end
