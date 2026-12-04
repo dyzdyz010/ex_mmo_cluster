@@ -3845,5 +3845,63 @@ defmodule NpcServer.MindCoreLiveWiringTest do
       assert is_map(persisted)
       assert persisted["tree"] == %{}
     end
+
+    test "LANE-1: 自发表思考触发（:review/:plan_empty/:stuck/:idle_gap）走 :background 车道，玩家/补槽触发（:stop_and_think/:slot_open）走 :interactive 车道" do
+      test_pid = self()
+
+      request_stub = fn endpoint, _body ->
+        send(test_pid, {:captured_outer_lane, endpoint.lane})
+
+        {:ok,
+         %{
+           "choices" => [
+             %{
+               "message" => %{"role" => "assistant", "content" => "ok"},
+               "finish_reason" => "stop"
+             }
+           ],
+           "usage" => %{"prompt_tokens" => 10, "completion_tokens" => 5}
+         }}
+      end
+
+      profile =
+        base_profile(%{
+          cid: 9711,
+          outer_endpoint: %{url: "http://stub.local", key: "k", model: "deepseek-chat"},
+          request: request_stub,
+          tier_fn: fn _root, _ctx -> 2 end,
+          jev_fn: fn :fact_stop, _ctx -> :stop_and_think end
+        })
+
+      obs = %{
+        world_time: %{day: 1, minute_of_day: 480},
+        self: %{entity_id: 9711, scene_id: 1, position: {14.0, 512.0, 17.0}},
+        entities: [],
+        balances: []
+      }
+
+      # 1) 冷启动 :review 属自发思考 -> 必须走 :background 车道，不与玩家对话抢 :interactive 池
+      state0 = Brain.MindCore.init(profile)
+      {_cmds, state1} = Brain.MindCore.handle_event({:observation, obs}, state0)
+      assert_receive {:captured_outer_lane, :background}, 1_000
+      assert_receive {:mind_core, _, {:outer_done, _}} = od1, 1_000
+      {_cmds, state2} = Brain.MindCore.handle_event(od1, state1)
+
+      # 2) 外来对话触发 :stop_and_think -> 必须走 :interactive 车道保障低延迟
+      heard =
+        {:heard,
+         %{
+           speaker_id: 8888,
+           speaker_name: "玩家",
+           conversation_id: 42,
+           turn: 1,
+           text: "石砚，在忙什么？"
+         }}
+
+      {_cmds, state3} = Brain.MindCore.handle_event(heard, state2)
+      assert_receive {:mind_core, _, {:jev, :fact_stop, _, :stop_and_think}} = jev_msg, 1_000
+      {_cmds, _state4} = Brain.MindCore.handle_event(jev_msg, state3)
+      assert_receive {:captured_outer_lane, :interactive}, 1_000
+    end
   end
 end

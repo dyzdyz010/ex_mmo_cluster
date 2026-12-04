@@ -256,3 +256,11 @@ flowchart LR
   - **WSL 验证证据（OTP 29.1.2 / Elixir 1.20.5）**：
     - `mix format --check-formatted` 通过、`MIX_ENV=test mix compile --warnings-as-errors` **0 警告**；MindCore + Registry 6 文件 **133/133 全绿**；
     - **30 游戏日 × 12 重载 NPC（每日 70 任务 + 35 日记，共 25,200 任务 / 12,600 日记）离线确定性稳态证明**：Day 2 → Day 7 → Day 14 → Day 30 单 NPC 规模完全走平：`nodes 139→140→140→140`、`frames 139→140→140→140`、`facts 120→120→120→120`、`diary 48→48→48→48（dropped=1,002）`、Prompt `7.82→7.97 KB`、JSON 快照 `139→144 KB`、`QueueView.compute/2` `0.40–0.61 ms`；仅 Day 1 履职的 `watch` 岗位至 Day 30 `last_acted_on` 仍完好，12,600 条 Hindsight 日记文档 ID 零碰撞。
+- **2026-12-04（10-NPC 并发实测 + HTTP/1 池与车道分流修复）**：
+  - **10-NPC 本地并发实测（`.demo/observe/npc-scale10-soak-20261204/`，WSL prod release + PG16 + Hindsight 0.10.3 + ACP `claude-sonnet-5-5-low` 8 workers，运行 133.3s 后于 Claude 配额护栏优雅收尾并 0 残留清理）**：
+    - **容量读数（验证青岚主机 `4600m app + 2048m hindsight` 充足余量）**：10 名 MindCore NPC 同时在线全程 `error_lines=0 / crashes=0 / slot_busy=0 / reason_10=0 / memory_recall_failed=0 / memory_retain_failed=0`；`voxim_spawn_fallback` 开局即现场救活 4/4 被遮挡出生点；BEAM RSS `485.0 → 548.1 MiB`（较 3 NPC 仅约 `+21 MiB/人`），10 库并发下 Hindsight 容器内存 `730.1 → 842.5 MiB / 2 GiB`；Jev `153/153`、slot `55/55`、tier `33/33`、inner `4/4` 全部零失败。
+    - **新暴露的多 NPC 并发瓶颈**：冷启动 10 名 NPC 并发 `:review` / `:plan_empty` 命中 `NpcServer.Http` HTTP/1 池上限 `8` 与 `:interactive` 2s `pool_timeout`，产生 16 次 `outer_failed(:pool_timeout)`（同池亦承载 Hindsight 5 路并行召回，多 NPC 下 8 连接明显偏紧）。
+  - **根因修复（先 RED 后 GREEN，42/42 全绿）**：
+    - `apps/npc_server/lib/npc_server/http.ex`：`@http1_pool_size` 由初值 `8` 调至 `32`（按需懒建连）并导出 `http1_pool_size/0` 作为唯一事实源（`npc_http_lanes_test.exs` 复用）；
+    - `apps/npc_server/lib/npc_server/brain/mind_core.ex`：新增 `outer_lane/1`，将自发后台规划触发（`:review`/`:plan_empty`/`:stuck`/`:idle_gap`）的表思考与前置召回分流至 `:background` 车道（30s `pool_timeout`），仅玩家来话/在途补槽（`:stop_and_think`/`:slot_open`）走 `:interactive` 车道（2s `pool_timeout`）；新增 `LANE-1`（`mind_core_live_wiring_test.exs`）；
+    - WSL Linux 验证：`mix format --check-formatted` 通过、`MIX_ENV=test mix compile --warnings-as-errors` 0 警告，`npc_http_lanes_test` + `mind_core_live_wiring_test` **42/42 全绿**。

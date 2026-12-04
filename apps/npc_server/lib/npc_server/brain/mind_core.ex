@@ -2041,11 +2041,13 @@ defmodule NpcServer.Brain.MindCore do
             {:error, {:spend_paused, pause_reason}, store, %{}}
 
           :ok ->
+            lane = outer_lane(reason)
+
             recalled =
               if skip_recall? do
                 []
               else
-                recall_opts = [lane: :interactive] ++ outer_recall_focus(store, reason, meta)
+                recall_opts = [lane: lane] ++ outer_recall_focus(store, reason, meta)
                 recall_for_thinking(profile, cid, store, obs, recall_opts)
               end
 
@@ -2087,6 +2089,7 @@ defmodule NpcServer.Brain.MindCore do
               now: now,
               profile: profile,
               cid: cid,
+              lane: lane,
               trigger: reason,
               check_spend: check_spend?,
               spend_fn: spend_fn,
@@ -2097,6 +2100,12 @@ defmodule NpcServer.Brain.MindCore do
         end
     end
   end
+
+  # 表思考出站车道分流（对齐 Finch 两车道架构与 2026-12-04 10-NPC 实测）：
+  # 仅玩家来话/在途补槽（:stop_and_think / :slot_open）走 :interactive（2s pool_timeout），
+  # 其余自发后台规划（:review / :plan_empty / :stuck / :idle_gap）走 :background（30s pool_timeout），避免抢占玩家交互连接池。
+  defp outer_lane(reason) when reason in [:stop_and_think, :slot_open], do: :interactive
+  defp outer_lane(_autonomous), do: :background
 
   # 表思考中性英文系统提示词（P-plain）：阐明心智分节、工具契约及“思考期仅规划不直接改世界”边界。
   defp outer_system_prompt do

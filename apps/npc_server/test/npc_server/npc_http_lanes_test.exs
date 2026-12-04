@@ -26,8 +26,8 @@ defmodule NpcServer.NpcHttpLanesTest do
 
   # 交互车道取连接的上限（决策稿 D-4 的原创初值）；断言留出调度余量。
   @interactive_pool_timeout_ms 2_000
-  # HTTP/1 池每条车道对一个主机的连接上限（同上）。
-  @http1_pool_size 8
+  # HTTP/1 池每条车道对一个主机的连接上限（直接读取 Http 唯一事实源）。
+  @http1_pool_size Http.http1_pool_size()
 
   test "T-0 两条车道对同一主机各自建池，同一车道复用自己的连接" do
     url = KeepAliveStub.start(fn _conn, :post, _path, _body -> {200, %{"ok" => true}} end)

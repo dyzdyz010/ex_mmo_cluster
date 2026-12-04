@@ -24,7 +24,7 @@ defmodule NpcServer.Http do
     2026-11-18 实测）。TLS 用 Mint 的缺省：校验对端与主机名，信任根在**建连时**取系统 CA（`:public_key.cacerts_get/0`），
     所以没有系统 CA 的环境只在真要连 https 时显式失败，不影响应用启动。endpoint 带 `cacertfile` 时（Voxim Gameplay
     Demo 的容器没有系统 CA，自带 CA 包）改信这个文件：同车道 HTTP/2 实例里按该路径打标签的池（见下）。
-  - `http` → HTTP/1 实例（每主机 `size` 8 条连接；Hindsight 与回环替身）。连接全忙时请求在 Finch 的取连接队列里
+  - `http` → HTTP/1 实例（每主机 `size` 32 条连接；Hindsight 与回环替身，2026-12-04 10-NPC 实测由初值 8 调至 32 以覆盖多 NPC 并行 5 路召回）。连接全忙时请求在 Finch 的取连接队列里
     显式排队，超过车道的 `pool_timeout` 返回 `{:error, :pool_timeout}`，那一笔从未发出。
 
   不在运行中给不同协议的池起配置：HTTP/2 池断线期间会按实例的 `:default` 重新找池，拿到 `:default` 的协议模块
@@ -107,8 +107,8 @@ defmodule NpcServer.Http do
     {:background, :http2} => NpcServer.Http.BackgroundHttp2
   }
 
-  # HTTP/1 池每主机的连接上限、HTTP/2 池的连接数（原创初值，决策稿 D-4）。
-  @http1_pool_size 8
+  # HTTP/1 池每主机的连接上限（2026-12-04 10-NPC 实测：每 NPC 召回最多并发 5 路 HTTP/1，由初值 8 调至 32，按需懒建连）、HTTP/2 池的连接数。
+  @http1_pool_size 32
   @http2_pool_count 1
 
   # Finch 在 HTTP/1 取连接超时时不返回错误而是抛出这条消息（finch 0.25.0 `Finch.HTTP1.Pool.request/6`）。
@@ -118,6 +118,10 @@ defmodule NpcServer.Http do
 
   # 排队时长在调用进程里的暂存键：Finch 的取连接与 telemetry 都在调用进程里执行（NimblePool 的 checkout 函数）。
   @queue_key {__MODULE__, :queue_ms}
+
+  @doc "返回 HTTP/1 车道每主机连接池上限（唯一事实源，供测试与诊断复用）。"
+  @spec http1_pool_size() :: pos_integer()
+  def http1_pool_size, do: @http1_pool_size
 
   @doc "起四个 Finch 实例（两条车道 × 两种协议）并挂上排队时长的 telemetry。"
   def start_link(_opts \\ []), do: Supervisor.start_link(__MODULE__, nil, name: __MODULE__)
