@@ -254,7 +254,10 @@ defmodule VoxelRegion.World do
         with {:ok, bytes, _header} <- source.read(source_state, level, region),
              {:ok, payload} <- Payload.decode(bytes),
              do: {:decoded, key, payload}
-      end, ordered: false, timeout: :infinity)
+      end,
+      ordered: false,
+      timeout: :infinity
+    )
     |> Enum.flat_map(fn
       {:ok, {:decoded, key, payload}} -> [{key, payload}]
       _ -> []
@@ -1756,6 +1759,9 @@ defmodule VoxelRegion.World do
     do: call({:material_snapshot, characters, cells, :summary}, from, state)
 
   defp call({:material_snapshot, characters, cells, detail}, _, state) do
+    # 只读体素采样（NPC look/survey/find_route）：与 :serve_item 同口径，查询结束后不把瞬时解码页永久滞留在 state.decoded。
+    decoded_before = state.decoded
+
     {occupancy, state} =
       Enum.map_reduce(cells, state, fn cell, s ->
         {:ok, {material, _}, s} = Canonical.cell_value(s, 0, cell)
@@ -1813,7 +1819,7 @@ defmodule VoxelRegion.World do
       probe_occupancy: occupancy
     }
 
-    {:reply, snapshot, state}
+    {:reply, snapshot, %{state | decoded: decoded_before}}
   end
 
   defp call({:simulation_snapshot, characters, box}, _, state) do

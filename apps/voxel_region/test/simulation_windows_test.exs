@@ -140,6 +140,23 @@ defmodule VoxelRegion.SimulationWindowsTest do
     await(fn -> World.simulation_windows(world).source_count == 0 end)
   end
 
+  test "P2-DEC-1: material_snapshot 只读体素查询结束后不向 World.decoded 永久泄漏解码页", %{
+    world: world
+  } do
+    before_decoded = map_size(:sys.get_state(world).decoded)
+
+    snap =
+      World.material_snapshot(world, [], [
+        {4, 4, 4},
+        {70, 4, 4},
+        {135, 4, 4},
+        {4, 4, 70}
+      ])
+
+    assert length(snap.probe_occupancy) == 4
+    assert map_size(:sys.get_state(world).decoded) == before_decoded
+  end
+
   defp owner_loop(parent) do
     receive do
       :stop ->

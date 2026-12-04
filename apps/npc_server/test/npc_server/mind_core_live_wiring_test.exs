@@ -3690,5 +3690,70 @@ defmodule NpcServer.MindCoreLiveWiringTest do
       refute Enum.any?(cmds, &(&1.verb == :say))
     end
 
+    test "P2-SUSP-1: 挂起帧在 Store 中被作废或结束后，finish_pump 自动回收 suspended_executors 防泄漏" do
+      now = %{day: 1, minute: 480}
+
+      profile =
+        base_profile(%{
+          cid: 9705,
+          tier_fn: fn _root, _ctx -> 2 end,
+          jev_fn: fn _kind, _ctx -> :carry_on end,
+          outer_fn: fn store, _reason, _meta, _ctx -> {:ok, store} end
+        })
+
+      store0 =
+        Store.new(experiences: G0.experiences())
+        |> Store.commit!(:boot, :set_boot, %{
+          known: "Terrace.",
+          designs: [],
+          needs: %{},
+          scene_id: "1",
+          regions: [],
+          roles: []
+        })
+        |> Store.commit!(:decide, :append_fact, %{
+          kind: :review,
+          text: "Reviewed.",
+          at: now,
+          data: %{"cause" => "cold_start", "day" => 1}
+        })
+        |> Store.commit!(:accept, :add_node, %{
+          id: "t1",
+          kind: :todo,
+          what: "Pause",
+          why: "test",
+          how: %{way: "daydream_or_rest"},
+          created_at: now
+        })
+        |> Store.commit!(:importance, :set_tier, %{node_id: "t1", tier: 2})
+        |> Store.commit!(:decide, :open_frame, %{
+          id: "f1",
+          node: "t1",
+          way: "daydream_or_rest",
+          way_version: 0,
+          params: [],
+          bound: %{},
+          started_at: now
+        })
+        |> Store.commit!(:decide, :void_frame, %{frame_id: "f1", updated_at: now})
+
+      state = %{
+        Brain.MindCore.init(profile)
+        | store: store0,
+          now: now,
+          loaded?: true,
+          suspended_executors: %{"f1" => %{stale: true}}
+      }
+
+      obs = %{
+        world_time: %{day: 1, minute_of_day: 481},
+        self: %{entity_id: 9705, scene_id: 1, position: {14.0, 512.0, 17.0}},
+        entities: [],
+        balances: []
+      }
+
+      {_cmds, next_state} = Brain.MindCore.handle_event({:observation, obs}, state)
+      assert next_state.suspended_executors == %{}
+    end
   end
 end

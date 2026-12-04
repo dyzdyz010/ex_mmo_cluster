@@ -55,7 +55,10 @@ defmodule VoxelRegion.GeneratedStore do
     kernel = Native.kernel_identity()
     true = String.starts_with?(kernel, kernel_name <> "+sha256:")
     materials = Map.fetch!(manifest, "materials")
-    true = materials != [] and materials == Enum.take(VoxelMaterialCatalog.table(), length(materials))
+
+    true =
+      materials != [] and materials == Enum.take(VoxelMaterialCatalog.table(), length(materials))
+
     identity = content_version(kernel, config)
 
     version =
@@ -68,6 +71,7 @@ defmodule VoxelRegion.GeneratedStore do
           <<value::64>> = Base.decode16!(pinned, case: :lower)
           value
       end
+
     world_dir = Path.join(root, hex(version))
     File.mkdir_p!(world_dir)
     ensure_tables()
@@ -124,6 +128,9 @@ defmodule VoxelRegion.GeneratedStore do
     end
   end
 
+  # 列边界缓存上限：覆盖常规近/远场探索列，防止多日长跑下 ETS 无上界累积。
+  @max_bounds_entries 16_384
+
   # 同一列的每个 region、预备任务与 World 读取都要分类；dirty NIF（L5 列数秒）只算一次，否则排满 dirty CPU。
   defp computed_bounds(store, level, {rx, rz}) do
     key = {store.world_dir, level, rx, rz}
@@ -134,7 +141,11 @@ defmodule VoxelRegion.GeneratedStore do
 
       [] ->
         bounds = Native.column_bounds(level, {rx, rz}, store.config)
-        :ets.insert(@bounds_table, {key, bounds})
+
+        if :ets.info(@bounds_table, :size) < @max_bounds_entries do
+          :ets.insert(@bounds_table, {key, bounds})
+        end
+
         bounds
     end
   end

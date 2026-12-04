@@ -939,9 +939,23 @@ defmodule NpcServer.Brain.MindCore do
 
   defp finish_pump(state) do
     state
+    |> prune_suspended_executors()
     |> persist_if_changed()
     |> schedule_next_timer()
     |> maybe_schedule_memory_retain(false)
+  end
+
+  # 回收已作废/终结/关闭的挂起执行器，避免长时间运行中 suspended_executors 残留无主 %Executor{}。
+  defp prune_suspended_executors(%{suspended_executors: susp} = state) when map_size(susp) == 0,
+    do: state
+
+  defp prune_suspended_executors(%{suspended_executors: susp, store: store} = state) do
+    kept =
+      Map.filter(susp, fn {fid, _exec} ->
+        Store.frame_state(store, fid) in [:suspended, :suspended_for_thinking]
+      end)
+
+    if map_size(kept) == map_size(susp), do: state, else: %{state | suspended_executors: kept}
   end
 
   defp has_sync_followup?(actions, state) do
