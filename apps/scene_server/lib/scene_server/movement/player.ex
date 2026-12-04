@@ -290,6 +290,9 @@ defmodule SceneServer.Movement.Player do
         # 动量切片 3c（C4）：静止结构单向载荷聚合器（%{{seq, n} => %{impulse_ns, support_ticks, max_approach_mps, hit_count}}）与上次刷新拍号。
         pending_structure_loads: %{},
         structure_load_flush_tick: 0,
+        # 动量切片 4：最近固定步的水体淹没比例与脚下表面响应分类（只读遥测）。
+        water_immersion: 0.0,
+        foot_surface_class: 0,
         action: nil,
         action_seq: 0,
         # 只持有本Player转交的施法/报价等待；World接纳和支付真值仍由原owner维护。
@@ -2722,7 +2725,7 @@ defmodule SceneServer.Movement.Player do
           next = from_pod(constrained, yaw)
 
           {_v_pre, impulse_dk, _fric_j, _cap_j, _dropped, _support_seq, _support_n,
-           _support_work_j} = energy
+           _support_work_j, water_immersion, foot_surface_class} = energy
 
           state = %{
             state
@@ -2736,7 +2739,9 @@ defmodule SceneServer.Movement.Player do
                 state.substitutions + if(selection in [:held, :neutral], do: 1, else: 0),
               movement_scales: retire_movement_scales(state.movement_scales, tick),
               pending_impulses: remaining_impulses,
-              updates: CollisionUpdates.retire_before(state.updates, tick)
+              updates: CollisionUpdates.retire_before(state.updates, tick),
+              water_immersion: water_immersion,
+              foot_surface_class: foot_surface_class
           }
 
           state =
@@ -2773,7 +2778,7 @@ defmodule SceneServer.Movement.Player do
   # Body.mechanical_wound/1 产伤；受伤或蓄势缓冲收势当拍立即发布 SpeedScale（I5、I4），不等 1 Hz body_tick。
   defp apply_movement_contacts(state, tick, revision, action_flags, result, contacts, energy) do
     {v_pre, _impulse_dk, _fric_j, safety_cap_removed_j, _dropped, _support_seq, _support_n,
-     _support_work_j} = energy
+     _support_work_j, water_immersion, _foot_surface_class} = energy
 
     {_pos, v_post, _grounded} = result
     pt = state.config.profile_tuple
@@ -2789,6 +2794,7 @@ defmodule SceneServer.Movement.Player do
         v_post: Tuple.to_list(v_post),
         contact_kind: :clamped_by_safety_cap,
         source: :kcc_effective_estimate,
+        water_immersion: water_immersion,
         dissipated_j: safety_cap_removed_j,
         body_depth: 0.0,
         life_before: Body.life(state.body),
@@ -2818,7 +2824,18 @@ defmodule SceneServer.Movement.Player do
               rep = Enum.max_by(group, &elem(&1, 3))
 
               {point, normal, _local_y, u_n, _u_t, impulse_n_ns, _dj, _kind, _walkable,
-               _struct_seq, _struct_n} = rep
+               surface_class, _struct_seq, _struct_n} = rep
+
+              # 同部位同拍合并多接触时按耗散能加权 surface_stop_m（单接触精确等于该 surface_class 的 d_surface）。
+              surface_stop_m =
+                if dissipated_j > 0.0 do
+                  Enum.reduce(group, 0.0, fn c, acc ->
+                    acc +
+                      elem(c, 6) * MmoContracts.VoxelMaterialCatalog.surface_stop_m(elem(c, 9))
+                  end) / dissipated_j
+                else
+                  MmoContracts.VoxelMaterialCatalog.surface_stop_m(surface_class)
+                end
 
               life_before = Body.life(acc_body)
 
@@ -2831,7 +2848,8 @@ defmodule SceneServer.Movement.Player do
                          dissipated_j: dissipated_j,
                          mass_kg: mass_kg,
                          contact_kind: :blunt,
-                         braced: braced
+                         braced: braced,
+                         surface_stop_m: surface_stop_m
                        }) do
                     nil ->
                       {acc_body, 0.0}
@@ -2860,6 +2878,9 @@ defmodule SceneServer.Movement.Player do
                 u_n: u_n,
                 impulse_n_ns: impulse_n_ns,
                 dissipated_j: dissipated_j,
+                surface_class: surface_class,
+                surface_stop_m: surface_stop_m,
+                water_immersion: water_immersion,
                 braced: part == :legs and braced,
                 body_depth: wound_depth,
                 life_before: life_before,
@@ -2920,8 +2941,8 @@ defmodule SceneServer.Movement.Player do
   # 动量切片 3c/4b（C4/C5）：从固定步接触、支撑与运动学正机械功事实聚合结构接触载荷；
   # 存在新鲜法向冲量或距上次汇报满 @structure_load_flush_interval_ticks（15 拍 / ~250 ms）即单向刷新到 World。
   defp accumulate_structure_loads(state, tick, contacts, energy) do
-    {_v_pre, _impulse_dk, _fric_j, _cap_j, _dropped, support_seq, support_n, support_work_j} =
-      energy
+    {_v_pre, _impulse_dk, _fric_j, _cap_j, _dropped, support_seq, support_n, support_work_j,
+     _water_immersion, _foot_surface_class} = energy
 
     work_mj = round(max(0.0, support_work_j * 1.0) * 1000.0)
 
@@ -2935,7 +2956,8 @@ defmodule SceneServer.Movement.Player do
 
     {loads, fresh_impact?, best_contact} =
       Enum.reduce(contacts, {state.pending_structure_loads, false, nil}, fn
-        {_p, _n, _ly, approach_mps, _t, impulse_n_ns, _dj, _kind, _walkable, seq, n},
+        {_p, _n, _ly, approach_mps, _t, impulse_n_ns, _dj, _kind, _walkable, _surface_class, seq,
+         n},
         {acc, hit?, best}
         when seq > 0 ->
           key = {seq, n}
@@ -3224,6 +3246,8 @@ defmodule SceneServer.Movement.Player do
       input_limit: input_limit,
       movement_apply_tick: movement_apply_tick,
       movement_speed: elem(state.config.profile_tuple, 2) * movement_factor,
+      water_immersion: state.water_immersion,
+      foot_surface_class: state.foot_surface_class,
       collision_revision: state.simulation_revision,
       pending_inputs: if(state.slots, do: map_size(state.slots.pending), else: 0),
       pending_spell_requests: map_size(state.spell_requests),

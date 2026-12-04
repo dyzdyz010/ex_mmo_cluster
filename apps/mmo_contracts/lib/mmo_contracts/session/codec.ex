@@ -11,7 +11,8 @@ defmodule MmoContracts.Session.Codec do
   #           与动量切片 Hello 50..53 全量线契约并存。
   # Hello 55：动量切片 4b（C5）——SessionStart 与 Transfer 尾部追加 timeline_origin_us:u64（+8 B BE）；
   #           SolidCollider / SolidOp（LE）扩展 motion_kind:u8（0=static 61 B / 1=linear 101 B / 2=revolute 141 B）。
-  @protocol_version 55
+  # Hello 56：动量切片 4——voxim-blocking-v3 纳入表面响应表与每材质 surface_class。
+  @protocol_version 56
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
   def protocol_version, do: @protocol_version

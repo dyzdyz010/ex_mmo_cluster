@@ -16,7 +16,7 @@ defmodule VoxelRegion.CollisionMaterialTest do
       {cx, cy, cz} = coord
       expected = for z <- 0..15, y <- 0..15, x <- 0..15, into: <<>> do
         material = Payload.material(p, Payload.local(p.region, {cx*16+x, cy*16+y, cz*16+z}))
-        <<if(Catalog.blocks_movement?(material), do: 1, else: 0)>>
+        <<Catalog.cell_code(material)>>
       end
       assert chunk.n == 16
       assert chunk.cells == expected
@@ -35,8 +35,8 @@ defmodule VoxelRegion.CollisionMaterialTest do
     assert chunk.scale_m == 0.125
     assert byte_size(chunk.cells) == 128**3
     expected = for {%{"id" => id}, slot} <- Enum.with_index(Catalog.table()), into: %{} do
-      {rem(slot, 8)+128*(rem(div(slot, 8), 8)+128*div(slot, 64)),
-       if(Catalog.blocks_movement?(id), do: 1, else: 0)}
+      {rem(slot, 8) + 128 * (rem(div(slot, 8), 8) + 128 * div(slot, 64)),
+       if(id == 21, do: Catalog.water_cell_code(1), else: Catalog.surface_class(id))}
     end
     for {index, value} <- expected, do: assert(:binary.at(chunk.cells, index) == value)
     assert Enum.sum(:binary.bin_to_list(chunk.cells)) == Enum.sum(Map.values(expected))

@@ -33,7 +33,7 @@ const MAX_LINEAR_SPEED_MPS: f64 = 60.0;
 const MAX_REVOLUTE_OMEGA_RAD_S: f64 = 20.0;
 const AXIS_UNIT_TOL: f64 = 1.0e-3;
 
-/// 接触事实精确 11-tuple（对应 ContactFact 字段顺序，末尾附带命中结构身份）。
+/// 接触事实精确 12-tuple（对应 ContactFact 字段顺序，含表面响应分类与命中结构身份）。
 #[derive(rustler::NifTuple)]
 struct ContactTuple {
     point: Triple,
@@ -45,11 +45,12 @@ struct ContactTuple {
     dissipated_j: f64,
     kind: u8,
     walkable: u8,
+    surface_class: u8,
     structure_seq: u64,
     structure_n: u32,
 }
 
-/// 步进能量、脚下支撑结构与运动学结构正机械功精确 8-tuple。
+/// 步进能量、脚下支撑结构、运动学结构正机械功、水体淹没与脚下表面分类精确 10-tuple。
 #[derive(rustler::NifTuple)]
 struct EnergyTuple {
     pre_contact_velocity: Triple,
@@ -60,6 +61,8 @@ struct EnergyTuple {
     support_structure_seq: u64,
     support_structure_n: u32,
     support_work_j: f64,
+    water_immersion: f64,
+    foot_surface_class: u8,
 }
 
 fn finite(x:f64)->NifResult<f64> { if x.is_finite() {Ok(x)} else {Err(Error::BadArg)} }
@@ -87,6 +90,7 @@ fn contact_tuple(c:ContactFact)->ContactTuple {
         dissipated_j: c.dissipated_j,
         kind: c.kind,
         walkable: c.walkable,
+        surface_class: c.surface_class,
         structure_seq: c.structure_seq,
         structure_n: c.structure_n,
     }
@@ -103,6 +107,8 @@ fn output_tuple(out:StepOutput)->(StateTuple,Vec<ContactTuple>,EnergyTuple) {
         support_structure_seq: out.support_structure_seq,
         support_structure_n: out.support_structure_n,
         support_work_j: out.support_work_j,
+        water_immersion: out.water_immersion,
+        foot_surface_class: out.foot_surface_class,
     };
     (tuple(out.state),contacts,energy)
 }
