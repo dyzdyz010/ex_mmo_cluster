@@ -505,7 +505,7 @@ defmodule NpcServer.MindCore.QueueView do
 
   # ---------------------------------------------------------------- F-8 卡住判定与去重
 
-  defp do_stuck_roots(store, _now_abs, memo) do
+  defp do_stuck_roots(store, now_abs, memo) do
     asked_by_root = reported_stuck_keys(store)
 
     store.tree
@@ -513,7 +513,7 @@ defmodule NpcServer.MindCore.QueueView do
     |> Enum.filter(&(&1.parent == nil))
     |> Enum.sort_by(& &1.order)
     |> Enum.flat_map(fn root ->
-      triggers = root_stuck_triggers(store, root.id, memo)
+      triggers = root_stuck_triggers(store, root.id, now_abs, memo)
       seen = Map.get(asked_by_root, root.id, MapSet.new())
 
       if triggers != [] and Enum.any?(triggers, &(not MapSet.member?(seen, trigger_key(&1)))) do
@@ -524,7 +524,7 @@ defmodule NpcServer.MindCore.QueueView do
     end)
   end
 
-  defp root_stuck_triggers(store, root_id, memo) do
+  defp root_stuck_triggers(store, root_id, now_abs, memo) do
     sub_nodes =
       store.tree
       |> Map.values()
@@ -534,20 +534,85 @@ defmodule NpcServer.MindCore.QueueView do
     statuses = Enum.map(sub_nodes, fn n -> {n.id, Map.fetch!(memo, n.id)} end)
 
     triggers =
-      for {nid, st} <- statuses, trigger_status?(st, memo) do
-        %{
-          id: nid,
-          state: st.state,
-          at: st.at,
-          reason: trigger_reason(st),
-          source: if(st.state == :upstream_failed, do: st.detail.source, else: nil)
-        }
-      end
+      Enum.flat_map(statuses, fn {nid, st} ->
+        cond do
+          trigger_status?(st, memo) ->
+            [
+              %{
+                id: nid,
+                state: st.state,
+                at: st.at,
+                reason: trigger_reason(st),
+                source: if(st.state == :upstream_failed, do: st.detail.source, else: nil)
+              }
+            ]
+
+          st.state == :no_way ->
+            # 无 how/calls 且无子目标的 :no_way 叶子，一旦前驱均已 done 且已到达可执行时间（进入 window 或无未来约束），
+            # 即以确定性 due_at 计入 F-8 卡住触发（复用 :stuck 去重与 2c 阻碍键，避免窗口期内静默空等）。
+            case no_way_due_at(store, nid, now_abs, memo) do
+              nil ->
+                []
+
+              due_at ->
+                [
+                  %{
+                    id: nid,
+                    state: :no_way,
+                    at: due_at,
+                    reason: "no_way",
+                    source: nil
+                  }
+                ]
+            end
+
+          true ->
+            []
+        end
+      end)
 
     if triggers != [] and Enum.all?(statuses, fn {_nid, st} -> st.state in @settled_states end) do
       triggers
     else
       []
+    end
+  end
+
+  # 计算 :no_way 叶子节点进入可执行时机的确定性时刻（不随 now 漂移，保证 :stuck 事实去重稳定）：
+  # 存在未 done 的 after 前驱或尚未到达 window.from / not_before 时返回 nil。
+  defp no_way_due_at(store, node_id, now_abs, memo) do
+    chain = Store.lineage(store, node_id)
+    after_ids = Enum.flat_map(chain, & &1.after)
+
+    all_after_done? =
+      Enum.all?(after_ids, fn pred_id ->
+        Map.fetch!(memo, pred_id).state == :done
+      end)
+
+    if all_after_done? and waits_until_abs(store, chain, now_abs) == nil do
+      created_abs = Store.to_game_minute(hd(chain).created_at)
+
+      win_froms =
+        for n <- chain, n.window != nil do
+          {from_abs, _to_abs} = Store.window_bounds(n.window)
+          from_abs
+        end
+
+      not_befores =
+        for n <- chain, nb = Map.get(store.not_before_planned, n.id), nb != nil do
+          Store.to_game_minute(nb)
+        end
+
+      after_done_ats =
+        for pred_id <- after_ids, pred_at = Map.fetch!(memo, pred_id).at, pred_at != nil do
+          Store.to_game_minute(pred_at)
+        end
+
+      [created_abs | win_froms ++ not_befores ++ after_done_ats]
+      |> Enum.max()
+      |> Store.from_game_minute()
+    else
+      nil
     end
   end
 

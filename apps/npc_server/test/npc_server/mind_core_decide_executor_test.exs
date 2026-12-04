@@ -1585,4 +1585,77 @@ defmodule NpcServer.MindCoreDecideExecutorTest do
       assert [{:start_frame, _fid2}] = actions_no_inner
     end
   end
+
+  describe "15. no_way 占位进入窗口或作为唯一活跃项时的 Decide 跃迁" do
+    test "NW-2: no_way 日程进入窗口立即发 :stuck（不干等至过期），且不阻塞其他就绪根（守 F-4）" do
+      day1_0700 = %{day: 1, minute: 7 * 60}
+      day1_0730 = %{day: 1, minute: 7 * 60 + 30}
+
+      # 复现林眺清晨场景：已完成早巡与 cold_start review，树上有 s1(07:30-09:00, no_way) 与 s3(19:30, waits_for_time)
+      store =
+        base_store()
+        |> Store.commit!(:decide, :append_fact, %{
+          kind: :review,
+          text: "cold start reviewed",
+          at: %{day: 1, minute: 6 * 60 + 10},
+          judged: true,
+          data: %{"cause" => "cold_start", "day" => 1}
+        })
+        |> Store.commit!(:accept, :add_node, %{
+          id: "s1",
+          kind: :schedule,
+          what: "Look in on neighbors",
+          why: "watch",
+          how: nil,
+          window: %{day: 1, from: 7 * 60 + 30, to: 9 * 60},
+          created_at: %{day: 1, minute: 6 * 60 + 10}
+        })
+        |> Store.commit!(:accept, :add_node, %{
+          id: "s3",
+          kind: :schedule,
+          what: "Evening rounds",
+          why: "watch",
+          how: %{way: "stay_a_while"},
+          window: %{day: 1, from: 19 * 60 + 30, to: 20 * 60 + 30},
+          created_at: %{day: 1, minute: 6 * 60 + 10}
+        })
+        |> Store.commit!(:importance, :set_tier, %{node_id: "s3", tier: 3})
+
+      # 07:00 未进 s1 窗口，不提前触发 stuck
+      assert {^store, []} = Decide.step(store, day1_0700, %{profile: @profile})
+
+      # 07:30 s1 进入窗口 -> 立即触发 :stuck（不再干等到 09:00 过期），且 awaiting_thought.root == "s1"
+      {store1, [{:request_outer, :stuck, %{root: "s1", triggers: [%{id: "s1", state: :no_way}]}}]} =
+        Decide.step(store, day1_0730, %{profile: @profile})
+
+      assert store1.awaiting_thought.reason == :stuck
+      assert store1.awaiting_thought.root == "s1"
+
+      # 表思考若未改树而结束，08:00 不再对同一 s1 重复触发 :stuck
+      {store2, []} = Decide.apply_outer_finished(store1, :ok, day1_0730)
+      assert {^store2, []} = Decide.step(store2, @day1_0800, %{profile: @profile})
+
+      # 若在 s1 卡住等待期间另有其他就绪根 c1，root != nil 绝不阻塞 c1 启动
+      {:ok, store_with_cmd, %{id: cid}} =
+        Accept.accept(
+          store1,
+          :outer,
+          "add_command",
+          %{
+            "what" => "Independent stop",
+            "why" => "other root",
+            "calls" => [%{"atom" => "stop", "args" => %{}}],
+            "after" => []
+          },
+          day1_0730,
+          @profile
+        )
+
+      store_with_cmd =
+        Store.commit!(store_with_cmd, :importance, :set_tier, %{node_id: cid, tier: 2})
+
+      {_store_next, [{:start_frame, _fid}]} =
+        Decide.step(store_with_cmd, day1_0730, %{profile: @profile})
+    end
+  end
 end

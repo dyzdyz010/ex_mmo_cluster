@@ -524,8 +524,12 @@ defmodule NpcServer.Brain.MindCore do
                     # 回顾或白天空档主动停笔且清除 awaiting_thought 后计划仍空时同样置 settled，避免紧接着多发冗余 :plan_empty。
                     {clear_outer_backoff(state), :if_empty}
 
-                  trigger_reason == :stuck and not progressed? ->
+                  trigger_reason == :stuck and not progressed? and truncated? ->
                     {enter_outer_backoff(state, :no_progress), :none}
+
+                  trigger_reason == :stuck and not progressed? ->
+                    # 卡住表思考主动停笔（非截断）且无计划进展时，若计划表空同时置 settled，防退避到期后滑落为冗余 :plan_empty。
+                    {enter_outer_backoff(state, :no_progress), :if_empty}
 
                   true ->
                     {clear_outer_backoff(%{state | plan_empty_settled_sig: nil}), :none}
@@ -1978,6 +1982,9 @@ defmodule NpcServer.Brain.MindCore do
                 reason == :idle_gap ->
                   mind_text <> "\n\n" <> format_idle_gap_trigger(meta, now)
 
+                reason == :stuck and is_map(meta) ->
+                  mind_text <> "\n\n" <> format_stuck_trigger(meta)
+
                 true ->
                   mind_text <> "\n\nTrigger: #{reason}"
               end
@@ -2019,7 +2026,7 @@ defmodule NpcServer.Brain.MindCore do
     - During thinking, do NOT execute world-changing actions directly; plan them instead. Only read-only queries (look, survey, inspect, query_balances, read_catalog, find_route, find_places, recall_memory) and say run immediately during thinking.
     - recall_memory: actively search your long-term episodic memory when something you see, hear, or think reminds you of past people, places, or promises (pass null for actor_id or place when not filtering).
     - add_concern / update_concern: maintain your self-chosen long-term directions, promises, or ongoing concerns (title and brief phase/context only — never steps, windows, or how). Fixed [duty: ...] items from boot cannot be modified or closed.
-    - add_plan_item: create a todo (window: null), a schedule item (use window only for time-bound activities; use after for ordering dependencies), or a subgoal (parent). Optionally pass for: "<duty_id or concern_id>" to link the item to a duty or active concern. Pass bindings: [] to let the runtime bind parameters, or [{"param": ..., "value": ...}] to pre-bind non-handle slots.
+    - add_plan_item: create a todo (window: null), a schedule item (use window only for time-bound activities; use after for ordering dependencies), or a subgoal (parent). Every leaf item needs how (or subgoals added under it) to run; leaving a leaf with how: null only creates an unexecutable no_way placeholder. Optionally pass for: "<duty_id or concern_id>" to link the item to a duty or active concern. Pass bindings: [] to let the runtime bind parameters, or [{"param": ..., "value": ...}] to pre-bind non-handle slots.
     - close_plan_item: close an item as done or given_up with a short note.
     - fill_slot: answer an open slot on a waiting plan item using pick ("v1".."vN") or direct values (never both). Runtime handle slots (target_handle, instance) are pick-only.
     - write_experience / retire_experience: author or retire reusable ways built from basic world actions, using {"$param": name} for parameters and {"$result": ref, "path": [...]} to pass step outputs.
@@ -2055,6 +2062,33 @@ defmodule NpcServer.Brain.MindCore do
   end
 
   defp format_idle_gap_trigger(_meta, _now), do: "Trigger: idle_gap"
+
+  defp format_stuck_trigger(%{root: root_id, triggers: triggers}) when is_list(triggers) do
+    details =
+      Enum.map_join(triggers, "; ", fn t ->
+        reason_part = if t.reason != nil, do: " (#{t.reason})", else: ""
+        "#{t.id}: #{t.state}#{reason_part}"
+      end)
+
+    no_way_ids =
+      triggers
+      |> Enum.filter(&(&1.state == :no_way))
+      |> Enum.map(& &1.id)
+
+    case no_way_ids do
+      [] ->
+        "Trigger: stuck — Plan root #{root_id} cannot proceed (#{details})."
+
+      ids ->
+        id_list = Enum.join(ids, ", ")
+
+        "Trigger: stuck — Plan root #{root_id} cannot proceed (#{details}). " <>
+          "Leaf item(s) #{id_list} have no way/calls and no subgoals (no_way), so they cannot execute as-is: " <>
+          "either add executable subgoals under them, replace them with an executable plan item/command, or close them with close_plan_item."
+    end
+  end
+
+  defp format_stuck_trigger(_meta), do: "Trigger: stuck"
 
   defp format_game_time(%{day: day, minute: minute}) do
     h = minute |> div(60) |> Integer.to_string() |> String.pad_leading(2, "0")
@@ -2181,22 +2215,43 @@ defmodule NpcServer.Brain.MindCore do
   defp fresh_store(profile) do
     base = Store.new(experiences: G0.experiences())
 
-    if Map.has_key?(profile, :boot) or Map.has_key?(profile, :known) or
-         Map.has_key?(profile, :designs) or Map.has_key?(profile, :regions) or
-         Map.has_key?(profile, :roles) do
-      boot =
-        Map.get(profile, :boot, %{})
-        |> Map.put_new(:known, Map.get(profile, :known, ""))
-        |> Map.put_new(:designs, Map.get(profile, :designs, []))
-        |> Map.put_new(:regions, Map.get(profile, :regions, []))
-        |> Map.put_new(:roles, Map.get(profile, :roles, []))
-        |> Map.put_new(:scene_id, Map.get(profile, :scene_id))
+    with_boot =
+      if Map.has_key?(profile, :boot) or Map.has_key?(profile, :known) or
+           Map.has_key?(profile, :designs) or Map.has_key?(profile, :regions) or
+           Map.has_key?(profile, :roles) do
+        boot =
+          Map.get(profile, :boot, %{})
+          |> Map.put_new(:known, Map.get(profile, :known, ""))
+          |> Map.put_new(:designs, Map.get(profile, :designs, []))
+          |> Map.put_new(:regions, Map.get(profile, :regions, []))
+          |> Map.put_new(:roles, Map.get(profile, :roles, []))
+          |> Map.put_new(:scene_id, Map.get(profile, :scene_id))
 
-      Store.commit!(base, :boot, :set_boot, boot)
-    else
-      base
-    end
+        Store.commit!(base, :boot, :set_boot, boot)
+      else
+        base
+      end
+
+    seed_initial_concerns(with_boot, Map.get(profile, :concerns, []))
   end
+
+  # 开局将角色注册声明的初始 concerns 经唯一合法写者 :accept 写入 Store.concerns，
+  # 具备与运行期 add_concern 完全一致的契约，NPC 仍可自由更新、结项、放弃或新增。
+  defp seed_initial_concerns(store, concerns) when is_list(concerns) and concerns != [] do
+    init_at = %{day: 1, minute: 0}
+
+    Enum.reduce(concerns, store, fn raw, acc ->
+      {:ok, spec} = Store.validate_initial_concern(raw)
+
+      payload =
+        %{title: spec.title, note: spec.note, status: spec.status, at: init_at}
+        |> then(fn p -> if spec.id != nil, do: Map.put(p, :id, spec.id), else: p end)
+
+      Store.commit!(acc, :accept, :add_concern, payload)
+    end)
+  end
+
+  defp seed_initial_concerns(store, _concerns), do: store
 
   defp resolve_memory_store(profile) do
     case Map.get(profile, :memory_store) do

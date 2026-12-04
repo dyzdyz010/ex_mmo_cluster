@@ -1,6 +1,11 @@
 # 当前会话接力：NPC 四层认知自驱与长期方向（2026-12-03）
 
 **当前停点（分支 `npc-life-20261111` + 同级 `../Voxim` `main`）**：
+- **本轮已完成**：**两项 MindCore 机制收口（`no_way` 占位阻塞收口 + 开局结构化初始 `concerns`）**：
+  - 生产改动：`apps/npc_server/lib/npc_server/mind_core/{queue_view.ex,store.ex}`、`apps/npc_server/lib/npc_server/{registry.ex,brain/mind_core.ex}`；
+  - 测试改动：`apps/npc_server/test/npc_server/{mind_core_store_queue_test.exs,mind_core_decide_executor_test.exs,mind_core_live_wiring_test.exs}`（新增 `NW-1`～`NW-3`、`IC-1`～`IC-2` 先 RED 后 GREEN）；
+  - WSL Linux 验证（OTP 29.1.2 / Elixir 1.20.5）：`mix format --check-formatted` 通过、`MIX_ENV=test mix compile --warnings-as-errors` **0 警告**；`npc_server` 全套 MindCore + Registry + Route/Body 共 15 文件 **200/200 全绿**（7 excluded）；
+  - WSL prod release 重建（`~/npc-mindcore-ue-20261202/voxim_server`）与 10 分钟清晨对照实跑（`.demo/observe/npc-noway-concerns-20261203/noway-concerns-short10m-{summary,result}.json`，`Day 939 06:09 → 10:11`）：`error_lines=0 / crashes=0 / move_rejected_stuck=0 / SpendBudget state=open / total_usd=$0.7311 / world_seq_delta=+172`；全村终态 `no_way=0`（石砚 `08:10` 现场触发 1 次 `:stuck(no_way)` 当场闭环），林眺工作占比 `28.6% → 71.4%`、最长空档 `127m → 38m`，林眺两条与柳莺一条初始 concerns 均 100% 履职并派生 `last_acted_on`（柳莺同步执行 2 帧 `daydream_or_rest` + `inner_log_daydream=2` 沉淀 `1,521` 字节 `understanding`）。全部隔离容器与服务端已清理。详情见 [2026-12-02-npc-autonomy-and-long-term-direction-decision.md](./2026-12-02-npc-autonomy-and-long-term-direction-decision.md)。
 - **已本地提交**：`ex_mmo_cluster-npc`（`5b964218` P0-1/P0-2/P0-3 + 2c、`20d45431` 1a + 1b + 2a/2b + 文档、`7bec38a3` P1 #1 白天空档转空边界 + 离线证伪 + 短场验收、`b519bd3c` 显式短发呆 `daydream_or_rest` + 受控 `:daydream` 里思考、`7feb957b` 合入 `master` Hello 56 + 1b/Slice 4b 运动核对齐）、`../Voxim`（`ba906cef` 1b 共享核/UE 锁步、`0085b04b` Slice 4b、`70156f91` Hello 56 合并与 kernel manifest 刷新、`92896f28` 联机验证记录）。
 - **本轮已完成（`7feb957b`）**：**主线 `master`（`9d5b7fd2`，Hello 56：动量 Slice 4b + 经济 E4 等）无损合入 `npc-life-20261111` + 1b/Slice 4b 运动核身份对齐**：
   - 合并与冲突解决（1a `body_admission`、1b `recover_geometry`/`embedded`、2a/2b/2c、P0-1/2/3、P1 #1、`daydream_or_rest` 与 MindCore 全量保留）：

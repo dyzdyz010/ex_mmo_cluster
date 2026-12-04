@@ -44,6 +44,18 @@ defmodule NpcServer.MindCore.Store do
   @exp_sources [:g0, :outer, :inner]
   @judgment_verdicts [:judged, :dropped]
   @role_allowed_keys MapSet.new([:id, :title, :description, "id", "title", "description"])
+  @concern_allowed_keys MapSet.new([
+                          :id,
+                          :title,
+                          :note,
+                          :phase,
+                          :status,
+                          "id",
+                          "title",
+                          "note",
+                          "phase",
+                          "status"
+                        ])
 
   @fact_writers %{
     outcome: :slot,
@@ -435,6 +447,69 @@ defmodule NpcServer.MindCore.Store do
   end
 
   def validate_boot_role(_other), do: {:error, :invalid_role}
+
+  @doc """
+  校验并规范化单条初始 concern 定义（`Registry` 与 `Store` 共享唯一真相源，拒绝执行字段）。
+
+  支持可选 `id`（省略则开局自动分配 `k1..`）、必填 `title`、可选 `note` 或 `phase`（二选一，
+  均规范化为 `Store.concerns` 的 `note` 栏）以及可选 `status`（缺省 `:active`，仅允许 `:active` / `:paused`）。
+  """
+  @spec validate_initial_concern(term()) :: {:ok, map()} | {:error, term()}
+  def validate_initial_concern(concern) when is_map(concern) do
+    bad_keys = Map.keys(concern) |> Enum.reject(&MapSet.member?(@concern_allowed_keys, &1))
+
+    has_note? = Map.has_key?(concern, :note) or Map.has_key?(concern, "note")
+    has_phase? = Map.has_key?(concern, :phase) or Map.has_key?(concern, "phase")
+
+    raw_id = Map.get(concern, :id, Map.get(concern, "id"))
+    title = Map.get(concern, :title, Map.get(concern, "title"))
+
+    raw_note =
+      if has_phase?,
+        do: Map.get(concern, :phase, Map.get(concern, "phase")),
+        else: Map.get(concern, :note, Map.get(concern, "note", ""))
+
+    raw_status = Map.get(concern, :status, Map.get(concern, "status", :active))
+
+    cond do
+      bad_keys != [] ->
+        {:error, {:invalid_concern_keys, bad_keys}}
+
+      has_note? and has_phase? ->
+        {:error, :ambiguous_concern_note_phase}
+
+      raw_id != nil and (not is_binary(raw_id) or not Regex.match?(@role_id_regex, raw_id)) ->
+        {:error, {:invalid_concern_id, raw_id}}
+
+      not is_binary(title) or String.trim(title) == "" or
+          String.length(title) > @max_direction_title_chars ->
+        {:error, :invalid_concern_title}
+
+      not is_binary(raw_note) or String.length(raw_note) > @max_direction_note_chars ->
+        {:error, :invalid_concern_note}
+
+      true ->
+        case normalize_initial_concern_status(raw_status) do
+          {:ok, status} ->
+            {:ok,
+             %{
+               id: raw_id,
+               title: String.trim(title),
+               note: String.trim(raw_note),
+               status: status
+             }}
+
+          {:error, _} = err ->
+            err
+        end
+    end
+  end
+
+  def validate_initial_concern(_other), do: {:error, :invalid_concern}
+
+  defp normalize_initial_concern_status(s) when s in [:active, "active"], do: {:ok, :active}
+  defp normalize_initial_concern_status(s) when s in [:paused, "paused"], do: {:ok, :paused}
+  defp normalize_initial_concern_status(other), do: {:error, {:invalid_concern_status, other}}
 
   @doc "返回 `boot.roles` 列表（写者 `:boot`，不可被表思考关闭）。"
   @spec boot_roles(t()) :: [map()]
@@ -1410,9 +1485,8 @@ defmodule NpcServer.MindCore.Store do
         {:error, {:concerns_limit_reached, @max_active_concerns}}
 
       true ->
-        with {:ok, at} <- fetch_time(payload, :at) do
-          {concern_id, new_seq} = allocate_concern_id(store)
-
+        with {:ok, at} <- fetch_time(payload, :at),
+             {:ok, concern_id, new_seq} <- resolve_concern_id(store, Map.get(payload, :id)) do
           entry = %{
             id: concern_id,
             title: trimmed_title,
@@ -1718,6 +1792,43 @@ defmodule NpcServer.MindCore.Store do
   end
 
   defp validate_boot_roles(_other), do: {:error, :invalid_boot_roles}
+
+  defp resolve_concern_id(store, nil) do
+    {id, new_seq} = allocate_concern_id(store)
+    {:ok, id, new_seq}
+  end
+
+  defp resolve_concern_id(store, explicit_id) when is_binary(explicit_id) do
+    cond do
+      not Regex.match?(@role_id_regex, explicit_id) ->
+        {:error, {:invalid_concern_id, explicit_id}}
+
+      direction_status(store, explicit_id) == :boot_role ->
+        {:error, {:concern_id_conflicts_with_role, explicit_id}}
+
+      Map.has_key?(store.concerns, explicit_id) ->
+        {:error, {:duplicate_concern_id, explicit_id}}
+
+      true ->
+        current = Map.get(store.seq, :concern, 0)
+
+        next_n =
+          case explicit_id do
+            "k" <> rest ->
+              case Integer.parse(rest) do
+                {n, ""} when n > current -> n
+                _ -> current
+              end
+
+            _ ->
+              current
+          end
+
+        {:ok, explicit_id, Map.put(store.seq, :concern, next_n)}
+    end
+  end
+
+  defp resolve_concern_id(_store, bad_id), do: {:error, {:invalid_concern_id, bad_id}}
 
   defp allocate_concern_id(store) do
     role_ids = store |> boot_roles() |> MapSet.new(& &1.id)

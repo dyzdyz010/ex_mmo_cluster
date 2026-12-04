@@ -344,6 +344,7 @@ defmodule NpcServer.Registry do
       do: raise(ArgumentError, "designs 必须是列表，收到 #{inspect(designs)}")
 
     roles = parse_mind_core_roles(Map.get(params, "roles", []))
+    concerns = parse_mind_core_concerns(Map.get(params, "concerns", []), roles)
 
     skills =
       case Map.fetch(params, "skills") do
@@ -376,6 +377,7 @@ defmodule NpcServer.Registry do
       known: known,
       designs: designs,
       roles: roles,
+      concerns: concerns,
       groups: nil,
       jev: jev_endpoint(),
       endpoint: outer_ep,
@@ -433,6 +435,42 @@ defmodule NpcServer.Registry do
 
   defp parse_mind_core_roles(other) do
     raise ArgumentError, "roles 必须是列表，收到 #{inspect(other)}"
+  end
+
+  defp parse_mind_core_concerns(list, roles) when is_list(list) do
+    if length(list) > Store.max_active_concerns() do
+      raise ArgumentError,
+            "concerns 条数超过上限 #{Store.max_active_concerns()}，收到 #{length(list)}"
+    end
+
+    role_ids = MapSet.new(roles, & &1.id)
+
+    {concerns, _seen} =
+      Enum.reduce(list, {[], MapSet.new()}, fn item, {acc, seen} ->
+        case Store.validate_initial_concern(item) do
+          {:ok, %{id: id} = concern} ->
+            cond do
+              id != nil and MapSet.member?(role_ids, id) ->
+                raise ArgumentError, "concerns 中的 id 与 roles 冲突：#{inspect(id)}"
+
+              id != nil and MapSet.member?(seen, id) ->
+                raise ArgumentError, "concerns 中存在重复的 id：#{inspect(id)}"
+
+              true ->
+                next_seen = if id != nil, do: MapSet.put(seen, id), else: seen
+                {[concern | acc], next_seen}
+            end
+
+          {:error, reason} ->
+            raise ArgumentError, "concerns 条目不合法：#{inspect(reason)}"
+        end
+      end)
+
+    Enum.reverse(concerns)
+  end
+
+  defp parse_mind_core_concerns(other, _roles) do
+    raise ArgumentError, "concerns 必须是列表，收到 #{inspect(other)}"
   end
 
   defp cadence("automatic"), do: :automatic

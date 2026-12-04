@@ -183,3 +183,21 @@ flowchart LR
       - 首次短发呆 `f8`（4 游戏分钟）结束后，林眺未陷入长发呆，立刻自然重入规划并执行 `t11`（`patrol_two_points` 沿 `x=28` 石标线巡看等石砚验收），完成后再进入二次短发呆 `f11`（5 游戏分钟），结束后距 `19:00` 晚巡 `70m` 由 `idle_gap` Jev 判 `wait` 平稳收尾；
       - `:daydream` 里思考严格遵守 U-17（仅沉淀理解、不改计划树），为林眺产出 **1,464 字节高质量 `understanding`**（复盘与柳莺/石砚合建并验线东路 `x=28` 石标线、主动将 `k1` 结项 `resolved`，并自行悟出白日小憩价值与邻里话题冷却 `topic_rate_limited` 并非真故障）。
     - **全局与三人表现**：`error_lines=0 / crashes=0 / move_rejected_stuck=0 / body_admission_rejected=1`（`1a` 再次现场拦下石砚自埋）、`world_seq_delta = +358`、全村互动对话 **`63` 句**、总花费 `$0.9457`（`product $0.5838 + hindsight $0.3618`、`SpendBudget state=open`）；三人 `>=180m` 空档全部清零（石砚工作 `90.5%` / 最长空档 `0m`，林眺工作 **`42.9%`** / 最长空档 **`63m`**，柳莺工作 **`42.9%`** / 最长空档 **`76m`**）。全部 Docker 容器与 release 已清理。
+- **2026-12-03（再续）**：**两项实跑收口（`no_way` 占位阻塞收口 + 开局结构化初始 `concerns`）实现、RED → GREEN 验证与 10 分钟清晨对照实跑完成**：
+  - **机制收口（零新状态、零新定时器、零硬编码时长阈值、严守单写者与正交性）**：
+    1. **`no_way` 占位阻塞收口**：
+       - 改动文件：`apps/npc_server/lib/npc_server/mind_core/queue_view.ex`、`apps/npc_server/lib/npc_server/brain/mind_core.ex`。
+       - 机制：`QueueView.root_stuck_triggers/4` 识别已到达可执行时机（全部祖先与自身 `after` 前驱已 `:done`，且无未到 `window.from`/`not_before`）的无 `how`/`calls`/无子目标 `:no_way` 叶子，计算与 `now` 无关的确定性 `due_at`（取 `created_at`、祖先/自身 `window.from`/`not_before` 与已 `:done` 前驱 `at` 的最大值），将其纳入既有 F-8 `stuck_roots` 触发（`state: :no_way, reason: "no_way"`）；复用既有 `QueueView.next_timer`（`:window_from`）、`:stuck` 事实跨分钟去重、F-4 `root != nil` 不阻塞他根与 2c `stuck_blocking_key` 外部事实门禁；`Brain.MindCore` 在 `:stuck` 主动停笔（非截断）且无进展时若 `plan_empty?` 为真同步置 `plan_empty_settled_sig`（防退避后滑落为冗余 `:plan_empty`），并在 `format_stuck_trigger/1` 明确指出 `:no_way` 叶子需补子目标、替换或关闭；有子目标的父容器节点（`:waits_for_steps`）保持原语义不受影响。
+    2. **开局结构化初始 `concerns`（去散文补丁）**：
+       - 改动文件：`apps/npc_server/lib/npc_server/mind_core/store.ex`、`apps/npc_server/lib/npc_server/registry.ex`、`apps/npc_server/lib/npc_server/brain/mind_core.ex`。
+       - 机制：`Store.validate_initial_concern/1` 作为唯一校验真相源（允许 `id`/`title`/`note`/`phase`/`status`，拒执行字段与 `note`+`phase` 同写、只允许 `:active`/`:paused`）；`Store.commit(:accept, :add_concern, ...)` 支持可选显式 `:id`（校验格式、防与 `boot.roles` 及已有 `concerns` 冲突并按需推进 `seq.concern`，仍严守 `:concerns` 仅 `:accept` 单写者）；`Registry.brain("mind_core", _)` 在注册信任边界解析并校验 `"concerns"`；`Brain.MindCore.fresh_store/1` 在写入 `boot` 后经 `:accept` 写入 `Store.concerns`（冷重启恢复持久化快照时不覆盖运行期修改），与运行期 `add_concern` 共享完全一致的渲染、派生 `last acted on:`、L2 `for:` 绑定与 `update_concern`（含 `resolved`/`dropped`）能力。
+  - **WSL 单测与编译验收（先 RED 后 GREEN）**：
+    - 新增 5 组最小证伪用例（`NW-1`/`IC-1` 于 `mind_core_store_queue_test.exs`、`NW-2` 于 `mind_core_decide_executor_test.exs`、`NW-3`/`IC-2` 于 `mind_core_live_wiring_test.exs`），改前精准 RED；
+    - 改后（WSL Linux，OTP 29.1.2 / Elixir 1.20.5）：`mix format --check-formatted` 通过、`MIX_ENV=test mix compile --warnings-as-errors` 0 警告，`npc_server` 全套 MindCore + Registry + Route/Body 共 15 文件 **200/200 全绿**（7 excluded）。
+  - **WSL prod release 重建与 10 分钟清晨对照实跑（`noway-concerns-short10m`，产物 `.demo/observe/npc-noway-concerns-20261203/{run_noway_concerns.py,noway-concerns-short10m-summary.json,noway-concerns-short10m-result.json,noway-concerns-short10m.log,noway-concerns-short10m-stdout.txt}`）**：
+    - 配置：重建 `~/npc-mindcore-ue-20261202/voxim_server`；同种子 `1337`、同台地、清晨 `Day 939 06:09 → 10:11`（4.0 游戏小时，604.1s 墙钟）；石砚锚点不变，林眺（去 `persona.personal` 爱好散文，改由 `concerns` 声明 `east_path_markers` + `terrace_edges_and_rest`）与柳莺（`concerns` 声明 `morning_upkeep_and_plaza`）采用结构化初始 concerns。
+    - 全局健康与花费：`error_lines=0 / crashes=0 / move_rejected_stuck=0 / move_rejected_start_embedded=0 / SpendBudget state=open`，**`world_seq_delta = +172`**（较前轮清晨 `+70` 提升 **2.45×**），自发对话 `38` 句，总花费 **`$0.7311`**（`product $0.5299 + hindsight $0.2011`，低于前轮清晨 `$0.7692`）。
+    - 两项机制线上实证：
+      1. **`no_way` 零残留与现场救场**：终态三人 `no_way` 节点全部清零（石砚 0 / 林眺 0 / 柳莺 0）；石砚 `08:10` 误建无 `how` 叶子 `t4` 时当场同分钟触发 `:stuck(no_way)`（`stuck_no_way_facts_count=1`）并立即闭环，0 空等、0 死循环；林眺工作占比从 **`28.6% → 71.4%`**，最长连续空档从 **`127m → 38m`**（`0` 次 `>=180m` 空档）；
+      2. **初始 `concerns` 100% 消费与履职派生**：林眺两条初始 concerns 均实际履职并派生 `last_acted_on`（`east_path_markers` 于 `10:08` 在东路外侧 `x=29, z=18/22/26` 垒成 3 座石路标；`terrace_edges_and_rest` 于 `08:35` 在广场陪伴柳莺）；柳莺围绕 `morning_upkeep_and_plaza` 工作占比 `95.2%`、最长空档 `0m`，并主动执行 2 帧 `daydream_or_rest`（`inner_log_daydream=2`，沉淀 `1,521` 字节 `understanding`）。
+    - 环境清理：全部隔离 PG/Hindsight Docker 容器与 release 进程已停止清理并复核 0 残留。

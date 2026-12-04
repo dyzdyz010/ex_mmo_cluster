@@ -17,7 +17,7 @@ defmodule NpcServer.MindCoreLiveWiringTest do
   use ExUnit.Case, async: false
 
   alias NpcServer.{Brain, NpcWorld, Secret}
-  alias NpcServer.MindCore.{Accept, Candidates, DeepSeek, Formats, G0, Store, WorldQuery}
+  alias NpcServer.MindCore.{Accept, Candidates, DeepSeek, Formats, G0, Render, Store, WorldQuery}
   alias VoxelRegion.World
 
   @moduletag :t0
@@ -2820,6 +2820,392 @@ defmodule NpcServer.MindCoreLiveWiringTest do
       assert state2.executor.node_id == t2
       refute_receive {:daydream_inner_called, _}, 150
       assert :counters.get(inner_calls, 1) == 1
+    end
+  end
+
+  describe "13. no_way 占位阻塞端到端收口与开局初始 concerns 注册闭环" do
+    test "NW-3: 孤立 no_way 叶子仅唤醒 1 次 :stuck（主动停笔/关旧建新同类均不死循环），补可执行子目标后立刻执行" do
+      test_pid = self()
+      now = %{day: 1, minute: 450}
+
+      obs = %{
+        self: %{entity_id: 9661, scene_id: 1, position: {25.5, 513.0, 21.5}},
+        world_seq: 10,
+        entities: [],
+        balances: [],
+        world_time: %{day: 1, minute_of_day: 450}
+      }
+
+      # 1) 孤立 no_way 叶子：表思考主动停笔不改树 -> 只唤醒 1 次 :stuck，且退避到期后既不重问 :stuck 也不滑落 :plan_empty
+      silent_calls = :counters.new(1, [:atomics])
+
+      silent_profile =
+        base_profile(%{
+          cid: 9661,
+          outer_retry_base_ms: 5,
+          outer_fn: fn store, reason, meta, _ctx ->
+            :counters.add(silent_calls, 1, 1)
+            send(test_pid, {:silent_outer, :counters.get(silent_calls, 1), reason, meta})
+            {:ok, store}
+          end
+        })
+
+      s1 = Brain.MindCore.init(silent_profile)
+
+      store1 =
+        s1.store
+        |> Store.commit!(:decide, :append_fact, %{
+          kind: :review,
+          text: "reviewed",
+          at: %{day: 1, minute: 369},
+          data: %{"cause" => "cold_start", "day" => 1}
+        })
+        |> Store.commit!(:accept, :add_node, %{
+          id: "t1",
+          kind: :todo,
+          what: "Placeholder without way",
+          why: "test",
+          how: nil,
+          created_at: now
+        })
+
+      s1 = %{s1 | store: store1, now: now}
+      {_cmds, s1} = Brain.MindCore.handle_event({:observation, obs}, s1)
+
+      assert_receive {:silent_outer, 1, :stuck, %{root: "t1", triggers: [%{state: :no_way}]}},
+                     1_000
+
+      assert_receive {:mind_core, _, {:outer_done, _}} = done1, 1_000
+      {_cmds, s1} = Brain.MindCore.handle_event(done1, s1)
+      assert Brain.MindCore.observe(s1).plan_empty_suppressed? == true
+
+      # 退避定时器到期后再喂观测，不得发起第二次 outer（0 次重复 :stuck，0 次冗余 :plan_empty）
+      assert_receive {:mind_core_timer, {:outer_retry, _}} = retry_msg, 500
+      {_cmds, s1} = Brain.MindCore.handle_event(retry_msg, s1)
+      {_cmds, _s1} = Brain.MindCore.handle_event({:observation, obs}, s1)
+      refute_receive {:silent_outer, 2, _, _}, 100
+      assert :counters.get(silent_calls, 1) == 1
+
+      # 2) 关旧建新另一条同样无 how 的 no_way todo（无外部进展）-> 2c 阻碍键直接拦截，绝不死循环
+      churn_calls = :counters.new(1, [:atomics])
+
+      churn_profile =
+        base_profile(%{
+          cid: 9662,
+          outer_fn: fn store, reason, meta, ctx ->
+            :counters.add(churn_calls, 1, 1)
+            send(test_pid, {:churn_outer, :counters.get(churn_calls, 1), reason})
+
+            {:ok, closed_s, _} =
+              Accept.accept(
+                store,
+                :outer,
+                "close_plan_item",
+                %{"item" => meta.root, "outcome" => "given_up", "note" => "replace"},
+                ctx.now,
+                ctx.profile
+              )
+
+            {:ok, next_s, _} =
+              Accept.accept(
+                closed_s,
+                :outer,
+                "add_plan_item",
+                %{
+                  "what" => "Another no_way placeholder",
+                  "why" => "still forgot how",
+                  "how" => nil,
+                  "bindings" => [],
+                  "window" => nil,
+                  "not_before" => nil,
+                  "parent" => nil,
+                  "after" => []
+                },
+                ctx.now,
+                ctx.profile
+              )
+
+            {:ok, next_s}
+          end
+        })
+
+      s2 = Brain.MindCore.init(churn_profile)
+      s2 = %{s2 | store: store1, now: now}
+      obs2 = %{obs | self: %{entity_id: 9662, scene_id: 1, position: {25.5, 513.0, 21.5}}}
+      {_cmds, s2} = Brain.MindCore.handle_event({:observation, obs2}, s2)
+      assert_receive {:churn_outer, 1, :stuck}, 1_000
+      assert_receive {:mind_core, _, {:outer_done, _}} = done2, 1_000
+      {_cmds, s2} = Brain.MindCore.handle_event(done2, s2)
+      {_cmds, _s2} = Brain.MindCore.handle_event({:observation, obs2}, s2)
+      refute_receive {:churn_outer, 2, _}, 100
+      assert :counters.get(churn_calls, 1) == 1
+
+      # 3) 正向闭环：表思考为进入窗口的 s1(no_way) 补上可执行子目标后，立刻评档并派出 Body 命令
+      fix_profile =
+        base_profile(%{
+          cid: 9663,
+          tier_fn: fn _root, _ctx -> 3 end,
+          outer_fn: fn store, :stuck, %{root: "s1"}, ctx ->
+            {:ok, next_s, _} =
+              Accept.accept(
+                store,
+                :outer,
+                "add_plan_item",
+                %{
+                  "what" => "Walk to plaza to greet neighbors",
+                  "why" => "make s1 executable",
+                  "how" => %{"way" => "move_to"},
+                  "bindings" => [
+                    %{"param" => "x", "value" => 19.0},
+                    %{"param" => "z", "value" => 21.0},
+                    %{"param" => "y", "value" => nil}
+                  ],
+                  "window" => nil,
+                  "not_before" => nil,
+                  "parent" => "s1",
+                  "after" => []
+                },
+                ctx.now,
+                ctx.profile
+              )
+
+            {:ok, next_s}
+          end
+        })
+
+      s3 = Brain.MindCore.init(fix_profile)
+
+      store3 =
+        s3.store
+        |> Store.commit!(:decide, :append_fact, %{
+          kind: :review,
+          text: "reviewed",
+          at: %{day: 1, minute: 369},
+          data: %{"cause" => "cold_start", "day" => 1}
+        })
+        |> Store.commit!(:accept, :add_node, %{
+          id: "s1",
+          kind: :schedule,
+          what: "Look in on neighbors",
+          why: "watch",
+          how: nil,
+          window: %{day: 1, from: 450, to: 540},
+          created_at: %{day: 1, minute: 369}
+        })
+
+      s3 = %{s3 | store: store3, now: now}
+      obs3 = %{obs | self: %{entity_id: 9663, scene_id: 1, position: {25.5, 513.0, 21.5}}}
+      {_cmds, s3} = Brain.MindCore.handle_event({:observation, obs3}, s3)
+      assert_receive {:mind_core, _, {:outer_done, _}} = done3, 1_000
+      {_cmds, s3} = Brain.MindCore.handle_event(done3, s3)
+      assert_receive {:mind_core, _, {:tier, "s1", 3}} = tier3, 1_000
+      {cmds, _s3} = Brain.MindCore.handle_event(tier3, s3)
+      assert [%{verb: :move_to, position: {19.0, 21.0}}] = cmds
+    end
+
+    test "IC-2: Registry 校验并注入初始 concerns -> fresh_store 写入 Store.concerns -> 渲染/派生 last_acted/自由更新与冷重启保持" do
+      env = %{
+        "TYPESAFE_API_URL" => "http://127.0.0.1:9/jev",
+        "TYPESAFE_API_KEY" => "test-key",
+        "TYPESAFE_MODEL" => "jev-test",
+        "NPC_MIND_CORE_URL" => "http://127.0.0.1:9/chat/completions",
+        "NPC_MIND_CORE_KEY" => "test-key",
+        "NPC_MIND_CORE_MODEL" => "deepseek-flash"
+      }
+
+      previous = Map.new(env, fn {k, _} -> {k, System.get_env(k)} end)
+      for {k, v} <- env, do: System.put_env(k, v)
+
+      try do
+        lintiao_params = %{
+          "who" => "林眺 (Lin Tiao), terrace watchman",
+          "persona" => %{
+            "traits" => %{"responsible" => 9, "orderly" => 8},
+            "personal" => "Terrace watchman who keeps a steady rhythm."
+          },
+          "tools" => %{"1" => "Pickaxe"},
+          "roles" => [
+            %{
+              "id" => "terrace_watch",
+              "title" => "Terrace watchman",
+              "description" => "Keep the terrace perimeter and east path safe."
+            }
+          ],
+          "concerns" => [
+            %{
+              "id" => "east_path_markers",
+              "title" => "Stack small stone trail markers along the east path",
+              "phase" => "Off-duty pastime: gather stone and place cairns at bends.",
+              "status" => "active"
+            },
+            %{
+              "title" => "Explore north slope and unwind at the plaza",
+              "note" => "Off-duty strolls and short plaza breaks."
+            }
+          ]
+        }
+
+        # 边界拒绝：含执行字段、与 roles 重 id、同列表重 id、超上限
+        assert_raise ArgumentError, fn ->
+          NpcServer.Registry.brain(
+            "mind_core",
+            Map.put(lintiao_params, "concerns", [
+              %{"title" => "Illegal", "how" => %{"way" => "travel"}}
+            ])
+          )
+        end
+
+        assert_raise ArgumentError, fn ->
+          NpcServer.Registry.brain(
+            "mind_core",
+            Map.put(lintiao_params, "concerns", [
+              %{"id" => "terrace_watch", "title" => "Conflict with boot role"}
+            ])
+          )
+        end
+
+        assert_raise ArgumentError, fn ->
+          NpcServer.Registry.brain(
+            "mind_core",
+            Map.put(lintiao_params, "concerns", [
+              %{"id" => "dup_c", "title" => "A"},
+              %{"id" => "dup_c", "title" => "B"}
+            ])
+          )
+        end
+
+        assert_raise ArgumentError, fn ->
+          too_many = for i <- 1..9, do: %{"title" => "Concern #{i}"}
+          NpcServer.Registry.brain("mind_core", Map.put(lintiao_params, "concerns", too_many))
+        end
+
+        # 合法解析并经 Brain.MindCore.init/1 写入 Store.concerns
+        {Brain.MindCore, parsed_profile} = NpcServer.Registry.brain("mind_core", lintiao_params)
+        assert length(parsed_profile.concerns) == 2
+
+        mem_agent = start_supervised!({Agent, fn -> %{} end})
+        now = %{day: 1, minute: 480}
+
+        state =
+          parsed_profile
+          |> Map.merge(%{
+            cid: 9668,
+            memory_store: mem_agent,
+            outer_fn: fn store, _reason, _meta, ctx ->
+              # 1) NPC 可把计划项挂在初始 concern 上
+              {:ok, s1, %{id: _cmd_id}} =
+                Accept.accept(
+                  store,
+                  :outer,
+                  "add_command",
+                  %{
+                    "what" => "Check east path bend",
+                    "why" => "plan marker",
+                    "for" => "east_path_markers",
+                    "calls" => [%{"atom" => "stop", "args" => %{}}]
+                  },
+                  ctx.now,
+                  ctx.profile
+                )
+
+              # 2) NPC 可自由 update_concern（含 resolved）并新增新 concern
+              {:ok, s2, _} =
+                Accept.accept(
+                  s1,
+                  :outer,
+                  "update_concern",
+                  %{
+                    "id" => "east_path_markers",
+                    "status" => "resolved",
+                    "note" => "Placed all three cairns."
+                  },
+                  ctx.now,
+                  ctx.profile
+                )
+
+              {:ok, s3, %{id: _new_id}} =
+                Accept.accept(
+                  s2,
+                  :outer,
+                  "add_concern",
+                  %{"title" => "Help Shi Yan inspect bench", "note" => "Promised today"},
+                  ctx.now,
+                  ctx.profile
+                )
+
+              {:ok, s3}
+            end
+          })
+          |> Brain.MindCore.init()
+
+        assert Map.has_key?(state.store.concerns, "east_path_markers")
+        assert Map.has_key?(state.store.concerns, "k1")
+        assert Brain.MindCore.observe(state).store.roles == 1
+        assert Brain.MindCore.observe(state).store.concerns == 2
+
+        # 渲染视图含初始 concerns，且支持纯派生 last acted on
+        rendered_before = Render.mind(state.store, %{cid: 9668}, now, profile: parsed_profile)
+        assert rendered_before =~ "[duty: terrace_watch]"
+        assert rendered_before =~ "[concern: east_path_markers, active]"
+        assert rendered_before =~ "last acted on: never"
+
+        # 绑定节点运行完成后无需新栏即派生 last acted on
+        {:ok, s_for, %{id: tid}} =
+          Accept.accept(
+            state.store,
+            :outer,
+            "add_command",
+            %{
+              "what" => "Place east stone marker",
+              "why" => "hobby",
+              "for" => "east_path_markers",
+              "calls" => [%{"atom" => "stop", "args" => %{}}]
+            },
+            now,
+            parsed_profile
+          )
+
+        s_ran =
+          Store.commit!(s_for, :slot, :set_last_run, %{
+            node_id: tid,
+            frame_id: "f_m1",
+            status: :completed,
+            reason: nil,
+            at: now
+          })
+
+        rendered_after = Render.mind(s_ran, %{cid: 9668}, now, profile: parsed_profile)
+
+        assert rendered_after =~
+                 "last acted on: Day 1 08:00 (completed: \"Place east stone marker\")"
+
+        # 触发运行期表思考：NPC 把初始 east_path_markers 标为 resolved 并新增 k2
+        obs = %{
+          self: %{entity_id: 9668, scene_id: 1, position: {25.5, 513.0, 21.5}},
+          entities: [],
+          balances: [],
+          world_time: %{day: 1, minute_of_day: 480}
+        }
+
+        {_cmds, state} = Brain.MindCore.handle_event({:observation, obs}, state)
+        assert_receive {:mind_core, _, {:outer_done, _}} = done_msg, 1_000
+        {_cmds, state} = Brain.MindCore.handle_event(done_msg, state)
+
+        assert state.store.concerns["east_path_markers"].status == :resolved
+        assert Map.has_key?(state.store.concerns, "k2")
+        assert Brain.MindCore.observe(state).store.concerns == 2
+
+        # 冷重启从持久化恢复：保留 NPC 运行期修改，绝不把已 resolved 的初始 concern 复活成 active
+        restarted =
+          Brain.MindCore.init(Map.merge(parsed_profile, %{cid: 9668, memory_store: mem_agent}))
+
+        assert restarted.store.concerns["east_path_markers"].status == :resolved
+        assert Map.has_key?(restarted.store.concerns, "k2")
+      after
+        for {k, old} <- previous do
+          if old, do: System.put_env(k, old), else: System.delete_env(k)
+        end
+      end
     end
   end
 end

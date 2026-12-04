@@ -1127,4 +1127,170 @@ defmodule NpcServer.MindCoreStoreQueueTest do
       assert restored.awaiting_thought.reason == :idle_gap
     end
   end
+
+  describe "no_way 占位阻塞收口与初始 concerns 契约" do
+    test "NW-1: no_way 叶子在进入窗口或无约束时进入 stuck_roots 且确定性去重；未到点/未完前驱/父容器不触发" do
+      day1_0700 = %{day: 1, minute: 7 * 60}
+      day1_0730 = %{day: 1, minute: 7 * 60 + 30}
+      day1_0830 = %{day: 1, minute: 8 * 60 + 30}
+
+      # 1. 带 window (07:30-09:00) 的 no_way 叶子 s1：07:00 未进窗口不触发；07:30 进入窗口立刻触发且 at 为确定性 07:30
+      store_sched =
+        Store.new()
+        |> add_schedule(%{
+          id: "s1",
+          what: "Look in on neighbors",
+          how: nil,
+          window: %{day: 1, from: 7 * 60 + 30, to: 9 * 60},
+          created_at: %{day: 1, minute: 6 * 60 + 10}
+        })
+
+      assert QueueView.stuck_roots(store_sched, day1_0700) == []
+
+      assert [
+               %{
+                 root: "s1",
+                 triggers: [%{id: "s1", state: :no_way, at: ^day1_0730, reason: "no_way"}]
+               }
+             ] = QueueView.stuck_roots(store_sched, day1_0730)
+
+      # 写入 :stuck 事实后，即便时间推进到 08:30（仍在窗内），因 due_at 确定为 07:30，跨分钟严格去重不重复触发
+      store_reported =
+        Store.commit!(store_sched, :decide, :append_fact, %{
+          kind: :stuck,
+          text: "Plan root s1 is stuck (1 trigger(s)).",
+          at: day1_0730,
+          data: %{
+            "root" => "s1",
+            "ends" => [
+              %{
+                "id" => "s1",
+                "state" => "no_way",
+                "at" => %{"day" => 1, "minute" => 7 * 60 + 30},
+                "reason" => "no_way"
+              }
+            ]
+          }
+        })
+
+      assert QueueView.stuck_roots(store_reported, day1_0830) == []
+
+      # 2. 有未完成 after 前驱的 no_way 叶子不提前触发；前驱 :done 后立即触发且 at 为确定性前驱完成时刻
+      store_after =
+        Store.new()
+        |> add_todo(%{id: "t1", created_at: day1_0700})
+        |> rate("t1", 2)
+        |> add_todo(%{id: "t2", how: nil, after: ["t1"], created_at: day1_0700})
+
+      assert QueueView.stuck_roots(store_after, day1_0730) == []
+
+      store_after_done =
+        Store.commit!(store_after, :slot, :set_last_run, %{
+          node_id: "t1",
+          frame_id: "f1",
+          status: :completed,
+          reason: nil,
+          at: day1_0730
+        })
+
+      assert [
+               %{
+                 root: "t2",
+                 triggers: [%{id: "t2", state: :no_way, at: ^day1_0730, reason: "no_way"}]
+               }
+             ] = QueueView.stuck_roots(store_after_done, day1_0830)
+
+      # 3. 保留有子目标的父容器节点（:waits_for_steps）正常语义，绝不误判为 no_way 卡住
+      store_parent =
+        Store.new()
+        |> add_todo(%{id: "p1", how: nil, created_at: day1_0700})
+        |> rate("p1", 2)
+        |> add_todo(%{id: "g1", kind: :subgoal, parent: "p1", created_at: day1_0700})
+
+      assert QueueView.item_status(store_parent, "p1", day1_0830).state == :waits_for_steps
+      assert QueueView.stuck_roots(store_parent, day1_0830) == []
+    end
+
+    test "IC-1: Store.validate_initial_concern 与显式 id :add_concern 守住防冲突/拒执行字段/单写者与 JSON 往返" do
+      # 合法初始 concern（支持 phase 归入 note，支持可选 id 与 status）
+      assert {:ok,
+              %{
+                id: "east_path_markers",
+                title: "Stack stone trail markers",
+                note: "Place simple cairns along east bends",
+                status: :active
+              }} =
+               Store.validate_initial_concern(%{
+                 "id" => "east_path_markers",
+                 "title" => "Stack stone trail markers",
+                 "phase" => "Place simple cairns along east bends",
+                 "status" => "active"
+               })
+
+      # 拒绝执行字段、同时给 note 与 phase、非法状态、非活跃态
+      assert {:error, {:invalid_concern_keys, _}} =
+               Store.validate_initial_concern(%{"title" => "Bad", "how" => %{"way" => "travel"}})
+
+      assert {:error, :ambiguous_concern_note_phase} =
+               Store.validate_initial_concern(%{
+                 "title" => "Both",
+                 "note" => "a",
+                 "phase" => "b"
+               })
+
+      assert {:error, {:invalid_concern_status, "resolved"}} =
+               Store.validate_initial_concern(%{"title" => "Done", "status" => "resolved"})
+
+      store =
+        Store.new()
+        |> Store.commit!(:boot, :set_boot, %{
+          known: "Terrace",
+          designs: [],
+          needs: %{},
+          scene_id: 1,
+          regions: [],
+          roles: [%{id: "terrace_watch", title: "Watchman", description: "Patrol"}]
+        })
+
+      # 与 boot.roles 重 id 必须拒绝
+      assert {:error, {:concern_id_conflicts_with_role, "terrace_watch"}} =
+               Store.commit(store, :accept, :add_concern, %{
+                 id: "terrace_watch",
+                 title: "Collision",
+                 note: "",
+                 at: @day1_0800
+               })
+
+      # 显式 id 合法提交、重名被拒、后续自动分配 k1 正常推进且 JSON 往返无损
+      store1 =
+        Store.commit!(store, :accept, :add_concern, %{
+          id: "east_path_markers",
+          title: "Stack stone trail markers",
+          note: "Early scouting",
+          status: :active,
+          at: @day1_0800
+        })
+
+      assert {:error, {:duplicate_concern_id, "east_path_markers"}} =
+               Store.commit(store1, :accept, :add_concern, %{
+                 id: "east_path_markers",
+                 title: "Dup",
+                 note: "",
+                 at: @day1_0800
+               })
+
+      store2 =
+        Store.commit!(store1, :accept, :add_concern, %{
+          title: "Self-added concern",
+          note: "Later",
+          at: @day1_0900
+        })
+
+      assert Map.has_key?(store2.concerns, "east_path_markers")
+      assert Map.has_key?(store2.concerns, "k1")
+
+      encoded = store2 |> Store.to_map() |> Jason.encode!() |> Jason.decode!()
+      assert {:ok, ^store2} = Store.from_map(encoded)
+    end
+  end
 end
