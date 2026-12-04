@@ -127,12 +127,13 @@ defmodule NpcServer.MindCore.QueueView do
   def compute(%Store{} = store, now) do
     norm_now = Store.normalize_time(now)
     now_abs = Store.to_game_minute(norm_now)
-    memo = compute_all_statuses(store, now_abs)
+    index = build_index(store)
+    memo = compute_all_statuses(store, now_abs, index)
 
     unjudged = Store.unjudged_facts(store)
-    held_roots = held_roots(store)
-    active = Store.active_frame(store)
-    ready_items = ordered_ready_items(store, memo)
+    held_roots = index.thinking_by_root |> Map.keys() |> Enum.sort()
+    active = index.active
+    ready_items = ordered_ready_items(store, memo, index)
 
     open_statuses =
       store.tree
@@ -170,7 +171,7 @@ defmodule NpcServer.MindCore.QueueView do
       ready_items: ready_items,
       head: head,
       statuses: open_statuses,
-      stuck_roots: do_stuck_roots(store, now_abs, memo),
+      stuck_roots: do_stuck_roots(store, now_abs, memo, index),
       plan_empty?: plan_empty?,
       idle_gap_next: idle_gap_next,
       next_timer: do_next_timer(store, now_abs, memo)
@@ -181,7 +182,8 @@ defmodule NpcServer.MindCore.QueueView do
   @spec item_status(Store.t(), String.t(), map()) :: item_status()
   def item_status(%Store{} = store, node_id, now) do
     now_abs = Store.to_game_minute(now)
-    {status, _memo} = resolve_status(store, node_id, now_abs, %{})
+    index = build_index(store)
+    {status, _memo} = resolve_status(store, node_id, now_abs, %{}, index)
     status
   end
 
@@ -193,8 +195,9 @@ defmodule NpcServer.MindCore.QueueView do
   @spec stuck_roots(Store.t(), map()) :: [map()]
   def stuck_roots(%Store{} = store, now) do
     now_abs = Store.to_game_minute(now)
-    memo = compute_all_statuses(store, now_abs)
-    do_stuck_roots(store, now_abs, memo)
+    index = build_index(store)
+    memo = compute_all_statuses(store, now_abs, index)
+    do_stuck_roots(store, now_abs, memo, index)
   end
 
   @doc """
@@ -204,28 +207,29 @@ defmodule NpcServer.MindCore.QueueView do
   @spec next_timer(Store.t(), map()) :: timer() | nil
   def next_timer(%Store{} = store, now) do
     now_abs = Store.to_game_minute(now)
-    memo = compute_all_statuses(store, now_abs)
+    index = build_index(store)
+    memo = compute_all_statuses(store, now_abs, index)
     do_next_timer(store, now_abs, memo)
   end
 
   # ---------------------------------------------------------------- F-7 状态机核心
 
-  defp compute_all_statuses(store, now_abs) do
+  defp compute_all_statuses(store, now_abs, index) do
     Enum.reduce(Map.keys(store.tree), %{}, fn nid, memo ->
-      {_st, next_memo} = resolve_status(store, nid, now_abs, memo)
+      {_st, next_memo} = resolve_status(store, nid, now_abs, memo, index)
       next_memo
     end)
   end
 
-  defp resolve_status(store, node_id, now_abs, memo) do
+  defp resolve_status(store, node_id, now_abs, memo, index) do
     case Map.fetch(memo, node_id) do
       {:ok, cached} ->
         {cached, memo}
 
       :error ->
         {status, next_memo} =
-          case compute_terminal_status(store, node_id, now_abs, memo) do
-            {nil, m1} -> compute_non_terminal_status(store, node_id, now_abs, m1)
+          case compute_terminal_status(store, node_id, now_abs, memo, index) do
+            {nil, m1} -> compute_non_terminal_status(store, node_id, now_abs, m1, index)
             {term_status, m1} -> {term_status, m1}
           end
 
@@ -233,7 +237,7 @@ defmodule NpcServer.MindCore.QueueView do
     end
   end
 
-  defp compute_terminal_status(store, node_id, now_abs, memo) do
+  defp compute_terminal_status(store, node_id, now_abs, memo, index) do
     # 1. 表思考的关闭优先（M-3e Q4 / F-H-15）：无论此前是否已进 failed / expired。
     case Store.closed_by(store, node_id) do
       %{closed_outcome: outcome, closed_at: closed_at, id: closer_id} ->
@@ -241,11 +245,11 @@ defmodule NpcServer.MindCore.QueueView do
         {%{state: state, at: closed_at, detail: %{closed_by: closer_id}}, memo}
 
       nil ->
-        collect_natural_terminals(store, node_id, now_abs, memo)
+        collect_natural_terminals(store, node_id, now_abs, memo, index)
     end
   end
 
-  defp collect_natural_terminals(store, node_id, now_abs, memo) do
+  defp collect_natural_terminals(store, node_id, now_abs, memo, index) do
     chain = Store.lineage(store, node_id)
     node = hd(chain)
     last = Map.get(store.last_run, node_id)
@@ -263,11 +267,11 @@ defmodule NpcServer.MindCore.QueueView do
       end
 
     # done（有子节点且全部子节点均为 :done）
-    child_ids = children_of(store, node_id)
+    child_ids = Map.get(index.children_ids_by_parent, node_id, [])
 
     {child_statuses, memo} =
       Enum.map_reduce(child_ids, memo, fn cid, acc ->
-        resolve_status(store, cid, now_abs, acc)
+        resolve_status(store, cid, now_abs, acc, index)
       end)
 
     candidates =
@@ -303,7 +307,7 @@ defmodule NpcServer.MindCore.QueueView do
 
     # failed（cannot_start 事实）
     candidates =
-      case earliest_cannot_start_fact(store, node_id) do
+      case Map.get(index.cannot_start_by_node, node_id) do
         nil ->
           candidates
 
@@ -327,7 +331,7 @@ defmodule NpcServer.MindCore.QueueView do
 
     {upstream_candidates, memo} =
       Enum.reduce(after_ids, {[], memo}, fn pred_id, {acc, m} ->
-        {pred_st, next_m} = resolve_status(store, pred_id, now_abs, m)
+        {pred_st, next_m} = resolve_status(store, pred_id, now_abs, m, index)
 
         if pred_st.state in @not_done_terminal do
           source =
@@ -357,20 +361,11 @@ defmodule NpcServer.MindCore.QueueView do
 
         window ->
           {_from_abs, to_abs} = Store.window_bounds(window)
-          subtree = subtree_ids(store, node_id)
-          active = Store.active_frame(store)
-          running_in_subtree? = active != nil and MapSet.member?(subtree, active.node)
+          running_in_subtree? = MapSet.member?(index.active_lineage_ids, node_id)
 
           if now_abs >= to_abs and not running_in_subtree? do
             ended_at = Store.from_game_minute(to_abs)
-
-            run_times =
-              for nid <- subtree,
-                  run = Map.get(store.last_run, nid),
-                  not is_nil(run),
-                  do: Store.to_game_minute(run.at)
-
-            effective_abs = Enum.max([to_abs | run_times])
+            effective_abs = subtree_max_run_abs(store, node_id, index, to_abs)
 
             [
               %{
@@ -399,11 +394,11 @@ defmodule NpcServer.MindCore.QueueView do
     {winner, memo}
   end
 
-  defp compute_non_terminal_status(store, node_id, now_abs, memo) do
+  defp compute_non_terminal_status(store, node_id, now_abs, memo, index) do
     chain = Store.lineage(store, node_id)
     node = hd(chain)
     root_id = List.last(chain).id
-    child_ids = children_of(store, node_id)
+    child_ids = Map.get(index.children_ids_by_parent, node_id, [])
 
     cond do
       # 1. no_way（备忘）
@@ -419,11 +414,11 @@ defmodule NpcServer.MindCore.QueueView do
         {%{state: :not_rated, at: nil, detail: nil}, memo}
 
       # 4. waits_for_thinking（根存在等表思考补槽的帧）
-      thinking_fid = thinking_frame_for_root(store, root_id) ->
+      thinking_fid = Map.get(index.thinking_by_root, root_id) ->
         {%{state: :waits_for_thinking, at: nil, detail: %{frame_id: thinking_fid}}, memo}
 
       # 5 & 6. running / suspended（节点自身存在活跃帧）
-      live_fid = Store.live_frame_of(store, node_id) ->
+      live_fid = Map.get(index.live_by_node, node_id) ->
         st =
           if Store.frame_state(store, live_fid) == :suspended,
             do: :suspended,
@@ -437,7 +432,7 @@ defmodule NpcServer.MindCore.QueueView do
 
         {blocked_by, memo} =
           Enum.reduce_while(after_ids, {nil, memo}, fn pred_id, {nil, m} ->
-            {pred_st, next_m} = resolve_status(store, pred_id, now_abs, m)
+            {pred_st, next_m} = resolve_status(store, pred_id, now_abs, m, index)
 
             if pred_st.state != :done do
               {:halt, {pred_id, next_m}}
@@ -497,15 +492,9 @@ defmodule NpcServer.MindCore.QueueView do
     end
   end
 
-  defp earliest_cannot_start_fact(store, node_id) do
-    Enum.find(store.facts, fn fact ->
-      fact.kind == :cannot_start and fact.data["node_id"] == node_id
-    end)
-  end
-
   # ---------------------------------------------------------------- F-8 卡住判定与去重
 
-  defp do_stuck_roots(store, now_abs, memo) do
+  defp do_stuck_roots(store, now_abs, memo, index) do
     asked_by_root = reported_stuck_keys(store)
 
     store.tree
@@ -513,7 +502,7 @@ defmodule NpcServer.MindCore.QueueView do
     |> Enum.filter(&(&1.parent == nil))
     |> Enum.sort_by(& &1.order)
     |> Enum.flat_map(fn root ->
-      triggers = root_stuck_triggers(store, root.id, now_abs, memo)
+      triggers = root_stuck_triggers(store, root.id, now_abs, memo, index)
       seen = Map.get(asked_by_root, root.id, MapSet.new())
 
       if triggers != [] and Enum.any?(triggers, &(not MapSet.member?(seen, trigger_key(&1)))) do
@@ -524,12 +513,8 @@ defmodule NpcServer.MindCore.QueueView do
     end)
   end
 
-  defp root_stuck_triggers(store, root_id, now_abs, memo) do
-    sub_nodes =
-      store.tree
-      |> Map.values()
-      |> Enum.filter(&MapSet.member?(subtree_ids(store, root_id), &1.id))
-      |> Enum.sort_by(& &1.order)
+  defp root_stuck_triggers(store, root_id, now_abs, memo, index) do
+    sub_nodes = Map.get(index.nodes_by_root, root_id, [])
 
     statuses = Enum.map(sub_nodes, fn n -> {n.id, Map.fetch!(memo, n.id)} end)
 
@@ -760,24 +745,9 @@ defmodule NpcServer.MindCore.QueueView do
 
   # ---------------------------------------------------------------- 队列排序与头部选择
 
-  defp ordered_ready_items(store, memo) do
-    started_roots =
-      store.frame_binding
-      |> Enum.reduce(MapSet.new(), fn {fid, f}, acc ->
-        if Store.frame_state(store, fid) in [:binding, :suspended] do
-          MapSet.put(acc, Store.root_of(store, f.node))
-        else
-          acc
-        end
-      end)
-
-    children_by_parent =
-      Enum.reduce(store.tree, %{}, fn {_id, n}, acc ->
-        case n.parent do
-          nil -> acc
-          p -> Map.update(acc, p, [n], &[n | &1])
-        end
-      end)
+  defp ordered_ready_items(store, memo, index) do
+    started_roots = index.started_roots
+    children_by_parent = index.children_by_parent
 
     roots =
       store.tree
@@ -792,11 +762,19 @@ defmodule NpcServer.MindCore.QueueView do
       end)
 
     Enum.flat_map(roots, fn root ->
-      dfs_ready(store, root, root.id, Map.fetch!(store.tier, root.id), children_by_parent, memo)
+      dfs_ready(
+        store,
+        root,
+        root.id,
+        Map.fetch!(store.tier, root.id),
+        children_by_parent,
+        memo,
+        index
+      )
     end)
   end
 
-  defp dfs_ready(store, node, root_id, root_tier, children_by_parent, memo) do
+  defp dfs_ready(store, node, root_id, root_tier, children_by_parent, memo, index) do
     status = Map.fetch!(memo, node.id)
 
     self_entries =
@@ -809,7 +787,7 @@ defmodule NpcServer.MindCore.QueueView do
             root: root_id,
             tier: root_tier,
             state: status.state,
-            frame_id: Store.live_frame_of(store, node.id),
+            frame_id: Map.get(index.live_by_node, node.id),
             created_at: node.created_at,
             order: node.order
           }
@@ -827,7 +805,7 @@ defmodule NpcServer.MindCore.QueueView do
 
     child_entries =
       Enum.flat_map(sorted_children, fn child ->
-        dfs_ready(store, child, root_id, root_tier, children_by_parent, memo)
+        dfs_ready(store, child, root_id, root_tier, children_by_parent, memo, index)
       end)
 
     self_entries ++ child_entries
@@ -866,44 +844,109 @@ defmodule NpcServer.MindCore.QueueView do
     end
   end
 
-  # ---------------------------------------------------------------- 树与帧辅助查询
+  # ---------------------------------------------------------------- 单次线性索引构建（O(N·D + F + B)）
 
-  defp children_of(store, node_id) do
-    store.tree
-    |> Map.values()
-    |> Enum.filter(&(&1.parent == node_id))
-    |> Enum.sort_by(& &1.order)
-    |> Enum.map(& &1.id)
-  end
+  defp build_index(%Store{} = store) do
+    {children_by_parent_unsorted, nodes_by_root_unsorted} =
+      Enum.reduce(store.tree, {%{}, %{}}, fn {nid, node}, {by_parent, by_root} ->
+        by_parent =
+          case node.parent do
+            nil -> by_parent
+            p -> Map.update(by_parent, p, [node], &[node | &1])
+          end
 
-  defp subtree_ids(store, root_id) do
-    store.tree
-    |> Map.keys()
-    |> Enum.filter(fn nid ->
-      store |> Store.lineage(nid) |> Enum.any?(&(&1.id == root_id))
-    end)
-    |> MapSet.new()
-  end
+        root_id = Store.root_of(store, nid)
+        by_root = Map.update(by_root, root_id, [node], &[node | &1])
+        {by_parent, by_root}
+      end)
 
-  defp held_roots(store) do
-    store.frame_binding
-    |> Enum.reduce(MapSet.new(), fn {fid, f}, acc ->
-      if Store.frame_state(store, fid) == :suspended_for_thinking do
-        MapSet.put(acc, Store.root_of(store, f.node))
-      else
-        acc
+    children_by_parent =
+      Map.new(children_by_parent_unsorted, fn {p, list} ->
+        {p, Enum.sort_by(list, & &1.order)}
+      end)
+
+    children_ids_by_parent =
+      Map.new(children_by_parent, fn {p, list} ->
+        {p, Enum.map(list, & &1.id)}
+      end)
+
+    nodes_by_root =
+      Map.new(nodes_by_root_unsorted, fn {r, list} ->
+        {r, Enum.sort_by(list, & &1.order)}
+      end)
+
+    cannot_start_by_node =
+      Enum.reduce(store.facts, %{}, fn fact, acc ->
+        if fact.kind == :cannot_start do
+          nid = fact.data["node_id"]
+          if is_binary(nid), do: Map.put_new(acc, nid, fact), else: acc
+        else
+          acc
+        end
+      end)
+
+    active = Store.active_frame(store)
+
+    active_lineage_ids =
+      case active do
+        %{node: active_nid} ->
+          store |> Store.lineage(active_nid) |> MapSet.new(& &1.id)
+
+        nil ->
+          MapSet.new()
       end
-    end)
-    |> MapSet.to_list()
-    |> Enum.sort()
+
+    {thinking_by_root, live_by_node, started_roots} =
+      Enum.reduce(store.frame_binding, {%{}, %{}, MapSet.new()}, fn {fid, f},
+                                                                    {think, live, started} ->
+        st = Store.frame_state(store, fid)
+
+        think =
+          if st == :suspended_for_thinking do
+            Map.put_new(think, Store.root_of(store, f.node), fid)
+          else
+            think
+          end
+
+        live =
+          if st in [:binding, :suspended_for_thinking, :running, :suspended] do
+            Map.update(live, f.node, fid, &min(&1, fid))
+          else
+            live
+          end
+
+        started =
+          if st in [:binding, :suspended] do
+            MapSet.put(started, Store.root_of(store, f.node))
+          else
+            started
+          end
+
+        {think, live, started}
+      end)
+
+    %{
+      children_by_parent: children_by_parent,
+      children_ids_by_parent: children_ids_by_parent,
+      nodes_by_root: nodes_by_root,
+      cannot_start_by_node: cannot_start_by_node,
+      active: active,
+      active_lineage_ids: active_lineage_ids,
+      thinking_by_root: thinking_by_root,
+      live_by_node: live_by_node,
+      started_roots: started_roots
+    }
   end
 
-  defp thinking_frame_for_root(store, root_id) do
-    Enum.find_value(store.frame_binding, fn {fid, f} ->
-      if Store.frame_state(store, fid) == :suspended_for_thinking and
-           Store.root_of(store, f.node) == root_id do
-        fid
+  defp subtree_max_run_abs(store, node_id, index, acc_max) do
+    acc_max =
+      case Map.get(store.last_run, node_id) do
+        %{at: at} -> max(acc_max, Store.to_game_minute(at))
+        _ -> acc_max
       end
+
+    Enum.reduce(Map.get(index.children_ids_by_parent, node_id, []), acc_max, fn cid, cur ->
+      subtree_max_run_abs(store, cid, index, cur)
     end)
   end
 end

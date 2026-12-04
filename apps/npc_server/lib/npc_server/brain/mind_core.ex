@@ -112,14 +112,14 @@ defmodule NpcServer.Brain.MindCore do
     memory_store = resolve_memory_store(profile)
     fresh = fresh_store(profile)
 
-    {store, loaded?} =
+    {store, loaded?, persisted_version} =
       if is_integer(cid) and memory_store != nil do
         case load_persisted_store(memory_store, cid) do
-          {:ok, restored} -> {restored, true}
-          :none -> {fresh, true}
+          {:ok, restored, loaded_version} -> {restored, true, loaded_version}
+          :none -> {fresh, true, fresh.version}
         end
       else
-        {fresh, memory_store == nil}
+        {fresh, memory_store == nil, fresh.version}
       end
 
     %__MODULE__{
@@ -129,7 +129,7 @@ defmodule NpcServer.Brain.MindCore do
       cid: cid,
       memory_store: memory_store,
       loaded?: loaded?,
-      persisted_version: store.version
+      persisted_version: persisted_version
     }
   end
 
@@ -2277,13 +2277,13 @@ defmodule NpcServer.Brain.MindCore do
 
       true ->
         case load_persisted_store(state.memory_store, cid) do
-          {:ok, restored} ->
+          {:ok, restored, loaded_version} ->
             %{
               state
               | cid: cid,
                 store: restored,
                 loaded?: true,
-                persisted_version: restored.version
+                persisted_version: loaded_version
             }
 
           :none ->
@@ -2328,11 +2328,51 @@ defmodule NpcServer.Brain.MindCore do
   defp decode_loaded_store(map, cid) do
     case Store.from_map(map) do
       {:ok, store} ->
-        {:ok, store}
+        loaded_version = store.version
+        {:ok, reconcile_restored_store(store, cid), loaded_version}
 
       {:error, reason} ->
         Logger.warning("npc_mind_core_corrupt_store cid=#{cid} reason=#{inspect(reason)}")
         :none
+    end
+  end
+
+  # 冷重启加载信任边界：进程重启后内存中的 L1 executor 与异步表思考 worker 均已不存在，
+  # 必须在此一次性将持久化中遗留的 :running 帧归位为 :suspended（step 归零）并清理失联的 awaiting_thought，
+  # 避免首拍恢复时因单槽残留触发 :slot_busy 永久崩溃循环或无限等待已消失的 worker。
+  defp reconcile_restored_store(%Store{} = store, cid) do
+    store =
+      case Store.active_frame(store) do
+        %{id: fid, progress: prog} ->
+          at = (prog && prog.updated_at) || %{day: 1, minute: 0}
+
+          Logger.warning(
+            "npc_mind_core_reconciled_orphaned_frame cid=#{inspect(cid)} frame=#{fid}"
+          )
+
+          Store.commit!(store, :slot, :suspend_frame, %{
+            frame_id: fid,
+            step: 0,
+            updated_at: at
+          })
+
+        nil ->
+          store
+      end
+
+    case store.awaiting_thought do
+      %{reason: reason, requested_at: req_at} ->
+        at = req_at || %{day: 1, minute: 0}
+
+        Logger.warning(
+          "npc_mind_core_reconciled_orphaned_thought cid=#{inspect(cid)} reason=#{inspect(reason)}"
+        )
+
+        {reconciled, _actions} = Decide.apply_outer_finished(store, {:error, :restarted}, at)
+        reconciled
+
+      nil ->
+        store
     end
   end
 

@@ -3207,5 +3207,209 @@ defmodule NpcServer.MindCoreLiveWiringTest do
         end
       end
     end
+
+    test "SB-2: 多根 slot_open 并发运行帧回归不触发 :slot_busy，且冷重启还原遗留 :running 帧与 awaiting_thought 自愈不循环崩溃" do
+      now = %{day: 1, minute: 480}
+      {:ok, mem_agent} = Agent.start_link(fn -> %{} end)
+
+      obs = %{
+        self: %{entity_id: 9701, scene_id: 1, position: {25.5, 513.0, 21.5}},
+        entities: [],
+        balances: [],
+        world_time: %{day: 1, minute_of_day: 480}
+      }
+
+      # 场景 A：精确复现林眺崩溃链——f1 等待 slot_open 期间，同档根 f2 启动并处于 :running；
+      # slot_open 填完 f1 槽位结束时，绝不抛出 Store commit failed: {:slot_busy, "f2"}。
+      store_a =
+        Brain.MindCore.init(%{cid: 9701, who: "林眺", skills: ["travel"]}).store
+        |> Store.commit!(:decide, :append_fact, %{
+          kind: :review,
+          text: "cold start reviewed",
+          at: now,
+          judged: true,
+          data: %{"cause" => "cold_start", "day" => 1}
+        })
+        |> Store.commit!(:accept, :add_node, %{
+          id: "t_slot",
+          kind: :todo,
+          what: "Wait at plaza after slot_open",
+          why: "hobby",
+          how: %{way: "stay_a_while"},
+          created_at: now
+        })
+        |> Store.commit!(:accept, :add_node, %{
+          id: "t_patrol",
+          kind: :command,
+          what: "Active patrol step",
+          why: "duty",
+          how: nil,
+          calls: [%{"atom" => "move_to", "args" => %{"x" => 19.0, "z" => 21.0}}],
+          created_at: now
+        })
+        |> Store.commit!(:importance, :set_tier, %{node_id: "t_slot", tier: 2})
+        |> Store.commit!(:importance, :set_tier, %{node_id: "t_patrol", tier: 2})
+        |> Store.commit!(:decide, :open_frame, %{
+          id: "f1",
+          node: "t_slot",
+          way: "stay_a_while",
+          way_version: 1,
+          params: ["place", "seconds"],
+          bound: %{"place" => %{"x" => 19.0, "z" => 21.0}},
+          started_at: now
+        })
+        |> Store.commit!(:decide, :await_thought_on_frame, %{
+          frame_id: "f1",
+          slot: "seconds",
+          pending_slot: %{
+            "slot" => "seconds",
+            "sem" => "duration",
+            "listed" => [%{"key" => "v1", "text" => "120s", "args" => %{"seconds" => 120}}],
+            "total" => 1
+          }
+        })
+        |> Store.commit!(:decide, :set_awaiting_thought, %{
+          reason: :slot_open,
+          root: "t_slot",
+          frame_id: "f1",
+          requested_at: now
+        })
+
+      profile_a =
+        base_profile(%{
+          cid: 9701,
+          who: "林眺",
+          memory_store: mem_agent,
+          jev_fn: fn :fact_stop, _ -> :carry_on end,
+          outer_fn: fn s, :slot_open, _meta, _ctx ->
+            {:ok, s_filled, _} =
+              Accept.accept(
+                s,
+                :outer,
+                "fill_slot",
+                %{
+                  "item" => "t_slot",
+                  "slot" => "seconds",
+                  "pick" => "v1"
+                },
+                now,
+                %{}
+              )
+
+            {:ok, s_filled, %{rounds: 1, accepted: 1, rejected: 0, max_rounds_reached: false}}
+          end
+        })
+
+      # 模拟 f1 挂起等待 slot_open 时先泵动 t_patrol 运行（f2 进入 :running），同时触发 outer 补槽回包
+      state_a = Brain.MindCore.init(profile_a)
+      state_a = %{state_a | store: store_a, persisted_version: -1}
+      {cmds_patrol, state_a} = Brain.MindCore.handle_event({:observation, obs}, state_a)
+      assert [%{verb: :move_to, position: {19.0, 21.0}}] = cmds_patrol
+      running_fid = Brain.MindCore.observe(state_a).active_frame.id
+      assert running_fid == "f2"
+
+      # 模拟 slot_open 表思考返回：已补全 f1 最后一槽并将 f1 从 :suspended_for_thinking 恢复为 :binding
+      {:ok, updated_f1, _} =
+        Accept.accept(
+          store_a,
+          :outer,
+          "fill_slot",
+          %{
+            "item" => "t_slot",
+            "slot" => "seconds",
+            "pick" => "v1"
+          },
+          now,
+          profile_a
+        )
+
+      tag = make_ref()
+
+      state_a = %{
+        state_a
+        | workers: %{
+            state_a.workers
+            | outer: %{
+                pid: self(),
+                ref: make_ref(),
+                tag: tag,
+                reason: :slot_open,
+                snapshot: store_a,
+                blocking_key: nil
+              }
+          }
+      }
+
+      outer_done =
+        {:mind_core, tag,
+         {:outer_done,
+          {:ok, updated_f1, %{rounds: 1, accepted: 1, rejected: 0, max_rounds_reached: false}}}}
+
+      # 关键断言：不得抛出 {:slot_busy, "f2"}；f2 继续安稳执行
+      {cmds_after_outer, state_a} = Brain.MindCore.handle_event(outer_done, state_a)
+      assert cmds_after_outer == []
+      assert Brain.MindCore.observe(state_a).active_frame.id == "f2"
+      assert Store.frame_state(state_a.store, "f1") == :binding
+
+      # f2 完成后，经过 :outcome 事实判停，f1 立即自然接管执行槽（发 travel 技能）
+      cmd_id = state_a.active_cmd.id
+
+      {cmds_f1, state_a} =
+        Brain.MindCore.handle_event({:outcome, %{id: cmd_id, status: :done, data: %{}}}, state_a)
+
+      {cmds_f1, state_a} =
+        if cmds_f1 == [] do
+          assert_receive {:mind_core, _, {:jev, :fact_stop, _, :carry_on}} = jev_msg, 1_000
+          Brain.MindCore.handle_event(jev_msg, state_a)
+        else
+          {cmds_f1, state_a}
+        end
+
+      assert [%{verb: :skill, skill: :travel}] = cmds_f1
+      assert Brain.MindCore.observe(state_a).active_frame.id == "f1"
+
+      # 场景 B：精确复现持久化“砖化态”——PG 中存有遗留 :running 帧 f2、已绑满的 :binding 帧 f1、
+      # 以及遗留的 awaiting_thought；冷重启 init/1 + observation 必须在加载边界自愈，绝不循环崩溃。
+      bricked_store =
+        store_a
+        |> Store.commit!(:accept, :put_slot_answer, %{
+          frame_id: "f1",
+          slot: "seconds",
+          mode: :values,
+          pick: nil,
+          value: %{"seconds" => 120},
+          at: now
+        })
+        |> Store.commit!(:decide, :resume_frame_binding, %{frame_id: "f1"})
+        |> Store.commit!(:decide, :bind_slot, %{
+          frame_id: "f1",
+          slot: "seconds",
+          value: %{"seconds" => 120}
+        })
+        |> Store.commit!(:decide, :open_frame, %{
+          id: "f2",
+          node: "t_patrol",
+          way: "one_time_command",
+          way_version: 0,
+          params: [],
+          bound: %{},
+          started_at: now
+        })
+        |> Store.commit!(:slot, :run_frame, %{frame_id: "f2", step: 0, updated_at: now})
+
+      Agent.update(mem_agent, &Map.put(&1, 9701, Store.to_map(bricked_store)))
+
+      restarted = Brain.MindCore.init(profile_a)
+      assert Store.active_frame(restarted.store) == nil
+      assert Store.frame_state(restarted.store, "f2") == :suspended
+      assert restarted.store.awaiting_thought == nil
+
+      # 收到首帧 observation 正常启动执行，绝不抛出 {:slot_busy, "f2"}
+      {cmds_reboot, restarted_after} = Brain.MindCore.handle_event({:observation, obs}, restarted)
+      assert [%{verb: verb}] = cmds_reboot
+      assert verb in [:move_to, :skill]
+      assert Brain.MindCore.observe(restarted_after).active_frame != nil
+    end
+
   end
 end

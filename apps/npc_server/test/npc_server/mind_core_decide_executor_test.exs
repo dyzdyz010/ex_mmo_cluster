@@ -1657,5 +1657,164 @@ defmodule NpcServer.MindCoreDecideExecutorTest do
       {_store_next, [{:start_frame, _fid}]} =
         Decide.step(store_with_cmd, day1_0730, %{profile: @profile})
     end
+
+    test "SB-1: 另一根运行帧占槽时，恢复为 :binding 的帧绝不裸发 :start_frame（防 :slot_busy），仅高档步界可先挂起再抢占" do
+      store =
+        base_store()
+        |> Store.commit!(:decide, :append_fact, %{
+          kind: :review,
+          text: "cold start reviewed",
+          at: @day1_0800,
+          judged: true,
+          data: %{"cause" => "cold_start", "day" => 1}
+        })
+        |> Store.commit!(:accept, :add_node, %{
+          id: "t_run",
+          kind: :todo,
+          what: "Run current patrol",
+          why: "duty",
+          how: %{way: "stay_a_while"},
+          created_at: @day1_0800
+        })
+        |> Store.commit!(:accept, :add_node, %{
+          id: "t_bind",
+          kind: :todo,
+          what: "Resume bound goal after slot_open",
+          why: "hobby",
+          how: %{way: "stay_a_while"},
+          created_at: @day1_0800
+        })
+        |> Store.commit!(:importance, :set_tier, %{node_id: "t_run", tier: 2})
+        |> Store.commit!(:importance, :set_tier, %{node_id: "t_bind", tier: 2})
+        |> Store.commit!(:decide, :open_frame, %{
+          id: "f_run",
+          node: "t_run",
+          way: "stay_a_while",
+          way_version: 1,
+          params: ["place", "seconds"],
+          bound: %{
+            "place" => %{"x" => 19.0, "z" => 21.0},
+            "seconds" => %{"seconds" => 120}
+          },
+          started_at: @day1_0800
+        })
+        |> Store.commit!(:slot, :run_frame, %{
+          frame_id: "f_run",
+          step: 0,
+          updated_at: @day1_0800
+        })
+        |> Store.commit!(:decide, :open_frame, %{
+          id: "f_bind",
+          node: "t_bind",
+          way: "stay_a_while",
+          way_version: 1,
+          params: ["place", "seconds"],
+          bound: %{
+            "place" => %{"x" => 19.0, "z" => 21.0},
+            "seconds" => %{"seconds" => 180}
+          },
+          started_at: @day1_0800
+        })
+
+      # 1) 同档（tier 2 vs tier 2）：f_run 正在运行，Decide.step 绝不得裸发 {:start_frame, "f_bind"}
+      {store_same, actions_same} =
+        Decide.step(store, @day1_0800, %{profile: @profile, running_frame_id: "f_run"})
+
+      assert actions_same == []
+
+      # f_run 结束后单执行槽释放，下一次 step 立即正常启动 f_bind
+      store_after_run =
+        Store.commit!(store_same, :slot, :end_frame, %{
+          frame_id: "f_run",
+          status: :completed,
+          updated_at: @day1_0800
+        })
+
+      {_store_started, [{:start_frame, "f_bind"}]} =
+        Decide.step(store_after_run, @day1_0800, %{profile: @profile})
+
+      # 2) 严格高档（tier 3 > tier 2）：步界处必须先发 {:suspend_frame, "f_run"} 再发 {:start_frame, "f_bind"}
+      store_higher = %{store | tier: Map.put(store.tier, "t_bind", 3)}
+
+      {_store_preempt, [{:suspend_frame, "f_run"}, {:start_frame, "f_bind"}]} =
+        Decide.step(store_higher, @day1_0800, %{
+          profile: @profile,
+          running_frame_id: "f_run",
+          at_step_boundary?: true
+        })
+
+      # 非步界不得抢占
+      {_store_mid, actions_mid} =
+        Decide.step(store_higher, @day1_0800, %{
+          profile: @profile,
+          running_frame_id: "f_run",
+          at_step_boundary?: false
+        })
+
+      assert actions_mid == []
+
+      # 3) apply_slot_choice 补齐最后一槽时若仍有 active_frame，只提交 :bind_slot、绝不裸发 :start_frame
+      store_one_left =
+        base_store()
+        |> Store.commit!(:accept, :add_node, %{
+          id: "t_run2",
+          kind: :todo,
+          what: "Active work",
+          why: "duty",
+          how: %{way: "stay_a_while"},
+          created_at: @day1_0800
+        })
+        |> Store.commit!(:accept, :add_node, %{
+          id: "t_bind2",
+          kind: :todo,
+          what: "Binding work",
+          why: "hobby",
+          how: %{way: "stay_a_while"},
+          created_at: @day1_0800
+        })
+        |> Store.commit!(:importance, :set_tier, %{node_id: "t_run2", tier: 2})
+        |> Store.commit!(:importance, :set_tier, %{node_id: "t_bind2", tier: 2})
+        |> Store.commit!(:decide, :open_frame, %{
+          id: "f_run2",
+          node: "t_run2",
+          way: "stay_a_while",
+          way_version: 1,
+          params: ["place", "seconds"],
+          bound: %{"place" => %{"x" => 19.0, "z" => 21.0}, "seconds" => %{"seconds" => 120}},
+          started_at: @day1_0800
+        })
+        |> Store.commit!(:slot, :run_frame, %{
+          frame_id: "f_run2",
+          step: 0,
+          updated_at: @day1_0800
+        })
+        |> Store.commit!(:decide, :open_frame, %{
+          id: "f_bind2",
+          node: "t_bind2",
+          way: "stay_a_while",
+          way_version: 1,
+          params: ["place", "seconds"],
+          bound: %{"place" => %{"x" => 19.0, "z" => 21.0}},
+          started_at: @day1_0800
+        })
+
+      dur_spec =
+        store_one_left
+        |> Formats.way_slots("stay_a_while", @profile)
+        |> Enum.find(&(&1.slot == "seconds"))
+
+      listing = %{
+        listed: [%{key: "v1", text: "120s", args: %{"seconds" => 120}}],
+        total: 1,
+        note: nil,
+        none_because: nil
+      }
+
+      {store_bound, slot_actions} =
+        Decide.apply_slot_choice(store_one_left, "f_bind2", dur_spec, "v1", listing, @day1_0800)
+
+      assert store_bound.frame_binding["f_bind2"].bound["seconds"] == %{"seconds" => 120}
+      assert slot_actions == []
+    end
   end
 end

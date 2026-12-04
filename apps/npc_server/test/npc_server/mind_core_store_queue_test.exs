@@ -1292,5 +1292,151 @@ defmodule NpcServer.MindCoreStoreQueueTest do
       encoded = store2 |> Store.to_map() |> Jason.encode!() |> Jason.decode!()
       assert {:ok, ^store2} = Store.from_map(encoded)
     end
+
+    test "QV-PERF-1: 跨日规模计划树（120 节点 / 400 事实 / 80 帧）下 QueueView.compute 保持线性耗时（<10ms）且语义等价" do
+      now = %{day: 2, minute: 900}
+
+      # 构造 40 个根（共 120 个节点）：含已过期窗口、完成节点、未到点日程、cannot_start 失败、活跃运行帧
+      store =
+        Enum.reduce(1..40, Store.new(), fn i, acc ->
+          root_id = "r#{i}"
+          c1_id = "r#{i}_c1"
+          c2_id = "r#{i}_c2"
+
+          acc
+          |> add_schedule(%{
+            id: root_id,
+            what: "Root #{i}",
+            how: nil,
+            window: %{day: 1, from: 420 + rem(i, 6) * 30, to: 480 + rem(i, 6) * 30},
+            created_at: %{day: 1, minute: 360}
+          })
+          |> rate(root_id, 2)
+          |> Store.commit!(:accept, :add_node, %{
+            id: c1_id,
+            kind: :subgoal,
+            parent: root_id,
+            what: "Subgoal #{i}.1",
+            why: "step",
+            how: %{way: "stay_a_while"},
+            created_at: %{day: 1, minute: 365}
+          })
+          |> Store.commit!(:accept, :add_node, %{
+            id: c2_id,
+            kind: :subgoal,
+            parent: root_id,
+            what: "Subgoal #{i}.2",
+            why: "step",
+            how: %{way: "stay_a_while"},
+            after: [c1_id],
+            created_at: %{day: 1, minute: 366}
+          })
+          |> Store.commit!(:slot, :set_last_run, %{
+            node_id: c1_id,
+            frame_id: "f_hist_#{i}",
+            status: :completed,
+            reason: nil,
+            at: %{day: 1, minute: 430}
+          })
+        end)
+
+      # 注入 400 条历史事实 + 1 条 cannot_start 事实 + 80 条历史帧
+      store =
+        Enum.reduce(1..400, store, fn i, acc ->
+          Store.commit!(acc, :outer, :append_fact, %{
+            kind: :said,
+            text: "History dialogue #{i}",
+            at: %{day: 1, minute: 400 + rem(i, 600)}
+          })
+        end)
+        |> Store.commit!(:decide, :append_fact, %{
+          kind: :cannot_start,
+          text: "Cannot start r5_c2",
+          at: %{day: 1, minute: 435},
+          data: %{"node_id" => "r5_c2", "reason_kind" => "slot_unfilled"}
+        })
+
+      store =
+        Enum.reduce(1..80, store, fn i, acc ->
+          fid = "f_done_#{i}"
+          nid = "r#{rem(i - 1, 40) + 1}_c1"
+
+          acc
+          |> Store.commit!(:decide, :open_frame, %{
+            id: fid,
+            node: nid,
+            way: "stay_a_while",
+            way_version: 1,
+            params: [],
+            bound: %{},
+            started_at: %{day: 1, minute: 425}
+          })
+          |> Store.commit!(:slot, :run_frame, %{
+            frame_id: fid,
+            step: 0,
+            updated_at: %{day: 1, minute: 426}
+          })
+          |> Store.commit!(:slot, :end_frame, %{
+            frame_id: fid,
+            status: :completed,
+            updated_at: %{day: 1, minute: 428}
+          })
+        end)
+
+      # 再加 1 个带活跃运行帧的窗口根（虽已过 window.to，因在跑绝不可判 expired）和 1 个未来日程
+      store =
+        store
+        |> add_schedule(%{
+          id: "r_active",
+          what: "Running past window",
+          how: %{way: "stay_a_while"},
+          window: %{day: 2, from: 800, to: 860},
+          created_at: %{day: 2, minute: 780}
+        })
+        |> rate("r_active", 3)
+        |> Store.commit!(:decide, :open_frame, %{
+          id: "f_active",
+          node: "r_active",
+          way: "stay_a_while",
+          way_version: 1,
+          params: [],
+          bound: %{},
+          started_at: %{day: 2, minute: 850}
+        })
+        |> Store.commit!(:slot, :run_frame, %{
+          frame_id: "f_active",
+          step: 0,
+          updated_at: %{day: 2, minute: 851}
+        })
+        |> add_schedule(%{
+          id: "r_future",
+          what: "Evening patrol",
+          how: %{way: "stay_a_while"},
+          window: %{day: 2, from: 1140, to: 1200},
+          created_at: %{day: 2, minute: 780}
+        })
+        |> rate("r_future", 3)
+
+      # 预热 1 次并取 3 次最小耗时，排除并行套件调度抖动（修复前二次扫描为 118,000+ us）
+      qv = QueueView.compute(store, now)
+
+      elapsed_us =
+        1..3
+        |> Enum.map(fn _ -> elem(:timer.tc(fn -> QueueView.compute(store, now) end), 0) end)
+        |> Enum.min()
+
+      # 语义校验：r_active 因正在运行不得 expired；r5_c2 判 failed；r_future 为 waits_for_time；next_timer 指向 r_future
+      assert qv.statuses["r_active"].state == :running
+      assert qv.statuses["r5_c2"].state == :failed
+      assert qv.statuses["r5_c2"].detail.cause == :cannot_start
+      assert qv.statuses["r_future"].state == :waits_for_time
+      assert qv.next_timer.node_id == "r_future"
+      assert length(qv.stuck_roots) == 40
+      assert qv.statuses["r5_c2"] == QueueView.item_status(store, "r5_c2", now)
+
+      # 性能护栏：60 Hz 下单次 compute 必须远低于 16.6ms（要求 < 10ms）
+      assert elapsed_us < 10_000,
+             "QueueView.compute/2 took #{elapsed_us}us on 122-node store (limit 10_000us)"
+    end
   end
 end

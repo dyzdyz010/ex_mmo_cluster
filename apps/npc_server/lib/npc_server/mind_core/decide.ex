@@ -214,7 +214,7 @@ defmodule NpcServer.MindCore.Decide do
 
             updated = Map.fetch!(store1.frame_binding, fid)
 
-            if all_slots_bound?(updated) do
+            if all_slots_bound?(updated) and Store.active_frame(store1) == nil do
               {store1, start_frame_actions(store1, updated)}
             else
               {store1, []}
@@ -363,18 +363,39 @@ defmodule NpcServer.MindCore.Decide do
           store1 = Store.commit!(store, :decide, :void_frame, %{frame_id: fid})
           step(store1, norm_now, ctx)
         else
-          advance_slot(store, fid, norm_now, ctx)
+          running_fid = running_frame_id(store, ctx)
+
+          cond do
+            running_fid == nil ->
+              advance_slot(store, fid, norm_now, ctx)
+
+            can_preempt_running?(store, running_fid, frame.node, ctx) ->
+              {store1, next_actions} = advance_slot(store, fid, norm_now, ctx)
+
+              if Enum.any?(next_actions, &match?({:start_frame, _}, &1)) do
+                {store1, [{:suspend_frame, running_fid} | next_actions]}
+              else
+                {store1, next_actions}
+              end
+
+            true ->
+              # 单执行槽正被同档/高档运行帧占用（或未在步界）：严禁绕过单槽互斥裸发 :start_frame，
+              # 保留此 :binding 帧待槽空再启，同时仍允许检查是否有更严格高档的就绪项需要抢占。
+              maybe_preempt(
+                store,
+                qv,
+                running_fid,
+                Map.get(ctx, :at_step_boundary?, true),
+                norm_now,
+                ctx
+              )
+          end
         end
     end
   end
 
   defp step_ready_or_empty(store, qv, norm_now, ctx) do
-    running_fid =
-      Map.get(ctx, :running_frame_id) ||
-        case Store.active_frame(store) do
-          %{id: fid} -> fid
-          nil -> nil
-        end
+    running_fid = running_frame_id(store, ctx)
 
     at_boundary? = Map.get(ctx, :at_step_boundary?, true)
     outer_blocked? = Map.get(ctx, :outer_blocked?, false)
@@ -854,11 +875,46 @@ defmodule NpcServer.MindCore.Decide do
 
   # ---------------------------------------------------------------- 内部：查询与校验辅助
 
+  defp running_frame_id(store, ctx) do
+    Map.get(ctx, :running_frame_id) ||
+      case Store.active_frame(store) do
+        %{id: fid} -> fid
+        nil -> nil
+      end
+  end
+
+  defp can_preempt_running?(store, running_fid, candidate_node_id, ctx) do
+    if Map.get(ctx, :at_step_boundary?, true) do
+      case Map.get(store.frame_binding, running_fid) do
+        %{node: running_node} ->
+          running_tier = Store.tier_of(store, running_node)
+          candidate_tier = Store.tier_of(store, candidate_node_id)
+
+          is_integer(running_tier) and is_integer(candidate_tier) and
+            candidate_tier > running_tier
+
+        _ ->
+          false
+      end
+    else
+      false
+    end
+  end
+
   defp find_binding_frame(store) do
     store.frame_binding
-    |> Map.keys()
-    |> Enum.sort()
-    |> Enum.find(fn fid -> Store.frame_state(store, fid) == :binding end)
+    |> Enum.filter(fn {fid, _frame} -> Store.frame_state(store, fid) == :binding end)
+    |> Enum.min_by(
+      fn {fid, frame} ->
+        tier = Store.tier_of(store, frame.node) || 0
+        {-tier, fid}
+      end,
+      fn -> nil end
+    )
+    |> case do
+      {fid, _frame} -> fid
+      nil -> nil
+    end
   end
 
   defp resolve_way_version(store, way_name, profile) do
