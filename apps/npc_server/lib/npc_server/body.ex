@@ -205,7 +205,10 @@ defmodule NpcServer.Body do
        profile: nil,
        player: nil,
        player_monitor: nil,
+       scene_ref: nil,
        world_ref: nil,
+       # 最近一次由 Runtime 投影的 NPC 活动与思考中状态，用于上报给 Scene。
+       npc_status: %{thinking: false, activity: ""},
        origin: nil,
        sent: 0,
        yaw: 0,
@@ -272,6 +275,7 @@ defmodule NpcServer.Body do
          | identity: identity,
            player: player,
            player_monitor: Process.monitor(player),
+           scene_ref: Map.get(route, :scene_ref),
            world_ref: Map.get(route, :world_ref)
        }}
     else
@@ -325,6 +329,7 @@ defmodule NpcServer.Body do
       | identity: nil,
         player: nil,
         player_monitor: nil,
+        scene_ref: nil,
         profile: nil,
         origin: nil,
         sent: 0,
@@ -442,7 +447,9 @@ defmodule NpcServer.Body do
       start.collision_revision
     )
 
-    {:noreply, %{state | profile: start.profile}}
+    state = %{state | profile: start.profile}
+    push_npc_status(state)
+    {:noreply, state}
   end
 
   # InputStart 只在 Player ready 之后下发：此时起进入场景的法术报价校验（P10，NpcServer.Spells.check/4），结果异步回来。
@@ -795,6 +802,7 @@ defmodule NpcServer.Body do
            casts: %{},
            retired: retired,
            scene_id: target,
+           scene_ref: Map.get(route, :scene_ref),
            world_ref: Map.get(route, :world_ref),
            entities: %{},
            attention: Attention.new()
@@ -811,6 +819,12 @@ defmodule NpcServer.Body do
   def handle_info({:DOWN, ref, :process, _, _}, state) when is_map_key(state.retired, ref) do
     {replies, retired} = Map.pop(state.retired, ref)
     {:noreply, lose_replies(%{state | retired: retired}, replies)}
+  end
+
+  def handle_info({:npc_status_changed, %{thinking: _, activity: _} = status}, state) do
+    state = %{state | npc_status: status}
+    push_npc_status(state)
+    {:noreply, state}
   end
 
   def handle_info({:npc_runtime_outcome, outcome}, state),
@@ -1378,12 +1392,19 @@ defmodule NpcServer.Body do
   defp apply_command(state, %{id: id, verb: :say, text: text} = command) when is_binary(text) do
     target = Map.get(command, :target_id, 0)
     conversation = Map.get(command, :conversation_id, 0)
+    channel = Map.get(command, :channel, 0)
 
-    if is_integer(target) and is_integer(conversation) do
+    if is_integer(target) and is_integer(conversation) and is_integer(channel) and channel in 0..1 do
       seq = state.speech_seq + 1
 
       request =
-        %{request_id: seq, target_id: target, conversation_id: conversation, text: text}
+        %{
+          request_id: seq,
+          target_id: target,
+          conversation_id: conversation,
+          text: text,
+          channel: channel
+        }
         |> Map.merge(Map.take(command, [:target_epoch]))
 
       submit(state, id, {:say, request})
@@ -1528,6 +1549,17 @@ defmodule NpcServer.Body do
            :router
          ]), call, %{received_us: System.monotonic_time(:microsecond), clock_node: node()}}
       )
+
+  defp push_npc_status(%{identity: identity, scene_ref: scene_ref, npc_status: status} = state)
+       when identity != nil and scene_ref != nil and is_map(status) do
+    if Code.ensure_loaded?(state.scene) and function_exported?(state.scene, :update_npc_status, 3) do
+      state.scene.update_npc_status(scene_ref, identity, status)
+    end
+
+    :ok
+  end
+
+  defp push_npc_status(_state), do: :ok
 
   defp reject_genesis(state, id, reason) do
     log_rejected(state.cid, id, "verb=genesis_edit", reason)

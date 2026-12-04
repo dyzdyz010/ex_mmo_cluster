@@ -13,7 +13,9 @@ defmodule MmoContracts.Session.Codec do
   #           SolidCollider / SolidOp（LE）扩展 motion_kind:u8（0=static 61 B / 1=linear 101 B / 2=revolute 141 B）。
   # Hello 56：经济切片 E4——新增 control 流 kind 30..33（ContractQuery / ContractView / ContractAction / ContractResult）
   #           承载阵营声望/费率/金库摘要与 EVE 式多物料打包合约；MarketDeliveryEntry.source_kind 开放 5..7 承载合约交割与退货。
-  @protocol_version 56
+  # Hello 57：对话扩展——Session.Say（kind 15）与 Session.Speech（kind 16）末尾追加 channel: :u8（0=附近公开，1=密语私聊），
+  #           Session.SayResult（kind 17）新增 target_offline / invalid_target，新增 control 流 kind 34 Session.NpcStatus。
+  @protocol_version 57
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
   def protocol_version, do: @protocol_version
@@ -220,7 +222,8 @@ defmodule MmoContracts.Session.Codec do
          request_id: :u64,
          target_id: :u64,
          conversation_id: :u64,
-         text: :utf8
+         text: :utf8,
+         channel: :u8
        ]},
     16 =>
       {Session.Speech,
@@ -234,7 +237,8 @@ defmodule MmoContracts.Session.Codec do
          speaker_name: :utf8,
          target_id: :u64,
          at_ms: :u64,
-         text: :utf8
+         text: :utf8,
+         channel: :u8
        ]},
     17 =>
       {Session.SayResult,
@@ -417,6 +421,16 @@ defmodule MmoContracts.Session.Codec do
          contract_id: :u64,
          balance: :u64,
          world_seq: :u64
+       ]},
+    # 对话扩展（Hello 57）：NPC 当前活动与思考中状态投影（仅控制流推送给同 Scene 可用玩家）。
+    34 =>
+      {Session.NpcStatus,
+       [
+         identity: :identity,
+         entity_id: :u64,
+         entity_epoch: :u64,
+         flags: :u8,
+         activity: :utf8
        ]}
   }
 
@@ -771,6 +785,19 @@ defmodule MmoContracts.Session.Codec do
 
   defp accept_m1(%Session.ContractResult{status: status}) do
     true = status in 0..2
+    :ok
+  end
+
+  defp accept_m1(%Session.Say{channel: channel}) do
+    if channel in 0..1, do: :ok, else: {:error, :invalid_channel}
+  end
+
+  defp accept_m1(%Session.Speech{channel: channel}) do
+    if channel in 0..1, do: :ok, else: {:error, :invalid_channel}
+  end
+
+  defp accept_m1(%Session.NpcStatus{flags: flags, activity: activity}) do
+    true = flags in 0..1 and byte_size(activity) <= 128
     :ok
   end
 

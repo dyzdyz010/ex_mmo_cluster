@@ -37,22 +37,22 @@ defmodule MmoContracts.MagicWireTest do
     do:
       Enum.find(@ir["samples"], &(&1["id"] == id))["program_hex"] |> Base.decode16!(case: :lower)
 
-  test "Hello 56：当前版本是 56，Hello 55 与更早版本在线边界拒绝" do
-    assert Session.Codec.protocol_version() == 56
+  test "Hello 57：当前版本是 57，Hello 56 与更早版本在线边界拒绝" do
+    assert Session.Codec.protocol_version() == 57
 
     # 魔法 v2 冻结样本在 Hello 46 冻结，Hello 47 扩展 0x7E 灵炁后缀，Hello 48 追加经济帧 18..26、不改样本字节；
     # Hello 49 给 PropertyBatch 追加 bursts；Hello 50..53 演进动量与结构碰撞线契约；
-    # Hello 54 合并云端法术书与技能栏帧 27..29，Hello 55 追加时间原点与运动学碰撞体，Hello 56 追加经济 E4 帧 30..33，不改 PropertyBatch 字节。
+    # Hello 54 合并云端法术书与技能栏帧 27..29，Hello 55 追加时间原点与运动学碰撞体，Hello 56 追加经济 E4 帧 30..33，Hello 57 扩展对话，不改 PropertyBatch 字节。
     assert @wire["protocol_version"] == 46
     assert @wire["property_batch_protocol_version"] == 49
-    hello = %Session.Hello{protocol_version: 56, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+    hello = %Session.Hello{protocol_version: 57, kernel_id: <<1::256>>, profile_id: <<2::256>>}
     {:ok, packet} = Session.Codec.encode(hello)
-    <<prefix::binary-size(9), 56::16, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), 57::16, tail::binary>> = IO.iodata_to_binary(packet)
 
-    assert {:ok, %Session.Hello{protocol_version: 56}} =
-             Session.Codec.decode(prefix <> <<56::16>> <> tail)
+    assert {:ok, %Session.Hello{protocol_version: 57}} =
+             Session.Codec.decode(prefix <> <<57::16>> <> tail)
 
-    for old <- [55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 35, 29] do
+    for old <- [56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 35, 29] do
       assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<old::16>> <> tail)
     end
   end

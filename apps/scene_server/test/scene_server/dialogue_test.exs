@@ -195,4 +195,62 @@ defmodule SceneServer.DialogueTest do
 
     assert Dialogue.observe(state).replayed == 1
   end
+
+  test "密语私聊（channel=1）不受 12m 限制、绝不泄露旁观者，并严格校验目标与离线语义" do
+    a = identity(1)
+    b = identity(2)
+    bystander = identity(3)
+
+    roster = %{
+      a => actor(1, {0, 0, 0}),
+      b => actor(2, {0, 200.0, 0}),
+      bystander => actor(3, {0, 1.0, 0})
+    }
+
+    # 1. 同 Scene 超 12m 仍可送达目标 + 回声，紧邻旁观者绝对收不到
+    req = request(1, %{target_id: 2, channel: 1, text: "悄悄话"})
+    {state, {:ok, speech}, recipients} = say(Dialogue.new(), a, req, roster, 0)
+    assert speech.channel == 1
+    assert speech.text == "悄悄话"
+    assert MapSet.new(recipients) == MapSet.new([a, b])
+    refute bystander in recipients
+
+    # 2. 同请求号改 channel 触发冲突
+    assert {state, {:error, :request_conflict}, []} =
+             say(state, a, %{req | channel: 0}, roster, 10)
+
+    # 3. target_id=0 或发给自己拒绝 invalid_target
+    assert {state, {:error, :invalid_target}, []} =
+             say(state, a, request(2, %{target_id: 0, channel: 1}), roster, 2000)
+
+    assert {state, {:error, :invalid_target}, []} =
+             say(state, a, request(3, %{target_id: 1, channel: 1}), roster, 4000)
+
+    # 4. 非法 channel=2 拒绝 invalid_channel
+    assert {state, {:error, :invalid_channel}, []} =
+             say(state, a, request(4, %{target_id: 2, channel: 2}), roster, 6000)
+
+    # 5. 目标不在同 Scene 且无 external_target 返回 target_offline
+    assert {state, {:error, :target_offline}, []} =
+             say(state, a, request(5, %{target_id: 99, channel: 1}), roster, 8000)
+
+    # 6. 跨 Scene 密语：传入 external_target 时仅投递发送者回声 + 远端 pid/identity
+    remote_id = %Session.Identity{session_epoch: 55, scene_id: 2, scene_epoch: 9}
+    remote_pid = self()
+
+    assert {_state, {:ok, ext_speech}, ext_recipients} =
+             Dialogue.say(
+               state,
+               a,
+               request(6, %{target_id: 99, channel: 1, text: "跨区密语"}),
+               roster,
+               10_000,
+               1_800_000_010_000,
+               200,
+               external_target: %{pid: remote_pid, identity: remote_id}
+             )
+
+    assert ext_speech.channel == 1
+    assert ext_recipients == [a, {:external, remote_pid, remote_id}]
+  end
 end

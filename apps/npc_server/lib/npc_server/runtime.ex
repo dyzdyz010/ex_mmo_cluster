@@ -103,6 +103,8 @@ defmodule NpcServer.Runtime do
         # 回合决定停下时记在这里的选择，由下一个 `choose_activity` 直接应答。
         dialogue_turn: nil,
         preselected: nil,
+        # 最近一次上报给 Body 的 NPC 状态投影（仅在变化时通知 Body）。
+        npc_status: %{thinking: false, activity: ""},
         # 按权威接收顺序保留本人、直接与旁听发言。
         heard: []
       })
@@ -349,7 +351,187 @@ defmodule NpcServer.Runtime do
           state
       end
 
+    next = maybe_notify_npc_status(next)
     loop(next)
+  end
+
+  @doc """
+  对话扩展（Hello 57）：把当前 Runtime 状态统一投影为 `%{thinking: boolean(), activity: String.t()}`。
+  同时适配 `Brain.Tree`、`Brain.MindCore` 与其他后端；`activity` 始终为简短自然中文短语（UTF-8 <= 128 B）或 `""`。
+  """
+  @spec project_npc_status(map()) :: %{thinking: boolean(), activity: String.t()}
+  def project_npc_status(state) do
+    %{
+      thinking: project_thinking(state),
+      activity: state |> project_activity() |> truncate_utf8_bytes(128)
+    }
+  end
+
+  defp maybe_notify_npc_status(state) do
+    status = project_npc_status(state)
+
+    if status != Map.get(state, :npc_status) do
+      send(state.body, {:npc_status_changed, status})
+      %{state | npc_status: status}
+    else
+      state
+    end
+  end
+
+  defp project_thinking(%{backend: NpcServer.Brain.MindCore, mind: %{workers: workers}})
+       when is_map(workers) do
+    Map.get(workers, :dialogue) != nil or
+      Map.get(workers, :outer) != nil or
+      Map.get(workers, :jev) != nil
+  end
+
+  defp project_thinking(state) do
+    Map.get(state, :dialogue_turn) != nil or match?(%{released: true}, Map.get(state, :selecting))
+  end
+
+  defp project_activity(%{backend: NpcServer.Brain.MindCore, mind: mind} = state) do
+    from_frame =
+      case mind do
+        %{store: %NpcServer.MindCore.Store{} = store} ->
+          case NpcServer.MindCore.Store.active_frame(store) do
+            nil ->
+              nil
+
+            frame ->
+              node = Map.get(store.tree, frame.node)
+              what = node && Map.get(node, :what)
+              way = Map.get(frame, :way)
+              atom = frame.progress && Map.get(frame.progress, :atom)
+
+              match_known_activity(what) ||
+                match_known_activity(way) ||
+                match_known_activity(atom) ||
+                chinese_activity(what) ||
+                "忙碌中"
+          end
+
+        _ ->
+          nil
+      end
+
+    active_cmd_verb =
+      case is_map(mind) && Map.get(mind, :active_cmd) do
+        %{verb: verb} -> verb
+        _ -> nil
+      end
+
+    from_frame ||
+      skill_activity(Map.get(state, :skill)) ||
+      match_known_activity(active_cmd_verb) ||
+      ""
+  end
+
+  defp project_activity(%{backend: NpcServer.Brain.Patrol, mind: %{phase: phase}}) do
+    case phase do
+      {:walking, _} -> "巡逻中"
+      {kind, _, _} when kind in [:probing, :attacking] -> "挖掘中"
+      _ -> ""
+    end
+  end
+
+  defp project_activity(state) do
+    current =
+      case Map.get(state, :select) do
+        %{activities: _} = select -> Selector.current(select)
+        _ -> nil
+      end
+
+    cond do
+      is_binary(current) and current != "" ->
+        format_activity_label(current)
+
+      label = skill_activity(Map.get(state, :skill)) ->
+        label
+
+      true ->
+        ""
+    end
+  end
+
+  defp skill_activity(%{command: %{skill: skill}}), do: format_activity_label(skill)
+  defp skill_activity(_), do: nil
+
+  defp format_activity_label(nil), do: ""
+  defp format_activity_label(""), do: ""
+
+  defp format_activity_label(raw) do
+    match_known_activity(raw) || chinese_activity(raw) || "忙碌中"
+  end
+
+  defp match_known_activity(nil), do: nil
+  defp match_known_activity(""), do: nil
+  defp match_known_activity(atom) when is_atom(atom), do: match_known_activity(Atom.to_string(atom))
+
+  defp match_known_activity(text) when is_binary(text) do
+    down = text |> String.trim() |> String.downcase()
+
+    cond do
+      down == "" -> nil
+      String.starts_with?(down, "speak_to:") -> "交谈中"
+      String.starts_with?(down, "eat:") -> "进食中"
+      String.starts_with?(down, "craft:") -> "制作中"
+      String.contains?(down, ["quarry", "mine", "stone", "ore", "采石", "挖矿", "矿石"]) -> "采石中"
+      String.contains?(down, ["chop", "lumber", "wood", "timber", "log", "伐木", "砍树"]) -> "伐木中"
+      String.contains?(down, ["furnace", "hearth", "kiln", "stove", "smelt", "fire", "炭炉", "火炉", "熔炉", "烧炭"]) -> "照看火炉"
+      String.contains?(down, ["cook", "bake", "brew", "烹饪", "做饭", "烤"]) -> "烹饪中"
+      String.contains?(down, ["design_house", "设计建筑"]) -> "设计建筑中"
+      String.contains?(down, ["expand", "扩建"]) -> "扩建中"
+      String.contains?(down, ["build", "construct", "repair", "house", "wall", "建造", "修筑", "修理"]) -> "建造中"
+      String.contains?(down, ["craft", "forge", "smith", "制作", "锻造", "合成"]) -> "制作中"
+      String.contains?(down, ["gather", "forage", "harvest", "collect", "采集"]) -> "采集中"
+      String.contains?(down, ["dig", "excavat", "挖掘"]) -> "挖掘中"
+      String.contains?(down, ["patrol", "guard", "watch", "巡逻", "守卫", "巡视"]) -> "巡逻中"
+      String.contains?(down, ["rest", "sleep", "stay_a_while", "relax", "休息", "小憩", "睡觉"]) -> "休息中"
+      String.contains?(down, ["speak", "talk", "chat", "greet", "keep_company", "confront", "say", "交谈", "聊天", "寒暄"]) -> "交谈中"
+      String.contains?(down, ["eat", "dine", "meal", "进食", "吃饭"]) -> "进食中"
+      String.contains?(down, ["farm", "plant", "耕作", "种植"]) -> "耕作中"
+      String.contains?(down, ["fish", "垂钓", "钓鱼"]) -> "垂钓中"
+      String.contains?(down, ["strike", "combat", "fight", "战斗"]) -> "战斗中"
+      String.contains?(down, ["wilderness", "施工"]) -> "施工中"
+      String.contains?(down, ["look", "survey", "inspect", "scout", "bearing", "勘察", "察看"]) -> "勘察中"
+      String.contains?(down, ["travel", "walk", "move", "make_my_way", "visit", "移动", "赶路", "前往"]) -> "移动中"
+      true -> nil
+    end
+  end
+
+  defp match_known_activity(_), do: nil
+
+  defp chinese_activity(text) when is_binary(text) do
+    cleaned = String.trim(text)
+
+    if cleaned != "" and Regex.match?(~r/\p{Han}/u, cleaned) and
+         not String.contains?(cleaned, "边") and not String.contains?(cleaned, "回复") do
+      cleaned
+      |> String.graphemes()
+      |> Enum.take(12)
+      |> Enum.join()
+    else
+      nil
+    end
+  end
+
+  defp chinese_activity(_), do: nil
+
+  defp truncate_utf8_bytes(str, max_bytes) when byte_size(str) <= max_bytes, do: str
+
+  defp truncate_utf8_bytes(str, max_bytes) do
+    str
+    |> String.graphemes()
+    |> Enum.reduce_while({[], 0}, fn g, {acc, size} ->
+      gsize = byte_size(g)
+
+      if size + gsize <= max_bytes,
+        do: {:cont, {[g | acc], size + gsize}},
+        else: {:halt, {acc, size}}
+    end)
+    |> elem(0)
+    |> Enum.reverse()
+    |> IO.iodata_to_binary()
   end
 
   # 只转发许可；在途模型与命令仍由同一个 Brain owner 管理。

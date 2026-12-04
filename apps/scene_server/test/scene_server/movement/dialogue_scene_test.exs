@@ -331,6 +331,157 @@ defmodule SceneServer.Movement.DialogueSceneTest do
     end
   end
 
+  test "密语私聊超越 12m 送达目标与回声、旁观者收不到，支持离线拒绝与跨 Scene 投递", ctx do
+    a = identity(1)
+    near_bystander = identity(2)
+    far_target = identity(3)
+
+    {pa, sa} = join(ctx, a, 10, "玩家甲", "player")
+    ready(ctx, a, pa, sa)
+    {pb, sb} = join(ctx, near_bystander, 20, "旁观者", "player")
+    ready(ctx, near_bystander, pb, sb)
+    {pf, sf} = join(ctx, far_target, 30, "远方好友", "player")
+    ready(ctx, far_target, pf, sf)
+
+    # a 在 x=2，near_bystander 在 x=3（1m），far_target 在 x=27（25m > 12m）
+    whisper = %{request(a, 30) | request_id: 1, channel: 1, text: "只有你能听到"}
+    assert {:ok, speech} = Scene.say(ctx.scene, a, whisper)
+    assert speech.channel == 1
+
+    assert_receive {:mmo_reliable, ^a, 1,
+                    %Session.Speech{identity: ^a, channel: 1, speaker_id: 10, target_id: 30, text: "只有你能听到"}}
+
+    assert_receive {:mmo_reliable, ^far_target, 1,
+                    %Session.Speech{
+                      identity: ^far_target,
+                      channel: 1,
+                      speaker_id: 10,
+                      target_id: 30,
+                      text: "只有你能听到"
+                    }}
+
+    refute_receive {:mmo_reliable, ^near_bystander, 1, %Session.Speech{}}, 30
+
+    # target_id=0 拒绝 invalid_target；离线目标拒绝 target_offline
+    :atomics.add_get(ctx.clock, 1, 2_000_000)
+
+    assert {:error, :invalid_target} =
+             Scene.say(ctx.scene, a, %{request(a, 0) | request_id: 2, channel: 1})
+
+    assert {:error, :target_offline} =
+             Scene.say(ctx.scene, a, %{request(a, 999) | request_id: 3, channel: 1})
+  end
+
+  test "跨 Scene 密语经只读 online_lookup 送达远端网关与发送者回声", ctx do
+    remote_id = %Session.Identity{session_epoch: 88, scene_id: 2, scene_epoch: 9}
+    remote_gate = self()
+
+    scene =
+      start_supervised!(
+        Supervisor.child_spec(
+          {Scene,
+           [
+             scene_id: 1,
+             scene_epoch: 7,
+             world_ref: ctx.source,
+             world_api: Source,
+             config: ctx.config,
+             clock: {Clock, ctx.clock},
+             body_store: {MmoTest.BodyStore, store: ctx.store},
+             online_lookup: fn
+               888 -> %{pid: remote_gate, identity: remote_id, scene: Scene}
+               _ -> nil
+             end
+           ]},
+          id: :cross_scene_whisper
+        )
+      )
+
+    await(fn -> Scene.observe(scene).initialized end)
+    local_ctx = %{ctx | scene: scene}
+    a = identity(1)
+    {pa, sa} = join(local_ctx, a, 10, "玩家甲", "player")
+    ready(local_ctx, a, pa, sa)
+
+    assert {:ok, speech} =
+             Scene.say(scene, a, %{request(a, 888) | request_id: 1, channel: 1, text: "跨区问好"})
+
+    assert speech.channel == 1
+
+    assert_receive {:mmo_reliable, ^a, 1, %Session.Speech{identity: ^a, channel: 1, text: "跨区问好"}}
+
+    assert_receive {:mmo_reliable, ^remote_id, 1,
+                    %Session.Speech{identity: ^remote_id, channel: 1, speaker_id: 10, target_id: 888, text: "跨区问好"}}
+  end
+
+  test "Scene.update_npc_status 变更广播给同 Scene 可用玩家，新玩家 ready 入场时补推非空状态", ctx do
+    p1 = identity(1)
+    npc1 = identity(2)
+    npc_idle = identity(3)
+    p2 = identity(4)
+
+    {pp1, sp1} = join(ctx, p1, 10, "玩家一", "player")
+    ready(ctx, p1, pp1, sp1)
+
+    {pn1, sn1} = join(ctx, npc1, 20, "铁匠", "npc", {4.0, 10.0, 2.0})
+    ready(ctx, npc1, pn1, sn1)
+
+    {pn2, sn2} = join(ctx, npc_idle, 21, "路人NPC", "npc", {5.0, 10.0, 2.0})
+    ready(ctx, npc_idle, pn2, sn2)
+
+    # 1. NPC1 状态变更 -> 广播给可用玩家 p1，不发给其他 NPC
+    :ok = Scene.update_npc_status(ctx.scene, npc1, %{thinking: true, activity: "采石中"})
+
+    assert_receive {:mmo_reliable, ^p1, 1,
+                    %Session.NpcStatus{
+                      identity: ^p1,
+                      entity_id: 20,
+                      entity_epoch: 2,
+                      flags: 1,
+                      activity: "采石中"
+                    }},
+                   1000
+
+    refute_receive {:mmo_reliable, ^npc1, 1, %Session.NpcStatus{}}, 20
+    refute_receive {:mmo_reliable, ^npc_idle, 1, %Session.NpcStatus{}}, 20
+
+    # 2. 相同状态不重复广播
+    :ok = Scene.update_npc_status(ctx.scene, npc1, %{thinking: true, activity: "采石中"})
+    refute_receive {:mmo_reliable, ^p1, 1, %Session.NpcStatus{}}, 30
+
+    # 3. 新玩家 p2 ready 入场时补推非空状态 NPC1，不推空闲 NPC2
+    {pp2, sp2} = join(ctx, p2, 30, "玩家二", "player")
+    refute_receive {:mmo_reliable, ^p2, 1, %Session.NpcStatus{}}, 20
+    ready(ctx, p2, pp2, sp2)
+
+    assert_receive {:mmo_reliable, ^p2, 1,
+                    %Session.NpcStatus{
+                      identity: ^p2,
+                      entity_id: 20,
+                      entity_epoch: 2,
+                      flags: 1,
+                      activity: "采石中"
+                    }},
+                   1000
+
+    refute_receive {:mmo_reliable, ^p2, 1, %Session.NpcStatus{entity_id: 21}}, 30
+
+    # 4. NPC1 恢复空闲时两个玩家都收到清零帧
+    :ok = Scene.update_npc_status(ctx.scene, npc1, %{thinking: false, activity: ""})
+
+    for player <- [p1, p2] do
+      assert_receive {:mmo_reliable, ^player, 1,
+                      %Session.NpcStatus{
+                        identity: ^player,
+                        entity_id: 20,
+                        entity_epoch: 2,
+                        flags: 0,
+                        activity: ""
+                      }},
+                     1000
+    end
+  end
+
   defp join(ctx, who, id, name, kind, spawn \\ nil) do
     profile = %{MmoContracts.Relation.blank() | name: name}
 

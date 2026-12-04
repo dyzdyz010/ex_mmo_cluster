@@ -107,4 +107,54 @@ defmodule WorldServer.SessionTest do
     assert replacement == task.pid
     assert fresh.session_epoch > old.session_epoch
   end
+
+  test "只读 ETS 在线表随 claim / evict / commit_transfer / DOWN 维护，缺表返回 nil" do
+    assert Session.lookup_online(999, :nonexistent_session_online_table) == nil
+
+    table = :"session_online_test_#{System.unique_integer([:positive])}"
+    server = start_supervised!({Session, route_module: Router, online_table: table})
+    route = %{scene_id: 1, scene_epoch: 7, scene_ref: self()}
+
+    assert Session.lookup_online(201, table) == nil
+
+    # 1. claim 写入在线表
+    {old, _} = Session.claim(server, Scene, route, %{id: 201})
+    assert %{pid: pid, identity: ^old, scene: Scene} = Session.lookup_online(201, table)
+    assert pid == self()
+
+    # 2. commit_transfer 更新在线表 identity
+    assert {:ok, fresh, _, _} = Session.prepare_transfer(server, old, 2, %{id: 201})
+    assert %{identity: ^old} = Session.lookup_online(201, table)
+    assert :ok = Session.commit_transfer(server, old, fresh, 201)
+    assert %{pid: ^pid, identity: ^fresh, scene: Scene} = Session.lookup_online(201, table)
+
+    # 3. 新控制器顶替（evict）立即更新为新 pid/identity，退出（DOWN）后自动清除
+    {old2, _} = Session.claim(server, Scene, route, %{id: 202})
+    assert %{pid: ^pid, identity: ^old2, scene: Scene} = Session.lookup_online(202, table)
+
+    parent = self()
+
+    holder =
+      spawn(fn ->
+        {replaced, _} = Session.claim(server, Scene, route, %{id: 202})
+        send(parent, {:claimed, replaced, self()})
+
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+    assert_receive {:claimed, replaced, ^holder}
+    assert_receive {:left, ^old2, 2}
+    assert_receive {:mmo_close, ^old2, 2}
+    assert %{pid: ^holder, identity: ^replaced, scene: Scene} = Session.lookup_online(202, table)
+
+    ref = Process.monitor(holder)
+    send(holder, :stop)
+    assert_receive {:DOWN, ^ref, :process, ^holder, :normal}
+
+    # 用一次同步调用保证 Session 已处理完 :DOWN
+    assert {:error, :stale_owner} = Session.prepare_transfer(server, replaced, 2, %{id: 202})
+    assert Session.lookup_online(202, table) == nil
+  end
 end

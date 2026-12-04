@@ -52,8 +52,10 @@ defmodule MmoContracts.Session.Wire do
       <<255, 1::16, ^domain, kind, size::32, body::binary-size(size)>> = bytes
       {module, fields} = Map.fetch!(messages, kind)
       {value, <<>>} = read_fields(fields, body, module)
-      accept.(value)
-      {:ok, value}
+      case accept.(value) do
+        {:error, _} = error -> error
+        _ -> {:ok, value}
+      end
     rescue
       _ in [MatchError, FunctionClauseError, KeyError, ArgumentError, ErlangError] ->
         {:error, :invalid_m1_message}
