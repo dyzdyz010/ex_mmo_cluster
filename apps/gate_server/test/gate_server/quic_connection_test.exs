@@ -1620,8 +1620,9 @@ defmodule M4aGateTransferTest do
 
   test "listener reserves epoch while old owner stays authoritative until commit" do
     {old, fresh} = identities()
-    owner = %{identity: old, pid: self(), scene_ref: :source_scene}
-    state = %{characters: %{101 => owner}, next_epoch: 11, opts: [route_module: Router]}
+    {:ok, base_state} = Claims.init(route_module: Router)
+    owner = %{identity: old, pid: self(), scene: :source_scene_mod, scene_ref: :source_scene}
+    state = %{base_state | characters: %{101 => owner}, next_epoch: 11}
     artifact = %{id: 101}
 
     assert {:reply, {:ok, ^fresh, route, target}, prepared} =
@@ -1646,6 +1647,11 @@ defmodule M4aGateTransferTest do
 
     assert committed.characters[101].identity == fresh
     assert committed.characters[101].scene_ref == :target_scene
+
+    assert %{identity: ^fresh, pid: pid, scene: :source_scene_mod} =
+             Claims.lookup_online(101, committed.online_table)
+
+    assert pid == self()
     assert_receive {:committed, ^old, ^fresh}
   end
 

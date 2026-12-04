@@ -103,6 +103,8 @@ defmodule NpcServer.NpcSkillBrainTest do
       send(s.owner, {:runtime_outcome, outcome})
       {:noreply, s}
     end
+
+    def handle_info({:npc_status_changed, _status}, s), do: {:noreply, s}
   end
 
   test "Routine writes and recalls memory through the same command runtime" do

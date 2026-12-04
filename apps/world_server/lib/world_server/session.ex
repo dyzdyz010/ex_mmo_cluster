@@ -6,14 +6,28 @@ defmodule WorldServer.Session do
   use GenServer
   alias MmoContracts.Session.Identity
 
+  @online_table :world_session_online
+
   # 会话登记处状态结构体，显式约束字段集合。
-  defstruct opts: [], characters: %{}, next_epoch: 0
+  defstruct opts: [], characters: %{}, next_epoch: 0, online_table: nil
 
   @type t :: %__MODULE__{
           opts: keyword(),
           characters: %{optional(integer()) => map()},
-          next_epoch: integer()
+          next_epoch: integer(),
+          online_table: atom() | :ets.tid() | nil
         }
+
+  @doc "无锁只读查询在线角色会话（直读 ETS，绝不 GenServer.call）；表不存在或角色离线返回 nil。"
+  @spec lookup_online(integer(), atom() | :ets.tid()) :: map() | nil
+  def lookup_online(cid, table \\ @online_table) when is_integer(cid) do
+    case :ets.lookup(table, cid) do
+      [{^cid, entry}] -> entry
+      [] -> nil
+    end
+  rescue
+    ArgumentError -> nil
+  end
 
   @doc "启动唯一会话登记处；生产由 WorldServer 监督，测试可使用独立名字。"
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -43,13 +57,35 @@ defmodule WorldServer.Session do
     do: GenServer.call(server, {:commit_transfer, old, fresh, cid})
 
   @impl true
-  def init(opts),
-    do: {:ok, %__MODULE__{opts: opts, next_epoch: System.system_time(:microsecond)}}
+  def init(opts) do
+    table =
+      case Keyword.fetch(opts, :online_table) do
+        {:ok, name} when is_atom(name) and name != nil ->
+          :ets.new(name, [:set, :protected, :named_table, read_concurrency: true])
+
+        :error ->
+          if Keyword.get(opts, :name) == __MODULE__ do
+            :ets.new(@online_table, [:set, :protected, :named_table, read_concurrency: true])
+          else
+            :ets.new(@online_table, [:set, :protected, read_concurrency: true])
+          end
+      end
+
+    {:ok,
+     %__MODULE__{opts: opts, next_epoch: System.system_time(:microsecond), online_table: table}}
+  end
 
   @impl true
   def handle_info({:DOWN, ref, :process, pid, _reason}, state) do
     characters =
-      Map.reject(state.characters, fn {_, owner} -> owner.pid == pid and owner.monitor == ref end)
+      Enum.reduce(state.characters, %{}, fn {cid, owner}, acc ->
+        if owner.pid == pid and owner.monitor == ref do
+          :ets.delete(state.online_table, cid)
+          acc
+        else
+          Map.put(acc, cid, owner)
+        end
+      end)
 
     {:noreply, %{state | characters: characters}}
   end
@@ -63,6 +99,7 @@ defmodule WorldServer.Session do
         :ok
 
       previous ->
+        :ets.delete(state.online_table, cid)
         :ok = previous.scene.leave(previous.scene_ref, previous.identity, 2)
         send(previous.pid, {:mmo_close, previous.identity, 2})
     end
@@ -83,6 +120,10 @@ defmodule WorldServer.Session do
       scene: scene,
       scene_ref: route.scene_ref
     }
+
+    unless match?({:error, _}, result) do
+      :ets.insert(state.online_table, {cid, %{pid: pid, identity: identity, scene: scene}})
+    end
 
     {:reply, {identity, result},
      %{
@@ -128,6 +169,12 @@ defmodule WorldServer.Session do
         with {:ok, route} <- router.route(fresh.scene_id),
              :ok <- router.commit_transfer(old, fresh) do
           owner = %{owner | identity: fresh, scene_ref: route.scene_ref}
+
+          :ets.insert(
+            state.online_table,
+            {cid, %{pid: owner.pid, identity: fresh, scene: owner.scene}}
+          )
+
           {:reply, :ok, %{state | characters: Map.put(state.characters, cid, owner)}}
         else
           {:error, reason} -> {:reply, {:error, reason}, state}

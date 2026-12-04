@@ -11,6 +11,8 @@ defmodule GateServer.DialogueDispatchTest do
 
       case request.text do
         "远处" -> {:error, :target_unavailable}
+        "离线" -> {:error, :target_offline}
+        "非法目标" -> {:error, :invalid_target}
         "超时" -> exit({:timeout, :test_only})
         _ -> {:ok, %{conversation_id: 77, turn: 1}}
       end
@@ -50,7 +52,12 @@ defmodule GateServer.DialogueDispatchTest do
   end
 
   test "authority rejection remains explicit and a timed-out call is not a claimed rejection" do
-    for {text, reason} <- [{"远处", "target_unavailable"}, {"超时", "delivery_unknown"}] do
+    for {text, reason} <- [
+          {"远处", "target_unavailable"},
+          {"离线", "target_offline"},
+          {"非法目标", "invalid_target"},
+          {"超时", "delivery_unknown"}
+        ] do
       Dispatch.handle({:say, %{request() | text: text}}, context())
 
       assert_receive {:mmo_reliable, _, 1,
@@ -61,6 +68,19 @@ defmodule GateServer.DialogueDispatchTest do
                         reason: ^reason
                       }}
     end
+  end
+
+  test "whisper Say (channel=1) crosses the action worker intact" do
+    req = %{request() | channel: 1}
+    assert {:noreply, state} = ingest(connection(), req)
+    Process.unlink(state.edit_worker)
+
+    on_exit(fn ->
+      if Process.alive?(state.edit_worker), do: Process.exit(state.edit_worker, :kill)
+    end)
+
+    assert_receive {:scene_say, _, ^req}
+    assert_receive {:mmo_reliable, _, 1, %Session.SayResult{reason: "ok"}}
   end
 
   defp connection do
