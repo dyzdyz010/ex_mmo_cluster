@@ -201,3 +201,42 @@ flowchart LR
       1. **`no_way` 零残留与现场救场**：终态三人 `no_way` 节点全部清零（石砚 0 / 林眺 0 / 柳莺 0）；石砚 `08:10` 误建无 `how` 叶子 `t4` 时当场同分钟触发 `:stuck(no_way)`（`stuck_no_way_facts_count=1`）并立即闭环，0 空等、0 死循环；林眺工作占比从 **`28.6% → 71.4%`**，最长连续空档从 **`127m → 38m`**（`0` 次 `>=180m` 空档）；
       2. **初始 `concerns` 100% 消费与履职派生**：林眺两条初始 concerns 均实际履职并派生 `last_acted_on`（`east_path_markers` 于 `10:08` 在东路外侧 `x=29, z=18/22/26` 垒成 3 座石路标；`terrace_edges_and_rest` 于 `08:35` 在广场陪伴柳莺）；柳莺围绕 `morning_upkeep_and_plaza` 工作占比 `95.2%`、最长空档 `0m`，并主动执行 2 帧 `daydream_or_rest`（`inner_log_daydream=2`，沉淀 `1,521` 字节 `understanding`）。
     - 环境清理：全部隔离 PG/Hindsight Docker 容器与 release 进程已停止清理并复核 0 残留。
+- **2026-12-04**：**48 游戏小时（2 完整游戏日）零外部委派跨日自驱体检完成 + 体检中先发现并经授权修复的两项稳态生产缺陷**：
+  - **体检前两项经用户批准的最小稳态生产修复（先 RED 后 GREEN，122/122 全绿，已重编 prod release）**：
+    1. **单槽互斥与冷启动孤儿帧恢复（`SB-1`/`SB-2`）**：Run 1 在 `t=55s` 暴露 F-4 `slot_open` 唤醒 `:binding` 帧时未检查 `Store.active_frame(store)` 导致 `{:slot_busy, "f2"}` 崩溃，且 `Brain.MindCore.init/1` 从 PG 恢复后残留 `:running` 帧（`executor: nil`）造成 1.2s 无限崩溃循环（241 次）。已修复 `apps/npc_server/lib/npc_server/mind_core/decide.ex`（单槽互斥+高档边界抢占先发 `:suspend_frame`）与 `apps/npc_server/lib/npc_server/brain/mind_core.ex`（加载信任边界将孤儿 `:running` 帧归一为 `:suspended` 并清孤儿 `awaiting_thought`）。
+    2. **`QueueView` 60 Hz 线性索引重构（`QV-PERF-1`）**：Run 2 在 `t=25–35m`（单 NPC 达 61 节点时）暴露 `QueueView.root_stuck_triggers/4` 嵌套全树扫描 $O(R \cdot N^2 \cdot D)$ 打满双核调度器、石砚邮箱积压 4,417 条（116.9 MiB）致 `Body.observe` 5s 超时。已在 `apps/npc_server/lib/npc_server/mind_core/queue_view.ex` 引入单趟 `build_index/1` 消除 5 处高次热循环（122 节点 / 400 事实 / 80 帧单次耗时自 `118.8 ms` RED 降至 `<10 ms` GREEN）。
+    - WSL Linux 验证：`mix format --check-formatted` 通过、`MIX_ENV=test mix compile --warnings-as-errors` 0 警告，MindCore + Registry 7 文件 **122/122 全绿**，prod release 已重建。
+  - **48 游戏小时正式跨日实跑（`multiday-48h`，`Day 945 06:11 → Day 947 06:17`，7,209.2s 墙钟，产物 `.demo/observe/npc-multiday-check-20261203/`，详析见 `report.md`）**：
+    - **模型口径说明**：因 DeepSeek API 返回 `HTTP 402 Insufficient Balance` 暂无法充值，经用户授权通过本地 `agy acp` 桥接改走 `gemini-4-hydrogen-low`（Jev 快判仍走线上 `jev-latest`），严格区分架构事实与模型/桥接特性。
+    - **经验证的好现象**：
+      - 全程 **`error_lines=0 / crashes=0 / slot_busy=0 / poll_errors=0 / outer_failures=0 / inner_failed=0`**，节点规模增至 `205+48+99=352` 节点、`511` 事实完全流畅；`SpendBudget` 全程 `open / unpriced=0 / unsaved=0 / hindsight_read=ok / consolidation=ok`（名义花费 D1 `$18.9821` + D2 `$10.0510` = `$29.0331`）；
+      - `1a` 身体准入拦下石砚 4 次自埋（D1 2 / D2 2），`1b` 全程 `recoveries=0 / embedded=0`；
+      - 自然回顾 100% 稳定触发：林眺与柳莺均完成 2 夜 `fell_asleep → woke_up (06:00) → review(:woke_up)`（D946 & D947），石砚未睡则在 D946 `00:01` 与 D947 `00:00` 均触发 `review(:day_rollover)`；
+      - 真实跨日连贯：石砚 D1 建工坊/长凳/步道 → D2 自然续接端柱封顶/东西石拱门/东路铺砖（`world_seq_delta=+1562`，D1 `+926` / D2 `+636`）并认出林眺石标；林眺（`467→334→326→488` 字符）与柳莺（`109→164` 字符）`understanding` 跨日沉淀真实经验；Hindsight 实时召回 494 次 100% 非空命中，跨日探针每问命中 49–89 条。
+    - **新暴露的真实生产缺陷（后续高优修复项）**：
+      1. **P0：`CollisionStream` 进程/窗口订阅泄漏（+5.1 GiB/12m）+ 出生点被建房堵死（`reason=10`）**：石砚在出生点 `(14.5,513.5,17.5)` 上建工坊，D947 `00:46` 掉下台地后 `teleport` 触发 `find_spawn -> :not_found -> fail(10)`（`player.ex:1185,2536`）；常驻 `NpcServer.Body` 每 1.2s 重连 656 次，而 `CollisionStream` 只 monitor `gate`（常驻 `Body`）不 monitor `owner`（`Player`），导致 `voxel_simulation_windows sources: 3 → 658` 泄漏，BEAM RSS 在末 12 分钟自 `976.5 MiB` 暴涨至 `6,093.5 MiB`。
+      2. **P0：2c `stuck_blocked_keys` + `world_seq: nil` 致 Day 2 长时间静默停摆**：石砚改广场导致柳莺（D946 `06:49`）与林眺（D946 `17:07`）触发 `:no_path`；因 `observation_world_seq(obs)` 在线上恒返回 `nil` 且时间/入夜不解封 `stuck_blocked_keys`，柳莺停摆 **18 游戏小时（`1080m`）**、林眺停摆 **7.6 游戏小时（`456m`）**，直至 `02:35:27` 石砚掉线发 `world_event` 才意外同秒解封并补睡。
+      3. **P1**：石砚 48h 连续通宵 0 睡眠且 16 次 `:daydream` 里思考后 `understanding` 仍为 0 字符；Hindsight 510 节点大库下石砚 D2 `memory_recall_failed(:timeout 8s)` 增至 86 次且 4 项 `mental_models` `content=null`；D2/D3 清晨林眺与柳莺对话句式偏模板化复读；泄漏前 0–107m 基线 BEAM RSS 呈 `338→976 MiB` 慢涨。
+      4. **模型/桥接伪影（单列区分）**：ACP `gemini-4-hydrogen-low` 缺原生 strict JSON schema，致 Hindsight `retain_extract_facts` 内部重试失败率 ~80–89%（但 `consolidation` 0 失败、桥接 HTTP 0 失败）。
+    - **环境清理**：全部隔离 PG/Hindsight Docker 容器、`voxim_server` release 进程与本地 ACP 桥接进程均已完全停止清理并复核 0 残留。
+- **2026-12-04（续）**：**48h 体检暴露的全部 P0 / P1 / P2 生产缺陷一次性收口修复完成（先 RED 后 GREEN，164/164 全绿，prod release 重建并完成夜间实跑冒烟）**：
+  - **P0-A（`CollisionStream` 订阅泄漏 + 出生点被堵死 `reason=10`）**：
+    - `apps/voxel_region/lib/voxel_region/collision_stream.ex`：`init/1` 同步监视 `owner`（`owner_monitor`），`attach/4` 跨 Scene 移交时原子 demonitor 旧 owner 并监视新 owner，`owner` 退出即 `:stop, :normal` 释放 `World` 模拟窗与订阅（保留 `gate_monitor` 与跨 Scene 移交契约）；新增 `CS-1`（`simulation_windows_test.exs`）。
+    - `apps/scene_server/lib/scene_server/movement/player.ex`：`find_spawn/3` 在主探针位于合法域内但返回 `:not_found` 时，按有界确定性顺序先水平扩圈（`r=1..8m`，`dy=0/+2m`，优先落在 5×5 建筑外可走地面）再垂直抬升（`+2..+32m`），每候选均过 `query_allowed?` 校验并打 `voxim_spawn_fallback` 日志；零 Rust 核改动、全空世界仍严格回 `:not_found -> fail(10)`；新增 `FS-1`（`teleport_to_spawn_test.exs`）。
+    - `apps/npc_server/lib/npc_server/body.ex`：`commit_transfer` 失败时显式调用目标 `Scene.leave` 释放已 `prepare_transfer` 的 `fresh`。
+  - **P0-B（`world_seq` / `collision_revision` 缺失 + `day_rollover` 误抑 + 2c 阻碍键长时静默冻结）**：
+    - `apps/npc_server/lib/npc_server/body.ex`：追踪并向 `observation/2` 透传 `world_seq`（`SessionStart`/`InputStart`/`Voxel.TimelineFence`）与 `collision_revision`（另含 `OwnerAck`），断线 `lose_session` 清零；新增 `B-WS-1`（`npc_body_events_test.exs`）。
+    - `apps/npc_server/lib/npc_server/mind_core/decide.ex`：`pending_day_rollover_review/2` 的 `slept_prev_day?` 改为仅认前一日 `:fell_asleep`（剔除 `:woke_up`），避免前日清晨醒来误吞次日 `day_rollover`；新增 `DR-1`（`mind_core_decide_executor_test.exs`）。
+    - `apps/npc_server/lib/npc_server/brain/mind_core.ex`：`observation_world_seq/1` 优先消费局部 `collision_revision`；2c `stuck_blocked_keys` 增加有界游戏分钟 TTL（默认 90 游戏分钟，并接入 `schedule_next_timer`）、自然换日（`watermark.day`）与 `:review` 完工自动解封；`observe/1` 诚实暴露 `stuck_roots` 与 `stuck_suppressed?`；新增 `SG-1`（`mind_core_live_wiring_test.exs`）。
+  - **P1（并发丢写 `understanding` 竞态 + 夜间作息渲染 + 对话防复读 + Hindsight R3 超时与空 `mental_models`）**：
+    - `apps/npc_server/lib/npc_server/brain/mind_core.ex`：修复 `merge_outer_store/3` 覆盖并发 `:inner` 写入的 `understanding`/`way_judgments` 严重竞态，`experiences` 改为三路合并；`inner_system_prompt` 显式点名 `write_understanding` 并补 `npc_mind_core_inner_finished` 日志；`run_real_dialogue_reply` 删去纯文本误发 `say` 分支并补充自然收尾/防复读指引（同步写入 Jev `:heard` 提示）；`outer_system_prompt` 补齐夜间 `sleep_until` 引导；新增 `MC-RACE-1`、`DLG-1`（`mind_core_live_wiring_test.exs`）。
+    - `apps/npc_server/lib/npc_server/mind_core/{render.ex,formats.ex}`：`Render.mind` `# Right now` 渲染自然时段与纯派生连续清醒时长（零新状态）、近期对话附 `turn`；`Formats.how_schema/0` 为 `sleep_until` 补充描述；新增 `CIRC-1`（`mind_core_decide_executor_test.exs`）。
+    - `apps/npc_server/lib/npc_server/{mind_core/memory.ex,life/hindsight.ex}`：`Hindsight` `@recall_options` 支持 `:budget`、`ensure/2` 支持 `mental_models: false`；`MindCore.Memory` 将 R3 无标签全库主题召回设为 `budget: "low"`、默认 recall 超时提升至 `12_000ms`，且 `retain_batch` 传 `mental_models: false` 避免冷启动建出 4 份永久为空的闲置文档；新增 `HS-R3-1`（`mind_core_memory_test.exs`）。
+  - **P2（基线 BEAM RSS 慢涨收口，不触碰 `GeneratedStore` 阻退保护）**：
+    - `apps/voxel_region/lib/voxel_region/world.ex`：`:material_snapshot` 只读体素采样恢复 `decoded_before`，避免 NPC `look/survey/find_route` 永久污染 `state.decoded`；新增 `P2-DEC-1`（`simulation_windows_test.exs`）。
+    - `apps/voxel_region/lib/voxel_region/generated_store.ex`：`:voxel_region_column_bounds` ETS 增加 `@max_bounds_entries 16_384` 上限。
+    - `apps/npc_server/lib/npc_server/brain/mind_core.ex`：`finish_pump/1` 增加 `prune_suspended_executors/1` 回收已作废/终结的挂起执行器；新增 `P2-SUSP-1`（`mind_core_live_wiring_test.exs`）。
+  - **WSL 验证与夜间冒烟闭环**：
+    - `mix format --check-formatted` 通过、`MIX_ENV=test mix compile --warnings-as-errors` **0 警告**；
+    - 跨 3 app 回归 **164/164 全绿**：`voxel_region` **25/25**、`scene_server` **36/36**、`npc_server` **103/103**；
+    - 重建 WSL prod release `~/npc-mindcore-ue-20261202/voxim_server` 并执行 4 分钟夜间冒烟（`post-fix-smoke`，`Day 948 21:39 → 23:17`，产物 `.demo/observe/npc-multiday-check-20261203/post-fix-smoke-{summary,result}.json`、`post-fix-smoke.log`）：`error_lines=0 / crashes=0 / SpendBudget=open / unpriced=0 / total=$0.1586`；**三人（含此前通宵 48h 的石砚）全部于 `21:53` 自主排入 `sleep_until` 入睡**，全部触发 `npc_mind_core_inner_finished` 并沉淀非空 `understanding`（石砚 `393` / 林眺 `503` / 柳莺 `332` 字节），Hindsight 三库 `mental_models` 均为 `0`（无空模型），BEAM RSS 稳定于 `341.7 → 332.0 MiB`。全部容器与进程已清理（0 残留）。

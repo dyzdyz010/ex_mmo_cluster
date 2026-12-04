@@ -1,7 +1,19 @@
-# 当前会话接力：NPC 四层认知自驱与长期方向（2026-12-03）
+# 当前会话接力：NPC 四层认知自驱与长期方向（2026-12-04）
 
 **当前停点（分支 `npc-life-20261111` + 同级 `../Voxim` `main`）**：
-- **本轮已完成**：**两项 MindCore 机制收口（`no_way` 占位阻塞收口 + 开局结构化初始 `concerns`）**：
+- **本轮已完成（2026-12-04）**：**48 游戏小时跨日自驱体检 + 全部 P0/P1/P2 生产缺陷收口修复（含前置 `SB-1/2`、`QV-PERF-1` 共 6 组修复）+ 164/164 全绿验证 + prod release 重建与夜间实跑冒烟**：
+  - **全部工作区未提交生产改动（WSL Linux OTP 29.1.2 / Elixir 1.20.5，`mix format --check-formatted` 通过，`--warnings-as-errors` 0 警告，prod release 已重建于 `~/npc-mindcore-ue-20261202/voxim_server`）**：
+    1. **稳态前置修复（`SB-1/2`、`QV-PERF-1`）**：`decide.ex` 单槽互斥 + `mind_core.ex` 冷启动孤儿帧恢复；`queue_view.ex` 单趟线性索引（122 节点 `118.8ms → <10ms`）。
+    2. **P0-A（`CollisionStream` 泄漏 + 出生点被堵 `reason=10`）**：`collision_stream.ex` 同步监视 `owner` 并在 `attach/4` 原子替换（`CS-1`）；`player.ex` `find_spawn/3` 有界水平优先+垂直回退（零 Rust 改动，`FS-1`）；`body.ex` `commit_transfer` 失败释放目标 `fresh`。
+    3. **P0-B（`world_seq` 缺失 + `day_rollover` 误抑 + 2c 停摆）**：`body.ex` 透传 `world_seq` 与 `collision_revision`（`B-WS-1`）；`decide.ex` `slept_prev_day?` 仅认 `:fell_asleep`（`DR-1`）；`mind_core.ex` 优先消费 `collision_revision` + 2c 阻碍键 90m 游戏时间 TTL/换日/`:review` 解封 + `observe/1` 暴露 `stuck_roots`/`stuck_suppressed?`（`SG-1`）。
+    4. **P1（并发丢写 `understanding` + 夜间作息 + 对话防复读 + Hindsight R3 超时/空 `mental_models`）**：`mind_core.ex` 修复 `merge_outer_store/3` 保留并发 `:inner` 写入的 `understanding`/`way_judgments` 并三路合并 `experiences`（`MC-RACE-1`）、删除边干边聊纯文本误发 `say`（`DLG-1`）、补 `npc_mind_core_inner_finished` 日志与防复读/夜间睡眠提示；`render.ex` / `formats.ex` 渲染自然时段与纯派生清醒时长、为 `sleep_until` 补 schema 描述（`CIRC-1`）；`memory.ex` / `hindsight.ex` R3 改 `budget: "low"` + 12s 超时 + `mental_models: false`（`HS-R3-1`）。
+    5. **P2（基线内存收口，保留 `GeneratedStore` 阻退保护）**：`world.ex` `:material_snapshot` 恢复 `decoded_before`（`P2-DEC-1`）；`generated_store.ex` 列边界 ETS 上限 `16_384`；`mind_core.ex` `finish_pump` 回收已作废 `suspended_executors`（`P2-SUSP-1`）。
+  - **测试与实跑证据**：
+    - 跨 3 app 回归 **164/164 全绿**：`voxel_region` **25/25**、`scene_server` **36/36**、`npc_server` **103/103**；
+    - 48h 体检原始产物与报告：`.demo/observe/npc-multiday-check-20261203/report.md` 及 `multiday-48h-*`、`checkpoint-{12h,24h,36h,48h}-stores.json`；
+    - 修复后 4 分钟夜间冒烟（`post-fix-smoke`，`Day 948 21:39 → 23:17`，`gemini-4-hydrogen-low` + `jev-latest`）：`error_lines=0 / crashes=0 / SpendBudget=open / unpriced=0 / total=$0.1586`；**三人（含此前通宵 48h 的石砚）全部自主入睡**并沉淀 `understanding`（石砚 `393B` / 林眺 `503B` / 柳莺 `332B`），Hindsight `mental_models=0`，BEAM RSS 稳定 `341.7 → 332.0 MiB`；全部隔离容器与进程已清理（0 残留）。
+  - **下一会话可选动作**：按需分批提交当前工作区修复，或在 DeepSeek 续费/使用 ACP 通道后重跑一轮 48h/72h 长稳复测，验证全套修复在跨两日/三日长跑中的最终效果。详见 [2026-12-02-npc-autonomy-and-long-term-direction-decision.md](./2026-12-02-npc-autonomy-and-long-term-direction-decision.md)。
+- **前序已完成（2026-12-03）**：**两项 MindCore 机制收口（`no_way` 占位阻塞收口 + 开局结构化初始 `concerns`）**：
   - 生产改动：`apps/npc_server/lib/npc_server/mind_core/{queue_view.ex,store.ex}`、`apps/npc_server/lib/npc_server/{registry.ex,brain/mind_core.ex}`；
   - 测试改动：`apps/npc_server/test/npc_server/{mind_core_store_queue_test.exs,mind_core_decide_executor_test.exs,mind_core_live_wiring_test.exs}`（新增 `NW-1`～`NW-3`、`IC-1`～`IC-2` 先 RED 后 GREEN）；
   - WSL Linux 验证（OTP 29.1.2 / Elixir 1.20.5）：`mix format --check-formatted` 通过、`MIX_ENV=test mix compile --warnings-as-errors` **0 警告**；`npc_server` 全套 MindCore + Registry + Route/Body 共 15 文件 **200/200 全绿**（7 excluded）；
