@@ -1,18 +1,23 @@
 # 当前会话接力：NPC 四层认知自驱与长期方向（2026-12-04）
 
 **当前停点（分支 `npc-life-20261111` + 同级 `../Voxim` `main`）**：
-- **本轮已完成（2026-12-04）**：**48 游戏小时跨日自驱体检 + 全部 P0/P1/P2 生产缺陷收口修复（含前置 `SB-1/2`、`QV-PERF-1` 共 6 组修复）+ 164/164 全绿验证 + prod release 重建与夜间实跑冒烟**：
-  - **全部工作区未提交生产改动（WSL Linux OTP 29.1.2 / Elixir 1.20.5，`mix format --check-formatted` 通过，`--warnings-as-errors` 0 警告，prod release 已重建于 `~/npc-mindcore-ue-20261202/voxim_server`）**：
-    1. **稳态前置修复（`SB-1/2`、`QV-PERF-1`）**：`decide.ex` 单槽互斥 + `mind_core.ex` 冷启动孤儿帧恢复；`queue_view.ex` 单趟线性索引（122 节点 `118.8ms → <10ms`）。
-    2. **P0-A（`CollisionStream` 泄漏 + 出生点被堵 `reason=10`）**：`collision_stream.ex` 同步监视 `owner` 并在 `attach/4` 原子替换（`CS-1`）；`player.ex` `find_spawn/3` 有界水平优先+垂直回退（零 Rust 改动，`FS-1`）；`body.ex` `commit_transfer` 失败释放目标 `fresh`。
-    3. **P0-B（`world_seq` 缺失 + `day_rollover` 误抑 + 2c 停摆）**：`body.ex` 透传 `world_seq` 与 `collision_revision`（`B-WS-1`）；`decide.ex` `slept_prev_day?` 仅认 `:fell_asleep`（`DR-1`）；`mind_core.ex` 优先消费 `collision_revision` + 2c 阻碍键 90m 游戏时间 TTL/换日/`:review` 解封 + `observe/1` 暴露 `stuck_roots`/`stuck_suppressed?`（`SG-1`）。
-    4. **P1（并发丢写 `understanding` + 夜间作息 + 对话防复读 + Hindsight R3 超时/空 `mental_models`）**：`mind_core.ex` 修复 `merge_outer_store/3` 保留并发 `:inner` 写入的 `understanding`/`way_judgments` 并三路合并 `experiences`（`MC-RACE-1`）、删除边干边聊纯文本误发 `say`（`DLG-1`）、补 `npc_mind_core_inner_finished` 日志与防复读/夜间睡眠提示；`render.ex` / `formats.ex` 渲染自然时段与纯派生清醒时长、为 `sleep_until` 补 schema 描述（`CIRC-1`）；`memory.ex` / `hindsight.ex` R3 改 `budget: "low"` + 12s 超时 + `mental_models: false`（`HS-R3-1`）。
-    5. **P2（基线内存收口，保留 `GeneratedStore` 阻退保护）**：`world.ex` `:material_snapshot` 恢复 `decoded_before`（`P2-DEC-1`）；`generated_store.ex` 列边界 ETS 上限 `16_384`；`mind_core.ex` `finish_pump` 回收已作废 `suspended_executors`（`P2-SUSP-1`）。
-  - **测试与实跑证据**：
-    - 跨 3 app 回归 **164/164 全绿**：`voxel_region` **25/25**、`scene_server` **36/36**、`npc_server` **103/103**；
-    - 48h 体检原始产物与报告：`.demo/observe/npc-multiday-check-20261203/report.md` 及 `multiday-48h-*`、`checkpoint-{12h,24h,36h,48h}-stores.json`；
-    - 修复后 4 分钟夜间冒烟（`post-fix-smoke`，`Day 948 21:39 → 23:17`，`gemini-4-hydrogen-low` + `jev-latest`）：`error_lines=0 / crashes=0 / SpendBudget=open / unpriced=0 / total=$0.1586`；**三人（含此前通宵 48h 的石砚）全部自主入睡**并沉淀 `understanding`（石砚 `393B` / 林眺 `503B` / 柳莺 `332B`），Hindsight `mental_models=0`，BEAM RSS 稳定 `341.7 → 332.0 MiB`；全部隔离容器与进程已清理（0 残留）。
-  - **下一会话可选动作**：按需分批提交当前工作区修复，或在 DeepSeek 续费/使用 ACP 通道后重跑一轮 48h/72h 长稳复测，验证全套修复在跨两日/三日长跑中的最终效果。详见 [2026-12-02-npc-autonomy-and-long-term-direction-decision.md](./2026-12-02-npc-autonomy-and-long-term-direction-decision.md)。
+- **本轮已完成（2026-12-04）**：**6 批生产修复原子提交（`18c42e4c` → `e0d49592`）+ 修复后 48 游戏小时跨日复测全量通过**：
+  - **已本地提交（`18c42e4c`..`e0d49592`）**：
+    1. `18c42e4c`：稳态前置修复（`SB-1/2` 单槽互斥 + 冷启动孤儿帧恢复、`QV-PERF-1` `QueueView` 线性索引）。
+    2. `5a1a86c6`：P0-A（`CS-1` `CollisionStream` 监视 `owner` 与 `attach/4` 原子切换、`FS-1` `find_spawn/3` 有界水平+垂直回退、`Body` `commit_transfer` 失败释放 `fresh`）。
+    3. `0f0fbcf6`：P0-B（`B-WS-1` `Body` 透传 `world_seq`/`collision_revision`、`DR-1` `slept_prev_day?` 仅认 `:fell_asleep`、`SG-1` 2c 门禁 90m TTL/换日/`:review` 解封）。
+    4. `73bf6adc`：P1（`MC-RACE-1` `merge_outer_store/3` 防覆盖 `:inner` 并发写入与 `experiences` 三路合并、`CIRC-1` 昼夜时段与纯派生清醒时长、`DLG-1` 边干边聊纯文本静默防复读、`HS-R3-1` Hindsight R3 `budget="low"` + 12s 超时 + `mental_models: false`）。
+    5. `b18d9d75`：P2（`P2-DEC-1` `:material_snapshot` 恢复 `decoded_before`、`GeneratedStore` 列边界 ETS 上限 `16_384`、`P2-SUSP-1` 回收已作废 `suspended_executors`）。
+    6. `e0d49592`：48h 体检与修复文档记录。
+  - **修复后 48 游戏小时复测实证（`.demo/observe/npc-multiday-retest-20261204/report.md`，`Day 949 06:10 → Day 951 06:18`，`7,212.2s`，ACP `gemini-4-hydrogen-low` + `jev-latest`，0 残留清理）**：
+    - 全程 `error_lines=0 / crashes=0 / slot_busy=0 / poll_errors=0 / outer_failed=0 / inner_failed=0 / embedded=0`，`SpendBudget=open / unpriced=0`（名义 `$30.67`，周配额 `12% → 6%`）；
+    - **P0-A**：`05:19:26` 石砚现场触发 `voxim_spawn_fallback` 一次落地成功（`reason=10` `656 → 0`），`sim_window_sources` 全程恒定 `3`（原 `3 → 658`），BEAM RSS `334.5 → 592.7 (24h) → 664.2 MiB (48h)`（峰值降 **89.1%**，较泄前亦降 **32.0%**）；
+    - **P0-B**：48h 全员 `≥180m` 停摆 **`5 → 0`**（Day 2 最长空档 `288m/456m/1,080m → 0m/24m/0m`，Day 2 清醒空转 `21.3%/91.8%/93.9% → 3.1%/12.5%/5.9%`），2c 解封 49 次（`watermark=47`, `ttl_expired=2`）；
+    - **P1**：石砚自主入睡 **2 夜**（`47.1%`），终态 `understanding` **`0B → 1,052B`**（林眺 `452B` / 柳莺 `321B`），`inner_started/finished=128/128`；Hindsight `recall timeout` `93 → 15`（-83.9%）、`retain_failed` `102 → 15`（-85.3%）、`mental_models=0/0/0`、内存 `1.47 GiB → 1.108 GiB`；对话 `73 → 38` 自然收尾无复读。
+  - **当前推进计划（用户已批准：先本地长测，最终进青岚线上服）**：
+    1. 实施 **P1 #7（`Store` 窗口化截断 + F-H-3 终态显示窗）** 消除跨周线性增长；
+    2. 执行本地多 NPC（10+）与长周期压测；
+    3. 切回生产 LLM 通道实跑 + 真实 UE 双端联机冒烟 + 按 `../Voxim/Docs/Testing.md` §4.3 推进青岚线上服版本化发布。详见 [2026-12-02-npc-autonomy-and-long-term-direction-decision.md](./2026-12-02-npc-autonomy-and-long-term-direction-decision.md)。
 - **前序已完成（2026-12-03）**：**两项 MindCore 机制收口（`no_way` 占位阻塞收口 + 开局结构化初始 `concerns`）**：
   - 生产改动：`apps/npc_server/lib/npc_server/mind_core/{queue_view.ex,store.ex}`、`apps/npc_server/lib/npc_server/{registry.ex,brain/mind_core.ex}`；
   - 测试改动：`apps/npc_server/test/npc_server/{mind_core_store_queue_test.exs,mind_core_decide_executor_test.exs,mind_core_live_wiring_test.exs}`（新增 `NW-1`～`NW-3`、`IC-1`～`IC-2` 先 RED 后 GREEN）；
