@@ -801,7 +801,7 @@ defmodule NpcServer.Body do
     with {:ok, artifact} <- Player.seal(player, identity),
          {:ok, fresh, route, next} <-
            WorldServer.Session.prepare_transfer(state.claims, identity, target, artifact),
-         :ok <- WorldServer.Session.commit_transfer(state.claims, identity, fresh, state.cid) do
+         :ok <- commit_transfer_or_leave(state, identity, fresh, route) do
       # 旧 Player 已 seal：它处理过的施放都已回复（前摇中的被 seal 撤销，World 回 cast_cancelled；读条中的传送回
       # cast_cancelled），之后投给它的回 invalid_state；执行进程投递时它已退出的，没有任何回复。所以有在途施法或传送时
       # 留着对旧 Player 的监视（见 retired）。旧会话的施法不能再取消（取消按新会话身份匹配），从 casts 里去掉。
@@ -850,6 +850,26 @@ defmodule NpcServer.Body do
     do: {:noreply, %{state | outcomes: Enum.take([outcome | state.outcomes], @outcomes)}}
 
   def handle_info(_, state), do: {:noreply, state}
+
+  # prepare_transfer 已在目标 Scene 启动新 Player 并 attach 了 CollisionStream；
+  # 若随后的 commit_transfer 失败，须显式通知目标 Scene 释放 fresh，防止孤儿 Player 与流残留。
+  defp commit_transfer_or_leave(state, identity, fresh, route) do
+    case WorldServer.Session.commit_transfer(state.claims, identity, fresh, state.cid) do
+      :ok ->
+        :ok
+
+      {:error, _} = error ->
+        if scene_ref = Map.get(route, :scene_ref) do
+          try do
+            state.scene.leave(scene_ref, fresh)
+          catch
+            :exit, _ -> :ok
+          end
+        end
+
+        error
+    end
+  end
 
   defp feed(state, %Session.State{} = session, server_tick, processed) do
     due = max(0, server_tick - state.origin + 1)

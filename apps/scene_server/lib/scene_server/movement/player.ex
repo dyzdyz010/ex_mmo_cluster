@@ -3430,22 +3430,82 @@ defmodule SceneServer.Movement.Player do
 
   # 从探针向下找落脚点，下沿 = 场景出生下限与目标移动域下沿取高：流送窗口之下没有碰撞世界。下沿按每次的目标域算，
   # 不沿用首个窗口的（2026-10-30 青岚驿→如园：如园窗口比出生窗口低约 210 m，冻结的下沿使落点判 :outside、会话以原因 4 结束）。
+  # 当主探针落在合法域内但因后建方块占据返回 :not_found 时，按有界确定性顺序先水平外扩（优先落到建筑外可走地面）、
+  # 再垂直抬升寻找合法落点，避免角色在出生点建房后永久以原因 10 无法入场或传送。
   defp find_spawn(state, probe, domain \\ nil) do
     domain = domain || domain_at(state, state.simulation_tick + 1)
     floor = max(state.config.spawn_min_y, elem(elem(domain.travel, 0), 1))
+
+    case try_spawn_probe(state, probe, floor, domain) do
+      {:ok, native_state} ->
+        {:ok, native_state}
+
+      :outside ->
+        :outside
+
+      :not_found ->
+        find_spawn_fallback(state, probe, floor, domain)
+    end
+  end
+
+  defp try_spawn_probe(state, probe, floor, domain) do
     start = from_pod({probe, {0.0, 0.0, 0.0}, 0}, 0)
     finish = %{start | position: put_elem(probe, 1, floor)}
 
     if query_allowed?(state, start, domain) and query_allowed?(state, finish, domain) do
-      state.updates.native.find_spawn(
-        state.updates.world,
-        state.config.profile_tuple,
-        probe,
-        floor
-      )
+      case state.updates.native.find_spawn(
+             state.updates.world,
+             state.config.profile_tuple,
+             probe,
+             floor
+           ) do
+        {:ok, native_state} ->
+          landed = from_pod(native_state, 0)
+          if query_allowed?(state, landed, domain), do: {:ok, native_state}, else: :not_found
+
+        :not_found ->
+          :not_found
+      end
     else
       :outside
     end
+  end
+
+  defp find_spawn_fallback(state, {px, py, pz} = probe, floor, domain) do
+    # 先水平扩圈（1..8 m，四正向优先于四斜向，尝试平高与 +2m 微地形抬升），避免把角色困在屋顶；
+    # 若水平环全被大面积实心覆盖，再按垂直抬升（+2..+32 m）兜底。
+    ring_dirs = [{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {1, -1}, {-1, 1}, {-1, -1}]
+
+    horizontal_candidates =
+      for r <- [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0],
+          dy <- [0.0, 2.0],
+          {dx, dz} <- ring_dirs,
+          do: {px + dx * r, py + dy, pz + dz * r}
+
+    vertical_candidates =
+      for(dy <- [2.0, 4.0, 8.0, 16.0, 32.0], do: {px, py + dy, pz}) ++
+        for(
+          dy <- [8.0, 16.0],
+          r <- [2.0, 4.0],
+          {dx, dz} <- [{1, 0}, {-1, 0}, {0, 1}, {0, -1}],
+          do: {px + dx * r, py + dy, pz + dz * r}
+        )
+
+    Enum.find_value(horizontal_candidates ++ vertical_candidates, :not_found, fn cand ->
+      case try_spawn_probe(state, cand, floor, domain) do
+        {:ok, native_state} ->
+          {lx, ly, lz} = elem(native_state, 0)
+
+          Logger.warning(
+            "voxim_spawn_fallback cid=#{inspect(Map.get(state, :id))} probe=#{inspect(probe)} candidate=#{inspect(cand)} landed=#{inspect({lx, ly, lz})}"
+          )
+
+          {:ok, native_state}
+
+        _ ->
+          nil
+      end
+    end)
   end
 
   defp inside?(point, domain), do: SceneServer.Movement.Authority.contains?(point, domain)

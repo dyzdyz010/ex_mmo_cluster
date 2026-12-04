@@ -106,6 +106,40 @@ defmodule VoxelRegion.SimulationWindowsTest do
     await(fn -> World.simulation_windows(world).source_count == 0 end)
   end
 
+  test "CS-1: gate 常驻存活时 owner 退出会关闭 CollisionStream 并清理模拟窗；attach 切 owner 后旧 owner 退出不误杀", %{
+    world: world
+  } do
+    gate = spawn(fn -> receive do: (:stop -> :ok) end)
+    on_exit(fn -> send(gate, :stop) end)
+
+    # 场景 1：模拟无头常驻 Body（gate）存活而 Player（owner）失败退出，流必须随 owner 退出并清零 source_count。
+    owner1 = spawn(fn -> receive do: (:stop -> :ok) end)
+    {:ok, stream1} = CollisionStream.start(world, gate, owner1, @a)
+    mon1 = Process.monitor(stream1)
+    await(fn -> World.simulation_windows(world).source_count == 1 end)
+
+    send(owner1, :stop)
+    assert_receive {:DOWN, ^mon1, :process, ^stream1, :normal}, 10_000
+    await(fn -> World.simulation_windows(world).source_count == 0 end)
+
+    # 场景 2：跨 Scene 移交先 attach 新 owner，再停止旧 owner，流必须继续存活直至新 owner 退出。
+    owner2 = spawn(fn -> receive do: (:stop -> :ok) end)
+    owner3 = spawn(fn -> receive do: (:stop -> :ok) end)
+    {:ok, stream2} = CollisionStream.start(world, gate, owner2, @a)
+    mon2 = Process.monitor(stream2)
+    await(fn -> World.simulation_windows(world).source_count == 1 end)
+
+    assert :ok = CollisionStream.attach(stream2, owner3, 0, [@a])
+    send(owner2, :stop)
+    refute_receive {:DOWN, ^mon2, :process, ^stream2, _}, 100
+    assert Process.alive?(stream2)
+    assert World.simulation_windows(world).source_count == 1
+
+    send(owner3, :stop)
+    assert_receive {:DOWN, ^mon2, :process, ^stream2, :normal}, 10_000
+    await(fn -> World.simulation_windows(world).source_count == 0 end)
+  end
+
   defp owner_loop(parent) do
     receive do
       :stop ->

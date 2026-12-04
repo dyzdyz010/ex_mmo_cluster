@@ -49,9 +49,11 @@ defmodule SceneServer.Movement.TeleportToSpawnTest do
     def ensure(_state, _level, _region), do: :ok
 
     def world_call({:canonical_snapshot, box, subscriber, ref, _}, _, state) do
+      snap_fn = Map.get(state, :snapshot_fn, &SceneServer.Movement.TeleportToSpawnTest.snapshot/1)
+
       send(
         subscriber,
-        {:canonical_snapshot, ref, SceneServer.Movement.TeleportToSpawnTest.snapshot(box)}
+        {:canonical_snapshot, ref, snap_fn.(box)}
       )
 
       {:reply, :ok, state}
@@ -340,5 +342,82 @@ defmodule SceneServer.Movement.TeleportToSpawnTest do
     dead = teleport(p, 60)
     assert_receive {^dead, {:error, :dead}}, 2000
     assert :sys.get_state(p).action == nil
+  end
+
+  test "FS-1: 出生点被 5×5 实心石工坊覆盖时，入场与传送回出生点通过水平外扩回退安全落地而不以原因 10 死循环断线" do
+    # 模拟石砚在低探针 (40.5, 502.5, 40.5) 上盖起 5×5×4 实心石屋（x=38..42, y=501..504, z=38..42）
+    blocked_probe = [40.5, 502.5, 40.5]
+
+    blocked_snapshot = fn {{x0, y0, z0}, {x1, y1, z1}} = box ->
+      chunks =
+        for cx <- (x0 * 4)..(x1 * 4 - 1),
+            cy <- (y0 * 4)..(y1 * 4 - 1),
+            cz <- (z0 * 4)..(z1 * 4 - 1),
+            cy == 31 do
+          cells =
+            for lz <- 0..15, ly <- 0..15, lx <- 0..15, into: <<>> do
+              wx = cx * 16 + lx
+              wy = cy * 16 + ly
+              wz = cz * 16 + lz
+
+              solid? =
+                wy == 500 or
+                  (wx in 38..42 and wy in 501..504 and wz in 38..42)
+
+              <<if(solid?, do: 1, else: 0)>>
+            end
+
+          %Voxel.ChunkOccupancy{
+            coord: {cx, cy, cz},
+            n: 16,
+            scale_m: 1.0,
+            origin_m: {cx * 16.0, cy * 16.0, cz * 16.0},
+            cells: cells
+          }
+        end
+
+      %Voxel.CanonicalSnapshot{
+        content_version: 9,
+        transaction_seq: 0,
+        l0_min: elem(box, 0),
+        l0_max_exclusive: elem(box, 1),
+        chunks: chunks,
+        regions:
+          for(x <- x0..(x1 - 1), y <- y0..(y1 - 1), z <- z0..(z1 - 1), do: {{x, y, z}, <<>>})
+      }
+    end
+
+    clock = :atomics.new(1, signed: true)
+    source = start_supervised!({Source, %{owner: self(), snapshot_fn: blocked_snapshot}})
+    body_store = start_supervised!({MmoTest.BodyStore, []})
+    cfg = Map.put(config(0), "spawn_probes_m", [blocked_probe])
+
+    scene =
+      start_supervised!(
+        {Scene,
+         [
+           scene_id: 1,
+           scene_epoch: 7,
+           world_ref: source,
+           config: cfg,
+           clock: {Clock, clock},
+           sink: Sink,
+           body_store: {MmoTest.BodyStore, store: body_store},
+           world_api: Source
+         ]}
+      )
+
+    wait(fn -> Scene.observe(scene).initialized end)
+    {:ok, _p} = Scene.join(scene, identity(), %{id: 20}, self())
+    wait(fn -> Scene.observe(scene).queue_length > 0 end)
+    tick(%{scene: scene, clock: clock}, 1)
+
+    assert_receive {:reliable, _, :control, %Session.SessionStart{state: spawned}}, 2000
+    refute_receive {:closed, _, 10}, 50
+
+    {sx, sy, sz} = spawned.position
+    # 水平外扩优先落在石屋外部可走地面（y ≈ 501.9），不卡在实心建筑内
+    assert sy >= 501.5 and sy <= 502.5
+    assert sx < 38.0 or sx > 43.0 or sz < 38.0 or sz > 43.0
   end
 end
