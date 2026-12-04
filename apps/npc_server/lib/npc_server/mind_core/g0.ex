@@ -1,18 +1,26 @@
 defmodule NpcServer.MindCore.G0 do
   @moduledoc """
-  四层心智（MindCore）G0 基线经验包（16 条已验证通用方式）。
+  四层心智（MindCore）G0 基线经验包（17 条已验证通用方式）。
 
   所有经验均遵循 U-13（模板 0 硬编码实参）并标注来自 `NpcServer.Abilities.sem_types/0` 的语义类型 `sem`：
   - 彻底移除旧原型中硬编码的 `tool_id: enum [1]`，全部工具槽仅声明 `sem: :tool`，由运行时角色 `profile` 工具带动态约束；
-  - 等待时长上限统一为 `86_400` 游戏秒（1 游戏日，对应 M-3f D-7）；
-  - 包含 M-3c / U-31 的第 16 条路线执行经验 `make_my_way`（`do_listed`）。
+  - 常规等待时长上限统一为 `86_400` 游戏秒（1 游戏日，对应 M-3f D-7）；
+  - 第 16 条为 M-3c / U-31 的路线执行经验 `make_my_way`（`do_listed`）；
+  - 第 17 条为显式短发呆/惬意小憩 `daydream_or_rest`，通过参数 schema 将单次发呆时长限定在 `60..1_800` 游戏秒（1–30 游戏分钟），结束后由决策层自然重新规划，并在存在未反思事实时伴随触发受控 `:daydream` 里思考。
   """
 
   @default_updated_at %{day: 1, minute: 0}
   @max_wait_seconds 86_400
+  @daydream_way_name "daydream_or_rest"
+  @daydream_min_seconds 60
+  @daydream_max_seconds 1_800
   @max_repeat_times 20
 
-  @doc "返回全部 16 条 G0 基线经验（可直接传入 `NpcServer.MindCore.Store.new(experiences: G0.experiences())`）。"
+  @doc "返回显式短发呆基线方式名称（`\"daydream_or_rest\"`）。"
+  @spec daydream_way_name() :: String.t()
+  def daydream_way_name, do: @daydream_way_name
+
+  @doc "返回全部 17 条 G0 基线经验（可直接传入 `NpcServer.MindCore.Store.new(experiences: G0.experiences())`）。"
   @spec experiences() :: [map()]
   def experiences do
     [
@@ -20,6 +28,7 @@ defmodule NpcServer.MindCore.G0 do
       look_closely(),
       go_and_look(),
       stay_a_while(),
+      daydream_or_rest(),
       patrol_two_points(),
       go_and_say(),
       keep_company(),
@@ -35,7 +44,7 @@ defmodule NpcServer.MindCore.G0 do
     ]
   end
 
-  # ---------------------------------------------------------------- 16 条基线经验定义
+  # ---------------------------------------------------------------- 17 条基线经验定义
 
   defp get_bearings do
     exp(
@@ -109,6 +118,32 @@ defmodule NpcServer.MindCore.G0 do
         "x" => place_coord_param("x", "the point (x, z) walked to"),
         "z" => place_coord_param("z", "the point (x, z) walked to"),
         "seconds" => duration_param("Integer game seconds waited after reaching the place.")
+      },
+      %{
+        "do_in_order" => [
+          travel_point_step("x", "z"),
+          %{"wait_seconds" => param("seconds")}
+        ]
+      }
+    )
+  end
+
+  # 显式短发呆/惬意小憩：走去某个喜欢或安静的位置放空 1–30 游戏分钟（参数本身受 schema 上下界约束，非调度器硬编码阈值）。
+  defp daydream_or_rest do
+    exp(
+      @daydream_way_name,
+      "Walk to a comfortable spot and daydream, unwind, or quietly take in the surroundings for a short spell (1 to 30 game minutes) before deciding what to do next.",
+      %{
+        "x" => place_coord_param("x", "the spot (x, z) walked to before daydreaming"),
+        "z" => place_coord_param("z", "the spot (x, z) walked to before daydreaming"),
+        "seconds" => %{
+          type: "integer",
+          sem: :duration,
+          minimum: @daydream_min_seconds,
+          maximum: @daydream_max_seconds,
+          description:
+            "Short spell in integer game seconds (60..1800, i.e. 1 to 30 game minutes) spent daydreaming or relaxing."
+        }
       },
       %{
         "do_in_order" => [

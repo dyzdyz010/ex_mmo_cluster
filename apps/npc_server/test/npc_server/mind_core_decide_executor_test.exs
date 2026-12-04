@@ -1468,4 +1468,121 @@ defmodule NpcServer.MindCoreDecideExecutorTest do
       assert [{:request_outer, :idle_gap, ^gap}] = outer_actions
     end
   end
+
+  describe "14. 显式短发呆（daydream_or_rest）时长上限校验与受控里思考触发" do
+    test "D-1 & D-2: Accept 拒超上限短发呆、Candidates 尊重 schema 边界；仅在有未反思事实时发 {:request_inner, :daydream}" do
+      store0 =
+        base_store()
+        |> Store.commit!(:decide, :append_fact, %{
+          kind: :review,
+          text: "cold start reviewed",
+          at: @day1_0800,
+          judged: true,
+          data: %{"cause" => "cold_start", "day" => 1}
+        })
+
+      # 超出短发呆上限 1800s 或低于 60s 必须被 Accept 显式拒绝
+      assert {:error, _} =
+               Accept.accept(
+                 store0,
+                 :outer,
+                 "add_plan_item",
+                 %{
+                   "what" => "Long daydream",
+                   "why" => "idle",
+                   "how" => %{"way" => "daydream_or_rest"},
+                   "bindings" => [
+                     %{"param" => "x", "value" => 19.0},
+                     %{"param" => "z", "value" => 21.0},
+                     %{"param" => "seconds", "value" => 3600}
+                   ],
+                   "window" => nil,
+                   "not_before" => nil,
+                   "parent" => nil,
+                   "after" => []
+                 },
+                 @day1_0800,
+                 @profile
+               )
+
+      assert {:error, _} =
+               Accept.accept(
+                 store0,
+                 :outer,
+                 "add_plan_item",
+                 %{
+                   "what" => "Too short daydream",
+                   "why" => "idle",
+                   "how" => %{"way" => "daydream_or_rest"},
+                   "bindings" => [
+                     %{"param" => "x", "value" => 19.0},
+                     %{"param" => "z", "value" => 21.0},
+                     %{"param" => "seconds", "value" => 30}
+                   ],
+                   "window" => nil,
+                   "not_before" => nil,
+                   "parent" => nil,
+                   "after" => []
+                 },
+                 @day1_0800,
+                 @profile
+               )
+
+      # Candidates 列举 duration 必须遵守 schema minimum=60 / maximum=1800（过滤 30）
+      dur_spec =
+        Formats.way_slots(store0, "daydream_or_rest", @profile)
+        |> Enum.find(&(&1.slot == "seconds"))
+
+      listing =
+        Candidates.list(dur_spec, %{
+          store: store0,
+          way: "daydream_or_rest",
+          profile: @profile,
+          now: @day1_0800
+        })
+
+      secs = Enum.map(listing.listed, & &1.args["seconds"])
+      assert secs != []
+      assert Enum.all?(secs, &(&1 >= 60 and &1 <= 1_800))
+      refute 30 in secs
+
+      # 合法短发呆（600s = 10 游戏分）：有未反思事实时开帧同步发 {:request_inner, :daydream}
+      {:ok, store1, %{id: tid}} =
+        Accept.accept(
+          store0,
+          :outer,
+          "add_plan_item",
+          %{
+            "what" => "Sit by plaza and daydream",
+            "why" => "cozy break",
+            "how" => %{"way" => "daydream_or_rest"},
+            "bindings" => [
+              %{"param" => "x", "value" => 19.0},
+              %{"param" => "z", "value" => 21.0},
+              %{"param" => "seconds", "value" => 600}
+            ],
+            "window" => nil,
+            "not_before" => nil,
+            "parent" => nil,
+            "after" => []
+          },
+          @day1_0800,
+          @profile
+        )
+
+      store1 = Store.commit!(store1, :importance, :set_tier, %{node_id: tid, tier: 1})
+
+      {_s_running, actions_with_inner} = Decide.step(store1, @day1_0800, %{profile: @profile})
+      assert [{:start_frame, _fid}, {:request_inner, :daydream}] = actions_with_inner
+
+      # inner_cursor 已追平全部事实时再开短发呆，不得重复触发里思考
+      tip = store1.seq.fact
+      store_caught_up = Store.commit!(store1, :inner, :advance_inner_cursor, %{to: tip})
+
+      {_s_running2, actions_no_inner} =
+        Decide.step(store_caught_up, @day1_0800, %{profile: @profile})
+
+      assert [{:start_frame, _fid2}] = actions_no_inner
+    end
+  end
 end

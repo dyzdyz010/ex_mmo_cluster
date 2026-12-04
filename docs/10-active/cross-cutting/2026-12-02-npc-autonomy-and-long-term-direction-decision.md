@@ -157,3 +157,29 @@ flowchart LR
     - 线上 `npc_mind_core_idle_gap_judged` 全部 **12 次判定 100% 区分度**：`3m`、`23m` 短间隔均判 `wait`（0 次误触）；`119m`、`122m`、`138m`、`182m`、`213m`、`253m`、`275m`、`301m`、`314m`、`660m` 长空档全部判 `use_the_time`。
     - **林眺实况**：`06:37` 做完早巡距 `07:00` 广场巡检 `23m` → Jev 判 `wait`；`07:00` 做完广场巡检距 `18:00` 晚巡 `660m` → Jev 判 `use_the_time` 唤醒 `:idle_gap` 表思考（仅 4 轮），林眺主动向柳莺汇报巡检情况并新增 `12:00` 午巡 `s4`，随后平稳抑制至 `10:10`（全场林眺仅 15 次 outer / 18 次 Jev，0 空转）；石砚借 `:idle_gap` 持续采料施工（7 次 `use_the_time` / 1 次 `wait`），柳莺借 `:idle_gap` 开展 `keep_company` 与 `patrol_two_points`（2 次 `use_the_time`，最长空档 `101m`，`>=180m` 空档 `0`）。
     - 环境清理：全部隔离 PG/Hindsight Docker 容器与 release 进程已停止清理。
+- **2026-12-03（续）**：**显式短发呆（`daydream_or_rest` + 受控 `:daydream` 里思考）实现与林眺「班余爱好」单变量对照实验完成**：
+  - **设计与实现（严格遵守系统正交、零调度器硬编码时长阈值、零新定时器、U-17 里思考不改计划树）**：
+    - `apps/npc_server/lib/npc_server/mind_core/g0.ex`：新增第 17 条基线经验 `daydream_or_rest`（`travel(x, z)` + `wait_seconds(seconds)`），参数 `seconds` schema 限定 `minimum: 60, maximum: 1_800`（1–30 游戏分钟动作参数边界，非调度器阈值），结束后自然重入决策层规划。
+    - `apps/npc_server/lib/npc_server/mind_core/candidates.ex`：`list_duration/2` 通用读取 `Formats.way_param_schemas/3` 中的 `minimum`/`maximum` 与 `max_window_seconds/1` 交集，确保所有 `:duration` 候选遵守各自方式 schema 上下界。
+    - `apps/npc_server/lib/npc_server/mind_core/decide.ex`：`@type action` 扩为 `{:request_inner, :sleep | :daydream}`；`daydream_or_rest` 启动时，仅当存在尚未经里思考消化的真实新事实（`f.id > inner_cursor`，排除发呆自身正常结束写出的 `:outcome` 事实以防连续两次发呆空转里思考）才伴随发出 `{:request_inner, :daydream}`。
+    - `apps/npc_server/lib/npc_server/brain/mind_core.ex`：`run_real_inner/6` 按 `:sleep` / `:daydream` 区分系统提示并透传 `trigger: reason` 记账，复用 `SpendBudget.background/0` 与 `Formats.inner_tools()`（严守 U-17）；新增 `npc_mind_core_inner_started` 结构化日志；`format_idle_gap_trigger/2` 中性提及个人爱好与 `daydream_or_rest`。
+    - 兼容适配：`apps/scene_server/native/voxim_movement_nif/src/lib.rs` 补齐同级 `../Voxim` `online.rs`（Slice 4b）新增的 `step_time_us = 0` 与 `kinematic_dv_bound = 0.0` 两个默认参数，保持 Hello 54 行为完全等价。
+  - **WSL 单元与编译验收（RED → GREEN）**：新增 D-1/D-2/D-3 改前 0/3 RED；改后 `mix format --check-formatted` 通过、`MIX_ENV=test mix compile --warnings-as-errors` 0 警告，`npc_server` MindCore + Registry + Route/Body 共 9 文件 **74/74 全绿**，`scene_server` `geometry_recovery_test` + `voxim_native_test` **8/8 全绿**。
+  - **10 分钟单变量实跑对照（`daydream-hobby-short10m`，产物 `.demo/observe/npc-daydream-hobby-20261203/{run_daydream_hobby.py,daydream-hobby-short10m-summary.json,daydream-hobby-short10m-result.json,daydream-hobby-short10m.log}`）**：
+    - 对照基准：`idle-gap-short10m`（同种子 `1337`、同台地、同清晨 `~06:09 → 10:11` 4.0 游戏小时）；石砚与柳莺保持原 persona 作对照锚点，仅在林眺 `persona.personal` 中加入贴合村落世界的班余爱好（搭东路石堆路标、备料巡检、探索北坡台地边缘、串门聊天、广场短发呆小憩）。
+    - 全局健康：`error_lines=0 / crashes=0 / move_rejected_stuck=0 / move_rejected_start_embedded=0 / SpendBudget state=open`，`world_seq_delta = +70`，三人真实互动对话 **`22 → 60` 句**，总花费 `$0.7692`（`product $0.4188 + hindsight $0.3505`，较基线 `$0.5342` 随互动增加适度上升）。
+    - **林眺核心前后对比**：
+      - 工作占比（`working_ratio`）：**`5.0% → 28.6%`（5.7× 提升）**；
+      - 最长连续空档：`202m（1 次 ≥180m 峰 A） → 127m（0 次 ≥180m）`；
+      - 自发行动与长期关心：主动建立 concern `k1`（维护东路石堆路标），经 `idle_gap` 3/3 `use_the_time` 唤醒后亲手在东路三处弯口 `(26,18)`、`(28,22)`、`(27,25)` 砌成 3 座 2 格高石路标，并按约回木亭分段验收石砚新接好的 6 格 L 形转角长凳；
+      - 显式短发呆接纳：林眺主动在计划树中排入了 `s4`（`way: "daydream_or_rest"`, `window: 15:00–15:30`, `"Take a short cozy daydream by the central plaza in the afternoon"`）。
+    - **诚实观测边界与新发现**：
+      1. 因本次 10 分钟短场仅覆盖 `06:09–10:10`，林眺排在 `15:00–15:30` 的 `daydream_or_rest` 尚未到点执行，故线上 `daydream_frames=0`、`inner_log_daydream=0`（该闭环已在 D-1/D-2/D-3 单测 100% 证伪通过；随后补跑午后场实测，见下条）；
+      2. 林眺 `06:47–09:00` 的 127m `IDLE` 并非 `idle_gap` 漏判，而是其 `06:35` 创建的 `s1`（`07:30–09:00`）未绑 `how`（处于 `no_way` 占位状态），直至 `09:00` 过期触发 `:stuck` 关闭后才进入转空边界并立刻触发 `:idle_gap`（石砚亦存在 `t5`/`t8` `no_way` 占位）；这是下一阶段可单独诊断的“未绑 `how` 节点阻塞转空边界”小问题。
+    - 环境清理：全部隔离 PG/Hindsight Docker 容器与 release 进程已停止清理。
+  - **10 分钟午后场闭环验证（`daydream-afternoon-short10m`，`Day 937 14:29 → 18:31`，产物 `.demo/observe/npc-daydream-hobby-20261203/daydream-afternoon-short10m-{summary,result}.json`、`daydream-afternoon-short10m.log`）**：
+    - **全链路实证闭环**：
+      - 林眺线上主动规划并完整执行 **2 帧 `daydream_or_rest`**（`f8`: `t10`, `240s`, 广场 `(19,21)`；`f11`: `t12`, `300s`, 广场 `(19,21)`），**2 次均实时唤醒 `:daydream` 里思考**（`inner_log_daydream=2`、`inner_requests_total=6`、`inner_cursor: 0 → 45 → 48`）；
+      - 首次短发呆 `f8`（4 游戏分钟）结束后，林眺未陷入长发呆，立刻自然重入规划并执行 `t11`（`patrol_two_points` 沿 `x=28` 石标线巡看等石砚验收），完成后再进入二次短发呆 `f11`（5 游戏分钟），结束后距 `19:00` 晚巡 `70m` 由 `idle_gap` Jev 判 `wait` 平稳收尾；
+      - `:daydream` 里思考严格遵守 U-17（仅沉淀理解、不改计划树），为林眺产出 **1,464 字节高质量 `understanding`**（复盘与柳莺/石砚合建并验线东路 `x=28` 石标线、主动将 `k1` 结项 `resolved`，并自行悟出白日小憩价值与邻里话题冷却 `topic_rate_limited` 并非真故障）。
+    - **全局与三人表现**：`error_lines=0 / crashes=0 / move_rejected_stuck=0 / body_admission_rejected=1`（`1a` 再次现场拦下石砚自埋）、`world_seq_delta = +358`、全村互动对话 **`63` 句**、总花费 `$0.9457`（`product $0.5838 + hindsight $0.3618`、`SpendBudget state=open`）；三人 `>=180m` 空档全部清零（石砚工作 `90.5%` / 最长空档 `0m`，林眺工作 **`42.9%`** / 最长空档 **`63m`**，柳莺工作 **`42.9%`** / 最长空档 **`76m`**）。全部 Docker 容器与 release 已清理。

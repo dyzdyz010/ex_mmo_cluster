@@ -2685,5 +2685,141 @@ defmodule NpcServer.MindCoreLiveWiringTest do
       {_cmds, _r_state} = Brain.MindCore.handle_event(j_real, r_state)
       assert_receive {:real_outer_triggered, :idle_gap, %{node_id: "s3", gap_minutes: 288}}, 1_000
     end
+
+    test "D-3: Brain.MindCore 运行 daydream_or_rest 唤醒 :daydream 里思考并沉淀 understanding，无新事实时二次发呆不重跑里思考" do
+      test_pid = self()
+      inner_calls = :counters.new(1, [:atomics])
+      now = %{day: 1, minute: 432}
+
+      profile =
+        base_profile(%{
+          cid: 9655,
+          tier_fn: fn _root, _ctx -> 1 end,
+          jev_fn: fn
+            :idle_gap, _ctx -> :wait
+            :fact_stop, _ctx -> :carry_on
+          end,
+          inner_fn: fn store, reason, ctx ->
+            :counters.add(inner_calls, 1, 1)
+            send(test_pid, {:daydream_inner_called, reason})
+
+            {:ok, s1, _} =
+              Accept.accept(
+                store,
+                :inner,
+                "write_understanding",
+                %{"text" => "Quiet morning break made me want to inspect the north slope."},
+                ctx.now,
+                ctx.profile
+              )
+
+            {:ok, s1}
+          end,
+          outer_fn: fn store, _reason, _meta, _ctx -> {:ok, store} end
+        })
+
+      state = Brain.MindCore.init(profile)
+      store0 = seed_reviewed_future_schedule(state.store, now, 720)
+
+      {:ok, store1, %{id: t1}} =
+        Accept.accept(
+          store0,
+          :outer,
+          "add_plan_item",
+          %{
+            "what" => "Short cozy break by the plaza",
+            "why" => "daydream",
+            "for" => "terrace_watch",
+            "how" => %{"way" => "daydream_or_rest"},
+            "bindings" => [
+              %{"param" => "x", "value" => 19.0},
+              %{"param" => "z", "value" => 21.0},
+              %{"param" => "seconds", "value" => 300}
+            ],
+            "window" => nil,
+            "not_before" => nil,
+            "parent" => nil,
+            "after" => []
+          },
+          now,
+          profile
+        )
+
+      store1 = Store.commit!(store1, :importance, :set_tier, %{node_id: t1, tier: 1})
+      state = %{state | store: store1, now: now}
+
+      obs = %{
+        self: %{entity_id: 9655, scene_id: 1, position: {19.0, 513.0, 21.0}},
+        entities: [],
+        balances: [],
+        world_time: %{day: 1, minute_of_day: 432}
+      }
+
+      # 1. 启动短发呆 -> 发出 travel 技能并顺带触发 :daydream 里思考
+      {cmds, state} = Brain.MindCore.handle_event({:observation, obs}, state)
+
+      assert [%{id: travel_id, verb: :skill, skill: :travel, args: %{"x" => 19.0, "z" => 21.0}}] =
+               cmds
+
+      assert_receive {:daydream_inner_called, :daydream}, 1_000
+      assert_receive {:mind_core, _, {:inner_done, _}} = inner_done, 1_000
+      {_cmds, state} = Brain.MindCore.handle_event(inner_done, state)
+
+      assert state.store.understanding =~ "inspect the north slope"
+      assert state.store.inner_cursor == state.store.seq.fact
+      assert :counters.get(inner_calls, 1) == 1
+
+      # 2. 完整走完第 1 个发呆帧（travel 完成 -> wait_seconds 定时器到期结束，仅产出 daydream 自身完成事实），
+      #    再启动第 2 个发呆帧（期间无任何新外部事实）-> 正常启动第 2 帧但不重复触发里思考
+      {[], state} =
+        Brain.MindCore.handle_event(
+          {:outcome, %{id: travel_id, verb: :skill, skill: :travel, status: :done, data: %{}}},
+          state
+        )
+
+      assert state.wait_timer_token != nil
+      fid1 = state.executor.frame_id
+
+      {[], state} =
+        Brain.MindCore.handle_event(
+          {:mind_core_timer, {:wait, fid1, state.wait_timer_token}},
+          state
+        )
+
+      assert state.executor == nil
+
+      {:ok, store2, %{id: t2}} =
+        Accept.accept(
+          state.store,
+          :outer,
+          "add_plan_item",
+          %{
+            "what" => "Second short break",
+            "why" => "still resting",
+            "for" => "terrace_watch",
+            "how" => %{"way" => "daydream_or_rest"},
+            "bindings" => [
+              %{"param" => "x", "value" => 19.0},
+              %{"param" => "z", "value" => 21.0},
+              %{"param" => "seconds", "value" => 180}
+            ],
+            "window" => nil,
+            "not_before" => nil,
+            "parent" => nil,
+            "after" => []
+          },
+          now,
+          profile
+        )
+
+      store2 = Store.commit!(store2, :importance, :set_tier, %{node_id: t2, tier: 1})
+
+      state = %{state | store: store2}
+      {cmds2, state2} = Brain.MindCore.handle_event({:observation, obs}, state)
+      assert [%{verb: :skill, skill: :travel}] = cmds2
+      assert state2.executor.node_id == t2
+      refute_receive {:daydream_inner_called, _}, 150
+      assert :counters.get(inner_calls, 1) == 1
+    end
   end
 end

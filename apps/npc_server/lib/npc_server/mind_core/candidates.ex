@@ -12,7 +12,7 @@ defmodule NpcServer.MindCore.Candidates do
   """
 
   alias NpcServer.Abilities
-  alias NpcServer.MindCore.Store
+  alias NpcServer.MindCore.{Formats, Store}
 
   @list_cap 8
 
@@ -685,16 +685,38 @@ defmodule NpcServer.MindCore.Candidates do
 
   defp list_duration(spec, ctx) do
     param_name = single_param(spec)
-    max_secs = max_window_seconds(ctx)
+    {min_bound, max_bound} = duration_schema_bounds(param_name, ctx)
+    max_window = max_window_seconds(ctx)
+
+    upper =
+      case {max_bound, max_window} do
+        {b, w} when is_integer(b) and is_integer(w) and w > 0 -> min(b, w)
+        {b, _} when is_integer(b) -> b
+        {_, w} when is_integer(w) and w > 0 -> w
+        _ -> nil
+      end
 
     base = [30, 60, 180, 300, 600, 1800]
 
+    filtered =
+      Enum.filter(base, fn s ->
+        (not is_integer(min_bound) or s >= min_bound) and
+          (not is_integer(upper) or s <= upper)
+      end)
+
     vals =
-      if is_integer(max_secs) and max_secs > 0 do
-        filtered = Enum.filter(base, &(&1 <= max_secs))
-        if filtered == [], do: [max_secs], else: filtered
-      else
-        base
+      cond do
+        filtered != [] ->
+          filtered
+
+        is_integer(upper) and upper > 0 and (not is_integer(min_bound) or upper >= min_bound) ->
+          [upper]
+
+        is_integer(min_bound) and min_bound > 0 and (upper == nil or min_bound <= upper) ->
+          [min_bound]
+
+        true ->
+          []
       end
 
     items =
@@ -702,8 +724,26 @@ defmodule NpcServer.MindCore.Candidates do
         %{text: "#{s} game seconds", args: %{param_name => s}}
       end)
 
-    pack(items)
+    pack(items, "No duration fits the allowed bounds.")
   end
+
+  # 从方式参数 schema 读出时长上下界（如 daydream_or_rest 的 60..1800 秒），避免候选列举越界。
+  defp duration_schema_bounds(param_name, %{store: %Store{} = store, way: way} = ctx)
+       when is_binary(way) do
+    profile = Map.get(ctx, :profile, %{})
+
+    case Formats.way_param_schemas(store, way, profile) do
+      %{^param_name => schema} when is_map(schema) ->
+        min_v = Map.get(schema, "minimum") || Map.get(schema, :minimum)
+        max_v = Map.get(schema, "maximum") || Map.get(schema, :maximum)
+        {if(is_integer(min_v), do: min_v), if(is_integer(max_v), do: max_v)}
+
+      _ ->
+        {nil, nil}
+    end
+  end
+
+  defp duration_schema_bounds(_param_name, _ctx), do: {nil, nil}
 
   defp list_count(spec, _ctx) do
     param_name = single_param(spec)

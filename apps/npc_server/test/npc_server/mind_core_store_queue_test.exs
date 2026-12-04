@@ -864,12 +864,18 @@ defmodule NpcServer.MindCoreStoreQueueTest do
   end
 
   describe "G0 基线经验包" do
-    test "G0.experiences/0 返回 16 条合法经验，全部 sem 合法且无硬编码 tool_id enum [1]" do
+    test "G0.experiences/0 返回 17 条合法经验（含短发呆 daydream_or_rest），全部 sem 合法且无硬编码 tool_id enum [1]" do
       exps = G0.experiences()
       valid_sems = Abilities.sem_types()
 
-      assert length(exps) == 16
-      assert exps |> Enum.map(& &1.name) |> Enum.uniq() |> length() == 16
+      assert length(exps) == 17
+      assert exps |> Enum.map(& &1.name) |> Enum.uniq() |> length() == 17
+
+      daydream = Enum.find(exps, &(&1.name == "daydream_or_rest"))
+      assert daydream != nil
+      assert daydream.params["seconds"].sem == :duration
+      assert daydream.params["seconds"].minimum == 60
+      assert daydream.params["seconds"].maximum == 1_800
 
       tool_params_checked =
         for exp <- exps do

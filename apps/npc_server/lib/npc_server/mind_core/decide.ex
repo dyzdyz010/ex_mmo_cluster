@@ -15,7 +15,7 @@ defmodule NpcServer.MindCore.Decide do
   6. `apply_outer_finished/3` 无论成功或出错必清 `awaiting_thought` 并恢复/作废挂起帧（修 F-2 #4 防死锁）。
   """
 
-  alias NpcServer.MindCore.{Candidates, Formats, QueueView, Store}
+  alias NpcServer.MindCore.{Candidates, Formats, G0, QueueView, Store}
 
   @urgent_fact_kinds [:heard, :hit, :projectile_hit, :body_changed]
   @terminal_states [:done, :closed, :failed, :upstream_failed, :expired]
@@ -29,7 +29,7 @@ defmodule NpcServer.MindCore.Decide do
              :stop_and_think | :stuck | :slot_open | :plan_empty | :review | :idle_gap, map()}
           | {:answer_while_working, pos_integer()}
           | {:cancel_outer, atom()}
-          | {:request_inner, :sleep}
+          | {:request_inner, :sleep | :daydream}
           | {:go_idle, String.t()}
           | {:suspend_frame, String.t()}
           | {:start_frame, String.t()}
@@ -215,7 +215,7 @@ defmodule NpcServer.MindCore.Decide do
             updated = Map.fetch!(store1.frame_binding, fid)
 
             if all_slots_bound?(updated) do
-              {store1, [{:start_frame, fid}]}
+              {store1, start_frame_actions(store1, updated)}
             else
               {store1, []}
             end
@@ -292,7 +292,7 @@ defmodule NpcServer.MindCore.Decide do
 
         case Enum.find(slots, fn s -> not Map.has_key?(frame.bound, s.slot) end) do
           nil ->
-            {store, [{:start_frame, fid}]}
+            {store, start_frame_actions(store, frame)}
 
           spec ->
             advance_unbound_slot(store, frame, node, spec, norm_now, ctx)
@@ -588,6 +588,26 @@ defmodule NpcServer.MindCore.Decide do
   end
 
   # ---------------------------------------------------------------- 内部：开帧与逐槽推进
+
+  # 显式短发呆（daydream_or_rest）启动时，仅当存在尚未经里思考消化的真实新事实（f.id > inner_cursor，
+  # 排除发呆自身正常结束写出的 :outcome 事实）才伴随发出 {:request_inner, :daydream}，避免连续两次发呆空转里思考。
+  defp start_frame_actions(%Store{} = store, %{id: fid, way: way}) do
+    if way == G0.daydream_way_name() and has_unreflected_facts?(store) do
+      [{:start_frame, fid}, {:request_inner, :daydream}]
+    else
+      [{:start_frame, fid}]
+    end
+  end
+
+  defp has_unreflected_facts?(%Store{facts: facts, inner_cursor: cur}) do
+    daydream = G0.daydream_way_name()
+
+    Enum.any?(facts, fn f ->
+      f.id > cur and
+        not (f.kind == :outcome and get_in(f.data || %{}, ["way"]) == daydream and
+               get_in(f.data || %{}, ["status"]) == "completed")
+    end)
+  end
 
   defp open_node_frame(store, node_id, norm_now, ctx) do
     node = Map.fetch!(store.tree, node_id)

@@ -1604,6 +1604,10 @@ defmodule NpcServer.Brain.MindCore do
     now = state.now
     cid = state.cid
 
+    Logger.info(
+      "npc_mind_core_inner_started cid=#{inspect(cid)} reason=#{inspect(reason)} facts=#{length(snapshot.facts)} inner_cursor=#{snapshot.inner_cursor}"
+    )
+
     {pid, ref} =
       spawn_monitor(fn ->
         result =
@@ -1615,7 +1619,7 @@ defmodule NpcServer.Brain.MindCore do
               )
 
             _ ->
-              run_real_inner(snapshot, obs, now, profile, cid)
+              run_real_inner(snapshot, reason, obs, now, profile, cid)
           end
 
         send(owner, {:mind_core, tag, {:inner_done, result}})
@@ -2045,7 +2049,8 @@ defmodule NpcServer.Brain.MindCore do
   defp format_idle_gap_trigger(%{node_id: nid, what: what, until: until, gap_minutes: gap}, now) do
     "Trigger: idle_gap — It is #{format_game_time(now)}. You have no ready task right now; " <>
       "your next scheduled item is [#{nid}] \"#{what}\" at #{format_game_time(until)} (#{gap} minutes from now). " <>
-      "Consider your duties, ongoing concerns, neighbors, and rest: either plan something to do with this open time, " <>
+      "Consider your duties, ongoing concerns, personal pastimes, neighbors, and rest: either plan something to do " <>
+      "(including a short cozy daydream via daydream_or_rest if unwinding fits), " <>
       "or stop without adding ready items if waiting quietly fits better."
   end
 
@@ -2057,7 +2062,7 @@ defmodule NpcServer.Brain.MindCore do
     "Day #{day} #{h}:#{m}"
   end
 
-  defp run_real_inner(store, obs, now, profile, cid) do
+  defp run_real_inner(store, reason, obs, now, profile, cid) do
     case Map.get(profile, :inner_endpoint) || Map.get(profile, :outer_endpoint) do
       nil ->
         {:error, :missing_inner_endpoint, store, %{}}
@@ -2066,9 +2071,7 @@ defmodule NpcServer.Brain.MindCore do
         recalled = recall_for_thinking(profile, cid, store, obs, lane: :background)
         user_prompt = Render.inner_view(store, obs, now, recalled: recalled)
 
-        system_prompt =
-          "You are the reflective inner mind of an NPC resident during sleep. " <>
-            "Review recent facts and ways, optionally use recall_memory to check past patterns, and evaluate or retire ways or update understanding."
+        system_prompt = inner_system_prompt(reason)
 
         inner_query_fn = fn
           "recall_memory", args ->
@@ -2091,12 +2094,25 @@ defmodule NpcServer.Brain.MindCore do
           now: now,
           profile: profile,
           cid: cid,
+          trigger: reason,
           query_fn: inner_query_fn,
           check_spend: true,
           spend_fn: Map.get(profile, :spend_fn, &NpcServer.SpendBudget.background/0),
           request: Map.get(profile, :request, &NpcServer.Http.request/2)
         )
     end
+  end
+
+  # 里思考按触发语境（睡眠反思 / 白天短发呆反思）区分系统提示，严格遵守 U-17（仅可沉淀理解或评估/退役方式，不可改计划树）。
+  defp inner_system_prompt(:daydream) do
+    "You are the quiet reflective inner mind of an NPC resident taking a brief daytime daydream or cozy pause. " <>
+      "Reflect on what has happened since your last reflection, optionally use recall_memory to connect past memories, " <>
+      "and update understanding or evaluate/retire ways if something genuinely became clearer. Do not invent plans."
+  end
+
+  defp inner_system_prompt(_sleep_or_other) do
+    "You are the reflective inner mind of an NPC resident during sleep. " <>
+      "Review recent facts and ways, optionally use recall_memory to check past patterns, and evaluate or retire ways or update understanding."
   end
 
   # ---------------------------------------------------------------- Store 合并与持久化

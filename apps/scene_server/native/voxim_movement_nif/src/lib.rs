@@ -281,14 +281,16 @@ fn step_characters(
     #[cfg(feature = "concurrency-test")]
     concurrency::meet(env);
     Ok(characters.into_iter().map(|(id,s,i,mf,il,impulses)| {
-        let (next,contacts,energy)=output_tuple(world.step(&p,s,i,mf,il,&impulses));
+        // 本分支仍处 Hello 54（未合入 master 的 Slice 4b 运动学结构），同步适配同级 ../Voxim 的 online::World::step 新增的 step_time_us 参数（无运动结构时为 0）。
+        let (next,contacts,energy)=output_tuple(world.step(&p,s,i,mf,il,&impulses,0));
         (id,next,contacts,energy)
     }).collect())
 }
 
 #[rustler::nif]
 fn query_bounds(p:Term,s:StateTuple,impulse_dv_bound:f64)->NifResult<(Triple,Triple)> {
-    let b=online::query_bounds(&profile(p)?,state(s)?,non_negative(impulse_dv_bound)?);
+    // 无活跃运动学结构时 kinematic_dv_bound 固定为 0.0。
+    let b=online::query_bounds(&profile(p)?,state(s)?,non_negative(impulse_dv_bound)?,0.0);
     Ok(((b.min.x,b.min.y,b.min.z),(b.max.x,b.max.y,b.max.z)))
 }
 
