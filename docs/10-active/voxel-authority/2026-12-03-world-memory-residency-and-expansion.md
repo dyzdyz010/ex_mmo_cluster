@@ -179,3 +179,8 @@ flowchart LR
 - **同期修正的既有红灯（dfed94e0 即红）**：`voxel_region` 全套 8 例——`page_write_budget` 7 例为手造 World 状态缺 `anima` /
   `quote_admissions`（S3 起 `PageCut.maybe_open/1` 先清理二者），夹具补 World 初始值；`thermal_invalidation:37` 期望仍是 D5④ 之前
   “收缩保留离域几何”的旧契约，按 D5④ 改为手算的休眠热点六邻域重读。另有 13 个 S1–S4 文件未过 `mix format --check-formatted`，已格式化（AST 不变）。
+- **同期修正的既有红灯（gate / scene / npc 共 29 例，dfed94e0 即红、60b0dc4e 全绿，均为测试替身／期望落后于本稿已批准契约，产品代码未改）**：
+  ① 会话登记处替身仍拦旧 `{:claim, …}`，§4.2 第 7 条起 `WorldServer.Session.claim/5` 发 `{:claim_deadline, …}`（15 s 超时后 `cancel_claim`）——Gate 入场超时关闭连带 `quic_connection_test.exs` 6 例与法术书 2 例、NPC Body 15 例与崩溃域 1 例；
+  修好替身后冻结合同 `quic_connection_test.exs:1210`（`{current, pending, previous}` 标签）原样通过。
+  ② `:1621` 按 §4.2 第 7 条异步 `commit_transfer` 改为驱动提交回执。③ `body_coherence` 带上报 Player PID（§4.2 第 4 条）。
+  ④ 远期 `input_seq` 10000 按 D7④ 未来窗口拒收。⑤ 新 `:food_receipt_ack` 属 Player ↔ World 内部回执，按 NPC 覆盖门禁规则登记排除。
