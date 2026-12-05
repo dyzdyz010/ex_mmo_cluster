@@ -13,7 +13,8 @@ defmodule MmoContracts.Session.Codec do
   #           SolidCollider / SolidOp（LE）扩展 motion_kind:u8（0=static 61 B / 1=linear 101 B / 2=revolute 141 B）。
   # Hello 56：经济切片 E4——新增 control 流 kind 30..33（ContractQuery / ContractView / ContractAction / ContractResult）
   #           承载阵营声望/费率/金库摘要与 EVE 式多物料打包合约；MarketDeliveryEntry.source_kind 开放 5..7 承载合约交割与退货。
-  @protocol_version 56
+  # Hello 57：动量切片 4——voxim-blocking-v3 纳入表面响应表与每材质 surface_class、冰面滑行、软垫减伤与纯水体阻力。
+  @protocol_version 57
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
   def protocol_version, do: @protocol_version

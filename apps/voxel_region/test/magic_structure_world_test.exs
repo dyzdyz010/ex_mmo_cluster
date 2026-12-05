@@ -1293,15 +1293,22 @@ defmodule VoxelRegion.MagicStructureWorldTest do
     bytes
   end
 
-  # 感应器悬在 `point`：施法者面朝 +z、眼在 point 后 0.5 m（同 `hand_lamp/4`）；返回结构 id。
+  # 感应器悬在 `point`：施法者面朝 +z、眼在 point 后 0.5 m（同 `hand_cast/5`）；返回结构 id。
+  # 等这次施放自己的结算事务（增量经 `CanonicalFeed`、回复经 `TestSupport.spell/3` Task，两条路径互不排序）。
   defp hand_sensor(c, {x, y, z} = point, at) do
     a = actor(%{eye: {x, y, z - 0.5}, feet: {x, y - 1.5, z - 0.5}})
+    cid = a.cid
 
     assert {:ok, %{outcome: nil, seq: seq}} =
              hand_spell(%{c | a: a}, legal!(warm_sensor()), {0.0, 0.0, 1.0}, at)
 
-    {records, _} = drain()
-    assert [{^seq, id, %{live: 1, rest: rest, ends_on_contact: true, status: []}}] = records
+    assert_receive {:canonical_delta,
+                    %{transaction: %{seq: ^seq, casts: %{^cid => %{live: 0, outcome: 0}}} = txn}},
+                   5_000
+
+    assert [{id, %{live: 1, rest: rest, ends_on_contact: true, status: []}}] =
+             Map.to_list(Map.fetch!(txn, :structures))
+
     assert distance(rest, point) < 1.0e-9
     id
   end

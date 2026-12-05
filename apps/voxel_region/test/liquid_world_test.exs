@@ -412,7 +412,8 @@ defmodule VoxelRegion.LiquidWorldTest do
     assert next.property_states==prior.property_states
     assert_receive {:canonical_delta,delta}
     assert delta.transaction_seq==next_seq
-    assert delta.chunks==[]
+    assert [%{coord: {3, 0, 0}, n: 16} = chunk] = delta.chunks
+    assert :binary.at(chunk.cells, 15 + 16 * (1 + 16 * 2)) == 132
     [txn]=World.entries_after(c.w,seq)
     for region <- [{0,0,0},{1,0,0}] do
       p=Enum.find_value(txn.entries,fn

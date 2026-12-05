@@ -25,9 +25,11 @@ defmodule VoxelRegion.CollisionCompactTest do
     assert expected.n == 128
     assert expected.scale_m == 0.125
     first = 8 + 128 * (8 + 128 * 8)
+    water = 9 + 128 * (9 + 128 * 8)
     last = 15 + 128 * (15 + 128 * 15)
     assert expected.cells == IO.iodata_to_binary([
-      :binary.copy(<<0>>, first), <<1>>, :binary.copy(<<0>>, last - first - 1),
+      :binary.copy(<<0>>, first), <<1>>, :binary.copy(<<0>>, water - first - 1),
+      <<129>>, :binary.copy(<<0>>, last - water - 1),
       <<1>>, :binary.copy(<<0>>, 128 * 128 * 128 - last - 1)
     ])
 
@@ -109,7 +111,7 @@ defmodule VoxelRegion.CollisionCompactTest do
     assert hollowed.cells == :binary.copy(<<0>>, 128 ** 3)
   end
 
-  test "有限数量同层不发占用，跨层按现 phase_slots 投影，水仍不阻挡" do
+  test "有限数量同层不发占用，跨层按现 phase_slots 投影，水体跨层保持 16³ 水深码不触发细化" do
     cell = {-31, 33, -47}
     before = collision_state() |> Map.put(:material_units_per_micro, 1)
       |> Map.put(:overlay, %{{0, cell} => {20, MmoContracts.Voxel.Skins.uniform(20)}})
@@ -119,11 +121,14 @@ defmodule VoxelRegion.CollisionCompactTest do
     assert {:ok, []} = Observation.canonical_changes(before, same_layer, [{0, cell}])
     assert {:ok, [chunk]} = Observation.canonical_changes(before, next_layer, [{0, cell}])
     assert chunk.n == 128
-    assert Enum.sum(:binary.bin_to_list(chunk.cells)) == 128
-    assert :binary.at(chunk.cells, 8 + 128 * (9 + 128 * 8)) == 1
+    assert Enum.sum(:binary.bin_to_list(chunk.cells)) == 256
+    assert :binary.at(chunk.cells, 8 + 128 * (9 + 128 * 8)) == 2
     assert :binary.at(chunk.cells, 8 + 128 * (10 + 128 * 8)) == 0
     water = %{before | overlay: %{{0, cell} => {21, MmoContracts.Voxel.Skins.uniform(21)}}}
-    assert {:ok, []} = Observation.canonical_changes(water, %{water | liquid_units: %{cell => 65}}, [{0, cell}])
+    assert {:ok, []} = Observation.canonical_changes(water, %{water | liquid_units: %{cell => 64}}, [{0, cell}])
+    assert {:ok, [water_chunk]} = Observation.canonical_changes(water, %{water | liquid_units: %{cell => 65}}, [{0, cell}])
+    assert water_chunk.n == 16
+    assert :binary.at(water_chunk.cells, 1 + 16 * (1 + 16 * 1)) == 130
   end
 
   test "变化集合去重、完整XYZ与订阅过滤保持，缺任一来源显式失败" do

@@ -7,7 +7,8 @@ defmodule MmoContracts.VoximM1ContractTest do
   Code.require_file(Path.join(@root, "tools/capture_movement_wire.exs"))
 
   # 历史双方样本保持冻结；Hello 55 新增 SessionStart/Transfer timeline_origin_us 与运动学 SolidCollider/SolidOp；
-  # Hello 56 新增经济 E4 阵营声望/费率/金库与打包合约控制帧（kind 30..33）。
+  # Hello 56 新增经济 E4 阵营声望/费率/金库与打包合约控制帧（kind 30..33）；
+  # Hello 57 升级 voxim-blocking-v3 表面响应表与每材质 surface_class（动量切片 4）。
   @fixtures Path.join(@root, "fixtures/movement-wire-v43")
   @v42 Path.join(@root, "fixtures/movement-wire-v42")
   @v50 Path.join(@root, "fixtures/movement-wire-v50")
@@ -17,6 +18,7 @@ defmodule MmoContracts.VoximM1ContractTest do
   @v54 Path.join(@root, "fixtures/movement-wire-v54")
   @v55 Path.join(@root, "fixtures/movement-wire-v55")
   @v56 Path.join(@root, "fixtures/movement-wire-v56")
+  @v57 Path.join(@root, "fixtures/movement-wire-v57")
 
   defp replace(bytes, offset, value) do
     <<prefix::binary-size(^offset), _::binary-size(byte_size(^value)), rest::binary>> = bytes
@@ -88,9 +90,9 @@ defmodule MmoContracts.VoximM1ContractTest do
     end
   end
 
-  test "历史双方 v42..v55 Hello、旧 SessionStart 与旧 Voxel solids 帧拒绝；Hello 56 匹配 v2 profile_id" do
+  test "历史双方 v42..v56 Hello、旧 SessionStart 与旧 Voxel solids 帧拒绝；Hello 57 匹配 v2 profile_id" do
     {1, value, current} = packet("hello")
-    assert value.protocol_version == 56
+    assert value.protocol_version == 57
     assert {:ok, ^value} = Codec.decode(current)
 
     for {version, fixtures} <- [
@@ -101,7 +103,8 @@ defmodule MmoContracts.VoximM1ContractTest do
           {52, @v52},
           {53, @v53},
           {54, @v54},
-          {55, @v55}
+          {55, @v55},
+          {56, @v56}
         ],
         File.dir?(fixtures),
         producer <- ["elixir", "ue"] do
@@ -109,13 +112,13 @@ defmodule MmoContracts.VoximM1ContractTest do
       assert binary_part(old, 9, 2) == <<version::16>>
       assert {:error, :invalid_m1_message} = Codec.decode(old)
 
-      if version == 55 do
-        # Hello 56 与 v55 的 Hello 帧仅改变 protocol_version 字段（55 -> 56）。
-        assert replace(old, 9, <<56::16>>) == current
+      if version == 56 do
+        # Hello 57 与 v56 的 Hello 帧仅改变 protocol_version 字段（56 -> 57）。
+        assert replace(old, 9, <<57::16>>) == current
       end
     end
 
-    # 旧 122 B / 285 B SessionStart 与旧版 60 B 或无 solids 的 Voxel 帧在 Hello 56 解码器上必须显式拒绝。
+    # 旧 122 B / 285 B SessionStart 与旧版 60 B 或无 solids 的 Voxel 帧在 Hello 57 解码器上必须显式拒绝。
     for producer <- ["elixir", "ue"] do
       for fixtures <- [@fixtures, @v53, @v54], File.dir?(fixtures) do
         old_start = File.read!(Path.join(fixtures, "#{producer}_session_start.bin"))
@@ -131,37 +134,64 @@ defmodule MmoContracts.VoximM1ContractTest do
       end
     end
 
-    # 若 movement-wire-v56 已捕获则全量逐字节对拍；否则对拍 v55 的全部非 hello 矢量与 profile/profile_id。
-    if File.dir?(@v56) do
-      for {name, domain, value} <- VoximM1Vectors.vectors(), producer <- ["elixir", "ue"] do
-        golden = File.read!(Path.join(@v56, "#{producer}_#{name}.bin"))
-        assert {:ok, ^value} = VoximM1Vectors.decode(domain, golden)
-        assert {:ok, ^golden} = VoximM1Vectors.encode(domain, value)
-      end
+    # 若 movement-wire-v57 已捕获则全量逐字节对拍；否则对拍 v56/v55 的全部非 hello 矢量与 profile/profile_id。
+    cond do
+      File.dir?(@v57) ->
+        for {name, domain, value} <- VoximM1Vectors.vectors(), producer <- ["elixir", "ue"] do
+          golden = File.read!(Path.join(@v57, "#{producer}_#{name}.bin"))
+          assert {:ok, ^value} = VoximM1Vectors.decode(domain, golden)
+          assert {:ok, ^golden} = VoximM1Vectors.encode(domain, value)
+        end
 
-      for producer <- ["elixir", "ue"] do
-        assert Codec.encode_profile(VoximM1Vectors.profile()) ==
-                 File.read!(Path.join(@v56, "#{producer}_profile.bin"))
+        for producer <- ["elixir", "ue"] do
+          assert Codec.encode_profile(VoximM1Vectors.profile()) ==
+                   File.read!(Path.join(@v57, "#{producer}_profile.bin"))
 
-        assert Codec.profile_id(VoximM1Vectors.profile(), VoximM1Vectors.blocking_hash()) ==
-                 File.read!(Path.join(@v56, "#{producer}_profile_id.bin"))
-      end
-    else
-      for {name, domain, value} <- VoximM1Vectors.vectors(),
-          name != "hello",
-          producer <- ["elixir", "ue"] do
-        golden = File.read!(Path.join(@v55, "#{producer}_#{name}.bin"))
-        assert {:ok, ^value} = VoximM1Vectors.decode(domain, golden)
-        assert {:ok, ^golden} = VoximM1Vectors.encode(domain, value)
-      end
+          assert Codec.profile_id(VoximM1Vectors.profile(), VoximM1Vectors.blocking_hash()) ==
+                   File.read!(Path.join(@v57, "#{producer}_profile_id.bin"))
+        end
 
-      for producer <- ["elixir", "ue"] do
-        assert Codec.encode_profile(VoximM1Vectors.profile()) ==
-                 File.read!(Path.join(@v55, "#{producer}_profile.bin"))
+      File.dir?(@v56) ->
+        for {name, domain, value} <- VoximM1Vectors.vectors(),
+            name != "hello",
+            producer <- ["elixir", "ue"] do
+          golden = File.read!(Path.join(@v56, "#{producer}_#{name}.bin"))
+          assert {:ok, ^value} = VoximM1Vectors.decode(domain, golden)
+          assert {:ok, ^golden} = VoximM1Vectors.encode(domain, value)
+        end
 
-        assert Codec.profile_id(VoximM1Vectors.profile(), VoximM1Vectors.blocking_hash()) ==
-                 File.read!(Path.join(@v55, "#{producer}_profile_id.bin"))
-      end
+        for producer <- ["elixir", "ue"] do
+          assert Codec.encode_profile(VoximM1Vectors.profile()) ==
+                   File.read!(Path.join(@v56, "#{producer}_profile.bin"))
+
+          assert Codec.profile_id(VoximM1Vectors.profile(), VoximM1Vectors.blocking_hash()) ==
+                   File.read!(Path.join(@v56, "#{producer}_profile_id.bin"))
+        end
+
+      true ->
+        prev = if File.dir?(@v55), do: @v55, else: @v54
+
+        for {name, domain, value} <- VoximM1Vectors.vectors(),
+            name not in [
+              "hello",
+              "session_start",
+              "profile_order",
+              "collision_applied",
+              "canonical_bootstrap"
+            ],
+            producer <- ["elixir", "ue"] do
+          golden = File.read!(Path.join(prev, "#{producer}_#{name}.bin"))
+          assert {:ok, ^value} = VoximM1Vectors.decode(domain, golden)
+          assert {:ok, ^golden} = VoximM1Vectors.encode(domain, value)
+        end
+
+        for producer <- ["elixir", "ue"] do
+          assert Codec.encode_profile(VoximM1Vectors.profile()) ==
+                   File.read!(Path.join(prev, "#{producer}_profile.bin"))
+
+          assert Codec.profile_id(VoximM1Vectors.profile(), VoximM1Vectors.blocking_hash()) ==
+                   File.read!(Path.join(prev, "#{producer}_profile_id.bin"))
+        end
     end
   end
 
@@ -643,16 +673,35 @@ defmodule MmoContracts.VoximM1ContractTest do
     assert_in_delta x, -:math.sqrt(0.5), 1.0e-15
     assert_in_delta z, :math.sqrt(0.5), 1.0e-15
 
-    # bit 1 (brace) 与 bit 0|1 (jump|brace) 均合法，保留位 bit 2..7 必须拒绝。
-    for flags <- [0, 1, 2, 3] do
-      assert {:ok, %Movement.InputBatch{frames: [%{action_flags: ^flags}]}} =
-               Movement.Codec.decode(replace(bytes, 44, <<flags>>))
+    # bit 0 (jump) 与 bit 1 (brace) 任意组合 0..3 均合法，保留位 bit 2..7 (4..255) 必须拒绝。
+    assert Movement.Codec.action_jump() == 1
+    assert Movement.Codec.action_brace() == 2
+
+    for flags <- 0..3 do
+      encoded_flags = replace(bytes, 44, <<flags>>)
+
+      assert {:ok, %Movement.InputBatch{frames: [%{action_flags: ^flags}]} = batch} =
+               Movement.Codec.decode(encoded_flags)
+
+      assert {:ok, ^encoded_flags} = Movement.Codec.encode(batch)
+    end
+
+    # constrain/2 在 limit < 1.0 时仅清除 bit 0 (jump)，保留 bit 1 (brace)。
+    assert Movement.Codec.constrain({1.0, 0.0, 3}, 0.5) == {0.5, 0.0, 2}
+    assert Movement.Codec.constrain({1.0, 0.0, 1}, 0.5) == {0.5, 0.0, 0}
+    assert Movement.Codec.constrain({0.2, 0.0, 2}, 0.5) == {0.2, 0.0, 2}
+    assert Movement.Codec.constrain({1.0, 0.0, 3}, 1.0) == {1.0, 0.0, 3}
+
+    for bad_flags <- 4..255 do
+      assert {:error, :invalid_m1_message} =
+               Movement.Codec.decode(replace(bytes, 44, <<bad_flags>>))
     end
 
     for {offset, bad} <- [
           {38, <<-32768::signed-16>>},
           {40, <<-32768::signed-16>>},
           {44, <<4>>},
+          {44, <<7>>},
           {44, <<255>>},
           {34, <<0::32>>},
           {33, <<0>>},

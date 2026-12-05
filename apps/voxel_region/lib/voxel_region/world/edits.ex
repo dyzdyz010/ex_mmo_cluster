@@ -341,7 +341,7 @@ defmodule VoxelRegion.World.Edits do
 
             with {:ok, collision_chunks} <- Observation.canonical_changes(before, state, Enum.uniq(geometry_changed ++
                    Enum.filter(liquid_dirty,fn {0,c}->
-                     {:ok,{m,_},_}=cell_value(state,0,c); MmoContracts.VoxelMaterialCatalog.blocks_movement?(m)
+                     {:ok,{m,_},_}=cell_value(state,0,c); MmoContracts.VoxelMaterialCatalog.cell_code(m) != 0
                    end))),
                  collided = System.monotonic_time(:microsecond),
                  :ok <- append_journal(before, state, principal, txn, afterimages, all, liquid_dirty, attachment_keys, removed_cells, canopy_keys) do
