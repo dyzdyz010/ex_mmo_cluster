@@ -8,6 +8,7 @@ defmodule SceneServer.Movement.CollisionUpdates do
     :baseline_world,
     :baseline_transaction_seq,
     baseline_solids: %{},
+    seed_chunks: nil,
     artifacts: %{},
     solid_artifacts: %{},
     revisions: [],
@@ -50,16 +51,46 @@ defmodule SceneServer.Movement.CollisionUpdates do
     }
   end
 
-  @doc "流送使用完整驻留 artifact 作为版本；退休后不会保留已离开的窗口。"
-  def initialize_stream(updates, snapshot) do
-    updates = initialize(%{updates | world: updates.native.new_world()}, snapshot)
+  @doc "流送 Scene 引导时保留与 world 同步的初始 chunk 索引，供新玩家接入与跨区移交增量复用 SharedShape/BVH。"
+  def initialize_stream_seed(updates, %CanonicalSnapshot{} = snapshot) do
+    updates = initialize(updates, snapshot)
+    %{updates | seed_chunks: Map.new(snapshot.chunks, &{&1.coord, &1})}
+  end
+
+  @doc "流送使用完整驻留 artifact 作为版本；退休后不会保留已离开的窗口。若 Scene 提供了 seed_chunks，则增量复用未变化边界 chunk。"
+  def initialize_stream(updates, %CanonicalSnapshot{} = snapshot) do
+    new_chunks = Map.new(snapshot.chunks, &{&1.coord, &1})
+    new_solids = solids_map(Map.get(snapshot, :solids, []))
+
+    {us, world} =
+      if updates.seed_chunks != nil do
+        apply_window_diff(
+          updates.native,
+          updates.world,
+          updates.seed_chunks,
+          solids(updates),
+          new_chunks,
+          new_solids
+        )
+      else
+        :timer.tc(fn ->
+          apply_native(updates.native, updates.native.new_world(), snapshot.chunks, Map.get(snapshot, :solids, []))
+        end)
+      end
 
     %{
       updates
-      | artifacts: %{1 => Map.new(snapshot.chunks, &{&1.coord, &1})},
+      | world: world,
+        revision: 1,
+        transaction_seq: snapshot.transaction_seq,
+        build_us: us,
         baseline_world: nil,
         baseline_transaction_seq: nil,
-        baseline_solids: %{}
+        baseline_solids: %{},
+        seed_chunks: nil,
+        revisions: [{0, 1, world}],
+        artifacts: %{1 => new_chunks},
+        solid_artifacts: %{1 => new_solids}
     }
   end
 
@@ -68,25 +99,11 @@ defmodule SceneServer.Movement.CollisionUpdates do
     true = snapshot.transaction_seq == updates.transaction_seq
     new_chunks = Map.new(snapshot.chunks, &{&1.coord, &1})
     old_chunks = Map.get(updates.artifacts, updates.revision, %{})
-    chunk_ops = window_diff_operations(old_chunks, new_chunks)
-
     new_solids = solids_map(Map.get(snapshot, :solids, []))
     old_solids = Map.get(updates.solid_artifacts, updates.revision, %{})
-    solid_ops = diff_solids(old_solids, new_solids)
 
     {us, world} =
-      cond do
-        chunk_ops == [] and solid_ops == [] ->
-          {0, updates.world}
-
-        solid_ops == [] ->
-          :timer.tc(fn -> updates.native.set_chunks(updates.world, chunk_ops) end)
-
-        true ->
-          :timer.tc(fn ->
-            updates.native.apply_updates(updates.world, chunk_ops, solid_operations(solid_ops))
-          end)
-      end
+      apply_window_diff(updates.native, updates.world, old_chunks, old_solids, new_chunks, new_solids)
 
     revision = updates.revision + 1
 
@@ -99,6 +116,24 @@ defmodule SceneServer.Movement.CollisionUpdates do
         artifacts: Map.put(updates.artifacts, revision, new_chunks),
         solid_artifacts: Map.put(updates.solid_artifacts, revision, new_solids)
     }
+  end
+
+  defp apply_window_diff(native, prev_world, prev_chunks, prev_solids, next_chunks, next_solids) do
+    chunk_ops = window_diff_operations(prev_chunks, next_chunks)
+    solid_ops = diff_solids(prev_solids, next_solids)
+
+    cond do
+      chunk_ops == [] and solid_ops == [] ->
+        {0, prev_world}
+
+      solid_ops == [] ->
+        :timer.tc(fn -> native.set_chunks(prev_world, chunk_ops) end)
+
+      true ->
+        :timer.tc(fn ->
+          native.apply_updates(prev_world, chunk_ops, solid_operations(solid_ops))
+        end)
+    end
   end
 
   # 相邻换窗通常有 18/27 个 tile（1,152 个 chunk）完全不变：只对退场 chunk 发 remove、只对新增或内容变化的 chunk 发 set，
@@ -134,27 +169,28 @@ defmodule SceneServer.Movement.CollisionUpdates do
     }
   end
 
-  @doc "仅从交接的权威占用与静止结构碰撞体重建历史碰撞，不依赖目标 Scene 的初始窗口。"
+  @doc "从交接的权威占用与静止结构碰撞体增量重建历史碰撞：优先复用目标 Scene 已建边界 seed，多版本之间仅应用增量差。"
   def import_stream_checkpoint(updates, checkpoint) do
     solid_arts = Map.get(checkpoint, :solid_artifacts, %{})
 
-    revisions =
-      Enum.map(checkpoint.revisions, fn {tick, revision, chunks} ->
-        solids =
-          solid_arts
-          |> Map.get(revision, %{})
-          |> Map.values()
-          |> Enum.sort_by(&{&1.seq, &1.n})
+    {seed_world, seed_chunks, seed_solids} =
+      if updates.seed_chunks != nil do
+        {updates.world, updates.seed_chunks, solids(updates)}
+      else
+        {updates.native.new_world(), %{}, %{}}
+      end
 
-        world =
-          apply_native(
-            updates.native,
-            updates.native.new_world(),
-            chunks |> Map.values() |> Enum.sort_by(& &1.coord),
-            solids
-          )
+    {revisions, total_us, _, _, _} =
+      checkpoint.revisions
+      |> Enum.reverse()
+      |> Enum.reduce({[], 0, seed_world, seed_chunks, seed_solids}, fn {tick, revision, chunks},
+                                                                       {acc, us_acc, prev_world, prev_chunks, prev_solids} ->
+        next_solids = Map.get(solid_arts, revision, %{})
 
-        {tick, revision, world}
+        {us, world} =
+          apply_window_diff(updates.native, prev_world, prev_chunks, prev_solids, chunks, next_solids)
+
+        {[{tick, revision, world} | acc], us_acc + us, world, chunks, next_solids}
       end)
 
     %{
@@ -162,6 +198,7 @@ defmodule SceneServer.Movement.CollisionUpdates do
       | baseline_world: nil,
         baseline_transaction_seq: nil,
         baseline_solids: %{},
+        seed_chunks: nil,
         world: elem(hd(revisions), 2),
         revisions: revisions,
         artifacts: Map.new(checkpoint.revisions, fn {_, r, chunks} -> {r, chunks} end),
@@ -169,6 +206,7 @@ defmodule SceneServer.Movement.CollisionUpdates do
           Map.new(checkpoint.revisions, fn {_, r, _} -> {r, Map.get(solid_arts, r, %{})} end),
         transaction_seq: checkpoint.transaction_seq,
         revision: checkpoint.revision,
+        build_us: updates.build_us + total_us,
         queue: checkpoint.queue
     }
   end
@@ -187,7 +225,15 @@ defmodule SceneServer.Movement.CollisionUpdates do
 
         if chunks != [] or solid_ops != [] do
           u = u |> record_artifact(revision, chunks) |> record_solid_artifact(revision, solid_ops)
-          %{u | revisions: [{tick, revision, u.world} | u.revisions]}
+
+          seed_chunks =
+            if u.seed_chunks != nil and chunks != [] do
+              Enum.reduce(chunks, u.seed_chunks, fn chunk, acc -> Map.put(acc, chunk.coord, chunk) end)
+            else
+              u.seed_chunks
+            end
+
+          %{u | revisions: [{tick, revision, u.world} | u.revisions], seed_chunks: seed_chunks}
         else
           u
         end

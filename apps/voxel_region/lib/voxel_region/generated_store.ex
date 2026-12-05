@@ -108,6 +108,19 @@ defmodule VoxelRegion.GeneratedStore do
     store
   end
 
+  @doc """
+  仅投影本批区域键所需列的不可变视图（DRY/SSOT，供 `prepare`、`prepare_intent` 与 `WindowSnapshot` 共用）。
+
+  避免跨进程回复或并发 `ensure_source` 任务复制整份 $O(E^2)$ 的 `index.bounds` 表；
+  未命中的列仍走既有 `computed_bounds/3` 语义，不改变分类与读取结果。
+  """
+  def project_view(%{index: %{bounds: bounds} = index} = store, keys) when is_list(keys) do
+    columns = Enum.map(keys, fn {level, {x, _y, z}} -> {level, x, z} end)
+    %{store | index: %{index | bounds: Map.take(bounds, columns)}}
+  end
+
+  def project_view(store, _keys), do: store
+
   @doc "level 上落在世界范围内的所有 XZ 列 `{rx, rz}`（世界 = 以原点为中心、半边长 extent 米）。"
   def columns(store, level) do
     size = VoxelRegion.Spatial.region_size() <<< level

@@ -54,6 +54,68 @@ defmodule VoxelRegion.World.Thermal do
 
   def touch(state, rows), do: wake(%{state | thermal_work: ThermalWork.touched(state.thermal_work, rows, state.properties)})
 
+  @doc """
+  页装入（`page_stage`/`page_adopt`）恢复出的历史属性行：只有真正处于热/燃烧/电路候选或到期结算/转化状态的行才入
+  `pending` 与唤醒调度，避免在安静世界重载仅受普通冷 HP 损伤的历史页后把该页永久钉在 `pending` 里无法退休。
+  """
+  def touch_loaded(%{thermal: nil} = state, _rows), do: state
+  def touch_loaded(state, []), do: state
+
+  def touch_loaded(state, rows) do
+    work = state.thermal_work
+    config = state.thermal.config
+    catalog = state.properties
+
+    {hot_rows, loaded_hot, burning, electric, pending, due, wake?, activate?} =
+      Enum.reduce(
+        rows,
+        {work.hot_rows, MapSet.new(), work.burning, work.electric, work.pending, work.due, false, false},
+        fn row, {hr, lh, br, el, pn, du, wk, act} ->
+          key = Damage.key(row)
+          hot? = hot_row?(row, config)
+          burning? = Map.get(row, :burning, false)
+          electric? = VoxelRegion.Circuit.candidate?(row, catalog)
+          transform_due? = VoxelRegion.Transform.due?(row, catalog.materials[row.material])
+          exhausted? = Combustion.exhausted?(row)
+          pending? = transform_due? or exhausted? or phase_change_due?(state, row)
+
+          hr = if hot?, do: Map.put(hr, key, ThermalWork.cells(row)), else: Map.delete(hr, key)
+          lh = if hot?, do: Enum.into(ThermalWork.cells(row), lh), else: lh
+          br = if br, do: (if burning?, do: Map.put(br, key, ThermalWork.cells(row)), else: Map.delete(br, key)), else: br
+          el = if el && electric?, do: MapSet.put(el, key), else: el
+          pn = if pn && pending?, do: MapSet.put(pn, key), else: pn
+          du = if transform_due?, do: MapSet.put(du, key), else: du
+          wk = wk or hot? or burning? or electric? or pending?
+          act = act or hot? or burning? or exhausted?
+          {hr, lh, br, el, pn, du, wk, act}
+        end
+      )
+
+    # 仅并入新装入的热格足迹，绝不覆盖当前原生求解器在步中已加热但尚未 flush 的 work.hot！
+    next_work = %{
+      work
+      | hot_rows: hot_rows,
+        hot: MapSet.union(work.hot, loaded_hot),
+        burning: burning,
+        electric: electric,
+        pending: pending,
+        due: due
+    }
+
+    next_thermal =
+      if activate?, do: %{state.thermal | active: true}, else: state.thermal
+
+    next = %{state | thermal: next_thermal, thermal_work: next_work}
+    if wake?, do: wake(next), else: next
+  end
+
+  defp hot_row?(row, config) do
+    Map.get(row, :burning, false) or
+      (Map.has_key?(row, :temperature_kelvin) and
+         abs(row.temperature_kelvin - VoxelRegion.Climate.air_k(config, Damage.macro(row))) >
+           config["tolerance_kelvin"])
+  end
+
   @doc "节拍已到（World 处理 `:thermal_tick` 时调用）：不再有待到期节拍。"
   def fired(state), do: %{state | thermal_timer: nil}
 
@@ -71,53 +133,99 @@ defmodule VoxelRegion.World.Thermal do
     |> Enum.concat()
     |> Enum.map(&{0, region_of(&1)})
     |> Enum.uniq()
+    |> with_sight_halo(state)
     # 热提交会做几何提交（相变、热毁、转化），逐级归约读写各级粗层页：连同粗层祖页一起装（评审 A2 / F1）。
     |> VoxelRegion.World.Pages.with_ancestors()
   end
 
   @doc """
-  当前热步、下一步与已承诺未来结算的页种子。活动继续时已建计算域由本 owner 保有到热域自然结束，结束后的历史几何不构成活动；
-  未发布的天然活动或未冻结的电路读取闭包显式阻止退休。
+  当前热步、下一步与已承诺未来结算的页种子。活动继续时仅保有当前计算域与活节点足迹，不遍历只增不删的历史编号表；
+  经用户批准方案 A，当前 `GeneratedStore` 不再因数据源类型全局阻退，完全由真实活动集决定驻留。
   返回值沿用 Closure 的 `{扩邻页键, 精确页键, locator身份}`，会提交几何的 L0 种子附带既有粗层祖页。
   """
   def residency_dependencies(%{thermal: nil}), do: {:ok, {[], [], []}}
-  def residency_dependencies(%{source: VoxelRegion.GeneratedStore}),
-    do: {:error, {:natural_activity_unregistered, VoxelRegion.GeneratedStore}}
   def residency_dependencies(state) do
     work = state.thermal_work
     visited = if state.thermal_run, do: state.thermal_run.visited, else: MapSet.new()
-    electric = if work.electric, do: Enum.into(visited, work.electric), else: Map.keys(state.damage)
-      # nil 是 owner 尚未派生的待判集合，下一次真实结算仍要读取当前全部属性行。
-      pending = ThermalWork.transform_keys(visited, work.pending, work.due, state.damage)
-      rows = Enum.uniq(Enum.concat([pending, work.touched, electric]))
-        |> Enum.flat_map(fn key -> case Map.fetch(state.damage, key) do {:ok, row} -> [row]; :error -> [] end end)
-      burning = work.burning || for({key, row} <- state.damage, Map.get(row, :burning, false), into: %{}, do: {key, ThermalWork.cells(row)})
-      bodies = for {_, body} <- state.bodies, {kind, _, cell, _} <- body.contacts, kind in [:node, :wet], do: cell
-      # 结构：落点包围盒覆盖的宏格（飞行中的结构也保有未来落点）与接触格；接触格按身份保有。
-      fixed = for {_, %{body: body}} <- Structures.all(state), cell <- Semblance.span(body), do: cell
-      contacts = for {_, %{body: %{contact: %{target: target}}}} <- Structures.all(state), do: target
-      cells = Enum.concat([work.hot, Map.keys(state.thermal.sources), bodies, fixed, held_cells(state),
-        Enum.flat_map(burning, &elem(&1, 1)), Enum.flat_map(rows ++ contacts, &ThermalWork.cells/1)])
-      keys = cells |> Enum.map(&{0, region_of(&1)}) |> Enum.uniq() |> Pages.with_ancestors()
-      ids = Enum.flat_map(rows ++ contacts, &residency_id(state, &1)) |> Enum.uniq()
-      graph = Map.get(work, :circuit)
-      circuit = VoxelRegion.Circuit.seeds(state.damage, state.properties, electric) |> Enum.reject(&loose_cell?(state, &1))
-      graph = if match?(%{status: :complete}, graph) and circuit == [],
-        do: nil, else: graph
-      {:ok, {Enum.uniq(keys ++ CircuitGraph.dependencies(graph)), [], ids}}
+    electric_candidates = if work.electric, do: Enum.into(visited, work.electric), else: Map.keys(state.damage)
+
+    # 电路驻留仅保有真实电动势种子或待清理电观察行，静息空蓄能石不永久钉页。
+    electric_active =
+      for key <- electric_candidates,
+          {:ok, row} <- [Map.fetch(state.damage, key)],
+          VoxelRegion.Circuit.active_row?(row, state.properties),
+          do: key
+
+    # nil 是 owner 尚未派生的待判集合，下一次真实结算仍要读取当前全部属性行。
+    pending = ThermalWork.transform_keys(visited, work.pending, work.due, state.damage)
+    rows = Enum.uniq(Enum.concat([pending, work.touched, electric_active]))
+      |> Enum.flat_map(fn key -> case Map.fetch(state.damage, key) do {:ok, row} -> [row]; :error -> [] end end)
+    burning = work.burning || for({key, row} <- state.damage, Map.get(row, :burning, false), into: %{}, do: {key, ThermalWork.cells(row)})
+    bodies = for {_, body} <- state.bodies, {kind, _, cell, _} <- body.contacts, kind in [:node, :wet], do: cell
+    # 结构：落点包围盒覆盖的宏格（飞行中的结构也保有未来落点）与接触格；接触格按身份保有。
+    fixed = for {_, %{body: body}} <- Structures.all(state), cell <- Semblance.span(body), do: cell
+    contacts = for {_, %{body: %{contact: %{target: target}}}} <- Structures.all(state), do: target
+    cells = Enum.concat([work.hot, Map.keys(state.thermal.sources), bodies, fixed, held_cells(state),
+      Enum.flat_map(burning, &elem(&1, 1)), Enum.flat_map(rows ++ contacts, &ThermalWork.cells/1)])
+    keys = cells |> Enum.map(&{0, region_of(&1)}) |> Enum.uniq() |> with_sight_halo(state) |> Pages.with_ancestors()
+    ids = Enum.flat_map(rows ++ contacts, &residency_id(state, &1)) |> Enum.uniq()
+    graph = Map.get(work, :circuit)
+    circuit = VoxelRegion.Circuit.seeds(state.damage, state.properties, electric_candidates) |> Enum.reject(&loose_cell?(state, &1))
+    graph = if match?(%{status: :complete}, graph) and circuit == [],
+      do: nil, else: graph
+    {:ok, {Enum.uniq(keys ++ CircuitGraph.dependencies(graph)), [], ids}}
   end
 
-  # 步前准备只读进行中 run 或原生未写回值的数值域；已结束提交的历史几何不在下一步开始前装入（单内核步提交不读其外环）。
+  # 当辐射视距的两跳半径（2 * view_range_cells：主种子视线 + 视线新发现伙伴的二次视线）超过单个 L0 页宽（64 格）时，
+  # 按三维切比雪夫半径把种子页向外扩展，使 Closure 的 +1 页邻域完整覆盖所有一跳与二跳视线，
+  # 防止长视线穿入已退休页把持久遮挡墙误读回 baseline 空气；常规视距（<= 32 格，2*range <= 64）零额外开销。
+  defp with_sight_halo(keys, %{thermal: %{config: config}}) do
+    range = Map.get(config, "view_range_cells", 0)
+    region_size = VoxelRegion.Spatial.region_size()
+
+    if VoxelRegion.ThermalRadiation.enabled?(config) and is_number(range) and range * 2 > region_size do
+      extra_radius = ceil(range * 2 / region_size) - 1
+
+      expanded =
+        for {0, {rx, ry, rz}} <- keys,
+            dx <- -extra_radius..extra_radius,
+            dy <- -extra_radius..extra_radius,
+            dz <- -extra_radius..extra_radius,
+            {dx, dy, dz} != {0, 0, 0},
+            do: {0, {rx + dx, ry + dy, rz + dz}}
+
+      Enum.uniq(keys ++ expanded)
+    else
+      keys
+    end
+  end
+
+  defp with_sight_halo(keys, _state), do: keys
+
+  # 步前准备只读进行中 run 或原生未写回值的当前计算域；已结束提交的历史几何不在下一步开始前装入。
   defp current_cells(state) do
     work = state.thermal_work
-    if state.thermal_run != nil or work.domain.pending, do: domain_cells(work), else: []
+    if state.thermal_run != nil or work.domain.pending, do: active_domain_cells(work), else: []
   end
 
-  # 驻留需求比步前准备多保有一项：活动仍会继续（`continues?/1`）时，下一提交的内核步续行检查会按同一计算域再读取，
-  # 已装入的计算域页由本 owner 保有到热域自然结束，不在提交之间退休再重装；从未装入的页不因此被读取。
-  defp held_cells(state), do: if(continues?(state), do: domain_cells(state.thermal_work), else: current_cells(state))
+  # 驻留需求只保有当前计算域（`work.cells` ∪ 当前活表 `domain.table` 节点足迹），不遍历历史递增字典 `domain.cells`，
+  # 避免远端存在热源时将已冷却离域的历史格永久钉在内存中。
+  defp held_cells(state), do: if(continues?(state), do: active_domain_cells(state.thermal_work), else: current_cells(state))
 
-  defp domain_cells(work), do: Enum.concat(work.cells, Map.keys(Map.get(work.domain, :cells, %{})))
+  defp active_domain_cells(work) do
+    table = Map.get(work.domain, :table, %{})
+
+    live_cells =
+      if map_size(table) > 0 do
+        for {_, node} <- table, cell <- Map.get(node, :cells, [node.cell]), do: cell
+      else
+        if Map.get(work.domain, :pending, false),
+          do: Map.keys(Map.get(work.domain, :cells, %{})),
+          else: []
+      end
+
+    Enum.concat(work.cells, live_cells)
+  end
 
   # 下一次定时提交是否会真正开始（`begin/1` 的唯一判定）：热活动、运行中的结构、身体接触，或自上次零功率提交后有新事务的
   # 电路种子。结构存在即推进：它们按热提交拍号出账（设计 §5.8）。
@@ -187,12 +295,50 @@ defmodule VoxelRegion.World.Thermal do
   def rebuild_work(state) do
     rows = ThermalWork.hot_rows(state.damage, state.thermal.config)
     hot = ThermalWork.footprints(rows)
+    materials = state.properties.materials
 
-    active = state.thermal.active or MapSet.size(hot) > 0 or
-      Enum.any?(state.damage, fn {_, t} -> Combustion.exhausted?(t) end)
+    # 直接按结算与转化同一套谓词派生真实待判集合，消除 `pending = nil` 在安静世界全量钉页的阻退。
+    {pending, due} =
+      Enum.reduce(state.damage, {MapSet.new(), MapSet.new()}, fn {key, row}, {pending, due} ->
+        transform_due? = VoxelRegion.Transform.due?(row, materials[row.material])
+        pending? = transform_due? or Combustion.exhausted?(row) or phase_change_due?(state, row)
+
+        {
+          if(pending?, do: MapSet.put(pending, key), else: pending),
+          if(transform_due?, do: MapSet.put(due, key), else: due)
+        }
+      end)
+
+    active =
+      state.thermal.active or MapSet.size(hot) > 0 or
+        Enum.any?(state.damage, fn {_, t} -> Combustion.exhausted?(t) end)
+
     electric = ThermalWork.electric(Map.keys(state.damage), state.damage, state.properties)
-    %{state | thermal: %{state.thermal | active: active},
-      thermal_work: %{ThermalWork.new() | hot: hot, hot_rows: rows, electric: electric}}
+
+    %{
+      state
+      | thermal: %{state.thermal | active: active},
+        thermal_work: %{
+          ThermalWork.new()
+          | hot: hot,
+            hot_rows: rows,
+            pending: pending,
+            due: due,
+            electric: electric
+        }
+    }
+  end
+
+  defp phase_change_due?(state, row) do
+    if phase_target?(state, row) do
+      cap = liquid_capacity(state)
+      q = Map.get(state.liquid_units, Damage.macro(row), cap)
+      materials = state.properties.materials
+      e = Phase.energy(row, q / cap, materials[row.material], ambient_at(state, Damage.macro(row)))
+      Phase.material(row.material, e, q / cap, materials) != row.material
+    else
+      false
+    end
   end
 
   @doc """
@@ -216,10 +362,31 @@ defmodule VoxelRegion.World.Thermal do
       work = state.thermal_work
       %{state | thermal_run: run, thermal_work: %{work | builds: 0, burning: ThermalWork.live_burning(work.burning, state.damage)}}
     else
-      # 不推进时也把此后改写的行并入热行判定，改写键集合不随休眠期的事务增长。
+      # 不推进时也把此后改写的行并入热行判定并按实际到期谓词收缩 pending，改写键与普通冷 HP 行不随休眠期滞留钉页。
       work = state.thermal_work
-      %{state | thermal_work: %{work | hot_rows: ThermalWork.rehot(work.hot_rows, work.touched, state.damage,
-        state.thermal.config), touched: MapSet.new()}}
+      materials = state.properties.materials
+
+      pending =
+        if work.pending do
+          for key <- work.pending,
+              {:ok, row} <- [Map.fetch(state.damage, key)],
+              VoxelRegion.Transform.due?(row, materials[row.material]) or
+                Combustion.exhausted?(row) or phase_change_due?(state, row),
+              into: MapSet.new(),
+              do: key
+        else
+          nil
+        end
+
+      %{
+        state
+        | thermal_work: %{
+            work
+            | hot_rows: ThermalWork.rehot(work.hot_rows, work.touched, state.damage, state.thermal.config),
+              touched: MapSet.new(),
+              pending: pending
+          }
+      }
     end
   end
 
@@ -360,8 +527,20 @@ defmodule VoxelRegion.World.Thermal do
 
     # 电路候选按当前记录收缩（并入本次改写的行）；待判键从此重新累计。
     work = state.thermal_work
-    state = %{state | thermal_work: %{work | pending: MapSet.new(),
-      electric: ThermalWork.electric(Enum.into(visited, work.electric), state.damage, state.properties)}}
+    work = %{work | pending: MapSet.new(),
+      electric: ThermalWork.electric(Enum.into(visited, work.electric), state.damage, state.properties)}
+
+    # 提交末 `flush/1` 已写回全部原生值（`domain.pending == false`）：若热域槽位或历史编号明显稀疏，
+    # 立即重建紧致热域释放旧 Rust `ResourceArc` 与空洞 `Vec`；按键序不变量保证后续求解逐位一致。
+    work =
+      if ThermalDomain.sparse?(work.domain, MapSet.size(work.cells)) do
+        fresh = ThermalWork.new()
+        Map.merge(fresh, Map.take(work, [:hot, :hot_rows, :touched, :burning, :pending, :due, :electric, :circuit, :builds]))
+      else
+        work
+      end
+
+    state = %{state | thermal_work: work}
 
     # 零功率、步间无其他事务、本次没有改写任何记录：下一次求解的输入与本次相同，电路不再自行推进。
     # `settled`：交给提交后的转化重判的行键。

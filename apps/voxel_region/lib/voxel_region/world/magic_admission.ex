@@ -125,31 +125,47 @@ defmodule VoxelRegion.World.MagicAdmission do
     case Map.get(state.magic_presence, cid) do
       %{pid: ^pid, monitor: monitor} ->
         Process.demonitor(monitor, [:flush])
-
-        log_presence(
-          %{state | magic_presence: Map.delete(state.magic_presence, cid)},
-          cid,
-          pid,
-          :absent
-        )
+        state = %{state | magic_presence: Map.delete(state.magic_presence, cid)}
+        state = maybe_clear_caster(state, cid, pid)
+        log_presence(state, cid, pid, :absent)
 
       _ ->
         state
     end
   end
 
-  @doc "被监视的 Player 进程退出：移除它登记的在场（World 的通用 `:DOWN` 分支调用）。"
+  @doc "被监视的 Player 进程退出：移除它登记的在场及按角色缓存的施法接收/系数表（World 的通用 `:DOWN` 分支调用）。"
   def down(state, pid) do
     state.magic_presence
     |> Enum.filter(fn {_, p} -> p.pid == pid end)
     |> Enum.reduce(state, fn {cid, _}, state ->
-      log_presence(
-        %{state | magic_presence: Map.delete(state.magic_presence, cid)},
-        cid,
-        pid,
-        :down
-      )
+      state = %{state | magic_presence: Map.delete(state.magic_presence, cid)}
+      state = maybe_clear_caster(state, cid, pid)
+      log_presence(state, cid, pid, :down)
     end)
+  end
+
+  # 若新会话已通过 body_coherence/bodies 接管该角色，旧 pid 的 :absent / :down 不得误删新会话缓存。
+  defp maybe_clear_caster(state, cid, pid) do
+    other_owner? =
+      match?({other, _} when other != pid, Map.get(Map.get(state, :caster_monitors, %{}), cid)) or
+        match?(%{pid: other} when other != pid, Map.get(Map.get(state, :bodies, %{}), cid))
+
+    if other_owner? do
+      state
+    else
+      state
+      |> delete_key_if_present(:passive_anima_at, cid)
+      |> delete_key_if_present(:caster_coherence, cid)
+      |> delete_key_if_present(:caster_recipients, cid)
+    end
+  end
+
+  defp delete_key_if_present(state, field, key) do
+    case Map.fetch(state, field) do
+      {:ok, map} when is_map(map) -> Map.put(state, field, Map.delete(map, key))
+      _ -> state
+    end
   end
 
   defp log_presence(state, cid, pid, status) do

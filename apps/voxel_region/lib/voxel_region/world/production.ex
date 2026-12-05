@@ -18,9 +18,72 @@ defmodule VoxelRegion.World.Production do
       {cell, cid}, acc -> chunk_put(acc, cell, cid)
     end)
 
-  # 收据按角色与 World 事务号唯一；创建、日志重放与只读 Replica 使用同一合并语义。
-  def merge_food_receipts(receipts, delta),
-    do: Map.merge(receipts, delta, fn _cid, old, added -> Map.merge(old, added) end)
+  # 收据按角色与 World 事务号唯一；nil 表示该条收据已由角色持久化吸收并退休，空角色表一并删除。
+  # 创建、退休、日志重放与只读 Replica 共用这一合并语义。
+  def merge_food_receipts(receipts, delta) do
+    Enum.reduce(delta, receipts, fn {cid, entries}, acc ->
+      merged =
+        Enum.reduce(entries, Map.get(acc, cid, %{}), fn
+          {seq, nil}, map -> Map.delete(map, seq)
+          {seq, food}, map -> Map.put(map, seq, food)
+        end)
+
+      if map_size(merged) == 0, do: Map.delete(acc, cid), else: Map.put(acc, cid, merged)
+    end)
+  end
+
+  @doc """
+  角色把 `food_cursors` 持久化到 `cursor_seq` 后回执 World 退休 `seq <= cursor_seq` 的进食收据：
+  以 `nil` 墓碑写入一笔可回放的 `:system` 事务并广播，使 World、PageStore 与 Replica 同步释出历史收据。
+  无待退休条目或写回硬积压时直接返回原状态（幂等）。
+  """
+  def ack_food_receipts(%{page_store: %{level: :hard}} = state, _cid, _cursor_seq), do: state
+
+  def ack_food_receipts(before, cid, cursor_seq) when is_integer(cursor_seq) and cursor_seq > 0 do
+    retired =
+      before.food_receipts
+      |> Map.get(cid, %{})
+      |> Enum.reduce(%{}, fn {seq, _food}, acc ->
+        if seq <= cursor_seq, do: Map.put(acc, seq, nil), else: acc
+      end)
+
+    if map_size(retired) == 0 do
+      before
+    else
+      delta = %{cid => retired}
+      seq = before.seq + 1
+
+      next = %{
+        before
+        | seq: seq,
+          food_receipts: merge_food_receipts(before.food_receipts, delta)
+      }
+
+      txn = %{seq: seq, entries: [], coarse: [], food_receipts: delta}
+
+      case Log.append_log(before, next, txn, :system) do
+        :ok ->
+          next = Log.remember_entry(next, txn)
+          Observation.fanout(next, txn)
+          next = Observation.fanout_canonical(next, txn, [], [], before)
+
+          Logger.info(
+            "voxel_food_receipts_retired seq=#{seq} cid=#{cid} cursor=#{cursor_seq} count=#{map_size(retired)}"
+          )
+
+          next
+
+        {:error, reason} ->
+          Logger.warning(
+            "voxel_food_receipts_retire_failed cid=#{cid} cursor=#{cursor_seq} reason=#{inspect(reason)}"
+          )
+
+          before
+      end
+    end
+  end
+
+  def ack_food_receipts(state, _cid, _cursor_seq), do: state
 
   # Canonical ownership deltas share the transaction with the actual geometry edit.
   # No-op edits retain identity; nil removes a row on both replay backends.

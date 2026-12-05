@@ -20,8 +20,68 @@ defmodule VoxelRegion.ThermalDomain do
             finite: MapSet.new(), phases: MapSet.new(), recorded: MapSet.new(), sights: %{}, tag: nil, hot: nil,
             seen: nil, pending: false, edges: 0, pairs: 0, sky: 0
 
+  @compact_min_slots 64
+
   @doc "空节点表与新的原生热域资源。"
   def new, do: %__MODULE__{native: ThermalNative.domain_new()}
+
+  @doc """
+  判断热域编号表与原生槽位是否已明显稀疏（仅在 `pending == false` 的干净边界调用）。
+  `domain.slots` 正常同时为域内 `table` 节点以及 1-ring 接触/视线伙伴分配槽位，因此必须按“当前仍被引用的全部槽位”
+  而非仅 `map_size(table)` 判死槽，避免健康静止火源每 0.5 s 误触发整域重建。
+  由于内核次序完全由 `:gb_sets` 键序决定、槽位只是瞬时身份，重建 `new/0` 可立即释放旧 `ResourceArc`
+  及空洞 `Vec` 并保持后续求解逐位一致。
+  """
+  def sparse?(%{pending: true}, _live_cells), do: false
+
+  def sparse?(domain, live_cells) do
+    allocated_slots = map_size(domain.slots)
+    allocated_cells = map_size(domain.cells)
+
+    cells_sparse? =
+      allocated_cells >= @compact_min_slots and allocated_cells > max(live_cells * 2, @compact_min_slots)
+
+    slots_sparse? =
+      if allocated_slots >= @compact_min_slots do
+        referenced = referenced_slot_count(domain)
+        allocated_slots > max(referenced * 2, @compact_min_slots)
+      else
+        false
+      end
+
+    slots_sparse? or cells_sparse?
+  end
+
+  defp referenced_slot_count(domain) do
+    from_table =
+      Enum.reduce(domain.table, MapSet.new(), fn {key, node}, acc ->
+        acc = MapSet.put(acc, key)
+
+        Enum.reduce(Map.get(node, :contacts, []), acc, fn {other, _g}, acc ->
+          MapSet.put(acc, other)
+        end)
+      end)
+
+    from_sights =
+      Enum.reduce(domain.sights, from_table, fn {_cell, rows}, acc ->
+        Enum.reduce(rows, acc, fn
+          {key, {other, _other_cell}, _area}, acc -> acc |> MapSet.put(key) |> MapSet.put(other)
+          {key, _hit, _area}, acc -> MapSet.put(acc, key)
+        end)
+      end)
+
+    MapSet.size(from_sights)
+  end
+
+  @doc "热域槽位与历史宏格编号的 O(1) 可观测统计。"
+  def stats(domain) do
+    %{
+      live_slots: map_size(domain.table),
+      allocated_slots: map_size(domain.slots),
+      allocated_cells: map_size(domain.cells),
+      pending: domain.pending
+    }
+  end
 
   @doc """
   按本轮节点（附件并入后、边界过滤前）更新节点表、原生拓扑与节点工作副本。

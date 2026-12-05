@@ -71,5 +71,4 @@ World 在 `handle_call` 入口对每个请求调用 `Access.admit/1`：消息未
 
 ## 已知限制
 
-- 正式世界（`GeneratedStore`）上页退休整体被阻断：热模拟对未登记的天然活动返回 `natural_activity_unregistered`，
-  已装入的页要到进程重启才释放。解除依赖“天然初态登记”，已排在 Weather 阶段。
+- 正式世界（`GeneratedStore`）页退休不再由全局哨兵阻断：仅由真实活跃物理域（热域节点、通电/带源电路、进行中相变/燃烧/产物等）决定页驻留；纯自然基准页无玩家或物理活动覆盖时可正常退休。

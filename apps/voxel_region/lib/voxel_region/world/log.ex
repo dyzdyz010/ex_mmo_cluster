@@ -256,10 +256,14 @@ defmodule VoxelRegion.World.Log do
     # 其余区域（含以本区域为 ring 的邻区）缓存照旧有效。
     state = Enum.reduce(core_cells, Pages.mark(state, {:page, :base, key}), &Pages.mark(&2, Pages.overlay_unit(p.level, &1)))
 
+    state =
+      state
+      |> Payloads.cache_delete(key)
+      |> VoxelRegion.World.DecodedCache.delete(key)
+
     %{
-      Payloads.cache_delete(state, key)
-      | decoded: Map.delete(state.decoded, key),
-        region_bases: Map.put(state.region_bases, key, p),
+      state
+      | region_bases: Map.put(state.region_bases, key, p),
         snapshots: MapSet.put(state.snapshots, key),
         overlay: overlay,
         overlay_regions: regions
@@ -339,7 +343,7 @@ defmodule VoxelRegion.World.Log do
   def checkpoint_input(state) do
     state
     |> Map.take([:log, :seq, :cv, :source, :source_state, :region_bases, :overlay, :overlay_regions,
-      :snapshots, :refined, :refined_owners, :refined_regions, :instances, :structure, :macro_owners, :macro_owner_regions, :macro_owner_cells, :attachments, :attachment_regions, :liquid_units, :liquid_regions, :structure_pages, :canopy,
+      :snapshots, :refined, :refined_owners, :refined_regions, :instances, :structure, :macro_owners, :macro_owner_regions, :macro_region_owners, :macro_owner_cells, :attachments, :attachment_regions, :attachment_region_aids, :liquid_units, :liquid_regions, :structure_pages, :canopy,
       :properties, :damage, :epochs, :material_balances, :caster_energy, :anima, :anima_ledger, :material_supplies, :trade_receipts, :craft_ledger,
       :food_ledger, :food_receipts, :placed_by, :protection, :beacons, :beacon_attunements, :phase_inventory, :thermal,
       :attachment_serial, :attachment_owners, :material_units_per_micro, :liquid_active,

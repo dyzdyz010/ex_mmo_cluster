@@ -107,14 +107,17 @@ defmodule VoxelRegion.World.Canonical do
 
   # ---- macro_owners 的派生索引（可由 macro_owners 重建，不持久化、不是第二真值）
   #
-  # macro_owner_regions：L0 区域 => 该区「宏格 => 归属」子表；macro_owner_cells：归属 => 宏格集合。
-  # 只由 put_macro_owner/3 与 index_macro_owners/1 写；树冠投影、区域载荷与存活实例只碰相关区域或归属者，
-  # 不随世界的归属宏格总数线性扫描。
+  # macro_owner_regions：L0 区域 => 该区「宏格 => 归属」子表；macro_region_owners：L0 区域 => %{归属 => 宏格数}；
+  # macro_owner_cells：归属 => 宏格集合。只由 put_macro_owner/3 与 index_macro_owners/1 写；树冠投影、区域载荷、
+  # 驻留闭包与存活实例只碰相关区域或归属者，不随世界的归属宏格总数或单页十万级宏格线性扫描。
 
   @doc "按 macro_owners 整表重建派生索引：载入后与单测核对增量结果。"
   def index_macro_owners(state) do
-    Enum.reduce(state.macro_owners, Map.merge(state, %{macro_owners: %{}, macro_owner_regions: %{}, macro_owner_cells: %{}}),
-      fn {cell, owner}, s -> put_macro_owner(s, cell, owner) end)
+    Enum.reduce(
+      state.macro_owners,
+      Map.merge(state, %{macro_owners: %{}, macro_owner_regions: %{}, macro_region_owners: %{}, macro_owner_cells: %{}}),
+      fn {cell, owner}, s -> put_macro_owner(s, cell, owner) end
+    )
   end
 
   @doc "写一个宏格的归属（nil 即删除），同步维护派生索引。"
@@ -122,16 +125,32 @@ defmodule VoxelRegion.World.Canonical do
     old = Map.get(state.macro_owners, cell)
     region = region_of(cell)
     cells = state.macro_owner_cells |> index_cell_if(old, cell, false) |> index_cell_if(owner, cell, true)
+    region_owners =
+      if old == owner do
+        Map.get(state, :macro_region_owners, %{})
+      else
+        Map.get(state, :macro_region_owners, %{})
+        |> then(&if(old != nil, do: count_member(&1, region, old, -1), else: &1))
+        |> then(&if(owner != nil, do: count_member(&1, region, owner, 1), else: &1))
+      end
     state = state |> Pages.mark(Pages.cell_unit(:macro_owners, cell)) |> Pages.wrote(cell)
     state = Enum.reduce(Enum.reject([old, owner], &is_nil/1), state, &Pages.touch(&2, &1))
 
     if owner == nil do
-      %{state | macro_owners: Map.delete(state.macro_owners, cell),
-        macro_owner_regions: put_region_cell(state.macro_owner_regions, region, cell, %{}), macro_owner_cells: cells}
+      Map.put(
+        %{state | macro_owners: Map.delete(state.macro_owners, cell),
+          macro_owner_regions: put_region_cell(state.macro_owner_regions, region, cell, %{}), macro_owner_cells: cells},
+        :macro_region_owners,
+        region_owners
+      )
     else
-      %{state | macro_owners: Map.put(state.macro_owners, cell, owner),
-        macro_owner_regions: Map.update(state.macro_owner_regions, region, %{cell => owner}, &Map.put(&1, cell, owner)),
-        macro_owner_cells: cells}
+      Map.put(
+        %{state | macro_owners: Map.put(state.macro_owners, cell, owner),
+          macro_owner_regions: Map.update(state.macro_owner_regions, region, %{cell => owner}, &Map.put(&1, cell, owner)),
+          macro_owner_cells: cells},
+        :macro_region_owners,
+        region_owners
+      )
     end
   end
 
@@ -155,9 +174,11 @@ defmodule VoxelRegion.World.Canonical do
     |> Map.put(:attachment_regions,
       Enum.reduce(state.attachments, %{}, fn {slot, value}, index -> put_region_cell(index, Attachments.region(slot), slot, value) end))
     |> Map.put(:aid_regions, Enum.reduce(state.attachments, %{}, fn {slot, {aid, _}}, index -> count_member(index, aid, Attachments.region(slot), 1) end))
+    |> Map.put(:attachment_region_aids, Enum.reduce(state.attachments, %{}, fn {slot, {aid, _}}, index -> count_member(index, Attachments.region(slot), aid, 1) end))
   end
 
-  # aid_regions（M2b 覆盖页集合用）：附件 id => %{L0 区域 => 该区里它的槽数}，只由下面三个写入口维护，不持久化。
+  # aid_regions（M2b 覆盖页集合用）：附件 id => %{L0 区域 => 该区里它的槽数}；
+  # attachment_region_aids（M2b 驻留闭包与退页用）：L0 区域 => %{附件 id => 槽数}，只由下面三个写入口维护，不持久化。
   # 缺字段的局部 state（单测夹具）从空表开始。
   defp count_member(index, group, member, delta) do
     counts = Map.update(Map.get(index, group, %{}), member, delta, &(&1 + delta))
@@ -169,15 +190,22 @@ defmodule VoxelRegion.World.Canonical do
     Enum.reduce(slots_values, Map.get(state, :aid_regions, %{}), fn {slot, {aid, _}}, index -> count_member(index, aid, Attachments.region(slot), delta) end)
   end
 
+  defp region_aid_slots(state, slots_values, delta) do
+    Enum.reduce(slots_values, Map.get(state, :attachment_region_aids, %{}), fn {slot, {aid, _}}, index -> count_member(index, Attachments.region(slot), aid, delta) end)
+  end
+
   @doc "写入（新增或改值）附件槽，同步维护派生索引。"
   def put_attachments(state, entries) do
     state = Enum.reduce(entries, state, fn {slot, _}, s -> s |> Pages.mark(Pages.slot_unit(slot)) |> Pages.wrote(Pages.slot_cell(slot)) end)
     replaced = for {slot, _} <- entries, {:ok, old} <- [Map.fetch(state.attachments, slot)], do: {slot, old}
     regions = aid_slots(%{aid_regions: aid_slots(state, replaced, -1)}, entries, 1)
+    region_aids = region_aid_slots(%{attachment_region_aids: region_aid_slots(state, replaced, -1)}, entries, 1)
     state = Enum.reduce(replaced ++ Enum.to_list(entries), state, fn {_, {aid, _}}, s -> Pages.touch(s, {:aid, aid}) end)
-    Map.put(%{state | attachments: Map.merge(state.attachments, entries),
+    %{state | attachments: Map.merge(state.attachments, entries),
       attachment_regions: Enum.reduce(entries, state.attachment_regions,
-        fn {slot, value}, index -> put_region_cell(index, Attachments.region(slot), slot, value) end)}, :aid_regions, regions)
+        fn {slot, value}, index -> put_region_cell(index, Attachments.region(slot), slot, value) end)}
+    |> Map.put(:aid_regions, regions)
+    |> Map.put(:attachment_region_aids, region_aids)
   end
 
   @doc "删除附件槽，同步维护派生索引。"
@@ -186,10 +214,12 @@ defmodule VoxelRegion.World.Canonical do
     marked = Enum.reduce(dropped, state, fn {slot, {aid, _}}, s ->
       s |> Pages.mark(Pages.slot_unit(slot)) |> Pages.wrote(Pages.slot_cell(slot)) |> Pages.touch({:aid, aid})
     end)
-    Map.put(%{marked | attachments: Map.drop(state.attachments, slots),
+    %{marked | attachments: Map.drop(state.attachments, slots),
       attachment_regions: Enum.reduce(dropped, state.attachment_regions, fn {slot, _}, index ->
         drop_region_cell(index, Attachments.region(slot), slot)
-      end)}, :aid_regions, aid_slots(state, dropped, -1))
+      end)}
+    |> Map.put(:aid_regions, aid_slots(state, dropped, -1))
+    |> Map.put(:attachment_region_aids, region_aid_slots(state, dropped, -1))
   end
 
   # ---- structure 的片段索引（M2b，可由 structure 重建，不持久化）
@@ -359,16 +389,16 @@ defmodule VoxelRegion.World.Canonical do
     end
   end
 
-  @doc "baseline source 的已解码载荷（带解码缓存）。"
+  @doc "baseline source 的已解码载荷（经字节计权 LRU 缓存维护，避免探索路径无界增长）。"
   def decoded_source(state, {level, region} = key) do
-    case Map.fetch(state.decoded, key) do
-      {:ok, payload} ->
+    case VoxelRegion.World.DecodedCache.get(state, key) do
+      {:ok, payload, state} ->
         {:ok, payload, state}
 
-      :error ->
+      {:miss, state} ->
         with {:ok, bytes, _header} <- state.source.read(state.source_state, level, region),
              {:ok, payload} <- Payload.decode(bytes) do
-          {:ok, payload, %{state | decoded: Map.put(state.decoded, key, payload)}}
+          {:ok, payload, VoxelRegion.World.DecodedCache.put(state, key, payload)}
         else
           {:error, reason} -> {:error, reason, state}
           other -> {:error, {:invalid_payload, other}, state}

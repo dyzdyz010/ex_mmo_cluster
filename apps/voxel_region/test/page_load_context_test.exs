@@ -9,7 +9,7 @@ defmodule VoxelRegion.PageLoadContextTest do
   alias VoxelRegion.World.{PageLoad, Pages}
 
   defp state do
-    %{page_load: PageLoad.new(), resident: MapSet.new(), page_generation: %{},
+    %{page_load: PageLoad.new(), resident: MapSet.new(), retire_epoch: 0,
       log: {VoxelRegion.OverlayLog.File, System.tmp_dir!()}}
   end
 

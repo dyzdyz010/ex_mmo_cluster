@@ -135,11 +135,21 @@ if cert = System.get_env("VOXIM_QUIC_CERT") do
       )
 end
 
-# `VOXIM_M1_CONFIG` 是主 Scene（scene 1）的配置：玩家与 NPC 的部署编辑范围取自它。
-# 单 Scene 部署由 scene_server 按它直接启动；设了 `VOXIM_TOPOLOGY` 时改由 `WorldServer.Topology` 按拓扑文件启动全部 Scene。
-if config_path = System.get_env("VOXIM_M1_CONFIG") do
-  config :voxel_region, :edit_bounds, SceneServer.Movement.Scene.load_config!(config_path).bounds
+# 编辑/Prefab 权限盒独立于 `VOXIM_M1_CONFIG` 解析：显式配置 `VOXIM_EDIT_BOUNDS` 时直接生效；
+# 未设时若有 `VOXIM_M1_CONFIG` 则向后兼容回退到主 Scene 的 `bounds`。
+case System.get_env("VOXIM_EDIT_BOUNDS") do
+  raw when is_binary(raw) and raw != "" ->
+    config :voxel_region, :edit_bounds, VoxelRegion.EditBounds.parse_env!(raw)
 
+  _ ->
+    if config_path = System.get_env("VOXIM_M1_CONFIG") do
+      config :voxel_region, :edit_bounds, SceneServer.Movement.Scene.load_config!(config_path).bounds
+    end
+end
+
+# `VOXIM_M1_CONFIG` 是主 Scene（scene 1）的配置：单 Scene 部署由 scene_server 按它直接启动；
+# 设了 `VOXIM_TOPOLOGY` 时改由 `WorldServer.Topology` 按拓扑文件启动全部 Scene。
+if config_path = System.get_env("VOXIM_M1_CONFIG") do
   if topology = System.get_env("VOXIM_TOPOLOGY") do
     config :world_server, :topology, topology
   else
@@ -193,7 +203,8 @@ if materials = System.get_env("VOXIM_PRODUCTION_MATERIALS") do
          |> Enum.map(&String.to_integer(String.trim(&1)))
 end
 
-# 冷 miss 生成在每个请求进程里的并发上限；内存载荷缓存 L0–L3 的 LRU 字节上限（L4+ 常驻不计）。
+# 冷 miss 生成在每个请求进程里的并发上限；各级编码载荷与 prefab 共用的 LRU 字节上限；
+# baseline 源解码缓存（`state.decoded`）的独立 LRU 字节上限（默认 64 MiB）。
 config :voxel_region,
        :generation_concurrency,
        String.to_integer(System.get_env("VOXEL_REGION_GENERATION_CONCURRENCY", "8"))
@@ -201,6 +212,10 @@ config :voxel_region,
 config :voxel_region,
        :payload_cache_bytes,
        String.to_integer(System.get_env("VOXEL_REGION_PAYLOAD_CACHE_MB", "512")) * 1024 * 1024
+
+config :voxel_region,
+       :decoded_cache_bytes,
+       String.to_integer(System.get_env("VOXEL_REGION_DECODED_CACHE_MB", "64")) * 1024 * 1024
 
 # ---------------------------------------------------------------------------
 # Production-only: secrets, DB, cluster disable

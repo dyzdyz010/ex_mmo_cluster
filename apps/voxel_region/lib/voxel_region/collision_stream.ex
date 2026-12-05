@@ -59,7 +59,12 @@ defmodule VoxelRegion.CollisionStream do
   @impl true
   def handle_cast({:ack, cursor}, state) do
     pending = state.pending |> :queue.to_list() |> Enum.drop_while(fn {id, _} -> id <= cursor end) |> :queue.from_list()
-    {:noreply, %{state | pending: pending}}
+    # 首窗/换窗快照确认后若队列已空且无在途拉窗任务，立即 hibernate 回收旧堆上的 27 区载荷 refc 二进制引用。
+    if :queue.is_empty(pending) and state.worker == nil do
+      {:noreply, %{state | pending: pending}, :hibernate}
+    else
+      {:noreply, %{state | pending: pending}}
+    end
   end
   def handle_cast({:window, owner, box, windows}, %{owner: owner} = state), do: {:noreply, request(state, box, windows)}
   def handle_cast({:simulation_windows, owner, windows}, %{owner: owner} = state), do: {:noreply, publish_windows(state, windows)}

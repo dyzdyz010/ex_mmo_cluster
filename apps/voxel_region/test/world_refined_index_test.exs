@@ -98,6 +98,7 @@ defmodule VoxelRegion.WorldRefinedIndexTest do
       |> Canonical.put_macro_owner(c, {6, 1})
 
     assert state.macro_owner_regions == %{{0, 0, 0} => %{a => {5, 0}, b => {5, 0}}, {-1, 0, 1} => %{c => {6, 1}}}
+    assert state.macro_region_owners == %{{0, 0, 0} => %{{5, 0} => 2}, {-1, 0, 1} => %{{6, 1} => 1}}
     assert state.macro_owner_cells == %{{5, 0} => MapSet.new([a, b]), {6, 1} => MapSet.new([c])}
 
     # 换归属、删除（nil）、删不存在的格。
@@ -109,9 +110,11 @@ defmodule VoxelRegion.WorldRefinedIndexTest do
 
     assert state.macro_owners == %{a => {6, 1}, c => {6, 1}}
     assert state.macro_owner_regions == %{{0, 0, 0} => %{a => {6, 1}}, {-1, 0, 1} => %{c => {6, 1}}}
+    assert state.macro_region_owners == %{{0, 0, 0} => %{{6, 1} => 1}, {-1, 0, 1} => %{{6, 1} => 1}}
     assert state.macro_owner_cells == %{{6, 1} => MapSet.new([a, c])}
     rebuilt = Canonical.index_macro_owners(state)
-    assert {rebuilt.macro_owner_regions, rebuilt.macro_owner_cells} == {state.macro_owner_regions, state.macro_owner_cells}
+    assert {rebuilt.macro_owner_regions, rebuilt.macro_region_owners, rebuilt.macro_owner_cells} ==
+             {state.macro_owner_regions, state.macro_region_owners, state.macro_owner_cells}
     assert Enum.sort(Canonical.macro_owners_in_regions(state, [{0, 0, 0}, {0, 0, 0}])) == [{a, {6, 1}}]
   end
 

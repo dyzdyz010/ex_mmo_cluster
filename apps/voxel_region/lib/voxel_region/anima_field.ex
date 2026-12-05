@@ -117,6 +117,39 @@ defmodule VoxelRegion.AnimaField do
   def apply_delta(records, delta),
     do: Enum.reduce(delta, records, fn {cell, nil}, acc -> Map.delete(acc, cell); {cell, r}, acc -> Map.put(acc, cell, r) end)
 
+  @doc """
+  筛出在 `now_us` 已吸附回静息量的灵炁记录（`|A(t) - rest| <= snap_j`），返回删除增量与应兑现的背景流入账：
+  `%{delta: %{cell => nil}, background_j: Σ (rest - A₀)}`。
+  因为删除已吸附记录会使该格从 `pending_j` 消失而 `deviation_j` 本就为 0，同步把 `rest - A₀` 计入
+  `field_background_j` 才能保持账目闭合式恒成立。`limit` 限制单次归一化的最大格数。
+  """
+  def expire(records, params, now_us, mu_fn \\ fn _ -> 1.0 end, limit \\ :infinity)
+  def expire(records, _params, _now_us, _mu_fn, _limit) when map_size(records) == 0,
+    do: %{delta: %{}, background_j: 0.0}
+
+  def expire(_records, _params, _now_us, _mu_fn, limit) when is_integer(limit) and limit <= 0,
+    do: %{delta: %{}, background_j: 0.0}
+
+  def expire(records, params, now_us, mu_fn, limit) do
+    Enum.reduce_while(records, %{delta: %{}, background_j: 0.0, count: 0}, fn {cell, %{a_j: a, at_us: at}}, acc ->
+      rest = rest_j(params, mu_fn.(cell))
+      current = rest + (a - rest) * :math.exp(-max(now_us - at, 0) / 1.0e6 / params.recovery_s)
+
+      if abs(current - rest) <= params.snap_j do
+        next = %{
+          delta: Map.put(acc.delta, cell, nil),
+          background_j: acc.background_j + (rest - a),
+          count: acc.count + 1
+        }
+
+        if limit != :infinity and next.count >= limit, do: {:halt, next}, else: {:cont, next}
+      else
+        {:cont, acc}
+      end
+    end)
+    |> Map.delete(:count)
+  end
+
   @doc "待兑现回补 Σ (A(t) − A₀)：记录自地标以来已发生、尚未计入背景流入账的回补。"
   def pending_j(records, params, now_us, mu_fn \\ fn _ -> 1.0 end),
     do: Enum.sum(Enum.map(records, fn {cell, r} -> value(r, params, now_us, mu_fn.(cell)) - r.a_j end)) * 1.0

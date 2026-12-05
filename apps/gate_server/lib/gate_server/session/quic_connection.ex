@@ -48,6 +48,12 @@ defmodule GateServer.Session.QuicConnection do
             bytes_in: 0,
             bytes_out: 0,
             reliable: %{},
+            reliable_bytes: 0,
+            max_reliable_queue_bytes: 16_777_216,
+            transfer_ready_timeout_ms: 30_000,
+            shutdown_timer: nil,
+            quicer_send: nil,
+            quicer_shutdown: nil,
             busy: nil,
             queue_age_us: 0,
             reliable_completed: 0,
@@ -68,6 +74,11 @@ defmodule GateServer.Session.QuicConnection do
   # voxel 流需容纳玩家运行时 VXPD 发布（VoxelRegion.Prefab.limits().bytes ≈ 15.3 MiB），留 2 倍余量至 32 MiB。
   @max_control_frame_bytes 131_072
   @max_voxel_frame_bytes 33_554_432
+  # 单连接下行可靠队列字节硬上限（16 MiB）、Scene 移交等待 Ready 截止时间（30 s）与优雅关流兜底超时（5 s）：
+  # 慢消费者或失联对端不得把下行队列或移交预留拖成无界内存泄漏，超限显式断连并释出目标 Scene 预留。
+  @default_max_reliable_queue_bytes 16_777_216
+  @default_transfer_ready_timeout_ms 30_000
+  @force_shutdown_timeout_ms 5_000
 
   @doc "在 listener 转交连接 owner 之前创建邮箱。"
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -92,6 +103,29 @@ defmodule GateServer.Session.QuicConnection do
        spell_book_mod: Keyword.get(opts, :spell_book_mod, DataService.CharacterSpells),
        world_mod: Keyword.get(opts, :world_mod, VoxelRegion.World),
        reliable: %{1 => :queue.new(), 2 => :queue.new()},
+       reliable_bytes: 0,
+       max_reliable_queue_bytes:
+         Keyword.get(
+           opts,
+           :max_reliable_queue_bytes,
+           Application.get_env(
+             :gate_server,
+             :max_reliable_queue_bytes,
+             @default_max_reliable_queue_bytes
+           )
+         ),
+       transfer_ready_timeout_ms:
+         Keyword.get(
+           opts,
+           :transfer_ready_timeout_ms,
+           Application.get_env(
+             :gate_server,
+             :transfer_ready_timeout_ms,
+             @default_transfer_ready_timeout_ms
+           )
+         ),
+       quicer_send: Keyword.get(opts, :quicer_send, &:quicer.async_send/3),
+       quicer_shutdown: Keyword.get(opts, :quicer_shutdown, &:quicer.async_shutdown_connection/3),
        busy: MapSet.new(),
        pending_datagrams: :gb_trees.empty()
      }}
@@ -128,6 +162,8 @@ defmodule GateServer.Session.QuicConnection do
         :bytes_out,
         :closing,
         :queue_age_us,
+        :reliable_bytes,
+        :max_reliable_queue_bytes,
         :reliable_completed,
         :datagrams_replaced,
         :datagrams_sent,
@@ -253,15 +289,29 @@ defmodule GateServer.Session.QuicConnection do
       ) do
     started = System.monotonic_time(:microsecond)
 
-    # seal 与此前输入由同一个 Gate 发送，源处理完该输入前缀后才能交出 artifact。
+    # seal 与此前输入由同一个 Gate 发送，源处理完该输入前缀后才能交出 artifact；
+    # 若本连接生效的 transfer_ready_timeout_ms 偏离默认 30 s（含 listener 级覆盖），随 artifact 直传给目标 Player，
+    # 确保跨节点 InputSlots 绝对缓冲上限与本连接 Ready 截止时间严格对齐，同时保持默认路径 artifact 形态不变。
     with {:ok, artifact} <- SceneServer.Movement.Player.seal(player, identity),
+         prepared_artifact =
+           if(state.transfer_ready_timeout_ms != @default_transfer_ready_timeout_ms,
+             do: Map.put(artifact, :transfer_ready_timeout_ms, state.transfer_ready_timeout_ms),
+             else: artifact
+           ),
          {:ok, fresh, route, target} <-
            WorldServer.Session.prepare_transfer(
              state.listener,
              identity,
              target_scene_id,
-             artifact
+             prepared_artifact
            ) do
+      ready_timer =
+        Process.send_after(
+          self(),
+          {:transfer_ready_timeout, fresh},
+          state.transfer_ready_timeout_ms
+        )
+
       pending = %{
         identity: fresh,
         route: route,
@@ -272,7 +322,8 @@ defmodule GateServer.Session.QuicConnection do
         cut_tick: artifact.simulation_tick,
         processed_input_seq: artifact.slots.processed_input_seq,
         started_us: started,
-        input_batches: 0
+        input_batches: 0,
+        ready_timer: ready_timer
       }
 
       transfer_log(:transfer_prepare, identity, pending, started)
@@ -372,9 +423,21 @@ defmodule GateServer.Session.QuicConnection do
   def handle_info({:mmo_edit_finished, _, _, _}, state), do: {:noreply, state}
 
   def handle_info({:quic, :send_shutdown_complete, stream, true}, %{closing: true} = state) do
-    if state.purposes[1] == stream, do: :quicer.async_shutdown_connection(state.conn, 0, 0)
-    {:noreply, state}
+    if state.purposes[1] == stream do
+      state = cancel_shutdown_timer(state)
+      do_transport_shutdown(state)
+      {:noreply, state}
+    else
+      {:noreply, state}
+    end
   end
+
+  def handle_info(:force_shutdown, %{closing: true} = state) do
+    do_transport_shutdown(state)
+    {:noreply, %{state | shutdown_timer: nil}}
+  end
+
+  def handle_info(:force_shutdown, state), do: {:noreply, state}
 
   def handle_info({:quic, :send_complete, stream, false}, state) do
     purpose = state.streams[stream].purpose
@@ -477,6 +540,21 @@ defmodule GateServer.Session.QuicConnection do
       when event in [:peer_send_aborted, :peer_receive_aborted],
       do: {:noreply, close(state, :transport_closed, Atom.to_string(event))}
 
+  # 移交已进入 :prepared 但对端超时未发 Ready：显式撤销目标 Scene 预留并断开连接，防止双 Player 与窗口长期悬空。
+  def handle_info(
+        {:transfer_ready_timeout, fresh},
+        %{pending_transfer: %{identity: fresh} = pending, closing: false} = state
+      ) do
+    Logger.warning(
+      "mmo_transfer_ready_timeout old_scene=#{state.identity.scene_id} new_scene=#{fresh.scene_id} cid=#{pending.cid} timeout_ms=#{state.transfer_ready_timeout_ms}"
+    )
+
+    state.scene.leave(pending.route.scene_ref, pending.identity)
+    {:noreply, close(%{state | pending_transfer: nil}, :transport_closed, "transfer_ready_timeout")}
+  end
+
+  def handle_info({:transfer_ready_timeout, _fresh}, state), do: {:noreply, state}
+
   def handle_info({:quic, _, _, _}, state), do: {:noreply, state}
   def handle_info({:mmo_reliable, _, _, _}, state), do: {:noreply, state}
   def handle_info({:mmo_close, _, _}, state), do: {:noreply, state}
@@ -496,11 +574,13 @@ defmodule GateServer.Session.QuicConnection do
 
     if state.pending_transfer do
       pending = state.pending_transfer
+      if Map.get(pending, :ready_timer), do: Process.cancel_timer(pending.ready_timer)
       state.scene.leave(pending.route.scene_ref, pending.identity)
     end
 
+    if state.shutdown_timer, do: Process.cancel_timer(state.shutdown_timer)
     if state.identity, do: state.scene.leave(state.route.scene_ref, state.identity)
-    :quicer.async_shutdown_connection(state.conn, 0, 0)
+    do_transport_shutdown(state)
   end
 
   defp queue_datagram(state, %Movement.OwnerAck{} = message, queued_at) do
@@ -694,7 +774,7 @@ defmodule GateServer.Session.QuicConnection do
   defp frame(state, purpose, bytes),
     do: close(state, :protocol_violation, "frame purpose=#{purpose} " <> frame_header(bytes))
 
-  # M4a 两区共用同一 World；control/voxel 流之间无顺序保证，标签可先于或晚于 Ready。
+  # 多区集群共用同一权威 World；control/voxel 流之间无顺序保证，编辑标签接纳当前、上一区与待提交移交目标三槽滑动窗口。
   defp edit_scene?(state, scene_id) do
     scene_id == state.identity.scene_id or scene_id == state.previous_scene_id or
       (state.pending_transfer != nil and scene_id == state.pending_transfer.identity.scene_id)
@@ -795,6 +875,16 @@ defmodule GateServer.Session.QuicConnection do
 
             {:error, :closed} ->
               state
+
+            {:error, :stale_owner} ->
+              close(state, :duplicate_character, "claim_superseded")
+
+            {:error, reason} ->
+              Logger.warning(
+                "mmo_join_claim_failed cid=#{join.cid} scene_id=#{join.scene_id} reason=#{inspect(reason)}"
+              )
+
+              close(state, :scene_unavailable, "claim_failed")
           end
 
         _ ->
@@ -817,6 +907,7 @@ defmodule GateServer.Session.QuicConnection do
              pending.cid
            ) do
         :ok ->
+          if Map.get(pending, :ready_timer), do: Process.cancel_timer(pending.ready_timer)
           now = System.monotonic_time(:microsecond)
           transfer_log(:transfer_commit, state.identity, pending, now)
 
@@ -1090,10 +1181,43 @@ defmodule GateServer.Session.QuicConnection do
   end
 
   defp send_bytes(state, purpose, bytes, flags) do
+    incoming = byte_size(bytes)
+
+    # 字节配额只约束因慢对端或未开流而积压的等待队列；空闲已开流上的单条合法大帧直接提交，不误杀首次 bootstrap/窗口下发。
+    would_queue? =
+      not Map.has_key?(state.purposes, purpose) or MapSet.member?(state.busy, purpose) or
+        not :queue.is_empty(state.reliable[purpose])
+
+    if not state.closing and would_queue? and
+         state.reliable_bytes + incoming > state.max_reliable_queue_bytes do
+      detail =
+        "reliable_queue_overflow purpose=#{purpose} queued_bytes=#{state.reliable_bytes} " <>
+          "incoming_bytes=#{incoming} limit_bytes=#{state.max_reliable_queue_bytes}"
+
+      Logger.warning("mmo_reliable_queue_overflow " <> detail)
+
+      drained = %{
+        state
+        | reliable: %{1 => :queue.new(), 2 => :queue.new()},
+          reliable_bytes: 0
+      }
+
+      close(drained, :transport_closed, detail)
+    else
+      enqueue_reliable(state, purpose, bytes, flags)
+    end
+  end
+
+  defp enqueue_reliable(state, purpose, bytes, flags) do
     queue =
       :queue.in({bytes, flags, System.monotonic_time(:microsecond)}, state.reliable[purpose])
 
-    flush_reliable(put_in(state.reliable[purpose], queue), purpose)
+    state = %{
+      put_in(state.reliable[purpose], queue)
+      | reliable_bytes: state.reliable_bytes + byte_size(bytes)
+    }
+
+    flush_reliable(state, purpose)
   end
 
   defp flush_reliable(state, purpose) do
@@ -1103,7 +1227,11 @@ defmodule GateServer.Session.QuicConnection do
           state
 
         {{:value, {bytes, flags, queued_at}}, queue} ->
-          state = put_in(state.reliable[purpose], queue)
+          state = %{
+            put_in(state.reliable[purpose], queue)
+            | reliable_bytes: max(state.reliable_bytes - byte_size(bytes), 0)
+          }
+
           submit_reliable(state, purpose, bytes, flags, queued_at)
       end
     else
@@ -1116,7 +1244,9 @@ defmodule GateServer.Session.QuicConnection do
     prefix = if state.streams[stream].started, do: <<>>, else: <<purpose>>
 
     # 0x1000 只请求完成事件；调用仍是 async_send，不等待接收者释放流控额度。
-    case :quicer.async_send(
+    send_fn = state.quicer_send || (&:quicer.async_send/3)
+
+    case send_fn.(
            stream,
            [prefix, <<byte_size(bytes)::32>>, bytes],
            Bitwise.bor(flags, 0x1000)
@@ -1133,10 +1263,16 @@ defmodule GateServer.Session.QuicConnection do
 
       {:error, :closed} ->
         # 对端在收到异常帧后可能已关闭流，此时前一条 SEND_COMPLETE 仍排在本邮箱里。
+        if state.closing, do: do_transport_shutdown(state)
         %{state | closing: true}
 
       error ->
-        close(state, :transport_closed, "stream_send_error " <> inspect(error))
+        if state.closing do
+          do_transport_shutdown(state)
+          state
+        else
+          close(state, :transport_closed, "stream_send_error " <> inspect(error))
+        end
     end
   end
 
@@ -1175,8 +1311,46 @@ defmodule GateServer.Session.QuicConnection do
     {:ok, bytes} =
       Session.Codec.encode(%Session.SessionEnd{identity: state.identity, reason: code})
 
-    state = send_bytes(state, 1, IO.iodata_to_binary(bytes), 4)
-    %{state | closing: true}
+    # 仅在控制流完全不存在或本次 async_send 立即失败时硬关连接；
+    # 若控制流存在（无论空闲或正在发送一条普通在途帧），让 SessionEnd+FIN 进入优雅路径并挂 5 s 有界兜底定时器，
+    # 避免把正常在途帧之后排队的 SessionEnd 原因硬掐断，同时确保真死连接在 5 s 内必关。
+    control_missing? = not Map.has_key?(state.purposes, 1)
+    closing_state = %{state | closing: true}
+    closing_state = enqueue_reliable(closing_state, 1, IO.iodata_to_binary(bytes), 4)
+
+    send_failed? =
+      not MapSet.member?(closing_state.busy, 1) and :queue.is_empty(closing_state.reliable[1])
+
+    if control_missing? or send_failed? do
+      do_transport_shutdown(closing_state)
+      closing_state
+    else
+      timer = Process.send_after(self(), :force_shutdown, @force_shutdown_timeout_ms)
+      %{cancel_shutdown_timer(closing_state) | shutdown_timer: timer}
+    end
+  end
+
+  defp do_transport_shutdown(%{conn: conn, quicer_shutdown: shutdown_fn})
+       when is_function(shutdown_fn, 3) do
+    if is_reference(conn) or shutdown_fn != (&:quicer.async_shutdown_connection/3) do
+      _ = shutdown_fn.(conn, 0, 0)
+    end
+
+    :ok
+  end
+
+  defp do_transport_shutdown(%{conn: conn}) when is_reference(conn) do
+    _ = :quicer.async_shutdown_connection(conn, 0, 0)
+    :ok
+  end
+
+  defp do_transport_shutdown(_state), do: :ok
+
+  defp cancel_shutdown_timer(%{shutdown_timer: nil} = state), do: state
+
+  defp cancel_shutdown_timer(%{shutdown_timer: timer} = state) do
+    Process.cancel_timer(timer)
+    %{state | shutdown_timer: nil}
   end
 
   # 网络帧头的诊断描述（版本 255/1 之后的 domain 与 kind，以及总长度），不含载荷。

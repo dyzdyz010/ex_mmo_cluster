@@ -480,20 +480,102 @@ defmodule VoxelRegion.World.Casting do
 
   # 报价限频（设计 §4.2 末段，决策稿 P7）：每施法者任一 1 s 滑动窗口内至多目录 `quotas.quotes_per_caster_per_s` 次，
   # 超出显式拒绝 :quote_rate；被拒的报价不计入窗口。时间取 World 自己的单调时钟：限频保护的是 World 的计算，
-  # 与 Gate 入口时钟（跨节点不可比）无关。窗口每施法者至多 limit 个时刻，随角色数有界。
+  # 与 Gate 入口时钟（跨节点不可比）无关。每次准入与维护都会清掉已过 1 s 窗口的离线角色键，但保留仍在 1 s 内的跨重连窗口。
   defp admit_quote(state, actor) do
     now = Clock.monotonic(state)
-
-    recent =
-      state.quote_admissions
-      |> Map.get(actor.cid, [])
-      |> Enum.filter(&(&1 > now - @quote_window_ms))
+    cutoff = now - @quote_window_ms
+    recent = state.quote_admissions |> Map.get(actor.cid, []) |> Enum.filter(&(&1 > cutoff))
 
     if length(recent) < state.magic.quotas.quotes_per_caster_per_s,
       do:
         {:ok,
          %{state | quote_admissions: Map.put(state.quote_admissions, actor.cid, [now | recent])}},
       else: {:error, :quote_rate}
+  end
+
+  @doc "清理已超过 1 s 滑动窗口的报价限频条目；仍在窗口内的施法者记录完整保留（包括刚断线重连者）。"
+  def prune_quote_admissions(%{quote_admissions: qa} = state) when map_size(qa) == 0, do: state
+
+  def prune_quote_admissions(state) do
+    cutoff = Clock.monotonic(state) - @quote_window_ms
+
+    kept =
+      for {cid, times} <- state.quote_admissions,
+          active = Enum.filter(times, &(&1 > cutoff)),
+          active != [],
+          into: %{},
+          do: {cid, active}
+
+    %{state | quote_admissions: kept}
+  end
+
+  @doc """
+  账目安全地归一化并清理已吸附回静息量的灵炁记录：把删掉记录对应的 `rest - A₀` 在同一笔可回放 `:system`
+  事务里兑现进 `anima_ledger.field_background_j`，保持 `anima_accounting` 闭合式恒成立。
+  """
+  def prune_expired_anima(state, limit \\ 512)
+  def prune_expired_anima(%{magic: nil} = state, _limit), do: state
+  def prune_expired_anima(%{magic: %{anima: nil}} = state, _limit), do: state
+  def prune_expired_anima(%{anima: anima} = state, _limit) when map_size(anima) == 0, do: state
+  def prune_expired_anima(%{page_store: %{level: level}} = state, _limit) when level in [:mid, :hard], do: state
+  def prune_expired_anima(state, limit) when is_integer(limit) and limit <= 0, do: state
+
+  def prune_expired_anima(%{magic: %{anima: params}} = state, limit) do
+    # 仅归一化已完全驻留页上的灵炁记录：分批暂存（page_stage）途中 :anima 段先于 :base 段到达，
+    # 若在未标驻留前读取 μ_eff 会把持久基底误判成 baseline 空气并永久写错 field_background_j。
+    resident_anima =
+      for {cell, _} = entry <- state.anima,
+          VoxelRegion.World.Pages.resident?(state, {0, region_of(cell)}),
+          into: %{},
+          do: entry
+
+    if map_size(resident_anima) == 0 do
+      state
+    else
+      now_us = MmoContracts.ServerTime.server_us(state.server_clock)
+      {mu_map, state} = anima_mu_map(state, Map.keys(resident_anima))
+      change = AnimaField.expire(resident_anima, params, now_us, &Map.fetch!(mu_map, &1), limit)
+
+      if map_size(change.delta) == 0 do
+        state
+      else
+        ledger =
+          Map.put(
+            state.anima_ledger,
+            :field_background_j,
+            Map.get(state.anima_ledger, :field_background_j, 0.0) + change.background_j
+          )
+
+        seq = state.seq + 1
+
+        next = %{
+          state
+          | seq: seq,
+            anima: AnimaField.apply_delta(state.anima, change.delta),
+            anima_ledger: ledger
+        }
+
+        txn = %{seq: seq, entries: [], coarse: [], anima: change.delta, anima_ledger: ledger}
+
+        case Log.append_log(state, next, txn, :system) do
+          :ok ->
+            next = Log.remember_entry(next, txn)
+            Observation.fanout(next, txn)
+            next = Observation.fanout_canonical(next, txn, [], [], state)
+
+            Logger.info(
+              "voxel_anima_pruned seq=#{seq} count=#{map_size(change.delta)} " <>
+                "remaining=#{map_size(next.anima)} background_j=#{change.background_j}"
+            )
+
+            next
+
+          {:error, reason} ->
+            Logger.warning("voxel_anima_prune_failed reason=#{inspect(reason)}")
+            state
+        end
+      end
+    end
   end
 
   defp cast_spell(state, from, actor, request, program) do

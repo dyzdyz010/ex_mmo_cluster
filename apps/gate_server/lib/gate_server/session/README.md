@@ -110,13 +110,17 @@ Movement、Player 下行仍严格匹配 Session.Identity，编辑回执的连接
 
 依据 [RFC 9000 §2](https://www.rfc-editor.org/rfc/rfc9000.html#section-2)，QUIC 流内有序而流间没有全局到达顺序。
 Ready 在 control、编辑在 voxel，因此目标 Scene 编辑可能先到，旧 Scene 编辑也可能在 Ready 提交后才到。
-当前 M4a 明确只有两个共用 canonical World 与 L0/bounds 的 Scene：连接接纳 current、pending 目标及本次提交的
-`previous_scene_id` 标签，第三 Scene 与越界坐标照常拒绝；previous 只保留一个标量，重连清空。
+多 Scene 集群共用 canonical World：连接接纳 `current`、`pending_transfer` 目标及最近一次移交前的
+`previous_scene_id` 标签（覆盖玩家连续跨区时的跨流乱序编辑窗口），无关 Scene 与越界坐标照常拒绝；`previous_scene_id` 仅保留一个标量，重连清空。
 该标签只容纳同一已鉴权角色连接的迟到编辑，执行仍路由到已验证的唯一 World；不用于运动输入路由。
-未来扩展多 Scene 时须重新定义 voxel 标签语义，本轮不建立历史身份列表或标签退休状态机。
 
 单 worker 的 FIFO 与回执→完成事件顺序直接使用 [OTP 同发送者顺序](https://www.erlang.org/doc/system/ref_man_processes.html#signals)。
 `M4aGateTransferTest` 在真实 Dispatch / World.prepare 入口用测试 source 栅栏阻塞编辑，验证 Gate 在其间继续处理输入与 Ready、
 批次 FIFO、移交后回执、closing / 新连接隔离，并覆盖跨流新旧标签、第三 Scene 与 bounds 拒绝。
+
+### 连接内存边界（2026-12-03）
+
+- **可靠出站队列字节硬上限**：`QuicConnection` 累计待发可靠帧字节 `reliable_bytes`（在 `:stats` 暴露 `reliable_bytes` / `max_reliable_queue_bytes`，默认 16 MiB）；慢消费者导致队列超限时立即释放积压缓冲、记录 `reliable_queue_overflow` 并以 `:transport_closed` 显式断连。
+- **移交 Ready 截止时间**：进入 `pending_transfer` 后启动 `transfer_ready_timeout_ms`（默认 30 s）定时器；超时未收到匹配 Ready 时显式调用目标 `scene.leave/2` 释放预留、记录 `mmo_transfer_ready_timeout` 并断连。
 复现：在 Voxim 运行 `python Docs/M4a/tools/test.py --gate --out Saved/M4a/edit-worker-repeat voxim_aoi`；
 改前 Gate 阻塞见 `Saved/M4a/edit-worker-red`，跨流标签改前失败见 `Saved/M4a/edit-scene-red`，最终定向回归 `edit-scene-green` 为 18/18。

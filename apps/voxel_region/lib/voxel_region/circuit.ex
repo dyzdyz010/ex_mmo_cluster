@@ -81,6 +81,19 @@ defmodule VoxelRegion.Circuit do
   end
 
   @doc """
+  需要驻留或冷恢复加载的电路活跃行：真实电动势种子（有储能的蓄能石、带温度记录的热电石），
+  或仍带待清理电观察字段（`electric_w` / `source_emf_v`）的行；静息空电池不再永久钉页。
+  """
+  def active_row?(row, catalog) do
+    m = catalog.materials[row.material]
+
+    Map.has_key?(row, :electric_w) or Map.has_key?(row, :source_emf_v) or
+      (row.granularity in [0, 1] and
+         ((battery?(m) and Map.get(row, :stored_j, 0.0) > 0.0) or
+            (seebeck(m) != 0.0 and Map.has_key?(row, :temperature_kelvin))))
+  end
+
+  @doc """
   由目录和附件导体准备网络（线与面各自成边）；不读取 canonical 占用。
   domain（可选）把附件槽映射到其受保护区域持有者：端点按持有者分开，跨持有者边界的导线不在端点处相连；
   nil 时端点为 `{:point, p}`。`environment` 为热环境配置：无温度记录的导体取其宏格所在气候区的环境温度。

@@ -223,9 +223,15 @@ defmodule VoxelRegion.ThermalWork do
           {nodes, slots, not reuse}
       end
 
+    # 整域重算且候选域变化时将派生几何与视线一起裁剪到当前候选域，避免前沿漂移导致 geometry 只增不减。
+    trimmed_geometry =
+      if plan.grown != nil or plan.cells == work.cells,
+        do: geometry,
+        else: Map.take(geometry, MapSet.to_list(plan.cells))
+
     {%{
        work
-       | geometry: geometry,
+       | geometry: trimmed_geometry,
          cells: plan.cells,
          seeds: plan.seeds,
          exact: plan.exact,

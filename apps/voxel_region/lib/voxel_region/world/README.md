@@ -42,7 +42,7 @@ sequenceDiagram
 |---|---|---|
 | 入口与调度 | `Admission`、`Clock`、`Closure`、`PageLoad`、`SimulationWindows` | 请求接纳与排队、每条消息的读取闭包、装页闸与装页任务、模拟窗口登记 |
 | 提交与持久化 | `Log`、`Interactions`、`PageCut`、`PageWriter`、`CoarseRebuild` | 事务追加与回放；周期性切点把脏页写进 PostgreSQL；离线重建粗层 |
-| 页与缓存 | `Pages`、`Residency`、`Cache`、`Payloads`、`WindowSnapshot` | 页索引与脏单元、驻留与退休、有界 LRU 缓存、区域载荷物化、窗口快照 |
+| 页与缓存 | `Pages`、`Residency`、`Cache`、`DecodedCache`、`Payloads`、`WindowSnapshot` | 页索引与脏单元、驻留与单调 `retire_epoch` 退休、有界 LRU 载荷缓存、有界字节计权解码基线缓存、区域载荷物化、窗口快照 |
 | 读取 | `Canonical`、`Observation`、`Canopy` | 权威格读取与材料判定；订阅者视图与增量；树冠派生 |
 | 玩法意图 | `Tools`、`Production`、`Prefabs`、`Definitions`、`AttachmentOps`、`Casting`、`MagicAdmission`、`Beacons`、`Claims`、`Phases`、`Edits` | 工具、建造与合成、预制件、附件、施法、魔法分区容量（准入、在场、触发预算、热节点休眠规则）、信标、领地认领、相态操作、逐格编辑批次；灵炁场规则在纯模块 `VoxelRegion.AnimaField`，记录 `anima` 与场账 `anima_ledger` 随日志、检查点与页段 11 持久化（〈聚〉写入口待按目录 v5 移植） |
 | 运维与作者 | `Catalogs`、`Parcel`、`Gm` | 目录发布、地块导出与安装、只测试的 GM 施工 |
