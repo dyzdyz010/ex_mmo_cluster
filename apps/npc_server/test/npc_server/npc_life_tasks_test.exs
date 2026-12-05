@@ -480,9 +480,9 @@ defmodule NpcServer.NpcLifeTasksTest do
       assert %{"waiting" => nil, "head_failures" => 0, "completed" => 1} =
                task(failed, "t1418:1")
 
-      {stalled, []} = Tasks.tick(opened_tasks(), 1418, 1_000 + 900_000)
+      {stalled, []} = Tasks.tick(opened_tasks(), 1418, 1_000 + 1_050_000)
       assert task(stalled, "t1418:1")["waiting"] == "stalled"
-      moved = step!(stalled, {"gather_stone", nil}, :completed, 1_000 + 900_001)
+      moved = step!(stalled, {"gather_stone", nil}, :completed, 1_000 + 1_050_001)
       assert task(moved, "t1418:1")["waiting"] == nil
 
       for reason <- ["heard", "event"] do
@@ -593,11 +593,11 @@ defmodule NpcServer.NpcLifeTasksTest do
              ] = episodes
     end
 
-    test "当头步满 6 游戏小时（游戏钟 ×24：现实 900 秒）没被做：待推进 stalled；差 1 毫秒不算；已在等的不改" do
+    test "当头步满 6 游戏小时（70 分钟一日：现实 1050 秒）没被做：待推进 stalled；差 1 毫秒不算；已在等的不改" do
       tasks = Tasks.note_news(opened_tasks(), 1, "heard")
-      assert Tasks.tick(tasks, 1418, 1_000 + 899_999) == {tasks, []}
+      assert Tasks.tick(tasks, 1418, 1_000 + 1_049_999) == {tasks, []}
 
-      {stalled, []} = Tasks.tick(tasks, 1418, 1_000 + 900_000)
+      {stalled, []} = Tasks.tick(tasks, 1418, 1_000 + 1_050_000)
       assert task(stalled, "t1418:1")["waiting"] == "stalled"
       assert task(stalled, "t1418:2")["waiting"] == "heard"
     end

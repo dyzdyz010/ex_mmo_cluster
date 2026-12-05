@@ -16,7 +16,7 @@ defmodule NpcServer.Brain.MindCore do
     立刻 `Process.exit(pid, :kill)` 并摘除旧监视器；表思考出错或进程 `:DOWN` 必调用
     `Decide.apply_outer_finished/3` 清除 `awaiting_thought`，永不死锁；
   - **真实世界钟定时器**：根据 `QueueView.next_timer/2` 与 `MmoContracts.WorldTime`
-    （1 游戏分 = 2500 现实毫秒，可由 `profile[:timer_scale_ms]` 缩放）排定 `Process.send_after`；
+    （缺省取 `WorldTime.real_ms_per_game_minute/0`，可由 `profile[:timer_scale_ms]` 缩放）排定 `Process.send_after`；
   - **结构化可观测面**：`observe/1` 暴露存储摘要、活跃帧、`awaiting_thought`、在途 worker、
     近期事实与 `plan_empty?`，同步接入 `Body.observe/1` 与 `Runtime.observe/1`。
   """
@@ -42,7 +42,6 @@ defmodule NpcServer.Brain.MindCore do
     WorldQuery
   }
 
-  @default_timer_scale_ms 2_500
   @default_outer_retry_base_ms 2_000
   @max_outer_retry_ms 30_000
   @default_billing_retry_base_ms 30_000
@@ -3499,7 +3498,7 @@ defmodule NpcServer.Brain.MindCore do
   end
 
   defp timer_scale_ms(profile) do
-    Map.get(profile, :timer_scale_ms, @default_timer_scale_ms)
+    Map.get(profile, :timer_scale_ms, WorldTime.real_ms_per_game_minute())
   end
 
   defp persona_text(%{who: who, persona: %{traits: _, personal: _} = card}) when is_binary(who),

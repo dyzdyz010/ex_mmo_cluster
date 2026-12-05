@@ -1782,7 +1782,7 @@ defmodule NpcServer.Body do
 
     %{
       ready_at: WorldTime.at(ready_ms * 1000 + offset),
-      wait_game_minutes: ceil(wait_ms * WorldTime.params().rate / 60_000)
+      wait_game_minutes: WorldTime.real_ms_to_game_minutes_ceil(wait_ms)
     }
   end
 

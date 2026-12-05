@@ -2496,12 +2496,12 @@ defmodule SceneServer.Movement.Player do
 
   defp interrupt_channel(state), do: state
 
-  # 传送回出生点的冷却按游戏钟：两个墙钟时刻的游戏时间差 = 墙钟差 × 倍率（`MmoContracts.WorldTime.game_us/1` 的定义，
-  # 与 Test-only 偏移无关），满 1 游戏小时才可再用。返回可再用的墙钟微秒；没传送过为 nil。
+  # 传送回出生点的冷却按游戏钟（`MmoContracts.WorldTime.game_to_real_us_ceil/1`，与 Test-only 偏移无关），
+  # 满 1 游戏小时（70 分钟一日下为现实 175 秒）才可再用。返回可再用的墙钟微秒；没传送过为 nil。
   defp teleport_ready_at(%{teleported_at_us: nil}), do: nil
 
   defp teleport_ready_at(%{teleported_at_us: at}),
-    do: at + ceil(@teleport_cooldown_game_us / MmoContracts.WorldTime.params().rate)
+    do: at + MmoContracts.WorldTime.game_to_real_us_ceil(@teleport_cooldown_game_us)
 
   defp clear_cast(state) do
     if state.action.timer, do: Process.cancel_timer(state.action.timer)

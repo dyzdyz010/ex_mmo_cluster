@@ -242,48 +242,46 @@ defmodule NpcServer.NpcReflectionRoundTest do
   end
 
   # 用户消息里 What happened 一块的各条正文（去掉编号，编号从 1 起连续）。
-  # 夹具里每条的离线渲染 `body` 是 × 72 算出的句首（“About 20.5 hours ago, …”）。游戏钟 2026-11-15 改为 × 24 后句首变了，
-  # 正文（句首之后的部分）与倍率无关、仍取夹具原文；句首换成下面按 × 24 手算的值：29 条各自 此刻 − 条目时刻（毫秒）
-  # × 24 换成游戏小时，不足 0.25 小时写 Just now，不足 48 小时按 0.5 小时四舍五入，否则按天。
-  # 这份值由与被测代码无关的 Python 脚本从夹具的 `at` 与第 4 轮此刻算出；同一脚本在 × 72 下复现了夹具里全部 29 个离线句首，
-  # 才用它出 × 24 的值。
-  @ago_x24 [
-    "About 7 hours ago",
-    "About 7 hours ago",
-    "About 5.5 hours ago",
-    "About 5.5 hours ago",
-    "About 2 hours ago",
-    "About 6.5 hours ago",
+  # 夹具里每条的离线渲染 `body` 是 × 72 算出的句首（“About 20.5 hours ago, …”）。游戏钟 2026-12-05 改为 70 分钟一日
+  # （4200 s，此前 2026-11-15 曾改为 × 24）后句首变了，正文（句首之后的部分）与倍率无关、仍取夹具原文；
+  # 句首换成下面按 70 分钟一日独立手算的值（先用同一独立 Python 脚本在 × 72 下 29/29 复现夹具原文后再产出 70 分钟值）。
+  @ago_70m [
+    "About 6 hours ago",
+    "About 6 hours ago",
     "About 4.5 hours ago",
+    "About 4.5 hours ago",
+    "About 1.5 hours ago",
+    "About 5.5 hours ago",
+    "About 4 hours ago",
+    "About 3.5 hours ago",
+    "About 1.5 hours ago",
+    "About 6 hours ago",
+    "About 2.5 hours ago",
     "About 4 hours ago",
     "About 2 hours ago",
-    "About 7 hours ago",
     "About 3 hours ago",
-    "About 4.5 hours ago",
     "About 2.5 hours ago",
     "About 3.5 hours ago",
+    "About 2 hours ago",
+    "About 3.5 hours ago",
+    "About 7 hours ago",
+    "About 5.5 hours ago",
     "About 3 hours ago",
-    "About 4 hours ago",
-    "About 2.5 hours ago",
-    "About 4.5 hours ago",
-    "About 8 hours ago",
     "About 6 hours ago",
-    "About 3 hours ago",
-    "About 7 hours ago",
-    "About 7 hours ago",
-    "About 7 hours ago",
+    "About 6 hours ago",
+    "About 6 hours ago",
+    "About 5 hours ago",
     "About 5.5 hours ago",
-    "About 6.5 hours ago",
-    "About 8 hours ago",
-    "About 5.5 hours ago",
-    "About 8 hours ago"
+    "About 7 hours ago",
+    "About 4.5 hours ago",
+    "About 7 hours ago"
   ]
 
   defp expected_bodies do
     bodies = recalled_bodies()
-    assert length(bodies) == length(@ago_x24)
+    assert length(bodies) == length(@ago_70m)
 
-    for {ago, body} <- Enum.zip(@ago_x24, bodies) do
+    for {ago, body} <- Enum.zip(@ago_70m, bodies) do
       rest = String.replace(body, ~r/^(?:Just now|About [\d.]+ (?:hours?|days?) ago), /, "")
       ago <> ", " <> rest
     end

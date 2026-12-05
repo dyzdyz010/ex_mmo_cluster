@@ -8,12 +8,13 @@ defmodule MmoContracts.WorldTime do
       game_us(t) = game0 + (t - epoch_us) * rate
 
   参数三元组取客户端现行冻结值（第一阶段不改协议，常量在客户端与服务端各一份，靠设计页 §3 的同一组手算值对账）：
-  `epoch_us = 1_792_972_800_000_000`（2026-10-26T00:00Z）、`game0` = 6 小时、`rate` = 24（现实 60 分钟 = 一个昼夜日，现实 150 秒 = 游戏 1 小时）。
-  2026-11-15 由 72 改为 24：规划模型按游戏钟写的时限在 ×72 下现实里只有几十秒，太短（见设计页页首的更新说明）；
-  客户端常量需同步改成 24，对账用例的手算值已按 ×24 重算。
+  `epoch_us = 1_792_972_800_000_000`（2026-10-26T00:00Z）、`game0` = 6 小时、`day_duration_s = 4200`
+  （现实 70 分钟 = 一个昼夜日，现实 175 秒 = 游戏 1 小时，与 FF14 艾欧泽亚时间相同，避免整除现实 24 小时导致固定时段上线永见同一天色）。
+  2026-12-05 由 60 分钟（×24）改为 70 分钟（`day_duration_s = 4200`，倍率 144/7）；2026-11-15 曾由 20 分钟（×72）改为 60 分钟（×24）。
+  客户端 `FVoxelWeatherParams.DayDurationSeconds` 同步设为 `4200`，对账用例手算值同步按 70 分钟重算。
   客户端公式出处：Voxim `Source/Voxim/Weather/VoxelWeather.cpp` 的 `HourOfDay`，
-  客户端对账用例 `Voxim.Weather.WorldClockReconcile`（Voxim main `93a9cb27`，与本模块测试断言同一组手算值）与
-  `Source/VoximTestOnly/Tests/VoxelWeatherTests.cpp` 的 `Voxim.Weather.Clock`，设计 `Docs/Weather.md` 昼夜时钟一行与实际作者值。
+  客户端对账用例 `Voxim.Weather.WorldClockReconcile` 与 `Source/VoximTestOnly/Tests/VoxelWeatherTests.cpp` 的 `Voxim.Weather.Clock`，
+  设计 `Docs/Weather.md` 昼夜时钟一行与实际作者值（`DA_WeatherClimate`）。
 
   派生量用向下取整除法，纪元之前也成立。月份与季节取天气日历，有调用方再接。
 
@@ -25,16 +26,49 @@ defmodule MmoContracts.WorldTime do
   """
 
   @minute_us 60_000_000
-  @day_us 24 * 60 * @minute_us
+  @day_seconds 24 * 60 * 60
+  @day_minutes 24 * 60
+  @day_us @day_minutes * @minute_us
 
-  @params %{epoch_us: 1_792_972_800_000_000, game0: 6 * 60 * @minute_us, rate: 24}
+  @params %{epoch_us: 1_792_972_800_000_000, game0: 6 * 60 * @minute_us, day_duration_s: 4_200}
 
-  @doc "参数三元组 `%{epoch_us:, game0:, rate:}`（微秒、微秒、倍率）。"
+  @doc "参数三元组 `%{epoch_us:, game0:, day_duration_s:}`（微秒、微秒、一昼夜日对应的现实秒数）。"
   def params, do: @params
 
-  @doc "游戏时间（微秒，自游戏零点起，可为负）。"
-  def game_us(t_us, %{epoch_us: epoch_us, game0: game0, rate: rate} \\ @params),
-    do: game0 + (t_us - epoch_us) * rate
+  @doc "游戏时间（微秒，自游戏零点起，可为负；精确整数向下取整，无浮点漂移）。"
+  def game_us(t_us, %{epoch_us: epoch_us, game0: game0, day_duration_s: day_duration_s} \\ @params)
+      when is_integer(day_duration_s) and day_duration_s > 0 do
+    game0 + Integer.floor_div((t_us - epoch_us) * @day_seconds, day_duration_s)
+  end
+
+  @doc "将非负游戏时长（微秒）换算为现实微秒，向上取整（用于冷却/到期时刻）。"
+  def game_to_real_us_ceil(game_duration_us, %{day_duration_s: day_duration_s} \\ @params)
+      when is_integer(game_duration_us) and game_duration_us >= 0 and
+             is_integer(day_duration_s) and day_duration_s > 0 do
+    div(game_duration_us * day_duration_s + @day_seconds - 1, @day_seconds)
+  end
+
+  @doc "将非负现实时长（毫秒）换算为游戏分钟，四舍五入（半入）。"
+  def real_ms_to_game_minutes_round(real_ms, %{day_duration_s: day_duration_s} \\ @params)
+      when is_integer(real_ms) and real_ms >= 0 and
+             is_integer(day_duration_s) and day_duration_s > 0 do
+    real_day_ms = day_duration_s * 1_000
+    div(real_ms * @day_minutes + div(real_day_ms, 2), real_day_ms)
+  end
+
+  @doc "将非负现实时长（毫秒）换算为游戏分钟，向上取整。"
+  def real_ms_to_game_minutes_ceil(real_ms, %{day_duration_s: day_duration_s} \\ @params)
+      when is_integer(real_ms) and real_ms >= 0 and
+             is_integer(day_duration_s) and day_duration_s > 0 do
+    real_day_ms = day_duration_s * 1_000
+    div(real_ms * @day_minutes + real_day_ms - 1, real_day_ms)
+  end
+
+  @doc "1 游戏分钟对应的现实毫秒数（浮点，供定时器缩放计算）。"
+  def real_ms_per_game_minute(%{day_duration_s: day_duration_s} \\ @params)
+      when is_integer(day_duration_s) and day_duration_s > 0 do
+    day_duration_s * 1_000 / @day_minutes
+  end
 
   @doc "昼夜日号 `day`、日内分钟 `minute_of_day`（0..1439）与星期 `weekday`（0..6，`day` 对 7 取模）。"
   def at(t_us, params \\ @params) do

@@ -1,5 +1,11 @@
 # 服务端权威游戏钟（世界时间）设计（草案，2026-11-13，待用户过目）
 
+> **2026-12-05 更新：昼夜日 60 分钟（×24）→ 70 分钟（`day_duration_s = 4200`，倍率 144/7，对标 FF14 艾欧泽亚时间）。**
+> - **原因**：60 分钟整除现实 24 小时，固定时段上线的玩家每天看到相同天色；70 分钟（4200 秒）与 1440 分钟不整除，自然轮转昼夜，同时拉长单个游戏日窗口，让 NPC 日常建设/社交更完整并降低按日触发的 LLM 频率。
+> - **换算**：一个昼夜日 = 现实 **70 分钟（4200 秒）**；游戏 1 小时 = 现实 **175 秒（2 分 55 秒）**；游戏 1 分钟 = 现实 `35/12 ≈ 2.917 秒`；一周（7 个昼夜日）= 现实 **8 小时 10 分钟（490 分钟）**；现实一天 ≈ 20.57 个游戏日。
+> - **落地**：服务端 `MmoContracts.WorldTime` 参数改为 `day_duration_s: 4200` 并提供精确整数换算函数；客户端 `FVoxelWeatherParams` 新增 `DayDurationSeconds = 4200`（`0` 保留旧 `DayClockMultiplier` 兼容）并同步 `DA_WeatherClimate` / `DA_WeatherClimate_TestOnly` / `Voxim.Weather.WorldClockReconcile`。
+> - **双端共享对账表（§3 按 70 分钟重算）**：`E` → day 0 `06:00`；`E + 175 s` → `07:00`；`E + 3150 s (52.5 min)` → day 1 `00:00` weekday 1；`E + 4200 s (70 min)` → day 1 `06:00` weekday 1；`E + 7 × 4200 s` → day 7 `06:00` weekday 0；`E − 175 s` → day 0 `05:00`；`E − 4200 s` → day −1 `06:00` weekday 6。
+>
 > **2026-11-15 更新：倍率 72 → 24。** 用户 2026-11-15 经对话框定把游戏钟倍率从 ×72 调到 ×24。**原因**：规划模型按游戏钟写的时限（`by HH:MM`）在 ×72 下折成现实只有几十秒，太短（见 `.demo/observe/npc-slice1-20261112/s1r9/by-window.md`）。
 > **新旧换算**：×24 下一个昼夜日 = 现实 60 分钟（旧 20 分钟），游戏 1 小时 = 现实 150 秒（旧 50 秒），现实 10 分钟 = 游戏 4 小时（旧 12 小时），一周（7 个昼夜日）= 现实 7 小时（旧约 2.3 小时）；每游戏日 5 次规划调用 = 每现实小时 5 次。
 > **落地**：服务端 `MmoContracts.WorldTime` 的 `rate` 与其测试已改；客户端常量（`VoxelWeather.cpp` 的 `HourOfDay` 倍率、`Voxim.Weather.WorldClockReconcile`、`Voxim.Weather.Clock`）由另一个会话同步改，**两端必须用同一组对账用例**——§3 的表按 ×24 重算为：`E` → day 0 06:00；`E + 150 s` → 07:00；`E + 45 min` → day 1 00:00 weekday 1；`E + 60 min` → day 1 06:00；`E + 7 × 60 min` → day 7 weekday 0；`E − 150 s` → day 0 05:00；`E − 60 min` → day −1 06:00 weekday 6。

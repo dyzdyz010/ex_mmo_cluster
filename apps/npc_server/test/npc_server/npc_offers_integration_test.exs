@@ -490,11 +490,11 @@ defmodule NpcServer.NpcOffersIntegrationTest do
     System.monotonic_time(:millisecond) + run_ms
   end
 
-  # 此刻到这一游戏日结束的现实毫秒（游戏时间 = 现实时间 × rate）。
+  # 此刻到这一游戏日结束的现实毫秒。
   defp real_ms_to_day_end do
     day_us = 24 * 60 * 60_000_000
     game_us = WorldTime.game_us(System.system_time(:microsecond))
-    div(day_us - Integer.mod(game_us, day_us), WorldTime.params().rate * 1_000)
+    WorldTime.game_to_real_us_ceil(day_us - Integer.mod(game_us, day_us)) |> div(1_000)
   end
 
   # 离截止时刻还剩多少毫秒（没有截止时刻时用给定的缺省）。

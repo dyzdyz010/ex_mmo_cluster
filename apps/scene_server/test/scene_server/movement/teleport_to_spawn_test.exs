@@ -302,11 +302,11 @@ defmodule SceneServer.Movement.TeleportToSpawnTest do
     assert_receive {^ref, {:ok, %{to: to, apply_tick: ^apply_tick}}}, 2000
     assert to == spawned.position
 
-    # 冷却：1 游戏小时 = 现实 150 s（倍率 24）。可再用时刻在放行前后两次墙钟读数各加 150 000 ms 之间。
+    # 冷却：1 游戏小时 = 现实 175 s（70 分钟一日）。可再用时刻在放行前后两次墙钟读数各加 175 000 ms 之间。
     after_ms = System.system_time(:millisecond)
     cooled = teleport(p, 52)
     assert_receive {^cooled, {:error, {:teleport_cooldown, ready_ms}}}, 2000
-    assert ready_ms >= released_ms + 150_000 - 1 and ready_ms <= after_ms + 150_000 + 1
+    assert ready_ms >= released_ms + 175_000 - 1 and ready_ms <= after_ms + 175_000 + 1
     assert Player.teleport_terms().cooldown_game_s == 3600
     assert :sys.get_state(p).action == nil
   end

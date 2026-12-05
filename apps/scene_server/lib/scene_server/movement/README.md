@@ -454,7 +454,7 @@ sequenceDiagram
 ```
 
 - 条款只在 `Player.teleport_terms/0`（读条 10 s、冷却 1 游戏小时、打断 0.25 m），NPC 原子说明按它插值。冷却按游戏钟
-  （`MmoContracts.WorldTime`，两时刻的游戏时间差 = 墙钟差 × 倍率 24，即现实 150 s），从放行时刻起算。
+  （`MmoContracts.WorldTime`，70 分钟一日下为现实 175 s），从放行时刻起算。
 - **已知限制**：冷却起点 `teleported_at_us` 只在本 Player（随 Scene 移交带走，`@carried_fields`），会话重建（Body 重新 claim）后清零。
 - 瞬移事件 `revive_relocate` / `revive_relocated` 带 `reason`（`death` / `beacon` / `teleport`）；另有 `teleport_channel`、
   `teleport_depart`、`teleport_rejected`（原因）。读条打断沿用 `cast_cancelled` 事件。
