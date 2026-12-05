@@ -3,12 +3,20 @@ defmodule SceneServer.Movement.Player do
   use GenServer, restart: :temporary
   import Bitwise
   require Logger
-  alias MmoContracts.{Session, Movement, Voxel}
+  alias MmoContracts.{Session, Movement, Voxel, Weather}
   alias SceneServer.Movement.{InputSlots, CollisionUpdates, Replication, Clock, PlayerWire}
   alias MmoContracts.Harm
   alias VoxelRegion.CollisionStream
   alias SceneServer.Body
   alias SceneServer.Body.Snapshot
+
+  # 空间天气按玩家位移动态刷新的阈值与过渡参数（设计稿 §5.3）。
+  @spatial_weather_min_dy_m 10.0
+  @spatial_weather_min_dxz_m 64.0
+  @spatial_weather_teleport_dist_m 256.0
+  @spatial_weather_min_interval_us 1_000_000
+  @spatial_weather_blend_us 2_000_000
+  @spatial_weather_teleport_blend_us 1_000_000
 
   # ---- 跨 Scene 移交（`seal_body/1` 导出、`init/1` 的 :import 分支导入，共用下面三张清单）
   # 新 Scene 据此重建身份与时间轴；导入时逐项解释，不原样覆盖。
@@ -337,6 +345,15 @@ defmodule SceneServer.Movement.Player do
         teleport_reply: nil,
         # 热环境（全局 ambient_kelvin + 可选气候区），来自 World 快照的 property_context；身体按所在格取空气温度。
         climate: nil,
+        # 权威天气宏观缓存（{WorldClock, macro_snapshot, config_id, recv_mono} | nil）与局部空间刷新追踪。
+        weather: Keyword.get(opts, :weather),
+        weather_ets_table:
+          Keyword.get(opts, :weather_ets_table, VoxelRegion.Weather.default_ets_table()),
+        last_weather_clock: nil,
+        last_weather_frame: nil,
+        last_weather_pos: nil,
+        last_spatial_weather_us: 0,
+        weather_settle_at_us: nil,
         # 周期身体快照落盘节流时间（monotonic ms）；死亡/受伤/进食/停机/移交仍立即同步落盘。
         body_persisted_at_ms: 0
       })
@@ -720,6 +737,7 @@ defmodule SceneServer.Movement.Player do
           state =
             %{state | transfer: nil, deferred: [], body_owned: true, boundary_miss_logged: false}
             |> register_body_contact()
+            |> send_weather(true)
             |> advance()
             |> publish()
             |> sync_embedded_to_controller()
@@ -1037,6 +1055,20 @@ defmodule SceneServer.Movement.Player do
 
   def handle_info({:windup_disrupted, _, _}, state), do: {:noreply, state}
 
+  # 权威天气宏观帧推送（由 Scene 从 :pg 转发）：未锚定或移交准备态只缓存不提前发包；锚定且活跃时按当前位置求值并下发到 :control 流。
+  def handle_info({:weather_update, weather}, state) do
+    state = %{state | weather: weather}
+
+    state =
+      if state.state != nil and state.transfer == nil and state.failure == nil do
+        send_weather(state, false)
+      else
+        state
+      end
+
+    {:noreply, state}
+  end
+
   # 传送信标：World 校验开始 → 读条；读条起点记下，移动超过 0.25 m 即打断（`interrupt_channel/1`）。
   def handle_info(
         {:beacon_prepared, key, result},
@@ -1299,6 +1331,7 @@ defmodule SceneServer.Movement.Player do
               state
               |> publish_movement_scale(state.body)
               |> publish_body(Body.report(state.body, 1.0))
+              |> send_weather(true)
 
             schedule_body()
 
@@ -1379,7 +1412,7 @@ defmodule SceneServer.Movement.Player do
           })
         end
 
-        publish(state)
+        publish(state) |> maybe_refresh_spatial_weather()
       else
         state
       end
@@ -2528,7 +2561,12 @@ defmodule SceneServer.Movement.Player do
   defp teleport_ready_at(%{teleported_at_us: nil}), do: nil
 
   defp teleport_ready_at(%{teleported_at_us: at}),
-    do: at + MmoContracts.WorldTime.game_to_real_us_ceil(@teleport_cooldown_game_us)
+    do:
+      at +
+        MmoContracts.WorldTime.game_to_real_us_ceil(
+          @teleport_cooldown_game_us,
+          MmoContracts.WorldTime.configured_params()
+        )
 
   defp clear_cast(state) do
     if state.action.timer, do: Process.cancel_timer(state.action.timer)
@@ -3823,6 +3861,174 @@ defmodule SceneServer.Movement.Player do
   end
 
   defp sync_embedded_to_controller(state), do: state
+
+  # 向人类玩家客户端在有序 :control 流下发权威世界钟与局部空间天气帧（Hello 60）；NPC（kind == 1）由 NpcServer.Runtime 无锁直读 ETS。
+  # 世界钟与天气正交解耦：即使当前未配天气进程，登录与移交激活仍无条件下发 WorldClock，确保客户端昼夜一致。
+  defp send_weather(%{kind: 1} = state, _force_clock?), do: state
+
+  defp send_weather(%{weather: nil} = state, true) do
+    clock = MmoContracts.WorldTime.world_clock_msg(nil)
+    reliable(state, :control, %{clock | identity: state.identity})
+    %{state | last_weather_clock: clock}
+  end
+
+  defp send_weather(%{weather: nil} = state, false), do: state
+
+  defp send_weather(%{weather: {clock, macro_snapshot, config_id, recv_mono}} = state, force_clock?) do
+    if force_clock? or clock != state.last_weather_clock do
+      reliable(state, :control, %{clock | identity: state.identity})
+    end
+
+    case VoxelRegion.Weather.get_spatial_config(state.weather_ets_table, config_id) do
+      {:ok, config} ->
+        pos = current_weather_pos(state)
+
+        {nat_from, to_s} =
+          VoxelRegion.Weather.evaluate_snapshot_endpoints(macro_snapshot, config, pos)
+
+        # 若新宏观帧起点与上一帧时间区间重叠，用上一帧在该时刻的插值作为 from，保证空间移动与宏观推进衔接零阶跃。
+        from_s =
+          if not force_clock? and Weather.spatial_active?(config) and
+               overlapping_weather_frame?(state.last_weather_frame, macro_snapshot.t0_us) do
+            last = state.last_weather_frame
+            Weather.interpolate(last.from, last.to, last.t0_us, last.t1_us, macro_snapshot.t0_us)
+          else
+            nat_from
+          end
+
+        frame =
+          VoxelRegion.Weather.weather_frame_msg(state.identity, %{
+            source: macro_snapshot.source,
+            t0_us: macro_snapshot.t0_us,
+            t1_us: macro_snapshot.t1_us,
+            from: from_s,
+            to: to_s
+          })
+
+        reliable(state, :control, frame)
+        now_us = weather_now_us(state, macro_snapshot, recv_mono)
+
+        %{
+          state
+          | last_weather_clock: clock,
+            last_weather_frame: frame,
+            last_weather_pos: pos,
+            last_spatial_weather_us: now_us,
+            weather_settle_at_us: nil
+        }
+
+      :error ->
+        %{state | last_weather_clock: clock}
+    end
+  end
+
+  # 20 Hz 节拍下检查玩家垂直/水平位移：仅在空间气候启用且位移超过死区（或传送瞬移）时，链式续推 2s/1s 局部过渡帧；
+  # 停下后在过渡终点补发 1 帧稳态帧，静止玩家零额外包。
+  defp maybe_refresh_spatial_weather(
+         %{
+           kind: 0,
+           state: %{position: pos},
+           transfer: nil,
+           failure: nil,
+           last_weather_frame: %Session.WeatherFrame{} = last,
+           weather: {_clock, macro_snapshot, config_id, recv_mono}
+         } = state
+       ) do
+    case VoxelRegion.Weather.get_spatial_config(state.weather_ets_table, config_id) do
+      {:ok, config} ->
+        if Weather.spatial_active?(config) do
+          now_us = weather_now_us(state, macro_snapshot, recv_mono)
+          {lx, ly, lz} = state.last_weather_pos || pos
+          {px, py, pz} = pos
+          dx = px - lx
+          dy = abs(py - ly)
+          dz = pz - lz
+          dxz = :math.sqrt(dx * dx + dz * dz)
+          dist = :math.sqrt(dx * dx + dy * dy + dz * dz)
+
+          teleport? = dist >= @spatial_weather_teleport_dist_m
+          moved? = dy >= @spatial_weather_min_dy_m or dxz >= @spatial_weather_min_dxz_m
+          cooldown_ok? = now_us - state.last_spatial_weather_us >= @spatial_weather_min_interval_us
+
+          cond do
+            teleport? or (moved? and cooldown_ok?) ->
+              blend_us =
+                if teleport?,
+                  do: @spatial_weather_teleport_blend_us,
+                  else: @spatial_weather_blend_us
+
+              t1_us = now_us + blend_us
+              from_s = Weather.interpolate(last.from, last.to, last.t0_us, last.t1_us, now_us)
+              to_s = VoxelRegion.Weather.evaluate_snapshot_at(macro_snapshot, config, pos, t1_us)
+
+              frame =
+                VoxelRegion.Weather.weather_frame_msg(state.identity, %{
+                  source: macro_snapshot.source,
+                  t0_us: now_us,
+                  t1_us: t1_us,
+                  from: from_s,
+                  to: to_s
+                })
+
+              reliable(state, :control, frame)
+
+              %{
+                state
+                | last_weather_frame: frame,
+                  last_weather_pos: pos,
+                  last_spatial_weather_us: now_us,
+                  weather_settle_at_us: t1_us
+              }
+
+            state.weather_settle_at_us != nil and now_us >= state.weather_settle_at_us ->
+              t1_us = max(macro_snapshot.t1_us, now_us + 1_000_000)
+              from_s = Weather.interpolate(last.from, last.to, last.t0_us, last.t1_us, now_us)
+              to_s = VoxelRegion.Weather.evaluate_snapshot_at(macro_snapshot, config, pos, t1_us)
+
+              frame =
+                VoxelRegion.Weather.weather_frame_msg(state.identity, %{
+                  source: macro_snapshot.source,
+                  t0_us: now_us,
+                  t1_us: t1_us,
+                  from: from_s,
+                  to: to_s
+                })
+
+              reliable(state, :control, frame)
+
+              %{
+                state
+                | last_weather_frame: frame,
+                  last_weather_pos: pos,
+                  last_spatial_weather_us: now_us,
+                  weather_settle_at_us: nil
+              }
+
+            true ->
+              state
+          end
+        else
+          state
+        end
+
+      :error ->
+        state
+    end
+  end
+
+  defp maybe_refresh_spatial_weather(state), do: state
+
+  defp current_weather_pos(%{state: %{position: pos}}), do: pos
+  defp current_weather_pos(_state), do: {0.0, 0.0, 0.0}
+
+  defp overlapping_weather_frame?(%Session.WeatherFrame{t0_us: t0, t1_us: t1}, t_us),
+    do: t_us >= t0 and t_us <= t1
+
+  defp overlapping_weather_frame?(_, _), do: false
+
+  defp weather_now_us(state, macro_snapshot, recv_mono) do
+    macro_snapshot.t0_us + max(0, Clock.monotonic(state) - recv_mono)
+  end
 
   defp pod(state), do: {state.position, state.velocity, state.grounded}
 

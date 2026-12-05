@@ -18,6 +18,6 @@
 
 `WorldServer.Movement` 按 `:movement_routes` 把 scene_id 解析到 Scene 与 canonical `VoxelRegion.World`，并在控制面连接相邻 Scene。
 配置了拓扑文件（`VOXIM_TOPOLOGY` → `:world_server, :topology`）时，`WorldServer.Application` 启动 `WorldServer.Topology`：
-按文件在本节点起本地 Scene（可经本地 Replica）、用 `:peer` 在本机起 Scene 节点，写路由、连接相邻 Scene，全部就绪后应用才启动完毕，
+按文件在本节点起本地 Scene（可经本地 Replica）、用 `:peer` 在本机起 Scene 节点（同步透传 `:mmo_contracts` 世界钟配置，并按 `:voxel_region, :weather` 显式配置决定天气开关），写路由、连接相邻 Scene，全部就绪后应用才启动完毕，
 Auth / Gate / NPC 因运行时依赖排在其后。拓扑格式与部署见仓库根 `deploy/README.md`；测试 `test/world_server/topology_test.exs`。
 旧的区域租约、跨 chunk 事务协调与 world pack 链路（MapLedger、TransactionCoordinator 等）已于 2026-09-30 随旧客户端删除。

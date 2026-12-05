@@ -35,11 +35,11 @@ defmodule MmoContracts.DialogueWireTest do
   # idle (flags=0, activity="") => body = 43 B
   @npc_status_idle <<255, 1::16, 1, 34, 43::32, 1::64, 2::64, 3::64, 7::64, 8::64, 0, 0::16>>
 
-  test "Hello 59 explicitly negotiates dialogue whisper and NPC status capability" do
-    assert Session.Codec.protocol_version() == 59
+  test "Hello 60 explicitly negotiates dialogue whisper and NPC status capability" do
+    assert Session.Codec.protocol_version() == 60
 
-    assert {:ok, %Session.Hello{protocol_version: 59}} =
-             Session.Codec.decode(<<255, 1::16, 1, 1, 66::32, 59::16, 0::512>>)
+    assert {:ok, %Session.Hello{protocol_version: 60}} =
+             Session.Codec.decode(<<255, 1::16, 1, 1, 66::32, 60::16, 0::512>>)
 
     for old <- [39, 55, 56, 57, 58] do
       assert {:error, :invalid_m1_message} =

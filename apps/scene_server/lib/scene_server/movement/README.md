@@ -464,3 +464,9 @@ sequenceDiagram
 ## 2026-11-25 PlayerWire 纯协议与窗口几何投影
 
 `SceneServer.Movement.PlayerWire` 承接原 `Player` 中的无状态纯投影：`window_domain/1`、`property_box/1`、`property_batch/4`、`canonical_bootstrap/5`、`collision_window/6`、`collision_applied/5`、`relocate/3`、`body_state/2` 与 `body_contact/4`。不新增进程或可变状态，所有时序、发送顺序与状态所有权仍归唯一 owner `Player`。验证：`apps/scene_server` 下 `mix test --no-start test/scene_server/movement/player_wire_test.exs`（`:t0`）与 `voxim_player_test.exs`。
+
+## 2026-12-03 全服权威世界钟与天气同步（Hello 56）
+
+Global system：`Scene` 在 `init/1` 紧邻采样移动时钟锚点（`monotonic` + `ServerTime.server_us/0`）后，非阻塞加入本地 `:pg` 组（默认 `:voxim_weather_pg`）并 `Process.monitor(pg_scope)`（scope 重启后延迟自愈重入），由主节点 `VoxelRegion.Weather` 的 `:pg.monitor` 在同一条有序消息流上推送初始与后续 `{:weather_update, clock, frame}`，不在 `Scene.init` 内做阻塞跨节点 RPC。
+- 世界钟与天气正交解耦：人类玩家（`kind == 0`）在登录锚定（`SessionStart` → `CanonicalBootstrap` → `TimelineFence` → `BodyState` 之后）与跨 Scene 移交激活时，必经有序 `:control` 流下发 `Session.WorldClock`（取自 `WorldTime.configured/0`）；有天气帧时随即下发 `Session.WeatherFrame`；在线期间收到天气更新广播时转发在线人类玩家（`WorldClock` 仅变更时重发）。NPC（`kind == 1`）不走线协议，由 `NpcServer.Runtime` 无锁直读 ETS。
+- 设计与验证：`docs/10-active/cross-cutting/2026-11-26-server-authoritative-weather-and-clock-design.md`；测试 `apps/scene_server/test/scene_server/movement/weather_sync_test.exs`。

@@ -337,6 +337,9 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
     assert {:reliable, _, :control, %Session.BodyState{status: 0, life: 100, protein_g: 100.0}} =
              next_reliable()
 
+    # Hello 56：登录即下发世界钟（与是否启用天气正交）。
+    assert {:reliable, _, :control, %Session.WorldClock{}} = next_reliable()
+
     start
   end
 
@@ -646,6 +649,8 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
 
     assert {:reliable, _, :control, %Session.BodyState{status: 0, life: 100, protein_g: 100.0}} =
              next_reliable()
+
+    assert {:reliable, _, :control, %Session.WorldClock{}} = next_reliable()
 
     assert observe(ctx.scene).physics_steps == 2
   end
@@ -1032,6 +1037,8 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
     assert {:reliable, _, :control, %Session.BodyState{status: 0, life: 100, protein_g: 100.0}} =
              next_reliable()
 
+    assert {:reliable, _, :control, %Session.WorldClock{}} = next_reliable()
+
     assert observe(ctx.scene).transaction_seq == 2
     refute_receive {:reliable, _, :voxel, %Voxel.CollisionApplied{}}
     advance(ctx, 3)
@@ -1294,6 +1301,7 @@ defmodule SceneServer.Movement.VoximSceneRuntimeTest do
              next_reliable()
 
     assert {:reliable, _, :control, %Session.BodyState{}} = next_reliable()
+    assert {:reliable, _, :control, %Session.WorldClock{}} = next_reliable()
     # seq 1 已含在 bootstrap 内，不再另发日志或 CollisionApplied；会话未关闭。
     refute_received {:reliable, _, :voxel, _}
     refute_received {:closed, _, _}

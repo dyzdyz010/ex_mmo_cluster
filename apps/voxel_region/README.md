@@ -20,13 +20,19 @@ flowchart LR
   subgraph authority[权威节点]
     App[Application.start] -->|同步等待| Bake[Bake：烘好 L1–L5 全世界基底]
     App --> World[VoxelRegion.World]
-    World --- PG[(PostgreSQL：overlay 日志与页表)]
+    App --> WSup[WeatherSupervisor / rest_for_one]
+    WSup --> PG[":pg :voxim_weather_pg"]
+    WSup --> Weather[VoxelRegion.Weather]
+    Weather -->|原子写| ETS[":voxim_weather_state ETS"]
+    World --- DB[(PostgreSQL：overlay 日志与页表)]
   end
   subgraph scene[Scene 节点]
     Replica[VoxelRegion.Replica：只读区域视图]
+    PG2[":pg :voxim_weather_pg"]
   end
   World -->|事务与区域快照| Replica
   World -->|有序 canonical 增量| Stream[CollisionStream：每个角色连接一条]
+  PG <-->|分布式同步| PG2
 ```
 
 - 配置了 `:root` 的节点是**权威节点**：先跑完 `Bake`（基底未齐全前应用不完成启动，依赖它的 Gate 不开始监听），
@@ -45,6 +51,7 @@ flowchart LR
 | 几何与内容 | `Prefab`、`Attachments`、`RefinedSlots`、`Structure`、`Reducer`、`EpochChunk`、`Blueprint`、`EditBounds` | 预制件、附件、细化格与粗层规约等纯计算 |
 | 物理 | `Thermal*`、`Liquid`、`Phase`、`Combustion`、`Transform`、`Circuit`、`DCNetwork`、`Climate`、`BodyContact`、`Damage`、`ParameterEvolution` | 热、液体、相变、燃烧、电路与损伤规则；纯函数或可丢弃的派生缓存，结果由 World 提交 |
 | 坐标 | `Spatial` | 宏格 / 微格 / region 尺寸、最大层级与 `region_of/1` 的唯一定义 |
+| 天气 | `Weather` | 全服权威天气进程（由 `:rest_for_one` `WeatherSupervisor` 与 `:pg` 同子树监管，与 `World` 解耦）：基于 `MmoContracts.ServerTime` 推帧，经 `:pg.monitor` 向全部在线与新入 Scene 有序推送，同步原子写入应用级只读 ETS `:voxim_weather_state` 供 `sample_at/3` 无锁查询；支持不冻结未覆写字段的局部 GM 覆写（`set_override/3`、`clear_override/2`）与 `status/1` 观测 |
 
 ## 坐标与分页约定
 

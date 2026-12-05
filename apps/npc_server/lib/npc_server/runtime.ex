@@ -90,9 +90,9 @@ defmodule NpcServer.Runtime do
         profile: profile,
         memory: Map.get(profile, :memory, DataService.NpcMemory),
         policy: Scheduler.configured(profile),
-        # Test-only 世界钟偏移（微秒；`config/runtime.exs` 由 VOXIM_TEST_WORLD_CLOCK_OFFSET_S 解析，生产为 0），起来时读一次。
-        world_clock_test_offset_us:
-          Application.fetch_env!(:npc_server, :world_clock_test_offset_us),
+        # 可注入权威天气读取目标（默认直读本节点只读 ETS，零 GenServer 同步阻塞）与服务器时间源（默认 ServerTime）。
+        weather_ref: Map.get(profile, :weather_ref, VoxelRegion.Weather.default_ets_table()),
+        now_us_fn: Map.get(profile, :now_us_fn, &MmoContracts.ServerTime.server_us/0),
         observation: nil,
         skill: nil,
         # 选择器状态（正在做的活动与最近几次选择）；在途的一次发问 `%{id: 命令号, ref: worker 的 monitor}`，
@@ -136,15 +136,14 @@ defmodule NpcServer.Runtime do
 
         {:observation, observation} ->
           now = System.system_time(:millisecond)
+          server_us = state.now_us_fn.()
 
           observation =
             observation
             |> Map.put(:heard, state.heard)
-            # 游戏钟 = 墙钟 + Test-only 偏移（生产为 0）；Life 的 `now_ms` 与心智视图仍用现实毫秒，不跟着偏移。
-            |> Map.put(
-              :world_time,
-              MmoContracts.WorldTime.at(now * 1000 + state.world_clock_test_offset_us)
-            )
+            # 游戏钟与天气统一走 ServerTime 与 WorldTime.configured() 单一事实源；Life 的 now_ms 仍用现实毫秒。
+            |> Map.put(:world_time, MmoContracts.WorldTime.at_configured(server_us))
+            |> Map.put(:weather, sample_weather(state.weather_ref, observation, server_us))
 
           if state.life, do: NpcServer.Life.observation(state.life, observation)
 
@@ -1320,6 +1319,38 @@ defmodule NpcServer.Runtime do
       reason: reason,
       data: data
     })
+  end
+
+  # 从本节点只读 ETS（或测试注入的 Weather pid）读取此刻权威天气快照；未配置或表为空时显式返回 nil。
+  defp sample_weather(nil, _observation, _t_us), do: nil
+
+  defp sample_weather(weather_ref, observation, t_us) do
+    pos =
+      case observation do
+        %{self: %{position: {x, y, z}}} -> {x, y, z}
+        %{position: {x, y, z}} -> {x, y, z}
+        _ -> {0.0, 0.0, 0.0}
+      end
+
+    case VoxelRegion.Weather.sample_at(weather_ref, pos, t_us) do
+      {:ok, sample} ->
+        Map.take(sample, [
+          :month,
+          :air_temperature_c,
+          :precipitation_mm_per_h,
+          :snow_share,
+          :wind_speed_mps,
+          :wind_direction_deg,
+          :cloud_coverage,
+          :fog,
+          :dust,
+          :thunder_lightning,
+          :relative_humidity
+        ])
+
+      :unavailable ->
+        nil
+    end
   end
 
   defp exit_kind({%{__struct__: module}, _}), do: module

@@ -529,3 +529,52 @@ defmodule MmoContracts.Session.NpcStatus do
   @enforce_keys [:identity, :entity_id, :entity_epoch, :flags, :activity]
   defstruct @enforce_keys
 end
+
+defmodule MmoContracts.Session.WorldClock do
+  @moduledoc """
+  全局系统功能 Hello60：服务端权威昼夜世界钟参数（kind 35，可靠 `:control` 流，按到达顺序生效）。
+  `day_duration_s` 为一游戏日对应的现实秒数（默认 4200 = 70 分钟），客户端按精确整数向下取整除模算 `Time of Day`，
+  不再持有本地纪元／昼夜时长常量。
+  """
+  @enforce_keys [:identity, :epoch_us, :game0_us, :day_duration_s, :offset_us]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.WeatherSample do
+  @moduledoc """
+  全局系统功能 Hello60：参考海拔 `z_ref` 的宏观背景天气与四季呈现语义样本（137 B）。
+  不含任何气候模型私有状态（无 `regime`/`segment_index`）；`wind_direction_deg`（mod 360）与
+  `season_phase`（mod 4）为循环量，客户端插值必须走最短弧。
+  """
+  @enforce_keys [
+    :month,
+    :air_temperature_c,
+    :precipitation_mm_per_h,
+    :snow_share,
+    :wind_direction_deg,
+    :wind_speed_mps,
+    :wind_gust_intensity,
+    :cloud_coverage,
+    :fog,
+    :dust,
+    :thunder_lightning,
+    :season_phase,
+    :season_spring,
+    :season_summer,
+    :season_autumn,
+    :season_winter,
+    :season_frost,
+    :season_aridity
+  ]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.WeatherFrame do
+  @moduledoc """
+  全局系统功能 Hello60：服务端权威天气语义关键帧区间 `[t0_us, t1_us]`（kind 36，可靠 `:control` 流）。
+  `source`: `0 = natural`（自然演化），`1 = override`（GM／事件覆写）。
+  依赖有序 `:control` 流“最后到达即生效”，不附带跨进程全局单调 revision。
+  """
+  @enforce_keys [:identity, :source, :t0_us, :t1_us, :from, :to]
+  defstruct @enforce_keys
+end

@@ -92,9 +92,9 @@ defmodule MmoContracts.VoximM1ContractTest do
     end
   end
 
-  test "历史双方 v42..v58 Hello、旧 SessionStart 与旧 Voxel solids 帧拒绝；Hello 59 匹配 v2 profile_id" do
+  test "历史双方 v42..v58 Hello、旧 SessionStart 与旧 Voxel solids 帧拒绝；Hello 60 匹配 v2 profile_id" do
     {1, value, current} = packet("hello")
-    assert value.protocol_version == 59
+    assert value.protocol_version == 60
     assert {:ok, ^value} = Codec.decode(current)
 
     for {version, fixtures} <- [
@@ -117,8 +117,8 @@ defmodule MmoContracts.VoximM1ContractTest do
       assert {:error, :invalid_m1_message} = Codec.decode(old)
 
       if version in [57, 58] do
-        # Hello 59 只改变 Hello 帧本身的 protocol_version。
-        assert replace(old, 9, <<59::16>>) == current
+        # Hello 60 只改变 Hello 帧本身的 protocol_version。
+        assert replace(old, 9, <<60::16>>) == current
       end
     end
 

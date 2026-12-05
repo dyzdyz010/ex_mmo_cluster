@@ -94,6 +94,7 @@ defmodule MmoContracts.Session.Wire do
     do: <<value::unsigned-big-64>>
 
   defp write(:i32, value), do: <<value::signed-big-32>>
+  defp write(:i64, value), do: <<value::signed-big-64>>
   defp write(:f64, value), do: <<value::float-big-64>>
   defp write(:profile_f64, value), do: write(:f64, if(value == 0, do: 0.0, else: value))
   defp write(:axis, value), do: <<value::signed-big-16>>
@@ -151,6 +152,7 @@ defmodule MmoContracts.Session.Wire do
   defp read(:u32, <<value::unsigned-big-32, rest::binary>>), do: {value, rest}
   defp read(:u64, <<value::unsigned-big-64, rest::binary>>), do: {value, rest}
   defp read(:i32, <<value::signed-big-32, rest::binary>>), do: {value, rest}
+  defp read(:i64, <<value::signed-big-64, rest::binary>>), do: {value, rest}
 
   defp read(:f64, <<bits::64, rest::binary>>)
        when (bits &&& 0x7FF0000000000000) != 0x7FF0000000000000 do

@@ -22,21 +22,33 @@ defmodule NpcServer.NpcRuntimeWorldTimeTest do
     end
   end
 
-  # 起一个 Runtime、喂一帧观察，回 {世界时间, 观察前后的毫秒墙钟区间}。
+  # 起一个 Runtime、喂一帧观察，回 {世界时间, 观察前后的 ServerTime 微秒区间}。
   defp observe_world_time do
     runtime = NpcServer.Runtime.init({Spy, %{owner: self()}})
-    before_ms = System.system_time(:millisecond)
+    before_us = MmoContracts.ServerTime.server_us()
     NpcServer.Runtime.handle_event({:observation, %{self: %{entity_id: 1, tick: 1}}}, runtime)
     assert_receive {:event, {:observation, %{world_time: world_time}}}
-    after_ms = System.system_time(:millisecond)
-    {world_time, before_ms..after_ms}
+    after_us = MmoContracts.ServerTime.server_us()
+    {world_time, div(before_us, 1_000)..div(after_us + 999, 1_000)}
   end
 
-  # 把偏移设为给定值、用完恢复原值（开发者 shell 里可能还 export 着偏移变量，`config/runtime.exs` 会读进应用环境）。
+  # 把全服世界钟偏移设为给定值、用完恢复原值（单一事实源 `:mmo_contracts, :world_clock`）。
   defp with_offset(offset_us) do
-    previous = Application.get_env(:npc_server, :world_clock_test_offset_us)
-    Application.put_env(:npc_server, :world_clock_test_offset_us, offset_us)
-    on_exit(fn -> Application.put_env(:npc_server, :world_clock_test_offset_us, previous) end)
+    previous = Application.get_env(:mmo_contracts, :world_clock)
+    defaults = WorldTime.params()
+
+    Application.put_env(:mmo_contracts, :world_clock, %{
+      epoch_us: defaults.epoch_us,
+      game0_us: defaults.game0,
+      day_duration_s: defaults.day_duration_s,
+      offset_us: offset_us
+    })
+
+    on_exit(fn ->
+      if previous == nil,
+        do: Application.delete_env(:mmo_contracts, :world_clock),
+        else: Application.put_env(:mmo_contracts, :world_clock, previous)
+    end)
   end
 
   test "观察带世界时间，且是观察时刻的 WorldTime.at" do

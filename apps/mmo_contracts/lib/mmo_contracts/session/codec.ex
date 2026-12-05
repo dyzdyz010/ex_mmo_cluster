@@ -17,7 +17,10 @@ defmodule MmoContracts.Session.Codec do
   # Hello 58：对话扩展——Session.Say（kind 15）与 Session.Speech（kind 16）末尾追加 channel: :u8（0=附近公开，1=密语私聊），
   #           Session.SayResult（kind 17）新增 target_offline / invalid_target，新增 control 流 kind 34 Session.NpcStatus。
   # Hello 59：PropertyBatch 结构记录的 anchor_type 开放 2（施法者身体）；记录字节布局不变。
-  @protocol_version 59
+  # Hello 60：全服权威天气与世界钟（control 流 kind 35..36：WorldClock / WeatherFrame；新增 `:i64` 线类型；
+  #           WorldClock 使用 `day_duration_s: :u32` 精确支持 70 分钟游戏日，WeatherFrame 携带四季与时空平滑语义）。
+  @protocol_version 60
+  @max_weather_frame_span_us 86_400_000_000
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
   def protocol_version, do: @protocol_version
@@ -74,6 +77,29 @@ defmodule MmoContracts.Session.Codec do
                      expires_at_ms: :u64
                    ]}
   @max_contract_entries 32
+
+  @weather_sample {:struct, Session.WeatherSample,
+                   [
+                     month: :u8,
+                     air_temperature_c: :f64,
+                     precipitation_mm_per_h: :f64,
+                     snow_share: :f64,
+                     wind_direction_deg: :f64,
+                     wind_speed_mps: :f64,
+                     wind_gust_intensity: :f64,
+                     cloud_coverage: :f64,
+                     fog: :f64,
+                     dust: :f64,
+                     thunder_lightning: :f64,
+                     season_phase: :f64,
+                     season_spring: :f64,
+                     season_summer: :f64,
+                     season_autumn: :f64,
+                     season_winter: :f64,
+                     season_frost: :f64,
+                     season_aridity: :f64
+                   ]}
+  @world_clock_day_us 86_400_000_000
 
   @m1_messages %{
     1 =>
@@ -433,6 +459,26 @@ defmodule MmoContracts.Session.Codec do
          entity_epoch: :u64,
          flags: :u8,
          activity: :utf8
+       ]},
+    # Hello 60：全服权威昼夜世界钟（kind 35，day_duration_s 精确支持 70 分钟游戏日）与天气语义关键帧区间（kind 36）。
+    35 =>
+      {Session.WorldClock,
+       [
+         identity: :identity,
+         epoch_us: :i64,
+         game0_us: :i64,
+         day_duration_s: :u32,
+         offset_us: :i64
+       ]},
+    36 =>
+      {Session.WeatherFrame,
+       [
+         identity: :identity,
+         source: :u8,
+         t0_us: :i64,
+         t1_us: :i64,
+         from: @weather_sample,
+         to: @weather_sample
        ]}
   }
 
@@ -803,6 +849,24 @@ defmodule MmoContracts.Session.Codec do
     :ok
   end
 
+  defp accept_m1(%Session.WorldClock{game0_us: game0_us, day_duration_s: day_duration_s}) do
+    true = game0_us >= 0 and game0_us < @world_clock_day_us and day_duration_s > 0
+    :ok
+  end
+
+  defp accept_m1(%Session.WeatherFrame{
+         source: source,
+         t0_us: t0_us,
+         t1_us: t1_us,
+         from: from,
+         to: to
+       }) do
+    true = source in [0, 1] and t1_us > t0_us and t1_us - t0_us <= @max_weather_frame_span_us
+    valid_weather_sample!(from)
+    valid_weather_sample!(to)
+    :ok
+  end
+
   defp accept_m1(_), do: :ok
 
   defp valid_contract_entry!(%Session.ContractEntry{
@@ -816,6 +880,51 @@ defmodule MmoContracts.Session.Codec do
     true = id > 0 and status in 1..4 and issuer > 0 and byte_size(name) <= 64
     valid_trade_assets!(offer_assets)
     valid_trade_assets!(ask_assets)
+    :ok
+  end
+
+  defp valid_weather_sample!(%Session.WeatherSample{
+         month: month,
+         air_temperature_c: air_t,
+         precipitation_mm_per_h: precip,
+         snow_share: snow,
+         wind_direction_deg: wind_dir,
+         wind_speed_mps: wind_speed,
+         wind_gust_intensity: gust,
+         cloud_coverage: cloud,
+         fog: fog,
+         dust: dust,
+         thunder_lightning: thunder,
+         season_phase: phase,
+         season_spring: sp,
+         season_summer: su,
+         season_autumn: au,
+         season_winter: wi,
+         season_frost: frost,
+         season_aridity: aridity
+       }) do
+    true =
+      month in 1..12 and
+        air_t >= -100.0 and air_t <= 100.0 and
+        precip >= 0.0 and precip <= 10_000.0 and
+        snow >= 0.0 and snow <= 1.0 and
+        wind_dir >= 0.0 and wind_dir < 360.0 and
+        wind_speed >= 0.0 and wind_speed <= 500.0 and
+        gust >= 0.0 and gust <= 1.0 and
+        cloud >= 0.0 and cloud <= 1.0 and
+        fog >= 0.0 and fog <= 1.0 and
+        dust >= 0.0 and dust <= 1.0 and
+        thunder >= 0.0 and thunder <= 1.0 and
+        phase >= 0.0 and phase < 4.0 and
+        sp >= 0.0 and sp <= 1.0 and
+        su >= 0.0 and su <= 1.0 and
+        au >= 0.0 and au <= 1.0 and
+        wi >= 0.0 and wi <= 1.0 and
+        abs(sp + su + au + wi - 1.0) <= 1.0e-6 and
+        frost >= 0.0 and frost <= 1.0 and
+        aridity >= 0.0 and aridity <= 1.0
+
+    :ok
   end
 
   defp valid_spell_entry?(%Session.SpellEntry{

@@ -34,6 +34,7 @@ NpcServer.Body.observe(pid)
 `status` 派生 enabled / running 数量；`:running` 只证明控制进程已经恢复，不承诺 Scene ready。
 `npc_registry_start` 逐角色记录启动结果，`npc_bootstrap_ready` 记录总数与失败数。登记解析失败保持可见，不悄悄改用另一种 Brain。
 编辑范围唯一部署来源为 `:voxel_region, :edit_bounds`（`VOXIM_M1_CONFIG`），玩家和 NPC 共用 `VoxelRegion.EditBounds`。
+世界钟与天气时间基准统一取自 `MmoContracts.ServerTime.server_us/0` 与 `MmoContracts.WorldTime.configured/0`（`:mmo_contracts, :world_clock`）；`NpcServer.Runtime` 经 `VoxelRegion.Weather.sample_at/3` 无锁直读应用级 ETS 表 `:voxim_weather_state` 获取同源 `observation.weather`（不经 `Weather` GenServer 热路径）。验证：`test/npc_server/npc_runtime_weather_test.exs` 与 `npc_runtime_world_time_test.exs`。
 
 验证：本目录运行 `mix test --no-start`；默认排除需要外部模型的 live_llm/live_jev，以及 scale/soak。
 根恢复集成单独运行 `mix test --no-start test/npc_server/npc_application_test.exs`，使用本 VM 隔离数据库及有限作者世界。

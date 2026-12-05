@@ -37,22 +37,22 @@ defmodule MmoContracts.MagicWireTest do
     do:
       Enum.find(@ir["samples"], &(&1["id"] == id))["program_hex"] |> Base.decode16!(case: :lower)
 
-  test "Hello 59 接纳当前握手，拒绝 Hello 58 与更早版本" do
-    assert Session.Codec.protocol_version() == 59
+  test "Hello 60 接纳当前握手，拒绝 Hello 58 与更早版本" do
+    assert Session.Codec.protocol_version() == 60
 
     # 魔法 v2 冻结样本在 Hello 46 冻结，Hello 47 扩展 0x7E 灵炁后缀，Hello 48 追加经济帧 18..26、不改样本字节；
     # Hello 49 给 PropertyBatch 追加 bursts；Hello 50..53 演进动量与结构碰撞线契约；
     # Hello 54 合并云端法术书与技能栏帧 27..29，Hello 55 追加时间原点与运动学碰撞体，
     # Hello 56 追加经济 E4 帧 30..33，Hello 57 升级 voxim-blocking-v3，Hello 58 扩展对话。
-    # Hello 59 开放身体锚，PropertyBatch 布局保持不变。
+    # Hello 60 开放身体锚，PropertyBatch 布局保持不变。
     assert @wire["protocol_version"] == 46
     assert @wire["property_batch_protocol_version"] == 49
-    hello = %Session.Hello{protocol_version: 59, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+    hello = %Session.Hello{protocol_version: 60, kernel_id: <<1::256>>, profile_id: <<2::256>>}
     {:ok, packet} = Session.Codec.encode(hello)
-    <<prefix::binary-size(9), 59::16, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), 60::16, tail::binary>> = IO.iodata_to_binary(packet)
 
-    assert {:ok, %Session.Hello{protocol_version: 59}} =
-             Session.Codec.decode(prefix <> <<59::16>> <> tail)
+    assert {:ok, %Session.Hello{protocol_version: 60}} =
+             Session.Codec.decode(prefix <> <<60::16>> <> tail)
 
     for old <- [58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 35, 29] do
       assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<old::16>> <> tail)
@@ -184,7 +184,7 @@ defmodule MmoContracts.MagicWireTest do
     assert_raise KeyError, fn -> Codec.structure_end_live(:expired) end
   end
 
-  test "Hello 59 接纳原位置的身体锚，余下结构字节保持冻结" do
+  test "Hello 60 接纳原位置的身体锚，余下结构字节保持冻结" do
     lamp = bytes(sample("structure_record_v2_lamp_born"))
     <<prefix::binary-size(147), 0, tail::binary-size(12)>> = lamp
     body = prefix <> <<2>> <> tail
@@ -291,7 +291,7 @@ defmodule MmoContracts.MagicWireTest do
         @wire["negatives"],
         fn fixture ->
           id = fixture["id"]
-          # Hello 58 的冻结反例由上方 Hello 59 正例覆盖。
+          # Hello 58 的冻结反例由上方 Hello 60 正例覆盖。
           String.starts_with?(id, ["structure", "property_batch"]) and
             id != "structure_anchor_type_2"
         end

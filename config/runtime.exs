@@ -160,6 +160,8 @@ if config_path = System.get_env("VOXIM_M1_CONFIG") do
       scene_id: 1,
       scene_epoch: 1,
       world_ref: {VoxelRegion.World, node()},
+      weather_ref:
+        if(System.get_env("VOXIM_WEATHER_CLIMATE_PATH"), do: {VoxelRegion.Weather, node()}),
       config_path: config_path
   end
 end
@@ -178,13 +180,69 @@ for {env, key} <- [
 # VOXIM_GM_TOOLS=1 才开启；分发配置不设，默认关闭。
 config :voxel_region, :gm_tools, System.get_env("VOXIM_GM_TOOLS") == "1"
 
-# 只测试世界钟偏移（MmoContracts.WorldTime.test_offset_us!/1；世界钟设计页“Test-only 偏移”一节）：
-# VOXIM_TEST_WORLD_CLOCK_OFFSET_S=<整数秒，可为负> 时，NPC 观察里的游戏时间按“墙钟 + 偏移”换算，让实跑随时能落在游戏日开头；
-# 客户端时刻、Scene / World 调度钟、花费额度的 UTC 高峰与 Life 的现实间隔都不跟着偏移。只在这里解析一次：格式不对即启动失败；
-# 未设为 0（行为与没有这个开关时相同）；非 0 时 NpcServer.Application 启动打一行 Test-only warning。生产 / 分发不得设置。
-config :npc_server,
-       :world_clock_test_offset_us,
-       MmoContracts.WorldTime.test_offset_us!(System.get_env("VOXIM_TEST_WORLD_CLOCK_OFFSET_S"))
+# 全服世界钟单一事实源（Hello 60）：无论是否启用天气文件均无条件校验与生效，由客户端 WorldClock、
+# VoxelRegion.Weather、Player 冷却与 NpcServer 共同消费；生产 / 分发不得设置 Test-only 环境变量。
+world_clock_test_offset_us =
+  MmoContracts.WorldTime.test_offset_us!(System.get_env("VOXIM_TEST_WORLD_CLOCK_OFFSET_S"))
+
+world_clock_defaults = MmoContracts.WorldTime.params()
+
+world_clock_day_duration_s =
+  MmoContracts.WorldTime.test_positive_int!(
+    "VOXIM_TEST_DAY_DURATION_S",
+    System.get_env("VOXIM_TEST_DAY_DURATION_S"),
+    world_clock_defaults.day_duration_s
+  )
+
+weather_rate_override =
+  case System.get_env("VOXIM_TEST_WEATHER_CLOCK_MULTIPLIER") do
+    nil ->
+      nil
+
+    raw ->
+      MmoContracts.WorldTime.test_positive_int!("VOXIM_TEST_WEATHER_CLOCK_MULTIPLIER", raw, 12)
+  end
+
+calendar_rate_override =
+  case System.get_env("VOXIM_TEST_CALENDAR_CLOCK_MULTIPLIER") do
+    nil ->
+      nil
+
+    raw ->
+      MmoContracts.WorldTime.test_non_neg_int!("VOXIM_TEST_CALENDAR_CLOCK_MULTIPLIER", raw, 1)
+  end
+
+config :mmo_contracts, :world_clock, %{
+  epoch_us: world_clock_defaults.epoch_us,
+  game0_us: world_clock_defaults.game0,
+  day_duration_s: world_clock_day_duration_s,
+  offset_us: world_clock_test_offset_us
+}
+
+config :npc_server, :world_clock_test_offset_us, world_clock_test_offset_us
+
+# 全服权威天气配置（Hello 60）：配置了 VOXIM_WEATHER_CLIMATE_PATH 时在主节点显式启动 VoxelRegion.Weather。
+if weather_path = System.get_env("VOXIM_WEATHER_CLIMATE_PATH") do
+  weather_opts =
+    [config_path: weather_path, offset_us: world_clock_test_offset_us]
+    |> then(fn opts ->
+      if System.get_env("VOXIM_TEST_DAY_DURATION_S") != nil,
+        do: Keyword.put(opts, :day_duration_s, world_clock_day_duration_s),
+        else: opts
+    end)
+    |> then(fn opts ->
+      if weather_rate_override != nil,
+        do: Keyword.put(opts, :weather_rate, weather_rate_override),
+        else: opts
+    end)
+    |> then(fn opts ->
+      if calendar_rate_override != nil,
+        do: Keyword.put(opts, :calendar_rate, calendar_rate_override),
+        else: opts
+    end)
+
+  config :voxel_region, :weather, weather_opts
+end
 
 # 开发期便利（VoxelRegion.World.Beacons）：VOXIM_BEACONS_ALL_ATTUNED=1 时每个角色都视为已调谐全部传送信标，不必先到访。
 config :voxel_region, :beacons_all_attuned, System.get_env("VOXIM_BEACONS_ALL_ATTUNED") == "1"
