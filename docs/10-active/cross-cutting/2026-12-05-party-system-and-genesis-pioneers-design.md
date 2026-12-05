@@ -167,3 +167,13 @@ flowchart LR
   - `NpcServer.Bootstrap.status()` = `%{enabled: 4, running: 4, status: :running}`；
   - `WorldServer.Party` 从 PG 无损恢复 `qinglan_pioneers`（`party_id=1`, `members=4`），4 个重启后的 Body 全部自动同步 `body_party_ids=[1, 1, 1, 1]`。
 
+### 6.3 6h 实跑反馈收口 + Hello 58 对齐复验（`4d35ff35` + `fa6efa99`）
+- **6h 实跑（`.demo/observe/npc-party-pioneers-live6h-20261205/report.md`）**：4 人零采料推动 `world_seq 7 → 980`（石阶 + 工坊青灰方砖地坪 + 20 格料台 + 19 格主石路），队聊 41 句协作形成禁工线与营地地志；同步暴露 2 点并已收口：
+  1. 新增节点级 Hindsight 并发限流器 `NpcServer.MindCore.MemoryLimiter`（默认 2 路 + monitor 自动防泄漏，`memory_limiter_test.exs` 3/3 全绿），`Memory.recall/4` 与 `retain_batch/3` 经限流器接入；
+  2. `NpcServer.Body` 新增独立异步余额预取（`claim/1` + `Body.refresh_balances/1`，不阻塞串行 `world_calls` FIFO），`register_mind_core.exs` 发料后立即刷新全员余额缓存；
+- **合并 `origin/master`（Hello 58：`dialogue-ui` 私聊 + 无锁在线 ETS + `NpcStatus`）进 `npc-life-20261111`（`fa6efa99`）**：
+  - `WorldServer.Session` 融合 Ruyuan 异步 `active_claims/pending_commits` 与 Hello 58 无锁 `online_table` ETS；`Scene` 合并 `npc_status` 与 `source_scene_id`；`Body` 合并 `scene_ref`/`push_npc_status` 与 `party`/余额预取；
+  - 跨 app 回归全绿（0 警告）：`mmo_contracts` 31/31、`gate_server` 11/11、`world_server` 7/7、`scene_server` 全绿、`npc_server` 87/87；
+  - **Hello 58 4 人真 DeepSeek + Hindsight `2048m` + 冷重启复验**（`.demo/observe/npc-party-pioneers-smoke-20261205/smoke-result.json`，实耗 `0.69 CNY`）：`protocol=58`、`error_lines=0 / crashes=0 / slot_busy=0 / pool_timeout=0`；`MemoryLimiter` 将 `memory_retain_failed` 压至 **`0`**（`14/14`）、`memory_recall_failed` 降至 **`1`**；全员重启前后 `npc_balances_nonempty=true`、`party_id=1`、`Bootstrap 4/4`，`prefab_placed=1`、`voxel_place_ok=41`，队聊接纳 10 句（40 次投递）。
+
+
