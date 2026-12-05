@@ -241,11 +241,12 @@ defmodule NpcServer.Brain.MindCore do
     conversation_id = field(msg, :conversation_id, 0)
     target_id = field(msg, :target_id, 0)
     text = field(msg, :text, "")
-    channel = field(msg, :channel)
-    party? = channel in [:party, "party"]
+    channel = heard_channel(field(msg, :channel))
+    party? = channel == "party"
 
     addressing =
       cond do
+        channel == "whisper" -> "whispered privately to you"
         is_integer(state.cid) and target_id == state.cid -> "addressed to you"
         is_integer(target_id) and target_id > 0 -> "addressed to actor #{target_id}, NOT to you"
         party? -> "party broadcast"
@@ -275,7 +276,7 @@ defmodule NpcServer.Brain.MindCore do
         at: state.now,
         judged: passive_party_broadcast?,
         data: %{
-          "channel" => if(party?, do: "party", else: "nearby"),
+          "channel" => channel,
           "speaker_id" => speaker_id,
           "speaker_name" => speaker_name,
           "speaker_kind" => speaker_kind,
@@ -3503,8 +3504,7 @@ defmodule NpcServer.Brain.MindCore do
 
   defp build_say_command(state, payload) do
     {cmd_id, state} = alloc_cmd_id(state)
-    channel = field(payload, :channel)
-    verb = if channel in [:party, "party"], do: :party_say, else: :say
+    {verb, wire_channel} = say_route(field(payload, :channel))
 
     cmd = %{
       id: cmd_id,
@@ -3512,10 +3512,27 @@ defmodule NpcServer.Brain.MindCore do
       text: field(payload, :text, ""),
       target_id: field(payload, :target_id) || 0,
       conversation_id: field(payload, :conversation_id) || 0,
-      channel: field(payload, :channel) || 0
+      channel: wire_channel
     }
 
     {cmd, state}
+  end
+
+  # MindCore 内部的发言频道只用三个标签："nearby"（附近公开）、"whisper"（密语）、"party"（队内）。
+  # 线上 Speech 的 channel 是整数（0 = 附近，1 = 密语，见 MmoContracts.Session.Speech），队内聊天由 Party 投递时标为 :party。
+  # 两种表示只在这里与 say_route/1 互译：收到时统一成标签写进事实，发出时再换回 Body 认的动词与整数频道。
+  defp heard_channel(channel) when channel in [:party, "party"], do: "party"
+  defp heard_channel(channel) when channel in [1, :whisper, "whisper"], do: "whisper"
+  defp heard_channel(channel) when channel in [nil, 0, :nearby, "nearby"], do: "nearby"
+
+  # 发言载荷的频道来自 Accept（say / party_say 工具的 :nearby / :party）或边干边聊回复（沿用所听那句的标签）；
+  # 返回 {Body 动词, Speech 整数频道}，队内聊天不走 Scene，没有整数频道。
+  defp say_route(channel) do
+    case heard_channel(channel) do
+      "party" -> {:party_say, nil}
+      "whisper" -> {:say, 1}
+      "nearby" -> {:say, 0}
+    end
   end
 
   defp track_pending_say(state, cmd, source) do

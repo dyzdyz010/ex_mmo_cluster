@@ -126,6 +126,42 @@ defmodule NpcServer.NpcStatusProjectionTest do
            }
   end
 
+  test "Brain.MindCore 状态投影：sleep_until 帧显示休息中，不被 what 里醒后要干的活盖过" do
+    now = %{day: 1, minute: 22 * 60}
+
+    store =
+      Store.new(experiences: G0.experiences())
+      |> Store.commit!(:accept, :add_node, %{
+        id: "t3",
+        kind: :todo,
+        what: "Rest overnight, then resume the stone steps at dawn",
+        why: "明早接着砌石",
+        how: :experience,
+        created_at: now
+      })
+      |> Store.commit!(:decide, :open_frame, %{
+        id: "f3",
+        node: "t3",
+        way: "sleep_until",
+        way_version: 1,
+        params: [],
+        bound: %{},
+        started_at: now
+      })
+      |> Store.commit!(:slot, :run_frame, %{frame_id: "f3", updated_at: now})
+
+    mind = %MindCore{
+      profile: %{},
+      store: store,
+      workers: %{jev: nil, outer: nil, inner: nil, tier: nil, dialogue: nil, memory: nil}
+    }
+
+    assert Runtime.project_npc_status(%{backend: MindCore, mind: mind, skill: nil}) == %{
+             thinking: false,
+             activity: "休息中"
+           }
+  end
+
   test "Runtime loop 仅在 {thinking, activity} 变化时向 body 发送 {:npc_status_changed, status}" do
     runtime = Runtime.init({Patrol, %{route: [{1.0, 2.0}, {3.0, 4.0}]}})
 

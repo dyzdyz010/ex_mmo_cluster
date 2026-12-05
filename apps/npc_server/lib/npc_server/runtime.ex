@@ -403,7 +403,10 @@ defmodule NpcServer.Runtime do
               way = Map.get(frame, :way)
               atom = frame.progress && Map.get(frame.progress, :atom)
 
-              match_known_activity(what) ||
+              # 睡眠是身体状态而不是任务描述：sleep_until 帧的 what 常写着醒来后的活（如“石阶”），不能让它盖过“休息中”。
+              # 其余方式名较泛（如 stay_a_while），仍以更具体的 what 优先。
+              if(way == "sleep_until", do: "休息中") ||
+                match_known_activity(what) ||
                 match_known_activity(way) ||
                 match_known_activity(atom) ||
                 chinese_activity(what) ||
