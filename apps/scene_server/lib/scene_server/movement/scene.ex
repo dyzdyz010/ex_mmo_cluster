@@ -168,6 +168,9 @@ defmodule SceneServer.Movement.Scene do
     weather_pg_group =
       Keyword.get(opts, :weather_pg_group, VoxelRegion.Weather.default_pg_group())
 
+    weather_ets_table =
+      Keyword.get(opts, :weather_ets_table, VoxelRegion.Weather.default_ets_table())
+
     # 全服权威天气订阅（Hello 56，决策稿 D3）：非阻塞加入本节点 :pg 组并监视 scope 进程；
     # 主节点 Weather 的 :pg.monitor 发现成员后立即以单一有序流直推首帧，scope 重启后自动重加并收新帧。
     weather_pg_monitor =
@@ -194,6 +197,7 @@ defmodule SceneServer.Movement.Scene do
       weather_ref: weather_ref,
       weather_pg_scope: weather_pg_scope,
       weather_pg_group: weather_pg_group,
+      weather_ets_table: weather_ets_table,
       weather_pg_monitor: weather_pg_monitor,
       weather: nil,
       sink: Keyword.get(opts, :sink, MmoContracts.Session.Outbound),
@@ -520,6 +524,7 @@ defmodule SceneServer.Movement.Scene do
         scene_id: state.scene_id,
         scene_epoch: state.scene_epoch,
         weather: state.weather,
+        weather_ets_table: state.weather_ets_table,
         import: cut,
         tick: state.tick,
         tail: tail
@@ -669,6 +674,7 @@ defmodule SceneServer.Movement.Scene do
           scene_id: state.scene_id,
           scene_epoch: state.scene_epoch,
           weather: state.weather,
+          weather_ets_table: state.weather_ets_table,
           initial_tick: state.tick,
           authority_ref:
             if(state.config.streaming_radius > 0,
@@ -802,13 +808,25 @@ defmodule SceneServer.Movement.Scene do
 
   def handle_info({:timeout, _, :trade_expire}, state), do: {:noreply, state}
 
-  # 权威天气帧广播（Hello 56，来自 VoxelRegion.Weather 经 :pg）：更新 Scene 缓存并原样转交本 Scene 在线 Player。
+  # 权威天气配置全量同步（加入 :pg 或重启后主节点直推一次）：写入本节点只读 ETS 供全体 Player 无锁共享。
   def handle_info(
-        {:weather_update, %Session.WorldClock{} = clock, %Session.WeatherFrame{} = frame},
+        {:weather_sync, %Session.WorldClock{} = clock, macro_snapshot, config_id, config},
         state
       ) do
-    for {_, c} <- state.characters, do: send(c.player, {:weather_update, clock, frame})
-    {:noreply, %{state | weather: {clock, frame}}}
+    :ok = VoxelRegion.Weather.put_spatial_config(state.weather_ets_table, config_id, config)
+    weather = {clock, macro_snapshot, config_id, Clock.monotonic(state)}
+    for {_, c} <- state.characters, do: send(c.player, {:weather_update, weather})
+    {:noreply, %{state | weather: weather}}
+  end
+
+  # 权威天气宏观帧广播（来自 VoxelRegion.Weather 经 :pg）：更新 Scene 缓存并转交本 Scene 在线 Player 做局部空间求值。
+  def handle_info(
+        {:weather_update, %Session.WorldClock{} = clock, macro_snapshot, config_id},
+        state
+      ) do
+    weather = {clock, macro_snapshot, config_id, Clock.monotonic(state)}
+    for {_, c} <- state.characters, do: send(c.player, {:weather_update, weather})
+    {:noreply, %{state | weather: weather}}
   end
 
   # 本地 :pg scope 重启会清空本地成员表：监视其退出后重新加入组，主节点 :pg.monitor 感知后自动补推当前帧。

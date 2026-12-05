@@ -95,7 +95,11 @@ defmodule SceneServer.Movement.WeatherSyncTest do
     }
 
     {:ok, config, _report} =
-      Calibration.build_from_export(export, String.duplicate("b", 64), years: 1, k: :auto)
+      Calibration.build_from_export(export, String.duplicate("b", 64),
+        years: 1,
+        k: :auto,
+        world_reference_y_m: 0.0
+      )
 
     config
   end
@@ -245,6 +249,7 @@ defmodule SceneServer.Movement.WeatherSyncTest do
              world_api: TestSource,
              weather_ref: weather_name,
              weather_pg_scope: pg_scope,
+             weather_ets_table: ets_table,
              config: cfg,
              clock: {TestClock, clock},
              body_store: {MmoTest.BodyStore, store: store}
@@ -261,6 +266,7 @@ defmodule SceneServer.Movement.WeatherSyncTest do
       source: source,
       store: store,
       pg_scope: pg_scope,
+      ets_table: ets_table,
       weather_name: weather_name,
       wclock: wclock,
       t0: t0
@@ -365,6 +371,7 @@ defmodule SceneServer.Movement.WeatherSyncTest do
              world_api: TestSource,
              weather_ref: ctx.weather_name,
              weather_pg_scope: ctx.pg_scope,
+             weather_ets_table: ctx.ets_table,
              config: cfg2,
              clock: {TestClock, ctx.clock},
              body_store: {MmoTest.BodyStore, store: ctx.store}
@@ -428,5 +435,124 @@ defmodule SceneServer.Movement.WeatherSyncTest do
                    2_000
 
     assert_in_delta transferred.to.precipitation_mm_per_h, 9.0, 1.0e-9
+  end
+
+  test "空间平滑同步：不同海拔玩家收到不同局部 WeatherFrame 且与 NPC 同源，移动超阈值链式续推零跳变", ctx do
+    # 建一个有高低两层地面的测试场景：x=0..15 在 y=0（山谷），x=16..31 在 y=15（高台，差 15m > 10m 阈值）
+    high_low_snapshot = %Voxel.CanonicalSnapshot{
+      content_version: 12,
+      transaction_seq: 0,
+      l0_min: {-1, -1, -1},
+      l0_max_exclusive: {1, 1, 1},
+      chunks: [
+        %Voxel.ChunkOccupancy{
+          coord: {0, 0, 0},
+          n: 16,
+          scale_m: 1.0,
+          origin_m: {0.0, 0.0, 0.0},
+          cells:
+            for(_z <- 0..15, y <- 0..15, _x <- 0..15, into: <<>>, do: <<if(y == 0, do: 1, else: 0)>>)
+        },
+        %Voxel.ChunkOccupancy{
+          coord: {1, 0, 0},
+          n: 16,
+          scale_m: 1.0,
+          origin_m: {16.0, 0.0, 0.0},
+          cells:
+            for(_z <- 0..15, y <- 0..15, _x <- 0..15, into: <<>>, do: <<if(y == 14, do: 1, else: 0)>>)
+        }
+      ],
+      regions: for(x <- -1..0, y <- -1..0, z <- -1..0, do: {{x, y, z}, <<>>})
+    }
+
+    sp_clock = :atomics.new(1, signed: true)
+    sp_source = start_supervised!(Supervisor.child_spec({TestSource, high_low_snapshot}, id: :sp_src))
+
+    sp_cfg =
+      scene_config(%{
+        "spawn_probes_m" => [[2.0, 8.0, 2.0], [20.0, 25.0, 2.0]],
+        "travel_max_exclusive_m" => [30.0, 30.0, 30.0]
+      })
+
+    sp_scene =
+      start_supervised!(
+        Supervisor.child_spec(
+          {Scene,
+           [
+             scene_id: 9,
+             scene_epoch: 1,
+             world_ref: sp_source,
+             world_api: TestSource,
+             weather_ref: ctx.weather_name,
+             weather_pg_scope: ctx.pg_scope,
+             weather_ets_table: ctx.ets_table,
+             config: sp_cfg,
+             clock: {TestClock, sp_clock},
+             body_store: {MmoTest.BodyStore, store: ctx.store}
+           ]},
+          id: :scene_spatial
+        )
+      )
+
+    await(fn -> Scene.observe(sp_scene).initialized and :sys.get_state(sp_scene).weather != nil end)
+
+    low_id = %Session.Identity{session_epoch: 51, scene_id: 9, scene_epoch: 1}
+    high_id = %Session.Identity{session_epoch: 52, scene_id: 9, scene_epoch: 1}
+
+    {p_low, _} = join_and_anchor(sp_scene, sp_clock, low_id, 501, "player")
+    assert_receive {:mmo_reliable, ^low_id, 1, %Session.WorldClock{}}, 2_000
+    assert_receive {:mmo_reliable, ^low_id, 1, %Session.WeatherFrame{} = f_low}, 2_000
+
+    {p_high, _} = join_and_anchor(sp_scene, sp_clock, high_id, 502, "player")
+    assert_receive {:mmo_reliable, ^high_id, 1, %Session.WorldClock{}}, 2_000
+    assert_receive {:mmo_reliable, ^high_id, 1, %Session.WeatherFrame{} = f_high}, 2_000
+
+    pos_low = Player.observe(p_low).state.position
+    pos_high = Player.observe(p_high).state.position
+    dy = elem(pos_high, 1) - elem(pos_low, 1)
+    assert dy > 10.0
+
+    # 高海拔玩家比低海拔玩家精确更冷 0.0065 * dy，且两者各自与 NPC 无锁 ETS sample_at 逐位一致！
+    assert_in_delta f_low.from.air_temperature_c - f_high.from.air_temperature_c,
+                    0.0065 * dy,
+                    1.0e-5
+
+    {:ok, npc_low} = WeatherServer.sample_at(ctx.ets_table, pos_low, f_low.t0_us)
+    {:ok, npc_high} = WeatherServer.sample_at(ctx.ets_table, pos_high, f_high.t0_us)
+    assert_in_delta f_low.from.air_temperature_c, npc_low.air_temperature_c, 1.0e-9
+    assert_in_delta f_high.from.air_temperature_c, npc_high.air_temperature_c, 1.0e-9
+
+    # 静止推进 2 秒（120 tick）：两玩家均不触发额外空间包
+    for _ <- 1..120, do: tick(sp_scene, sp_clock)
+    refute_receive {:mmo_reliable, ^low_id, 1, %Session.WeatherFrame{}}, 50
+    refute_receive {:mmo_reliable, ^high_id, 1, %Session.WeatherFrame{}}, 50
+
+    # 模拟玩家爬升 +20 m（> 10 m 死区且仍在 travel 边界内）：下一拍立即链式推 2s 过渡帧，from 与上一帧在 t0 处插值零跳变，to 降温 0.13°C
+    :sys.replace_state(p_low, fn st ->
+      put_in(st.state.position, {elem(pos_low, 0), elem(pos_low, 1) + 20.0, elem(pos_low, 2)})
+    end)
+
+    for _ <- 1..3, do: tick(sp_scene, sp_clock)
+    assert_receive {:mmo_reliable, ^low_id, 1, %Session.WeatherFrame{} = f_moved}, 2_000
+
+    expected_from =
+      MmoContracts.Weather.interpolate(
+        f_low.from,
+        f_low.to,
+        f_low.t0_us,
+        f_low.t1_us,
+        f_moved.t0_us
+      )
+
+    assert_in_delta f_moved.from.air_temperature_c, expected_from.air_temperature_c, 1.0e-9
+    assert f_moved.t1_us - f_moved.t0_us == 2_000_000
+    assert_in_delta expected_from.air_temperature_c - f_moved.to.air_temperature_c, 0.0065 * 20.0, 0.02
+
+    # 推进 2.1 秒（126 tick）到达 settle 终点，补发 1 帧稳态帧覆盖剩余宏观周期，之后静默
+    for _ <- 1..126, do: tick(sp_scene, sp_clock)
+    assert_receive {:mmo_reliable, ^low_id, 1, %Session.WeatherFrame{} = f_settled}, 2_000
+    assert f_settled.t1_us >= f_settled.t0_us + 1_000_000
+    for _ <- 1..15, do: tick(sp_scene, sp_clock)
+    refute_receive {:mmo_reliable, ^low_id, 1, %Session.WeatherFrame{}}, 50
   end
 end

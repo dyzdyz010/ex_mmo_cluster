@@ -9,6 +9,7 @@ defmodule MmoContracts.WeatherTest do
   alias MmoContracts.Weather
   alias MmoContracts.Weather.Blake3
   alias MmoContracts.Weather.Calibration
+  alias MmoContracts.Weather.RymesMyers
 
   @edges [
     [1, 2, 5],
@@ -412,12 +413,14 @@ defmodule MmoContracts.WeatherTest do
     assert_in_delta s3.air_temperature_c, 0.0, 1.0e-9
     assert_in_delta s9.air_temperature_c, 5.0, 1.0e-9
 
-    # 雨雪相态
+    # 雨雪相态（smoothstep S 型过渡，端点与中点保值且边界零斜率）
     assert Weather.snow_share(p, -5.0) == 1.0
     assert Weather.snow_share(p, 0.0) == 1.0
     assert_in_delta Weather.snow_share(p, 1.0), 0.5, 1.0e-12
-    assert_in_delta Weather.snow_share(p, 1.5), 0.25, 1.0e-12
+    assert_in_delta Weather.snow_share(p, 1.5), 0.15625, 1.0e-12
     assert Weather.snow_share(p, 2.0) == 0.0
+    assert Weather.snow_share(p, 1.99) < 1.0e-3
+    assert 1.0 - Weather.snow_share(p, 0.01) < 1.0e-3
 
     # 语义降水率：D 段 0.75 处包络 6.75，k=0.6 → 4.05 mm/h
     cl_k = %{cl | precipitation_mm_per_level_hour: 0.6}
@@ -846,5 +849,254 @@ defmodule MmoContracts.WeatherTest do
     assert length(fast_buckets) == 12
     assert Enum.count(fast_buckets, &(&1 > 0.0)) >= 10
     assert_in_delta Enum.sum(fast_buckets), slow_sum, 1.0e-9
+  end
+
+  # ---- 5. 空间气候与垂直海拔平滑（S1b） ----
+
+  test "Rymes–Myers 12 维线性基与直接迭代逐日等价且严格保月均值" do
+    frozen_t = [-5.16, -6.21, -4.72, -0.95, 3.84, 7.64, 10.06, 11.67, 12.06, 9.70, 4.67, -0.96]
+    month_days = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    direct_tight = RymesMyers.compute_series(frozen_t, month_days, 1.0e-13)
+    direct_legacy = Calibration.rymes_myers(frozen_t)
+    via_basis = RymesMyers.expand(frozen_t)
+
+    assert length(via_basis) == 365
+
+    max_err_tight =
+      Enum.zip(direct_tight, via_basis)
+      |> Enum.reduce(0.0, fn {a, b}, acc -> max(acc, abs(a - b)) end)
+
+    max_err_legacy =
+      Enum.zip(direct_legacy, via_basis)
+      |> Enum.reduce(0.0, fn {a, b}, acc -> max(acc, abs(a - b)) end)
+
+    assert max_err_tight < 1.0e-9
+    assert max_err_legacy < 1.0e-6
+    assert_in_delta RymesMyers.min_daily(List.to_tuple(frozen_t)), Enum.min(direct_tight), 1.0e-9
+
+    # 验证 12 个月的逐月算术均值严格守恒
+    {_, mean_errs} =
+      Enum.zip(month_days, frozen_t)
+      |> Enum.reduce({via_basis, []}, fn {len, target}, {rem_days, errs} ->
+        {slice, rest} = Enum.split(rem_days, len)
+        {rest, [abs(Enum.sum(slice) / len - target) | errs]}
+      end)
+
+    assert Enum.max(mean_errs) < 1.0e-10
+  end
+
+  test "垂直海拔递减：y=y_ref 恒等、爬山降温驱动雨→雨夹雪→雪与霜冻渐增，且 v1 旧配置零影响" do
+    clk = fixture_clock()
+    p = %{fixture_params() | in_segment_variation: 0.0, wind_meander_amplitude_deg: 0.0}
+    base_cl =
+      Map.merge(uniform_climate(), %{
+        daily_temperature_c: Tuple.duplicate(2.5, 365),
+        daily_temp_min_c: 2.5,
+        daily_diurnal_range_c: Tuple.duplicate(0.0, 365),
+        reference_elevation_m: 1000.0
+      })
+
+    spatial_cl =
+      Map.put(base_cl, :spatial, %{
+        enabled: true,
+        world_reference_y_m: 400.0,
+        vertical_scale: 1.0,
+        lapse_rate_c_per_m: 0.0065,
+        wind_elevation_gain_per_km: 0.20,
+        precip_elevation_chi_per_km: 0.20,
+        cloud_rh_gain: 0.60,
+        dust_aridity_gain: 0.45,
+        grid: nil
+      })
+
+    seg_d = %{index: 0, start_minute: 0, duration_minutes: 600, regime: 3, variant: 42}
+
+    # 参考高度 y = 400 m：无海拔冷却（2.5°C 全雨），风速与降水均无偏移
+    {s_ref, _} = Weather.evaluate(clk, p, spatial_cl, [seg_d], 300.0, {0.0, 400.0, 0.0}, 12.0, clk.epoch_us)
+    {s_v1, _} = Weather.evaluate(clk, p, base_cl, [seg_d], 300.0, {0.0, 900.0, 0.0}, 12.0, clk.epoch_us)
+    assert_in_delta s_ref.air_temperature_c, 2.5, 1.0e-9
+    assert s_ref.snow_share == 0.0
+    assert_in_delta s_v1.air_temperature_c, 2.5, 1.0e-9
+
+    # 爬升至 y = 630.77 m（+230.77 m → -1.5°C → 1.0°C）：雨雪各半（0.5）
+    {s_mid, _} =
+      Weather.evaluate(clk, p, spatial_cl, [seg_d], 300.0, {0.0, 400.0 + 1.5 / 0.0065, 0.0}, 12.0, clk.epoch_us)
+
+    assert_in_delta s_mid.air_temperature_c, 1.0, 1.0e-6
+    assert_in_delta s_mid.snow_share, 0.5, 1.0e-6
+
+    # 爬升至 y = 900 m（+500 m → -3.25°C → -0.75°C）：全雪、霜冻显著升高、风速与地形雨抬升
+    {s_peak, _} = Weather.evaluate(clk, p, spatial_cl, [seg_d], 300.0, {0.0, 900.0, 0.0}, 12.0, clk.epoch_us)
+    assert_in_delta s_peak.air_temperature_c, -0.75, 1.0e-9
+    assert s_peak.snow_share == 1.0
+    assert s_peak.season_frost > s_ref.season_frost + 0.5
+    assert s_peak.wind_speed_mps > s_ref.wind_speed_mps
+    assert s_peak.precipitation_mm_per_h > s_ref.precipitation_mm_per_h
+
+    # GM 覆写气温 -5°C 但不指定 snow_share：自动联动转为全雪；显式指定 snow_share=0.25 时尊重显式值
+    {macro, _} = Weather.evaluate_macro(clk, p, spatial_cl, [seg_d], 300.0, 12.0, clk.epoch_us)
+    ov_temp = Weather.evaluate_from_macro(%{macro | override_fields: %{air_temperature_c: -5.0}}, p, spatial_cl, {0.0, 400.0, 0.0})
+    assert ov_temp.air_temperature_c == -5.0
+    assert ov_temp.snow_share == 1.0
+
+    ov_both =
+      Weather.evaluate_from_macro(
+        %{macro | override_fields: %{air_temperature_c: -5.0, snow_share: 0.25}},
+        p,
+        spatial_cl,
+        {0.0, 400.0, 0.0}
+      )
+
+    assert ov_both.snow_share == 0.25
+  end
+
+  test "Sekai v3 多格空间网格导入、去趋势无重复计数、跨气候带与跨 0° 风向平滑过渡及反例拒绝" do
+    caps = [
+      %{"id" => "steering_wind", "availability" => "available", "reason" => nil, "substitute" => nil},
+      %{"id" => "eady_growth_rate", "availability" => "available", "reason" => nil, "substitute" => nil},
+      %{"id" => "relative_humidity", "availability" => "available", "reason" => nil, "substitute" => nil}
+    ]
+
+    make_months = fn temp_c, precip, rh, speed, bearing ->
+      for i <- 0..11 do
+        %{
+          "month" => i + 1,
+          "air_temperature_c" => temp_c,
+          "precipitation_mm_day" => precip,
+          "relative_humidity" => rh,
+          "near_surface_wind_en_m_s" => [speed, 0.0],
+          "steering_flow_toward_bearing_deg" => bearing,
+          "eady_growth_rate_per_day" => 0.8,
+          "wind_shear_en_m_s" => [10.0, 0.0]
+        }
+      end
+    end
+
+    # 西北冷湿高山 (elev 1500m, T=-3.5°C, P=8mm/d, RH=0.90, bearing=85° -> phi=355°)
+    # 东南暖干荒漠 (elev 500m, T=22.0°C, P=0.05mm/d, RH=0.18, bearing=95° -> phi=5°)
+    nw_months = make_months.(-3.5, 8.0, 0.90, 8.0, 85.0)
+    ne_months = make_months.(4.0, 3.0, 0.60, 7.0, 90.0)
+    sw_months = make_months.(12.0, 2.0, 0.50, 7.0, 90.0)
+    se_months = make_months.(22.0, 0.05, 0.18, 12.0, 95.0)
+
+    export_v3 = %{
+      "schema_version" => 3,
+      "source" => %{
+        "terrain_source" => "civ_atlas",
+        "world_seed" => 42,
+        "surface_fingerprint" => "sf",
+        "global_circulation_fingerprint" => "gcf",
+        "build_result_hash" => "brh",
+        "climate_profile" => "diagnostic_seasonal_v1",
+        "quality_profile" => "standard",
+        "sekai_package_version" => "0.2.0"
+      },
+      "region" => %{
+        "anchor_cell" => 100,
+        "anchor_lat_deg" => 35.0,
+        "anchor_lon_deg" => 106.0,
+        "heading_deg" => 0.0,
+        "scale" => 40.0,
+        "elevation_m" => %{"mean" => 1000.0, "min" => 500.0, "max" => 1500.0}
+      },
+      "capabilities" => caps,
+      "months" => make_months.(8.0, 3.0, 0.55, 8.0, 90.0),
+      "spatial_grid" => %{
+        "nx" => 2,
+        "nz" => 2,
+        "min_x_m" => -1000.0,
+        "max_x_m" => 1000.0,
+        "min_z_m" => -1000.0,
+        "max_z_m" => 1000.0,
+        "sampling_method" => "gaussian_geodesic_kernel_v1",
+        "kernel_sigma_m" => 61_000.0,
+        "lapse_rate_c_per_m" => 0.0065,
+        "nodes" => [
+          %{"ix" => 0, "iz" => 0, "x_m" => -1000.0, "z_m" => -1000.0, "lat_deg" => 36.0, "lon_deg" => 105.0, "elevation_m" => 1500.0, "land_fraction" => 1.0, "months" => nw_months},
+          %{"ix" => 1, "iz" => 0, "x_m" => 1000.0, "z_m" => -1000.0, "lat_deg" => 36.0, "lon_deg" => 107.0, "elevation_m" => 1000.0, "land_fraction" => 1.0, "months" => ne_months},
+          %{"ix" => 0, "iz" => 1, "x_m" => -1000.0, "z_m" => 1000.0, "lat_deg" => 34.0, "lon_deg" => 105.0, "elevation_m" => 1000.0, "land_fraction" => 1.0, "months" => sw_months},
+          %{"ix" => 1, "iz" => 1, "x_m" => 1000.0, "z_m" => 1000.0, "lat_deg" => 34.0, "lon_deg" => 107.0, "elevation_m" => 500.0, "land_fraction" => 1.0, "months" => se_months}
+        ]
+      }
+    }
+
+    assert {:ok, cfg, _report} =
+             Calibration.build_from_export(export_v3, String.duplicate("e", 64),
+               years: 1,
+               k: :auto,
+               world_reference_y_m: 1000.0
+             )
+
+    assert cfg.schema_version == 2
+    assert Weather.spatial_active?(cfg)
+    assert cfg.spatial.grid.nx == 2 and cfg.spatial.grid.nz == 2
+
+    # JSON 往返无损
+    assert {:ok, json} = Weather.to_json(cfg)
+    assert {:ok, decoded} = Weather.from_json(json)
+    assert decoded.spatial.grid.nx == 2
+
+    # 去趋势无重复计数：西北角节点原生气温 -3.5°C（海拔 1500m）；
+    # 玩家站在 (-1000, y=1500, -1000) 时（日较差正交时刻 hour=9.0 -> cos=0），局部气温严格回到 -3.5°C！
+    p_clean = %{decoded.params | in_segment_variation: 0.0, wind_meander_amplitude_deg: 0.0}
+    seg_d = %{index: 0, start_minute: 0, duration_minutes: 600, regime: 3, variant: 7}
+    {macro, _} = Weather.evaluate_macro(decoded.clock, p_clean, decoded.climate, [seg_d], 300.0, 9.0, decoded.clock.epoch_us)
+    # 令包络风偏置归零以独立验证背景矢量风跨 0° 插值
+    macro_zero_off = put_in(macro, [:env, :wind_offset_deg], 0.0)
+
+    s_nw = Weather.evaluate_from_macro(macro_zero_off, p_clean, decoded.climate, {-1000.0, 1500.0, -1000.0})
+    s_se = Weather.evaluate_from_macro(macro_zero_off, p_clean, decoded.climate, {1000.0, 500.0, 1000.0})
+    assert_in_delta s_nw.air_temperature_c, -3.5, 1.0e-5
+    assert_in_delta s_se.air_temperature_c, 22.0, 1.0e-5
+
+    # 冷湿高山全雪高云高霜；暖干荒漠无雪少雨高干旱且大风起沙
+    assert s_nw.snow_share == 1.0
+    assert s_nw.season_frost > 0.9
+    assert s_nw.season_aridity == 0.0
+    assert s_se.snow_share == 0.0
+    assert s_se.season_aridity > 0.9
+    assert s_se.precipitation_mm_per_h < s_nw.precipitation_mm_per_h * 0.1
+    assert_in_delta s_se.cloud_coverage, 0.925 + 0.6 * (0.18 - 0.55), 1.0e-5
+    assert s_se.cloud_coverage < s_nw.cloud_coverage - 0.25
+    assert s_se.dust > 0.1
+
+    # 沿对角线采样 101 点，验证全部连续量平滑无跳变、四季权重和严格为 1、风向跨 355°->0°->5° 不倒扫
+    samples =
+      for step <- 0..100 do
+        u = step / 100.0
+        pos = {-1000.0 + 2000.0 * u, 1500.0 - 1000.0 * u, -1000.0 + 2000.0 * u}
+        Weather.evaluate_from_macro(macro_zero_off, p_clean, decoded.climate, pos)
+      end
+
+    for s <- samples do
+      sum = s.season_spring + s.season_summer + s.season_autumn + s.season_winter
+      assert_in_delta sum, 1.0, 1.0e-9
+      # 矢量风始终位于 [354°, 360°) ∪ [0°, 6°]，绝不倒扫经过 180°
+      assert s.wind_direction_deg >= 354.0 or s.wind_direction_deg <= 6.0
+    end
+
+    for [a, b] <- Enum.chunk_every(samples, 2, 1, :discard) do
+      assert abs(b.air_temperature_c - a.air_temperature_c) < 0.4
+      assert abs(b.cloud_coverage - a.cloud_coverage) < 0.05
+      assert abs(b.season_frost - a.season_frost) < 0.15
+      assert abs(b.season_aridity - a.season_aridity) < 0.15
+    end
+
+    # 信任边界反例：非法递减率、非法网格维数、越界节点数全部拒绝
+    raw = Jason.decode!(json)
+    assert {:error, {:out_of_range_float, "lapse_rate_c_per_m"}} =
+             Weather.validate_config(put_in(raw, ["spatial", "lapse_rate_c_per_m"], -0.001))
+
+    assert {:error, {:out_of_range_pos_float, "vertical_scale"}} =
+             Weather.validate_config(put_in(raw, ["spatial", "vertical_scale"], 0.0))
+
+    assert {:error, {:out_of_range_int, "nx"}} =
+             Weather.validate_config(put_in(raw, ["spatial", "grid", "nx"], 1))
+
+    assert {:error, :invalid_grid_nodes_count} =
+             Weather.validate_config(put_in(raw, ["spatial", "grid", "nodes"], []))
+
+    assert {:error, :invalid_grid_x_bounds} =
+             Weather.validate_config(put_in(raw, ["spatial", "grid", "max_x_m"], -1000.0))
   end
 end

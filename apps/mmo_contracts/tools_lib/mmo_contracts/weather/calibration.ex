@@ -8,6 +8,8 @@ defmodule MmoContracts.Weather.Calibration do
 
   alias MmoContracts.Weather
   alias MmoContracts.Weather.Blake3
+  alias MmoContracts.Weather.Config
+  alias MmoContracts.Weather.RymesMyers
   alias MmoContracts.WorldTime
 
   @month_days [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
@@ -42,40 +44,15 @@ defmodule MmoContracts.Weather.Calibration do
   @spec rnd(number()) :: integer()
   def rnd(x), do: floor(x + 0.5)
 
-  @doc "Rymes–Myers (2001) 单轮三点循环平滑并逐月恢复均值。"
+  @doc "Rymes–Myers (2001) 单轮三点循环平滑并逐月恢复均值（复用 `MmoContracts.Weather.RymesMyers.rm_round/3`）。"
   @spec rm_round([float()], [float()], [pos_integer()]) :: [float()]
-  def rm_round(series, means, lengths \\ @month_days) do
-    t = List.to_tuple(series)
-    n = tuple_size(t)
-
-    smoothed =
-      for d <- 0..(n - 1) do
-        prev = elem(t, Integer.mod(d - 1, n))
-        cur = elem(t, d)
-        nxt = elem(t, Integer.mod(d + 1, n))
-        (prev + cur + nxt) / 3.0
-      end
-
-    {out_rev, []} =
-      Enum.zip(means, lengths)
-      |> Enum.reduce({[], smoothed}, fn {mean, len}, {acc, rest} ->
-        {part, tail} = Enum.split(rest, len)
-        c = mean - Enum.sum(part) / len
-        shifted = Enum.map(part, &(&1 + c))
-        {[shifted | acc], tail}
-      end)
-
-    out_rev |> Enum.reverse() |> List.flatten()
-  end
+  def rm_round(series, means, lengths \\ @month_days),
+    do: RymesMyers.rm_round(series, means, lengths)
 
   @doc "Rymes–Myers (2001) 保均值逐日序列插值，迭代至最大变化 `< 1e-9`。"
   @spec rymes_myers([float()], [pos_integer()]) :: [float()]
   def rymes_myers(means, lengths \\ @month_days) do
-    init =
-      Enum.zip(means, lengths)
-      |> Enum.flat_map(fn {m, len} -> List.duplicate(m * 1.0, len) end)
-
-    rm_loop(init, means, lengths)
+    RymesMyers.compute_series(means, lengths, @rm_tolerance)
   end
 
   @doc "地理去向方位 `β`（北 = 0°、顺时针）→ canonical 去向角 `φ = (β - 90 - ρ) mod 360`。"
@@ -375,7 +352,7 @@ defmodule MmoContracts.Weather.Calibration do
     region = Map.get(export, "region")
 
     cond do
-      schema not in [1, 2] ->
+      schema not in [1, 2, 3] ->
         {:error, {:unsupported_sekai_schema_version, schema}}
 
       not is_list(months) or length(months) != 12 ->
@@ -425,6 +402,8 @@ defmodule MmoContracts.Weather.Calibration do
          {:ok, temps} <- extract_month_numbers(months, "air_temperature_c"),
          {:ok, bearings} <- extract_month_numbers(months, "steering_flow_toward_bearing_deg"),
          {:ok, rhs, rh_warnings} <- extract_relative_humidity(months, rh_avail),
+         {:ok, spatial, grid_warnings} <-
+           build_spatial_section(export, ref_elev, rho, rh_avail, opts),
          daily_speed = rymes_myers(speeds),
          true <- Enum.min(daily_speed) >= 0.0 || {:error, :negative_daily_wind_speed} do
       fogs =
@@ -454,8 +433,10 @@ defmodule MmoContracts.Weather.Calibration do
       params = Keyword.get(opts, :params, Weather.default_params())
       years = Keyword.get(opts, :years, @default_years)
 
+      schema_version = if spatial.enabled or spatial.grid != nil, do: 2, else: 1
+
       raw = %{
-        schema_version: 1,
+        schema_version: schema_version,
         generator_fingerprint: Weather.generator_fingerprint(),
         source: %{
           export_blake3: export_blake3,
@@ -479,6 +460,7 @@ defmodule MmoContracts.Weather.Calibration do
         },
         clock: clock,
         params: params,
+        spatial: spatial,
         climate: %{
           epoch_day_of_year: @epoch_day_of_year,
           precipitation_mm_per_level_hour: @default_k,
@@ -500,11 +482,150 @@ defmodule MmoContracts.Weather.Calibration do
         }
       }
 
-      {:ok, raw, eady_warnings ++ rh_warnings}
+      {:ok, raw, eady_warnings ++ rh_warnings ++ grid_warnings}
     else
       {:error, _} = err -> err
     end
   end
+
+  # ---- Sekai v3 规则空间网格映射（高程去趋势折算至公共参考面 h_ref + 正交矢量风） ----
+
+  defp build_spatial_section(export, ref_elev, rho, rh_avail, opts) do
+    raw_grid = Map.get(export, "spatial_grid")
+    spatial_opt = Keyword.get(opts, :spatial)
+
+    base_spatial =
+      cond do
+        spatial_opt == false ->
+          Config.disabled_spatial()
+
+        is_map(spatial_opt) ->
+          Map.merge(Config.default_spatial(), spatial_opt)
+
+        raw_grid != nil ->
+          Config.default_spatial()
+
+        Keyword.has_key?(opts, :world_reference_y_m) or Keyword.has_key?(opts, :vertical_scale) or
+            Keyword.has_key?(opts, :lapse_rate_c_per_m) ->
+          Config.default_spatial()
+
+        true ->
+          Config.disabled_spatial()
+      end
+      |> maybe_put_spatial(opts, :world_reference_y_m)
+      |> maybe_put_spatial(opts, :vertical_scale)
+      |> maybe_put_spatial(opts, :lapse_rate_c_per_m)
+
+    case raw_grid do
+      nil ->
+        {:ok, base_spatial, []}
+
+      grid_map when is_map(grid_map) ->
+        lapse =
+          case Map.get(grid_map, "lapse_rate_c_per_m") do
+            v when is_number(v) and v >= 0.0 and v <= 0.02 -> v * 1.0
+            _ -> base_spatial.lapse_rate_c_per_m
+          end
+
+        with {:ok, mapped_grid, warnings} <-
+               map_sekai_spatial_grid(grid_map, ref_elev, rho, rh_avail, lapse) do
+          {:ok, %{base_spatial | enabled: true, lapse_rate_c_per_m: lapse, grid: mapped_grid},
+           warnings}
+        end
+
+      _ ->
+        {:error, :invalid_sekai_spatial_grid}
+    end
+  end
+
+  defp maybe_put_spatial(map, opts, key) do
+    case Keyword.fetch(opts, key) do
+      {:ok, val} -> Map.put(map, key, val)
+      :error -> map
+    end
+  end
+
+  defp map_sekai_spatial_grid(grid, ref_elev, rho, rh_avail, lapse_rate) do
+    nx = Map.get(grid, "nx")
+    nz = Map.get(grid, "nz")
+    nodes = Map.get(grid, "nodes")
+
+    with true <- (is_integer(nx) and nx >= 2 and is_integer(nz) and nz >= 2) || {:error, :invalid_grid_dims},
+         {:ok, min_x} <- req_num(grid, "min_x_m"),
+         {:ok, max_x} <- req_num(grid, "max_x_m"),
+         {:ok, min_z} <- req_num(grid, "min_z_m"),
+         {:ok, max_z} <- req_num(grid, "max_z_m"),
+         true <- (is_list(nodes) and length(nodes) == nx * nz) || {:error, :invalid_grid_nodes_count},
+         {:ok, mapped_nodes, warnings} <-
+           map_sekai_grid_nodes(nodes, ref_elev, rho, rh_avail, lapse_rate) do
+      {:ok,
+       %{
+         nx: nx,
+         nz: nz,
+         min_x_m: min_x,
+         max_x_m: max_x,
+         min_z_m: min_z,
+         max_z_m: max_z,
+         nodes: mapped_nodes
+       }, warnings}
+    else
+      {:error, _} = err -> err
+    end
+  end
+
+  defp map_sekai_grid_nodes(nodes, ref_elev, rho, rh_avail, lapse_rate) do
+    nodes
+    |> Enum.with_index()
+    |> Enum.reduce_while({:ok, [], []}, fn {node, idx}, {:ok, acc, warns} ->
+      case map_one_sekai_grid_node(node, ref_elev, rho, rh_avail, lapse_rate) do
+        {:ok, mapped, node_warns} -> {:cont, {:ok, [mapped | acc], node_warns ++ warns}}
+        {:error, reason} -> {:halt, {:error, {:invalid_sekai_grid_node, idx, reason}}}
+      end
+    end)
+    |> case do
+      {:ok, rev_nodes, rev_warns} -> {:ok, Enum.reverse(rev_nodes), Enum.reverse(rev_warns)}
+      err -> err
+    end
+  end
+
+  defp map_one_sekai_grid_node(node, ref_elev, rho, rh_avail, lapse_rate) when is_map(node) do
+    with {:ok, elev} <- req_num(node, "elevation_m"),
+         months when is_list(months) and length(months) == 12 <- Map.get(node, "months"),
+         {:ok, ordered} <- order_and_validate_months(months),
+         {:ok, raw_temps} <- extract_month_numbers(ordered, "air_temperature_c"),
+         {:ok, precips} <- extract_month_numbers(ordered, "precipitation_mm_day"),
+         {:ok, rhs, rh_warns} <- extract_relative_humidity(ordered, rh_avail),
+         {:ok, speeds} <- extract_wind_speeds(ordered),
+         {:ok, bearings} <- extract_month_numbers(ordered, "steering_flow_toward_bearing_deg") do
+      # Liston & Elder (2006) MicroMet §2a：先将节点月均气温折算至公共参考海拔 h_ref，消除与垂向递减的重复计数。
+      elev_shift = lapse_rate * (elev - ref_elev)
+      temps_ref = Enum.map(raw_temps, &clamp(&1 + elev_shift, -100.0, 100.0))
+
+      {uxs, uzs} =
+        Enum.zip(speeds, bearings)
+        |> Enum.map(fn {spd, brg} ->
+          phi = canonical_heading(brg, rho) * :math.pi() / 180.0
+          {spd * :math.cos(phi), spd * :math.sin(phi)}
+        end)
+        |> Enum.unzip()
+
+      {:ok,
+       %{
+         elevation_m: elev,
+         month_temp_ref_c: temps_ref,
+         month_precip_mm_day: Enum.map(precips, &max(&1, 0.0)),
+         month_rh: rhs,
+         month_wind_ux_mps: uxs,
+         month_wind_uz_mps: uzs,
+         month_dtr_c: List.duplicate(@diurnal_range_author_c, 12)
+       }, rh_warns}
+    else
+      {:error, _} = err -> err
+      _ -> {:error, :invalid_grid_node_months}
+    end
+  end
+
+  defp map_one_sekai_grid_node(_, _, _, _, _), do: {:error, :not_a_map}
 
   defp req_num(map, key) do
     case Map.get(map, key) do
@@ -641,16 +762,6 @@ defmodule MmoContracts.Weather.Calibration do
       |> List.to_tuple()
 
     put_in(config, [:climate, :tables], updated_tables)
-  end
-
-  defp rm_loop(t, means, lengths) do
-    u = rm_round(t, means, lengths)
-
-    max_diff =
-      Enum.zip(u, t)
-      |> Enum.reduce(0.0, fn {a, b}, acc -> max(acc, abs(a - b)) end)
-
-    if max_diff < @rm_tolerance, do: u, else: rm_loop(u, means, lengths)
   end
 
   defp delta_angle(a, b), do: fmod_pos(b - a + 180.0, 360.0) - 180.0

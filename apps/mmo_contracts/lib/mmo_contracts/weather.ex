@@ -12,6 +12,7 @@ defmodule MmoContracts.Weather do
 
   import Bitwise
   alias MmoContracts.Weather.Config
+  alias MmoContracts.Weather.RymesMyers
   alias MmoContracts.WorldTime
 
   @generator_fingerprint "p1-semi-markov-7-v1"
@@ -28,6 +29,9 @@ defmodule MmoContracts.Weather do
   @month_mids {15.5, 45.0, 74.5, 105.0, 135.5, 166.0, 196.5, 227.5, 258.0, 288.5, 319.0, 349.5}
   # 365 日平年中 4 月 15 日的年内日下标（31 + 28 + 31 + 14 = 104），与 RealWorldSeasonPhase 对齐。
   @spring_peak_day_365 104.0
+  # 湿日降水量基准阈值（New et al. 2002 §2.3，与 Sekai WET_DAY_THRESHOLD_MM 同源 SSOT），
+  # 用于水平降水倾向比 `(P_local + P0) / (P_ref + P0)` 防零除且保持 P_local == P_ref 恒等于 1。
+  @wet_day_threshold_mm 0.1
 
   @type segment :: %{
           index: non_neg_integer(),
@@ -165,29 +169,37 @@ defmodule MmoContracts.Weather do
     Enum.drop(track, drop)
   end
 
-  @doc "雨雪相态：返回雪占总降水的份额 `[0.0, 1.0]`；先按温差判饱和，带内再除，免疫极小半宽溢出。"
+  @doc "雨雪相态：返回雪占总降水的份额 `[0.0, 1.0]`；采用 `smoothstep` S 型过渡（Jennings et al. 2018），端点导数为零且免疫极小半宽溢出。"
   @spec snow_share(map(), number()) :: float()
   def snow_share(%{snow_threshold_c: threshold, snow_blend_half_width_c: half_width}, air_c) do
     cond do
       air_c <= threshold - half_width -> 1.0
       air_c >= threshold + half_width -> 0.0
-      true -> clamp((threshold + half_width - air_c) / (2.0 * half_width), 0.0, 1.0)
+      true -> smoothstep(threshold + half_width, threshold - half_width, air_c)
     end
   end
 
   @doc """
   由当地气候温湿曲线（`daily_temperature_c` 与 12 月降水）与年内日物理派生视觉四季外观。
-  与 `VoxelWeather.cpp::EvaluateSeasonAppearance` 逐项等价；配置已在信任边界完成校验。
+  配置已在信任边界完成校验；空间海拔降温复用 `evaluate_season_appearance_local/5`。
   """
   @spec evaluate_season_appearance(map(), number()) :: map()
   def evaluate_season_appearance(climate, day_of_year) do
     daily_t = climate.daily_temperature_c
     d = fmod_pos(day_of_year, 365.0)
     t = daily_scalar(daily_t, d)
-    t_min = climate.daily_temp_min_c
-
     t_prev = daily_scalar(daily_t, fmod_pos(d - 20.0, 365.0))
     t_next = daily_scalar(daily_t, fmod_pos(d + 20.0, 365.0))
+    precip = month_interp(climate.month_precip_mm_day, d)
+    evaluate_season_appearance_local(t, t_prev, t_next, climate.daily_temp_min_c, precip)
+  end
+
+  @doc """
+  由局部日气温 `(t, t_prev, t_next)`、局部年最低日均温 `t_min` 与局部日降水 `precip_mm_day`
+  物理派生视觉四季权重（求和严格为 1）、霜冻与干旱度（单站点与空间海拔/多气候带共用唯一公式）。
+  """
+  @spec evaluate_season_appearance_local(float(), float(), float(), float(), float()) :: map()
+  def evaluate_season_appearance_local(t, t_prev, t_next, t_min, precip_mm_day) do
     slope = t_next - t_prev
     warming = smoothstep(-2.0, 2.0, slope)
     spring_trend = smoothstep(0.5, 3.0, slope)
@@ -210,7 +222,7 @@ defmodule MmoContracts.Weather do
         {raw_spring, 1.0 - non_sum, raw_autumn, raw_winter}
       end
 
-    aridity = smoothstep(1.6, 0.3, month_interp(climate.month_precip_mm_day, d))
+    aridity = smoothstep(1.6, 0.3, precip_mm_day)
 
     %{
       season_spring: w_sp,
@@ -248,20 +260,53 @@ defmodule MmoContracts.Weather do
   end
 
   @doc """
-  空间前向气候背景查询接口（D5 预留边界）：按水平坐标 `(x_m, z_m)` 与年内日查背景气候。
-  一期为单站点均值（忽略坐标），未来接入 Sekai V3 区域网格导出时只需替换本函数实现。
+  空间气候背景查询（O(1) 规则网格双线性插值 + 正交矢量风插值 + Rymes–Myers 线性基，无网格时退化为单站点均值）。
+  气温已由导出阶段折算至公共参考海拔 `reference_elevation_m`（Liston & Elder 2006 MicroMet §2a），
+  避免水平插值与垂向海拔递减重复计数。
   """
   @spec sample_climatology(map(), number(), number(), float()) :: map()
-  def sample_climatology(climate, _x_m, _z_m, day_of_year) do
-    %{
-      temperature_c: daily_scalar(climate.daily_temperature_c, day_of_year),
-      diurnal_range_c: daily_scalar(climate.daily_diurnal_range_c, day_of_year),
-      wind_speed_mps: daily_scalar(climate.daily_wind_speed_mps, day_of_year),
-      wind_direction_deg: daily_angle(climate.daily_wind_direction_deg, day_of_year),
-      relative_humidity: month_interp(climate.month_rh, day_of_year),
-      season_appearance: evaluate_season_appearance(climate, day_of_year)
-    }
+  def sample_climatology(climate, x_m, z_m, day_of_year) do
+    d = fmod_pos(day_of_year, 365.0)
+    ref_precip = month_interp(climate.month_precip_mm_day, d)
+    ref_rh = month_interp(climate.month_rh, d)
+    ref_elev = Map.get(climate, :reference_elevation_m, 0.0)
+
+    case get_in(climate, [:spatial, :grid]) do
+      nil ->
+        t = daily_scalar(climate.daily_temperature_c, d)
+        t_prev = daily_scalar(climate.daily_temperature_c, fmod_pos(d - 20.0, 365.0))
+        t_next = daily_scalar(climate.daily_temperature_c, fmod_pos(d + 20.0, 365.0))
+
+        %{
+          temperature_c: t,
+          diurnal_range_c: daily_scalar(climate.daily_diurnal_range_c, d),
+          wind_speed_mps: daily_scalar(climate.daily_wind_speed_mps, d),
+          wind_direction_deg: daily_angle(climate.daily_wind_direction_deg, d),
+          relative_humidity: ref_rh,
+          precipitation_mm_day: ref_precip,
+          ref_precipitation_mm_day: ref_precip,
+          ref_relative_humidity: ref_rh,
+          cell_elevation_m: ref_elev,
+          daily_temp_prev_c: t_prev,
+          daily_temp_next_c: t_next,
+          daily_temp_min_c: climate.daily_temp_min_c,
+          season_appearance:
+            evaluate_season_appearance_local(t, t_prev, t_next, climate.daily_temp_min_c, ref_precip)
+        }
+
+      grid ->
+        sample_grid_climatology(climate, grid, x_m * 1.0, z_m * 1.0, d, ref_precip, ref_rh)
+    end
   end
+
+  @doc "判断配置是否启用了任何空间调制（垂向海拔或水平气候网格），供运行时决定是否开启移动触发推帧。"
+  @spec spatial_active?(map()) :: boolean()
+  def spatial_active?(%{spatial: %{enabled: true} = sp}) do
+    sp.grid != nil or sp.lapse_rate_c_per_m > 0.0 or sp.wind_elevation_gain_per_km > 0.0 or
+      sp.precip_elevation_chi_per_km > 0.0
+  end
+
+  def spatial_active?(_), do: false
 
   @doc """
   单段降水包络等级（`0.0..10.0`），供运行时 `envelope_at` 与离线 `Calibration` 共同调用（唯一事实源，消除重复公式）。
@@ -292,20 +337,11 @@ defmodule MmoContracts.Weather do
   end
 
   @doc """
-  纯函数语义求值：给定配置、已覆盖 `minute` 的段表、天气分钟、位置、昼夜小时与生效微秒，
-  返回 `{sample, meta}`。`sample` 含全部线协议字段及内部 `relative_humidity`；`meta` 含段号与天气型供服务端诊断。
+  纯函数宏观天气学求值（与 3D 位置解耦）：返回 `{macro_endpoint, meta}`，供服务端经 `:pg` 广播，
+  再由各 `Player` 与 `NpcServer` 调用 `evaluate_from_macro/4` 按各自 3D 位置无锁投影。
   """
-  @spec evaluate(
-          map(),
-          map(),
-          map(),
-          track(),
-          float(),
-          {number(), number(), number()},
-          float(),
-          integer()
-        ) :: {map(), map()}
-  def evaluate(clock, params, climate, track, minute, {x_m, _y_m, z_m}, hour, effective_us) do
+  @spec evaluate_macro(map(), map(), map(), track(), float(), float(), integer()) :: {map(), map()}
+  def evaluate_macro(clock, params, climate, track, minute, hour, effective_us) do
     minute_int = floor(minute)
     {prev_seg, seg} = find_segment_pair(track, minute_int)
     env_cur = envelope_at(clock, params, climate, seg, minute, hour)
@@ -329,14 +365,6 @@ defmodule MmoContracts.Weather do
         minute
       )
 
-    bg = sample_climatology(climate, x_m, z_m, doy)
-
-    air_c =
-      bg.temperature_c +
-        0.5 * bg.diurnal_range_c * :math.cos(@two_pi * (hour - params.warmest_hour) / 24.0)
-
-    hemisphere = if climate.anchor_lat_deg >= 0.0, do: 1.0, else: -1.0
-
     meander =
       params.wind_meander_amplitude_deg *
         slow_noise(
@@ -344,11 +372,6 @@ defmodule MmoContracts.Weather do
           minute,
           params.wind_meander_period_hours * 60.0
         )
-
-    wind_dir = fmod_pos(bg.wind_direction_deg + meander + hemisphere * env.wind_offset_deg, 360.0)
-    wind_speed = max(bg.wind_speed_mps * env.wind_speed_factor, 0.0)
-    precip_mm_h = max(env.precipitation * climate.precipitation_mm_per_level_hour, 0.0)
-    snow = snow_share(params, air_c)
 
     month =
       WorldTime.calendar_month(
@@ -360,28 +383,16 @@ defmodule MmoContracts.Weather do
       ) + 1
 
     phase = season_phase(effective_us, clock.calendar_rate, climate.anchor_lat_deg, doy)
-    season = bg.season_appearance
 
-    sample = %{
+    macro = %{
       month: month,
-      air_temperature_c: air_c,
-      precipitation_mm_per_h: precip_mm_h,
-      snow_share: snow,
-      wind_direction_deg: wind_dir,
-      wind_speed_mps: wind_speed,
-      wind_gust_intensity: clamp(env.gust_intensity, 0.0, 1.0),
-      cloud_coverage: clamp(env.cloud_coverage, 0.0, 1.0),
-      fog: clamp(env.fog, 0.0, 1.0),
-      dust: clamp(env.dust, 0.0, 1.0),
-      thunder_lightning: clamp(env.thunder_lightning, 0.0, 1.0),
+      doy: doy,
+      hour: hour,
+      minute: minute,
+      env: env,
+      meander_deg: meander,
       season_phase: phase,
-      season_spring: season.season_spring,
-      season_summer: season.season_summer,
-      season_autumn: season.season_autumn,
-      season_winter: season.season_winter,
-      season_frost: season.season_frost,
-      season_aridity: season.season_aridity,
-      relative_humidity: bg.relative_humidity
+      override_fields: %{}
     }
 
     meta = %{
@@ -392,23 +403,19 @@ defmodule MmoContracts.Weather do
       day_of_year: doy
     }
 
-    {sample, meta}
+    {macro, meta}
   end
 
   @doc """
-  便捷入口：按生效时刻 `effective_us` 与位置自动续算、裁剪段表并求值，返回 `{track, sample, meta}`。
-  - 若请求早于当前缓存段表首段（如时钟回拨），自动从纪元确定性重建段表，绝不静默返回未来错段；
-  - 纪元前求值时 `season_phase` 与天气分钟同步钳位到 `clock.epoch_us`，确保相位与四季权重同源。
+  便捷入口：按生效时刻 `effective_us` 续算、裁剪段表并输出宏观天气学端点 `{track, macro, meta}`。
   """
-  @spec evaluate_at(map(), track(), integer(), {number(), number(), number()}) ::
-          {track(), map(), map()}
-  def evaluate_at(config, track, effective_us, position \\ {0.0, 0.0, 0.0}) do
+  @spec evaluate_macro_at(map(), track(), integer()) :: {track(), map(), map()}
+  def evaluate_macro_at(config, track, effective_us) do
     clock = config.clock
     clamped_us = max(effective_us, clock.epoch_us)
     minute_i = max(WorldTime.weather_minute(clamped_us, clock.epoch_us, clock.weather_rate), 0)
     minute_f = max(WorldTime.weather_minutes(clamped_us, clock.epoch_us, clock.weather_rate), 0.0)
 
-    # 若缓存段表超前于本次查询时刻（如时间回拨），且首段不是纪元第 0 段或超出查询分钟，从头重建确保不缺过渡前段。
     base_track =
       case track do
         [%{index: idx, start_minute: s} | _] when minute_i < s or (idx > 0 and minute_i == s) ->
@@ -419,22 +426,179 @@ defmodule MmoContracts.Weather do
       end
 
     track = base_track |> extend(clock, config.climate, minute_i) |> trim(minute_i)
-
     day_params = %{epoch_us: clock.epoch_us, game0: clock.game0_us, rate: clock.day_rate}
     hour = WorldTime.hour_of_day(effective_us, day_params)
 
-    {sample, meta} =
-      evaluate(
-        clock,
-        config.params,
-        config.climate,
-        track,
-        minute_f,
-        position,
-        hour,
-        clamped_us
-      )
+    {macro, meta} =
+      evaluate_macro(clock, config.params, config.climate, track, minute_f, hour, clamped_us)
 
+    {track, macro, meta}
+  end
+
+  @doc """
+  唯一空间投影入口（Player 与 NPC 100% 同源）：将宏观天气学端点 `macro` 结合局部 3D canonical 位置
+  `{x_m, y_m, z_m}` 投影为满足 Hello 56 线协议域的权威 `WeatherSample`（含内部 `relative_humidity`）。
+  - 垂直海拔：U.S. Standard Atmosphere 1976 递减率 + Liston & Elder (2006) MicroMet 去趋势与次网格地形雨/风修正；
+  - 水平多气候带：规则网格双线性插值 + 矢量风 + RH 云雾沙尘调制；
+  - GM 覆写层：被覆写键直接锁定，仅覆写 `air_temperature_c` 而未覆写 `snow_share` 时自动联动重算相态。
+  """
+  @spec evaluate_from_macro(map(), map(), map(), {number(), number(), number()}) :: map()
+  def evaluate_from_macro(macro, params, climate, {x_m, y_m, z_m}) do
+    bg = sample_climatology(climate, x_m, z_m, macro.doy)
+    env = macro.env
+    hemisphere = if climate.anchor_lat_deg >= 0.0, do: 1.0, else: -1.0
+    diurnal = 0.5 * bg.diurnal_range_c * :math.cos(@two_pi * (macro.hour - params.warmest_hour) / 24.0)
+    spatial = Map.get(climate, :spatial)
+
+    {air_c, season, precip_mm_h, wind_speed, cloud, fog, dust} =
+      if spatial != nil and spatial.enabled do
+        delta_z_local = (y_m * 1.0 - spatial.world_reference_y_m) * spatial.vertical_scale
+        delta_t_elev = spatial.lapse_rate_c_per_m * delta_z_local
+        ref_elev = Map.get(climate, :reference_elevation_m, 0.0)
+        delta_z_sub = delta_z_local - (bg.cell_elevation_m - ref_elev)
+
+        local_air_c = clamp(bg.temperature_c + diurnal - delta_t_elev, -100.0, 100.0)
+
+        local_season =
+          evaluate_season_appearance_local(
+            bg.temperature_c - delta_t_elev,
+            bg.daily_temp_prev_c - delta_t_elev,
+            bg.daily_temp_next_c - delta_t_elev,
+            bg.daily_temp_min_c - delta_t_elev,
+            bg.precipitation_mm_day
+          )
+
+        precip_ratio =
+          clamp(
+            (bg.precipitation_mm_day + @wet_day_threshold_mm) /
+              (bg.ref_precipitation_mm_day + @wet_day_threshold_mm),
+            0.0,
+            4.0
+          )
+
+        # Liston & Elder (2006) MicroMet Eq. 33：次网格地形降水修正，钳位在 [0.5, 2.0] 防发散。
+        chi_dz = clamp(spatial.precip_elevation_chi_per_km * (delta_z_sub / 1000.0), -0.333333, 0.333333)
+        f_oro = clamp((1.0 + chi_dz) / (1.0 - chi_dz), 0.5, 2.0)
+
+        local_precip =
+          clamp(
+            env.precipitation * climate.precipitation_mm_per_level_hour * precip_ratio * f_oro,
+            0.0,
+            10_000.0
+          )
+
+        # 高程风速暴露修正（Stull 1988 / MicroMet §2e）。
+        f_wind = clamp(1.0 + spatial.wind_elevation_gain_per_km * (delta_z_local / 1000.0), 0.7, 1.8)
+        local_wind = clamp(bg.wind_speed_mps * env.wind_speed_factor * f_wind, 0.0, 500.0)
+
+        # Slingo (1987) 相对湿度云量调制；单站点时 rh - ref_rh == 0 严格恒等。
+        local_cloud =
+          clamp(
+            env.cloud_coverage + spatial.cloud_rh_gain * (bg.relative_humidity - bg.ref_relative_humidity),
+            0.0,
+            1.0
+          )
+
+        local_fog =
+          if spatial.grid != nil do
+            fog_ratio =
+              clamp(
+                smoothstep(0.45, 0.75, bg.relative_humidity) /
+                  max(smoothstep(0.45, 0.75, bg.ref_relative_humidity), 0.05),
+                0.0,
+                1.5
+              )
+
+            clamp(env.fog * fog_ratio, 0.0, 1.0)
+          else
+            clamp(env.fog, 0.0, 1.0)
+          end
+
+        # 干旱区风沙起尘（Bagnold 1941 / Marticorena & Bergametti 1995），仅多格干旱区启用。
+        local_dust =
+          if spatial.grid != nil and spatial.dust_aridity_gain > 0.0 do
+            arid_wind_dust =
+              spatial.dust_aridity_gain *
+                smoothstep(0.35, 0.20, bg.relative_humidity) *
+                smoothstep(0.70, 0.95, local_season.season_aridity) *
+                (1.0 - smoothstep(0.0, 0.5, local_precip)) *
+                smoothstep(6.0, 16.0, local_wind)
+
+            clamp(env.dust + arid_wind_dust, 0.0, 1.0)
+          else
+            clamp(env.dust, 0.0, 1.0)
+          end
+
+        {local_air_c, local_season, local_precip, local_wind, local_cloud, local_fog, local_dust}
+      else
+        {
+          clamp(bg.temperature_c + diurnal, -100.0, 100.0),
+          bg.season_appearance,
+          clamp(env.precipitation * climate.precipitation_mm_per_level_hour, 0.0, 10_000.0),
+          clamp(bg.wind_speed_mps * env.wind_speed_factor, 0.0, 500.0),
+          clamp(env.cloud_coverage, 0.0, 1.0),
+          clamp(env.fog, 0.0, 1.0),
+          clamp(env.dust, 0.0, 1.0)
+        }
+      end
+
+    wind_dir = fmod_pos(bg.wind_direction_deg + macro.meander_deg + hemisphere * env.wind_offset_deg, 360.0)
+    snow = snow_share(params, air_c)
+
+    base = %{
+      month: macro.month,
+      air_temperature_c: air_c,
+      precipitation_mm_per_h: precip_mm_h,
+      snow_share: snow,
+      wind_direction_deg: wind_dir,
+      wind_speed_mps: wind_speed,
+      wind_gust_intensity: clamp(env.gust_intensity, 0.0, 1.0),
+      cloud_coverage: cloud,
+      fog: fog,
+      dust: dust,
+      thunder_lightning: clamp(env.thunder_lightning, 0.0, 1.0),
+      season_phase: macro.season_phase,
+      season_spring: season.season_spring,
+      season_summer: season.season_summer,
+      season_autumn: season.season_autumn,
+      season_winter: season.season_winter,
+      season_frost: season.season_frost,
+      season_aridity: season.season_aridity,
+      relative_humidity: bg.relative_humidity
+    }
+
+    apply_macro_overrides(base, Map.get(macro, :override_fields, %{}), params)
+  end
+
+  @doc """
+  纯函数语义求值：给定配置、已覆盖 `minute` 的段表、天气分钟、位置、昼夜小时与生效微秒，
+  返回 `{sample, meta}`。直接复用 `evaluate_macro/7` 与 `evaluate_from_macro/4`（单一事实源）。
+  """
+  @spec evaluate(
+          map(),
+          map(),
+          map(),
+          track(),
+          float(),
+          {number(), number(), number()},
+          float(),
+          integer()
+        ) :: {map(), map()}
+  def evaluate(clock, params, climate, track, minute, position, hour, effective_us) do
+    {macro, meta} = evaluate_macro(clock, params, climate, track, minute, hour, effective_us)
+    {evaluate_from_macro(macro, params, climate, position), meta}
+  end
+
+  @doc """
+  便捷入口：按生效时刻 `effective_us` 与位置自动续算、裁剪段表并求值，返回 `{track, sample, meta}`。
+  - 若请求早于当前缓存段表首段（如时钟回拨），自动从纪元确定性重建段表，绝不静默返回未来错段；
+  - 纪元前求值时 `season_phase` 与天气分钟同步钳位到 `clock.epoch_us`，确保相位与四季权重同源。
+  """
+  @spec evaluate_at(map(), track(), integer(), {number(), number(), number()}) ::
+          {track(), map(), map()}
+  def evaluate_at(config, track, effective_us, position \\ {0.0, 0.0, 0.0}) do
+    {track, macro, meta} = evaluate_macro_at(config, track, effective_us)
+    sample = evaluate_from_macro(macro, config.params, config.climate, position)
     {track, sample, meta}
   end
 
@@ -513,6 +677,121 @@ defmodule MmoContracts.Weather do
       |> min(15)
 
     {step_s, step_s * 2}
+  end
+
+  # ---- 内部空间双线性网格插值与 GM 覆写合成 ----
+
+  defp apply_macro_overrides(sample, overrides, _params) when map_size(overrides) == 0, do: sample
+
+  defp apply_macro_overrides(sample, overrides, params) do
+    merged = Map.merge(sample, overrides)
+
+    # GM 仅覆写气温而未显式指定 snow_share 时，自动按新气温重算雨雪相态，杜绝低温液雨。
+    if Map.has_key?(overrides, :air_temperature_c) and not Map.has_key?(overrides, :snow_share) do
+      %{merged | snow_share: snow_share(params, merged.air_temperature_c)}
+    else
+      merged
+    end
+  end
+
+  defp sample_grid_climatology(climate, grid, x_m, z_m, d, ref_precip, ref_rh) do
+    nx = grid.nx
+    nz = grid.nz
+    gx = clamp((x_m - grid.min_x_m) / (grid.max_x_m - grid.min_x_m), 0.0, 1.0) * (nx - 1)
+    gz = clamp((z_m - grid.min_z_m) / (grid.max_z_m - grid.min_z_m), 0.0, 1.0) * (nz - 1)
+
+    ix0 = min(trunc(gx), nx - 2)
+    iz0 = min(trunc(gz), nz - 2)
+    tx = gx - ix0
+    tz = gz - iz0
+
+    w00 = (1.0 - tx) * (1.0 - tz)
+    w10 = tx * (1.0 - tz)
+    w01 = (1.0 - tx) * tz
+    w11 = tx * tz
+
+    nodes = grid.nodes
+    n00 = elem(nodes, iz0 * nx + ix0)
+    n10 = elem(nodes, iz0 * nx + ix0 + 1)
+    n01 = elem(nodes, (iz0 + 1) * nx + ix0)
+    n11 = elem(nodes, (iz0 + 1) * nx + ix0 + 1)
+
+    elev = bilerp_scalar(n00.elevation_m, n10.elevation_m, n01.elevation_m, n11.elevation_m, w00, w10, w01, w11)
+
+    t_min =
+      bilerp_scalar(
+        n00.daily_temp_min_ref_c,
+        n10.daily_temp_min_ref_c,
+        n01.daily_temp_min_ref_c,
+        n11.daily_temp_min_ref_c,
+        w00,
+        w10,
+        w01,
+        w11
+      )
+
+    m_temp = bilerp_tuple12(n00.month_temp_ref_c, n10.month_temp_ref_c, n01.month_temp_ref_c, n11.month_temp_ref_c, w00, w10, w01, w11)
+    m_dtr = bilerp_tuple12(n00.month_dtr_c, n10.month_dtr_c, n01.month_dtr_c, n11.month_dtr_c, w00, w10, w01, w11)
+    m_precip = bilerp_tuple12(n00.month_precip_mm_day, n10.month_precip_mm_day, n01.month_precip_mm_day, n11.month_precip_mm_day, w00, w10, w01, w11)
+    m_rh = bilerp_tuple12(n00.month_rh, n10.month_rh, n01.month_rh, n11.month_rh, w00, w10, w01, w11)
+    m_ux = bilerp_tuple12(n00.month_wind_ux_mps, n10.month_wind_ux_mps, n01.month_wind_ux_mps, n11.month_wind_ux_mps, w00, w10, w01, w11)
+    m_uz = bilerp_tuple12(n00.month_wind_uz_mps, n10.month_wind_uz_mps, n01.month_wind_uz_mps, n11.month_wind_uz_mps, w00, w10, w01, w11)
+
+    t = RymesMyers.eval_continuous(m_temp, d)
+    t_prev = RymesMyers.eval_continuous(m_temp, fmod_pos(d - 20.0, 365.0))
+    t_next = RymesMyers.eval_continuous(m_temp, fmod_pos(d + 20.0, 365.0))
+    dtr = max(RymesMyers.eval_continuous(m_dtr, d), 0.0)
+    precip = max(month_interp(m_precip, d), 0.0)
+    rh = clamp(month_interp(m_rh, d), 0.0, 1.0)
+
+    # WMO (2018) 矢量风正交分量插值，免疫 0°/360° 环绕跳变。
+    ux = month_interp(m_ux, d)
+    uz = month_interp(m_uz, d)
+    speed = :math.sqrt(ux * ux + uz * uz)
+
+    dir =
+      if speed > 1.0e-9 do
+        fmod_pos(:math.atan2(uz, ux) * 180.0 / :math.pi(), 360.0)
+      else
+        daily_angle(climate.daily_wind_direction_deg, d)
+      end
+
+    %{
+      temperature_c: t,
+      diurnal_range_c: dtr,
+      wind_speed_mps: speed,
+      wind_direction_deg: dir,
+      relative_humidity: rh,
+      precipitation_mm_day: precip,
+      ref_precipitation_mm_day: ref_precip,
+      ref_relative_humidity: ref_rh,
+      cell_elevation_m: elev,
+      daily_temp_prev_c: t_prev,
+      daily_temp_next_c: t_next,
+      daily_temp_min_c: t_min,
+      season_appearance: evaluate_season_appearance_local(t, t_prev, t_next, t_min, precip)
+    }
+  end
+
+  defp bilerp_scalar(v00, v10, v01, v11, w00, w10, w01, w11) do
+    w00 * v00 + w10 * v10 + w01 * v01 + w11 * v11
+  end
+
+  defp bilerp_tuple12(t00, t10, t01, t11, w00, w10, w01, w11) do
+    {
+      w00 * elem(t00, 0) + w10 * elem(t10, 0) + w01 * elem(t01, 0) + w11 * elem(t11, 0),
+      w00 * elem(t00, 1) + w10 * elem(t10, 1) + w01 * elem(t01, 1) + w11 * elem(t11, 1),
+      w00 * elem(t00, 2) + w10 * elem(t10, 2) + w01 * elem(t01, 2) + w11 * elem(t11, 2),
+      w00 * elem(t00, 3) + w10 * elem(t10, 3) + w01 * elem(t01, 3) + w11 * elem(t11, 3),
+      w00 * elem(t00, 4) + w10 * elem(t10, 4) + w01 * elem(t01, 4) + w11 * elem(t11, 4),
+      w00 * elem(t00, 5) + w10 * elem(t10, 5) + w01 * elem(t01, 5) + w11 * elem(t11, 5),
+      w00 * elem(t00, 6) + w10 * elem(t10, 6) + w01 * elem(t01, 6) + w11 * elem(t11, 6),
+      w00 * elem(t00, 7) + w10 * elem(t10, 7) + w01 * elem(t01, 7) + w11 * elem(t11, 7),
+      w00 * elem(t00, 8) + w10 * elem(t10, 8) + w01 * elem(t01, 8) + w11 * elem(t11, 8),
+      w00 * elem(t00, 9) + w10 * elem(t10, 9) + w01 * elem(t01, 9) + w11 * elem(t11, 9),
+      w00 * elem(t00, 10) + w10 * elem(t10, 10) + w01 * elem(t01, 10) + w11 * elem(t11, 10),
+      w00 * elem(t00, 11) + w10 * elem(t10, 11) + w01 * elem(t01, 11) + w11 * elem(t11, 11)
+    }
   end
 
   # ---- 内部段表与求值助手 ----

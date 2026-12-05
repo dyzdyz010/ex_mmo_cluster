@@ -12,6 +12,7 @@ defmodule MmoContracts.Weather.Config do
   import Bitwise
 
   alias MmoContracts.Weather
+  alias MmoContracts.Weather.RymesMyers
 
   @u64_mask 0xFFFFFFFFFFFFFFFF
   @u32_max 4_294_967_295
@@ -21,6 +22,44 @@ defmodule MmoContracts.Weather.Config do
   @day_us 86_400_000_000
   @days_per_year 365
   @regime_count 7
+  @max_grid_dim 65
+  @default_lapse_rate_c_per_m 0.0065
+  @default_wind_elevation_gain_per_km 0.20
+  @default_precip_elevation_chi_per_km 0.20
+  @default_cloud_rh_gain 0.60
+  @default_dust_aridity_gain 0.45
+
+  @doc "默认空间气候参数（U.S. Standard Atmosphere 1976 递减率与 Liston & Elder 2006 MicroMet 参数）。"
+  @spec default_spatial() :: map()
+  def default_spatial do
+    %{
+      enabled: true,
+      world_reference_y_m: 0.0,
+      vertical_scale: 1.0,
+      lapse_rate_c_per_m: @default_lapse_rate_c_per_m,
+      wind_elevation_gain_per_km: @default_wind_elevation_gain_per_km,
+      precip_elevation_chi_per_km: @default_precip_elevation_chi_per_km,
+      cloud_rh_gain: @default_cloud_rh_gain,
+      dust_aridity_gain: @default_dust_aridity_gain,
+      grid: nil
+    }
+  end
+
+  @doc "关闭空间调制时的零偏移配置（用于向下兼容 schema_version = 1 单站点配置）。"
+  @spec disabled_spatial() :: map()
+  def disabled_spatial do
+    %{
+      enabled: false,
+      world_reference_y_m: 0.0,
+      vertical_scale: 1.0,
+      lapse_rate_c_per_m: 0.0,
+      wind_elevation_gain_per_km: 0.0,
+      precip_elevation_chi_per_km: 0.0,
+      cloud_rh_gain: 0.0,
+      dust_aridity_gain: 0.0,
+      grid: nil
+    }
+  end
 
   @doc "从 JSON 字符串加载并一次校验 `weather_climate.json`。"
   @spec from_json(binary()) :: {:ok, map()} | {:error, term()}
@@ -38,11 +77,14 @@ defmodule MmoContracts.Weather.Config do
     end
   end
 
-  @doc "将已校验配置序列化为格式化 JSON。"
+  @doc "将已校验配置序列化为格式化 JSON（启用空间配置或携带网格时输出 schema_version = 2，否则输出 1）。"
   @spec to_json(map()) :: {:ok, binary()} | {:error, term()}
   def to_json(config) when is_map(config) do
-    payload = %{
-      "schema_version" => 1,
+    spatial = Map.get(config, :spatial, disabled_spatial())
+    schema_v = if spatial.enabled or spatial.grid != nil, do: 2, else: 1
+
+    base = %{
+      "schema_version" => schema_v,
       "generator_fingerprint" => config.generator_fingerprint,
       "source" => serialize_source(config.source),
       "region" => serialize_region(config.region),
@@ -50,6 +92,13 @@ defmodule MmoContracts.Weather.Config do
       "params" => serialize_params(config.params),
       "climate" => serialize_climate(config.climate)
     }
+
+    payload =
+      if schema_v == 2 do
+        Map.put(base, "spatial", serialize_spatial(spatial))
+      else
+        base
+      end
 
     Jason.encode(payload, pretty: true)
   end
@@ -62,21 +111,23 @@ defmodule MmoContracts.Weather.Config do
   def validate_config(raw) when is_map(raw) do
     fp = Weather.generator_fingerprint()
 
-    with :ok <- check_schema_version(fetch_any(raw, "schema_version")),
+    with {:ok, schema_v} <- check_schema_version(fetch_any(raw, "schema_version")),
          :ok <- check_generator_fingerprint(fetch_any(raw, "generator_fingerprint"), fp),
          {:ok, source} <- validate_source(fetch_any(raw, "source")),
          {:ok, region} <- validate_region(fetch_any(raw, "region")),
          {:ok, clock} <- validate_clock(fetch_any(raw, "clock")),
          {:ok, params} <- validate_params(fetch_any(raw, "params")),
-         {:ok, climate} <- validate_climate(fetch_any(raw, "climate"), region) do
+         {:ok, spatial} <- validate_spatial(fetch_any(raw, "spatial"), schema_v),
+         {:ok, climate} <- validate_climate(fetch_any(raw, "climate"), region, spatial) do
       {:ok,
        %{
-         schema_version: 1,
+         schema_version: schema_v,
          generator_fingerprint: fp,
          source: source,
          region: region,
          clock: clock,
          params: params,
+         spatial: spatial,
          climate: climate
        }}
     end
@@ -109,7 +160,8 @@ defmodule MmoContracts.Weather.Config do
 
   # ---- 内部校验实现 ----
 
-  defp check_schema_version(1), do: :ok
+  defp check_schema_version(1), do: {:ok, 1}
+  defp check_schema_version(2), do: {:ok, 2}
   defp check_schema_version(v), do: {:error, {:unsupported_schema_version, v}}
 
   defp check_generator_fingerprint(fp, fp), do: :ok
@@ -257,7 +309,128 @@ defmodule MmoContracts.Weather.Config do
 
   defp validate_envelope(_), do: {:error, :invalid_envelope}
 
-  defp validate_climate(cl, region) when is_map(cl) do
+  defp validate_spatial(nil, 1), do: {:ok, disabled_spatial()}
+  defp validate_spatial(nil, 2), do: {:ok, default_spatial()}
+
+  defp validate_spatial(sp, _schema_v) when is_map(sp) do
+    with {:ok, enabled} <- opt_bool(sp, "enabled", true),
+         {:ok, ref_y} <- opt_float(sp, "world_reference_y_m", -10_000.0, 20_000.0, 0.0),
+         {:ok, v_scale} <- opt_pos_float(sp, "vertical_scale", 20.0, 1.0),
+         {:ok, lapse} <-
+           opt_float(sp, "lapse_rate_c_per_m", 0.0, 0.02, @default_lapse_rate_c_per_m),
+         {:ok, wind_gain} <-
+           opt_float(
+             sp,
+             "wind_elevation_gain_per_km",
+             0.0,
+             2.0,
+             @default_wind_elevation_gain_per_km
+           ),
+         {:ok, precip_chi} <-
+           opt_float(
+             sp,
+             "precip_elevation_chi_per_km",
+             0.0,
+             0.5,
+             @default_precip_elevation_chi_per_km
+           ),
+         {:ok, cloud_gain} <- opt_float(sp, "cloud_rh_gain", 0.0, 2.0, @default_cloud_rh_gain),
+         {:ok, dust_gain} <-
+           opt_float(sp, "dust_aridity_gain", 0.0, 1.0, @default_dust_aridity_gain),
+         {:ok, grid} <- validate_spatial_grid(fetch_any(sp, "grid")) do
+      {:ok,
+       %{
+         enabled: enabled,
+         world_reference_y_m: ref_y,
+         vertical_scale: v_scale,
+         lapse_rate_c_per_m: lapse,
+         wind_elevation_gain_per_km: wind_gain,
+         precip_elevation_chi_per_km: precip_chi,
+         cloud_rh_gain: cloud_gain,
+         dust_aridity_gain: dust_gain,
+         grid: grid
+       }}
+    end
+  end
+
+  defp validate_spatial(_, _), do: {:error, :invalid_spatial}
+
+  defp validate_spatial_grid(nil), do: {:ok, nil}
+
+  defp validate_spatial_grid(g) when is_map(g) do
+    with {:ok, nx} <- req_int_range(g, "nx", 2, @max_grid_dim),
+         {:ok, nz} <- req_int_range(g, "nz", 2, @max_grid_dim),
+         {:ok, min_x} <- req_float(g, "min_x_m", -10_000_000.0, 10_000_000.0),
+         {:ok, max_x} <- req_float(g, "max_x_m", -10_000_000.0, 10_000_000.0),
+         true <- max_x > min_x || {:error, :invalid_grid_x_bounds},
+         {:ok, min_z} <- req_float(g, "min_z_m", -10_000_000.0, 10_000_000.0),
+         {:ok, max_z} <- req_float(g, "max_z_m", -10_000_000.0, 10_000_000.0),
+         true <- max_z > min_z || {:error, :invalid_grid_z_bounds},
+         {:ok, nodes} <- validate_grid_nodes(fetch_any(g, "nodes"), nx * nz) do
+      {:ok,
+       %{
+         nx: nx,
+         nz: nz,
+         min_x_m: min_x,
+         max_x_m: max_x,
+         min_z_m: min_z,
+         max_z_m: max_z,
+         nodes: List.to_tuple(nodes)
+       }}
+    else
+      {:error, _} = err -> err
+    end
+  end
+
+  defp validate_spatial_grid(_), do: {:error, :invalid_spatial_grid}
+
+  defp validate_grid_nodes(tuple, expected) when is_tuple(tuple),
+    do: validate_grid_nodes(Tuple.to_list(tuple), expected)
+
+  defp validate_grid_nodes(list, expected) when is_list(list) and length(list) == expected do
+    list
+    |> Enum.with_index()
+    |> Enum.reduce_while({:ok, []}, fn {node, idx}, {:ok, acc} ->
+      case validate_one_grid_node(node) do
+        {:ok, valid} -> {:cont, {:ok, [valid | acc]}}
+        {:error, reason} -> {:halt, {:error, {:invalid_grid_node, idx, reason}}}
+      end
+    end)
+    |> case do
+      {:ok, rev} -> {:ok, Enum.reverse(rev)}
+      err -> err
+    end
+  end
+
+  defp validate_grid_nodes(_, _), do: {:error, :invalid_grid_nodes_count}
+
+  defp validate_one_grid_node(n) when is_map(n) do
+    with {:ok, elev} <- req_float(n, "elevation_m", -12_000.0, 20_000.0),
+         {:ok, t_ref} <- req_float_series(n, "month_temp_ref_c", 12, -100.0, 100.0),
+         {:ok, precip} <- req_float_series(n, "month_precip_mm_day", 12, 0.0, 10_000.0),
+         {:ok, rh} <- req_float_series(n, "month_rh", 12, 0.0, 1.0),
+         {:ok, ux} <- req_float_series(n, "month_wind_ux_mps", 12, -150.0, 150.0),
+         {:ok, uz} <- req_float_series(n, "month_wind_uz_mps", 12, -150.0, 150.0),
+         {:ok, dtr} <- opt_float_series(n, "month_dtr_c", 12, 0.0, 60.0, List.duplicate(10.0, 12)) do
+      t_tuple = List.to_tuple(t_ref)
+
+      {:ok,
+       %{
+         elevation_m: elev,
+         month_temp_ref_c: t_tuple,
+         daily_temp_min_ref_c: RymesMyers.min_daily(t_tuple),
+         month_precip_mm_day: List.to_tuple(precip),
+         month_rh: List.to_tuple(rh),
+         month_wind_ux_mps: List.to_tuple(ux),
+         month_wind_uz_mps: List.to_tuple(uz),
+         month_dtr_c: List.to_tuple(dtr)
+       }}
+    end
+  end
+
+  defp validate_one_grid_node(_), do: {:error, :not_a_map}
+
+  defp validate_climate(cl, region, spatial) when is_map(cl) do
     with {:ok, epoch_doy} <- req_int_range(cl, "epoch_day_of_year", 0, 364),
          {:ok, k} <- req_float(cl, "precipitation_mm_per_level_hour", 1.0e-6, 1_000.0),
          {:ok, cal_years} <- req_pos_int(cl, "calibration_years"),
@@ -275,6 +448,8 @@ defmodule MmoContracts.Weather.Config do
       {:ok,
        %{
          anchor_lat_deg: region.anchor_lat_deg,
+         reference_elevation_m: region.reference_elevation_m,
+         spatial: spatial,
          epoch_day_of_year: epoch_doy,
          precipitation_mm_per_level_hour: k,
          calibration_years: cal_years,
@@ -291,7 +466,7 @@ defmodule MmoContracts.Weather.Config do
     end
   end
 
-  defp validate_climate(_, _), do: {:error, :invalid_climate}
+  defp validate_climate(_, _, _), do: {:error, :invalid_climate}
 
   # 联合校验日均温叠加日较差后仍严格落在客户端线协议允许区间 [-100.0, 100.0] 内，避免运行时自产非法帧。
   defp check_diurnal_temperature_bounds(daily_t, daily_dtr) do
@@ -479,6 +654,37 @@ defmodule MmoContracts.Weather.Config do
     end
   end
 
+  defp opt_bool(map, key, default) do
+    case fetch_any(map, key) do
+      nil -> {:ok, default}
+      v when is_boolean(v) -> {:ok, v}
+      _ -> {:error, {:invalid_bool, key}}
+    end
+  end
+
+  defp opt_float(map, key, lo, hi, default) do
+    case fetch_any(map, key) do
+      nil -> {:ok, default}
+      v when is_number(v) and v >= lo and v <= hi -> {:ok, v * 1.0}
+      _ -> {:error, {:out_of_range_float, key}}
+    end
+  end
+
+  defp opt_pos_float(map, key, hi, default) do
+    case fetch_any(map, key) do
+      nil -> {:ok, default}
+      v when is_number(v) and v > 0 and v <= hi -> {:ok, v * 1.0}
+      _ -> {:error, {:out_of_range_pos_float, key}}
+    end
+  end
+
+  defp opt_float_series(map, key, expected_len, lo, hi, default) do
+    case fetch_any(map, key) do
+      nil -> {:ok, default}
+      _ -> req_float_series(map, key, expected_len, lo, hi)
+    end
+  end
+
   defp req_float_series(map, key, expected_len, lo, hi) do
     raw =
       case fetch_any(map, key) do
@@ -572,6 +778,47 @@ defmodule MmoContracts.Weather.Config do
       "wind_speed_factor" => e.wind_speed_factor,
       "wind_offset_deg" => e.wind_offset_deg,
       "gust_intensity" => e.gust_intensity
+    }
+  end
+
+  defp serialize_spatial(sp) do
+    %{
+      "enabled" => sp.enabled,
+      "world_reference_y_m" => sp.world_reference_y_m,
+      "vertical_scale" => sp.vertical_scale,
+      "lapse_rate_c_per_m" => sp.lapse_rate_c_per_m,
+      "wind_elevation_gain_per_km" => sp.wind_elevation_gain_per_km,
+      "precip_elevation_chi_per_km" => sp.precip_elevation_chi_per_km,
+      "cloud_rh_gain" => sp.cloud_rh_gain,
+      "dust_aridity_gain" => sp.dust_aridity_gain,
+      "grid" => serialize_spatial_grid(sp.grid)
+    }
+  end
+
+  defp serialize_spatial_grid(nil), do: nil
+
+  defp serialize_spatial_grid(g) do
+    %{
+      "nx" => g.nx,
+      "nz" => g.nz,
+      "min_x_m" => g.min_x_m,
+      "max_x_m" => g.max_x_m,
+      "min_z_m" => g.min_z_m,
+      "max_z_m" => g.max_z_m,
+      "nodes" =>
+        g.nodes
+        |> Tuple.to_list()
+        |> Enum.map(fn n ->
+          %{
+            "elevation_m" => n.elevation_m,
+            "month_temp_ref_c" => Tuple.to_list(n.month_temp_ref_c),
+            "month_precip_mm_day" => Tuple.to_list(n.month_precip_mm_day),
+            "month_rh" => Tuple.to_list(n.month_rh),
+            "month_wind_ux_mps" => Tuple.to_list(n.month_wind_ux_mps),
+            "month_wind_uz_mps" => Tuple.to_list(n.month_wind_uz_mps),
+            "month_dtr_c" => Tuple.to_list(n.month_dtr_c)
+          }
+        end)
     }
   end
 

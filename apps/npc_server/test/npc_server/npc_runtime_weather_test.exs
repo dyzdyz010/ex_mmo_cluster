@@ -81,7 +81,11 @@ defmodule NpcServer.NpcRuntimeWeatherTest do
     }
 
     {:ok, config, _report} =
-      Calibration.build_from_export(export, String.duplicate("c", 64), years: 1, k: :auto)
+      Calibration.build_from_export(export, String.duplicate("c", 64),
+        years: 1,
+        k: :auto,
+        world_reference_y_m: 0.0
+      )
 
     config
   end
@@ -187,5 +191,60 @@ defmodule NpcServer.NpcRuntimeWeatherTest do
     assert_receive {:event, {:observation, obs}}, 2_000
     assert obs.weather == nil
     assert is_map(obs.world_time)
+  end
+
+  test "同刻山谷与山顶 NPC 通过只读 ETS 观察到精确海拔递减天气，与 WeatherServer.sample_at 同源" do
+    pg_scope = :"npc_spatial_pg_#{System.unique_integer([:positive])}"
+    ets_table = :"npc_spatial_ets_#{System.unique_integer([:positive])}"
+    start_supervised!(%{id: pg_scope, start: {:pg, :start_link, [pg_scope]}})
+    :ok = WeatherServer.ensure_table(ets_table)
+    on_exit(fn -> if :ets.whereis(ets_table) != :undefined, do: :ets.delete(ets_table) end)
+
+    t_us = WorldTime.params().epoch_us + 3_600_000_000
+    clock_ref = :atomics.new(1, signed: true)
+    :atomics.put(clock_ref, 1, t_us)
+
+    _weather_pid =
+      start_supervised!(
+        {WeatherServer,
+         name: nil,
+         config: sample_weather_config(),
+         pg_scope: pg_scope,
+         ets_table: ets_table,
+         now_us_fn: fn -> :atomics.get(clock_ref, 1) end,
+         auto_tick: false}
+      )
+
+    runtime =
+      NpcServer.Runtime.init(
+        {Spy,
+         %{
+           owner: self(),
+           weather_ref: ets_table,
+           now_us_fn: fn -> :atomics.get(clock_ref, 1) end
+         }}
+      )
+
+    NpcServer.Runtime.handle_event(
+      {:observation, %{self: %{entity_id: 10, tick: 1, position: {0.0, 0.0, 0.0}}}},
+      runtime
+    )
+
+    assert_receive {:event, {:observation, obs_valley}}, 2_000
+
+    NpcServer.Runtime.handle_event(
+      {:observation, %{self: %{entity_id: 11, tick: 1, position: {0.0, 1000.0, 0.0}}}},
+      runtime
+    )
+
+    assert_receive {:event, {:observation, obs_summit}}, 2_000
+
+    assert_in_delta obs_valley.weather.air_temperature_c - obs_summit.weather.air_temperature_c,
+                    6.5,
+                    1.0e-6
+
+    {:ok, ref_summit} = WeatherServer.sample_at(ets_table, {0.0, 1000.0, 0.0}, t_us)
+    assert_in_delta obs_summit.weather.air_temperature_c, ref_summit.air_temperature_c, 1.0e-9
+    assert_in_delta obs_summit.weather.snow_share, ref_summit.snow_share, 1.0e-9
   end
 end

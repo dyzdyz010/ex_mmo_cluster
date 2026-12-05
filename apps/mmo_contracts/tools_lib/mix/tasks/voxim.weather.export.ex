@@ -14,6 +14,10 @@ defmodule Mix.Tasks.Voxim.Weather.Export do
         [--auto-k | --k 0.6147900472889447]
         [--years 200]
         [--calendar-rate 1]
+        [--world-ref-y 0.0]
+        [--vertical-scale 1.0]
+        [--lapse-rate 0.0065]
+        [--no-spatial]
         [--no-verify-filename]
   """
 
@@ -31,6 +35,10 @@ defmodule Mix.Tasks.Voxim.Weather.Export do
           auto_k: :boolean,
           years: :integer,
           calendar_rate: :integer,
+          world_ref_y: :float,
+          vertical_scale: :float,
+          lapse_rate: :float,
+          spatial: :boolean,
           verify_filename: :boolean
         ]
       )
@@ -50,6 +58,10 @@ defmodule Mix.Tasks.Voxim.Weather.Export do
       |> maybe_put(:k, if(opts[:auto_k], do: :auto, else: opts[:k]))
       |> maybe_put(:years, opts[:years])
       |> maybe_put(:calendar_rate, opts[:calendar_rate])
+      |> maybe_put(:world_reference_y_m, opts[:world_ref_y])
+      |> maybe_put(:vertical_scale, opts[:vertical_scale])
+      |> maybe_put(:lapse_rate_c_per_m, opts[:lapse_rate])
+      |> maybe_put(:spatial, opts[:spatial])
       |> maybe_put(:verify_filename, opts[:verify_filename])
 
     case Calibration.build_from_file(input_path, cal_opts) do
