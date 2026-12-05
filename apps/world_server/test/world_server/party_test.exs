@@ -318,5 +318,47 @@ defmodule WorldServer.PartyTest do
       _ = :sys.get_state(session)
       assert %{} == Session.lookup_owners(session, [8801])
     end
+
+    test "online_human_count/1 无锁只计真人玩家，排除 NPC，离场后归零" do
+      table = :"test_online_humans_#{System.unique_integer([:positive])}"
+      session = start_supervised!({Session, online_table: table})
+      parent = self()
+
+      spawn_claim = fn cid, kind ->
+        spawn(fn ->
+          {_id, {:ok, _p}} =
+            Session.claim(
+              session,
+              FakeScene,
+              %{scene_id: 1, scene_epoch: 1, scene_ref: :fake_scene},
+              %{id: cid, name: "c#{cid}", kind: kind}
+            )
+
+          send(parent, {:claimed, cid})
+
+          receive do
+            :stop -> :ok
+          end
+        end)
+      end
+
+      assert Session.online_human_count(table) == 0
+
+      npc_pid = spawn_claim.(9001, "npc")
+      assert_receive {:claimed, 9001}, 2_000
+      assert Session.online_human_count(table) == 0
+
+      player_pid = spawn_claim.(9002, "player")
+      assert_receive {:claimed, 9002}, 2_000
+      assert Session.online_human_count(table) == 1
+
+      send(player_pid, :stop)
+      ref = Process.monitor(player_pid)
+      assert_receive {:DOWN, ^ref, :process, ^player_pid, :normal}, 2_000
+      _ = :sys.get_state(session)
+      assert Session.online_human_count(table) == 0
+
+      send(npc_pid, :stop)
+    end
   end
 end

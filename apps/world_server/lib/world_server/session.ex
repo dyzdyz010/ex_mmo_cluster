@@ -51,6 +51,14 @@ defmodule WorldServer.Session do
     ArgumentError -> nil
   end
 
+  @doc "无锁只读查询当前在线真人玩家数量（直读 ETS，排除 NPC）；表不存在返回 0。"
+  @spec online_human_count(atom() | :ets.tid()) :: non_neg_integer()
+  def online_human_count(table \\ @online_table) do
+    :ets.select_count(table, [{{:_, %{kind: :player}}, [], [true]}])
+  rescue
+    ArgumentError -> 0
+  end
+
   @doc "启动唯一会话登记处；生产由 WorldServer 监督，测试可使用独立名字。"
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
@@ -430,6 +438,7 @@ defmodule WorldServer.Session do
                 old: old,
                 fresh: fresh,
                 scene: owner.scene,
+                character_kind: Map.get(owner, :character_kind, :player),
                 player: if(prepared, do: prepared.player, else: nil),
                 route: route,
                 from: from,
@@ -597,6 +606,7 @@ defmodule WorldServer.Session do
         pid: req.pid,
         identity: identity,
         scene: req.scene,
+        character_kind: normalize_character_kind(req.character),
         route: req.route,
         previous: previous,
         evict_list: evict_list,
@@ -649,6 +659,7 @@ defmodule WorldServer.Session do
       identity: claim.identity,
       monitor: Process.monitor(claim.pid),
       scene: claim.scene,
+      character_kind: Map.get(claim, :character_kind, :player),
       scene_ref: claim.route.scene_ref
     }
   end
@@ -659,9 +670,13 @@ defmodule WorldServer.Session do
       player: commit.player,
       identity: commit.fresh,
       scene: commit.scene,
+      character_kind: Map.get(commit, :character_kind, :player),
       scene_ref: commit.route.scene_ref
     }
   end
+
+  defp normalize_character_kind(%{kind: kind}) when kind in ["npc", :npc], do: :npc
+  defp normalize_character_kind(_), do: :player
 
   defp collect_evict_targets(state, cid, previous) do
     pending = for {_, c} <- state.pending_commits, c.cid == cid, do: commit_target(c)
@@ -890,7 +905,13 @@ defmodule WorldServer.Session do
     if state.online_table != nil do
       :ets.insert(
         state.online_table,
-        {cid, %{pid: owner.pid, identity: owner.identity, scene: owner.scene}}
+        {cid,
+         %{
+           pid: owner.pid,
+           identity: owner.identity,
+           scene: owner.scene,
+           kind: Map.get(owner, :character_kind, :player)
+         }}
       )
     end
 

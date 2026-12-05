@@ -88,6 +88,9 @@ defmodule NpcServer.Brain.MindCore do
     outer_retry_ref: nil,
     outer_retry_token: 0,
     outer_billing_paused?: false,
+    unattended_pace_until_ms: nil,
+    unattended_pace_ref: nil,
+    unattended_pace_token: 0,
     plan_empty_settled_sig: nil,
     idle_gap_settled_sig: nil,
     stuck_blocked_keys: MapSet.new(),
@@ -194,7 +197,8 @@ defmodule NpcServer.Brain.MindCore do
       paused_observation_lost: state.paused_observation_lost,
       next_timer: state.timer_target,
       outer_failures: state.outer_failures,
-      outer_backoff_ms: remaining_outer_backoff_ms(state)
+      outer_backoff_ms: remaining_outer_backoff_ms(state),
+      unattended_pace_ms: remaining_unattended_pace_ms(state)
     }
   end
 
@@ -212,7 +216,11 @@ defmodule NpcServer.Brain.MindCore do
         paused_observation_lost: false
     }
 
-    state = maybe_tick_sleep(state, now)
+    state =
+      state
+      |> maybe_tick_sleep(now)
+      |> maybe_resume_unattended_pace()
+
     pump(state)
   end
 
@@ -654,6 +662,7 @@ defmodule NpcServer.Brain.MindCore do
           }
           |> maybe_clear_stuck_gate_on_review(trigger_reason)
           |> maybe_record_stuck_blocking_key(record_stuck_key?, blocking_key)
+          |> maybe_enter_unattended_pace(trigger_reason)
           |> persist_if_changed()
 
         dispatch_and_pump(state, actions)
@@ -778,6 +787,14 @@ defmodule NpcServer.Brain.MindCore do
         %__MODULE__{outer_retry_token: token} = state
       ) do
     state = %{state | outer_retry_ref: nil, outer_backoff_until_ms: nil}
+    pump(state)
+  end
+
+  def handle_event(
+        {:mind_core_timer, {:unattended_pace, token}},
+        %__MODULE__{unattended_pace_token: token} = state
+      ) do
+    state = %{state | unattended_pace_ref: nil, unattended_pace_until_ms: nil}
     pump(state)
   end
 
@@ -2979,6 +2996,111 @@ defmodule NpcServer.Brain.MindCore do
 
   defp in_outer_backoff?(state), do: remaining_outer_backoff_ms(state) != nil
 
+  # 无人在线慢建设节拍：当配置了冷却时间且全服在线真人玩家数为 0 时，两次自发表思考之间保持冷却间隔；
+  # 一旦有真人玩家上线，下一帧观察立即清零冷却并恢复全速；已排队的物理动作与玩家对话不受影响。
+  defp unattended_outer_cooldown_ms(profile) when is_map(profile) do
+    case Map.get(profile, :unattended_outer_cooldown_ms) do
+      ms when is_integer(ms) and ms > 0 -> ms
+      _ -> positive_int_env("NPC_UNATTENDED_OUTER_COOLDOWN_MS", 0)
+    end
+  end
+
+  defp unattended_outer_cooldown_ms(_), do: 0
+
+  defp human_online_count(profile) when is_map(profile) do
+    case Map.get(profile, :human_online_fn) do
+      fun when is_function(fun, 0) -> fun.()
+      _ -> WorldServer.Session.online_human_count()
+    end
+  end
+
+  defp human_online_count(_), do: WorldServer.Session.online_human_count()
+
+  defp maybe_enter_unattended_pace(state, trigger_reason) do
+    cooldown_ms = unattended_outer_cooldown_ms(state.profile)
+
+    cond do
+      cooldown_ms <= 0 ->
+        state
+
+      not DeepSeek.spontaneous_outer_trigger?(trigger_reason) ->
+        state
+
+      human_online_count(state.profile) > 0 ->
+        clear_unattended_pace(state)
+
+      true ->
+        if state.unattended_pace_ref, do: Process.cancel_timer(state.unattended_pace_ref)
+        until_ms = System.monotonic_time(:millisecond) + cooldown_ms
+        token = state.unattended_pace_token + 1
+
+        ref =
+          Process.send_after(
+            state.owner,
+            {:mind_core_timer, {:unattended_pace, token}},
+            cooldown_ms
+          )
+
+        Logger.info(
+          "npc_mind_core_unattended_pace cid=#{inspect(state.cid)} trigger=#{inspect(trigger_reason)} cooldown_ms=#{cooldown_ms}"
+        )
+
+        %{
+          state
+          | unattended_pace_until_ms: until_ms,
+            unattended_pace_ref: ref,
+            unattended_pace_token: token
+        }
+    end
+  end
+
+  defp maybe_resume_unattended_pace(%{unattended_pace_until_ms: nil} = state), do: state
+
+  defp maybe_resume_unattended_pace(state) do
+    humans = human_online_count(state.profile)
+
+    if humans > 0 do
+      Logger.info(
+        "npc_mind_core_unattended_pace_resumed cid=#{inspect(state.cid)} humans=#{humans}"
+      )
+
+      clear_unattended_pace(state)
+    else
+      state
+    end
+  end
+
+  defp clear_unattended_pace(state) do
+    if state.unattended_pace_ref, do: Process.cancel_timer(state.unattended_pace_ref)
+    %{state | unattended_pace_until_ms: nil, unattended_pace_ref: nil}
+  end
+
+  defp remaining_unattended_pace_ms(%{unattended_pace_until_ms: nil}), do: nil
+
+  defp remaining_unattended_pace_ms(%{unattended_pace_until_ms: until_ms, profile: profile}) do
+    if human_online_count(profile) > 0 do
+      nil
+    else
+      rem_ms = until_ms - System.monotonic_time(:millisecond)
+      if rem_ms > 0, do: rem_ms, else: nil
+    end
+  end
+
+  defp in_unattended_pace?(state), do: remaining_unattended_pace_ms(state) != nil
+
+  defp positive_int_env(name, default) do
+    case System.get_env(name) do
+      raw when is_binary(raw) ->
+        case Integer.parse(String.trim(raw)) do
+          {n, ""} when n > 0 -> n
+          _ -> default
+        end
+
+      _ ->
+        default
+    end
+  end
+
   # ---------------------------------------------------------------- 长期记忆（Hindsight）后台写入与按处境召回
 
   defp recall_for_thinking(profile, cid, store, obs, opts) do
@@ -3135,13 +3257,22 @@ defmodule NpcServer.Brain.MindCore do
                 state
 
               {episodes, next_fc, next_dc} ->
-                batch_min = Map.get(state.profile, :retain_batch_min, @default_retain_batch_min)
+                batch_min =
+                  Map.get(
+                    state.profile,
+                    :retain_batch_min,
+                    positive_int_env("NPC_RETAIN_BATCH_MIN", @default_retain_batch_min)
+                  )
 
                 batch_chars =
                   Map.get(state.profile, :retain_batch_chars, @default_retain_batch_chars)
 
                 debounce_ms =
-                  Map.get(state.profile, :retain_debounce_ms, @default_retain_debounce_ms)
+                  Map.get(
+                    state.profile,
+                    :retain_debounce_ms,
+                    positive_int_env("NPC_RETAIN_DEBOUNCE_MS", @default_retain_debounce_ms)
+                  )
 
                 total_chars =
                   Enum.reduce(episodes, 0, fn ep, acc -> acc + byte_size(ep["text"] || "") end)
@@ -3283,7 +3414,7 @@ defmodule NpcServer.Brain.MindCore do
       observe: obs,
       running_frame_id: state.executor && state.executor.frame_id,
       at_step_boundary?: state.executor == nil or state.executor.step_done,
-      outer_blocked?: in_outer_backoff?(state),
+      outer_blocked?: in_outer_backoff?(state) or in_unattended_pace?(state),
       plan_empty_suppressed?: plan_empty_suppressed?(state),
       idle_gap_suppressed?: idle_gap_suppressed?(state),
       stuck_suppressed_fn: fn sr ->
