@@ -74,6 +74,9 @@ defmodule SceneServer.Movement.ToolActionTest do
       tool_action: nil,
       action: nil,
       tick: 40,
+      # Scene 启动 Player 时恒给 scene，Player.init 恒设 embedded（1a/1b，20d45431 起 actor_context 读二者）；夹具补上同一字段。
+      scene: self(),
+      embedded: false,
       scene_id: 1,
       scene_epoch: 2,
       updates: %{transaction_seq: 0, revision: 1},

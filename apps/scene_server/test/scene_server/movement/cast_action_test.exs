@@ -40,6 +40,9 @@ defmodule SceneServer.Movement.CastActionTest do
       movement_scales: [{0, 1.0, 1.0}],
       action: nil,
       action_seq: 0,
+      # Scene 启动 Player 时恒给 scene，Player.init 恒设 embedded（1a/1b，20d45431 起 actor_context 读二者）；夹具补上同一字段。
+      scene: self(),
+      embedded: false,
       spell_requests: %{},
       # Player.init 恒设生命代次（player.ex init），actor_context 读它；夹具补上同一字段。
       life_generation: 1,

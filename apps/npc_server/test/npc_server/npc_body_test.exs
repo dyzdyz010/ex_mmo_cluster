@@ -39,6 +39,9 @@ defmodule NpcServer.NpcBodyTest do
 
     def handle_call({:adopt_liquid, _regions}, _, snapshot), do: {:reply, :ok, snapshot}
 
+    # Body 入场即异步预取余额（4d35ff35，`World.material_balances/2`，回 `[%{material:, balance:}]`）；平地夹具里 NPC 没有材料。
+    def handle_call({:material_balances, _cid}, _, snapshot), do: {:reply, [], snapshot}
+
     def handle_call({:material_snapshot, _characters, cells}, _, snapshot) do
       occupancy =
         for {x, y, z} <- cells,
