@@ -596,6 +596,16 @@ defmodule NpcServer.MindCore.Formats do
         say_params
       ),
       tool_def(
+        "party_say",
+        "Send one line in my party chat channel right now (reaches all teammates at any distance, no need to walk over). " <>
+          "Leave target_id null to post a quiet status update without interrupting teammates; set target_id to a teammate's cid only when you want a direct reply.",
+        strict_obj(%{
+          "text" => %{"type" => "string"},
+          "target_id" => %{"type" => ["integer", "null"]},
+          "conversation_id" => %{"type" => ["integer", "null"]}
+        })
+      ),
+      tool_def(
         "note_region",
         "Note a named column region by two opposite corners (x0 <= x1, z0 <= z1).",
         strict_obj(%{

@@ -308,11 +308,11 @@ ORT 会话应有嵌入的 `model.onnx` 与 flashrank 的 `flashrank-MiniLM-L-12-
 
 ## 青岚 NPC 登记包
 
-`npc/qinglan/` 包含青岚首批 3 位常驻 NPC（石砚、柳莺、林眺）的登记包：
+`npc/qinglan/` 包含青岚首批常驻创世拓荒 NPC 的登记包：
 
-- **现行 MindCore 登记包（推荐，2026-12-04）**：
-  - `residents_mind_core.json`：Scene 1 西门地台（复用 E8 核定出生点与地标坐标），以 `brain: "mind_core"` 登记三人共用的 `tools` / `groups` / `skills` / `designs`（石阶 `324e53ee…`）与 `known`，以及各人的 `who` / `persona` / `roles` / 初始 `concerns`；
-  - `register_mind_core.exs`：经 release `rpc` 逐人调 `NpcServer.Registry.put/2`（`brain: "mind_core"`）并幂等发布 `designs` 中的预制体定义，输出 `npc_qinglan_mind_core_register` / `npc_qinglan_mind_core_publish` 审计行：
+- **现行 MindCore 创世拓荒登记包（推荐，2026-12-05）**：
+  - `residents_mind_core.json`：Scene 1 西门台地 4 人拓荒小队（石砚：营造总工；岳衡：整地与路政官，带 `genesis: true`；柳莺：营地司务与迎新官、队长；林眺：勘测与守望者），附持久化队伍 `party`（`slug: "qinglan_pioneers"`，跨距离 `party_say` 队内协作）与 `genesis_supply`（全部非相态生产材料各 `1_000_000_000_000` 单位，免去荒野采料卡顿）；
+  - `register_mind_core.exs`：经 release `rpc` 幂等完成 5 步：核对/发布 `designs` 预制体 → 逐人调 `NpcServer.Registry.put/2`（`brain: "mind_core"`）→ 调 `VoxelRegion.World.material_supply/4` 幂等补齐丰裕材料 → 调 `WorldServer.Party.ensure_party/5` 编入队伍，输出 `npc_qinglan_mind_core_{register,publish,supply,party}` 审计行：
     ```sh
     bin/voxim_server rpc 'Code.eval_string(File.read!("/srv/voxim/npc/qinglan/register_mind_core.exs"), residents_file: "/srv/voxim/npc/qinglan/residents_mind_core.json")'
     ```

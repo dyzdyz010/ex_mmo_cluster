@@ -90,7 +90,10 @@ defmodule NpcServer.MindCore.Accept do
         accept_retire_experience(store, args, norm_now)
 
       {:outer, "say"} ->
-        accept_say(store, args, norm_now)
+        accept_say(store, args, norm_now, :nearby)
+
+      {:outer, "party_say"} ->
+        accept_say(store, args, norm_now, :party)
 
       {:outer, "note_region"} ->
         accept_note_region(store, args, norm_now)
@@ -123,6 +126,7 @@ defmodule NpcServer.MindCore.Accept do
              "close_plan_item",
              "write_experience",
              "say",
+             "party_say",
              "note_region",
              "note_source",
              "add_command",
@@ -268,7 +272,7 @@ defmodule NpcServer.MindCore.Accept do
     end
   end
 
-  defp accept_say(store, args, now) do
+  defp accept_say(store, args, now, channel) do
     text = Map.get(args, "text")
     target_id = Map.get(args, "target_id")
     conversation_id = Map.get(args, "conversation_id")
@@ -284,7 +288,12 @@ defmodule NpcServer.MindCore.Accept do
         {:error, [:invalid_conversation_id]}
 
       true ->
-        data = %{"target_id" => target_id, "conversation_id" => conversation_id}
+        data =
+          %{
+            "target_id" => target_id,
+            "conversation_id" => conversation_id,
+            "channel" => Atom.to_string(channel)
+          }
 
         case Store.commit(store, :outer, :append_fact, %{
                kind: :said,
@@ -294,7 +303,13 @@ defmodule NpcServer.MindCore.Accept do
              }) do
           {:ok, new_store} ->
             action =
-              {:say_action, %{text: text, target_id: target_id, conversation_id: conversation_id}}
+              {:say_action,
+               %{
+                 channel: channel,
+                 text: text,
+                 target_id: target_id,
+                 conversation_id: conversation_id
+               }}
 
             {:ok, new_store, %{ok: true, action: action, at: now}}
 

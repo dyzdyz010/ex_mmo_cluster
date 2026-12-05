@@ -31,6 +31,7 @@ defmodule NpcServer.MindCore.DeepSeek do
                    "write_experience",
                    "retire_experience",
                    "say",
+                   "party_say",
                    "note_region",
                    "note_source",
                    "add_command",

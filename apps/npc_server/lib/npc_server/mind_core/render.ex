@@ -254,6 +254,7 @@ defmodule NpcServer.MindCore.Render do
     hits = get_field(observe, :recent_hits, []) || []
     dialogue = get_field(observe, :dialogue) || get_field(observe, :heard) || []
     people = normalize_people(observe)
+    party = get_field(observe, :party)
     balances = normalize_nonzero_balances(observe)
     rest_line = render_rest_status_line(store, now)
 
@@ -261,6 +262,7 @@ defmodule NpcServer.MindCore.Render do
       ["- Time: #{format_time_with_period(now)}"]
       |> maybe_add(rest_line != nil, rest_line)
       |> maybe_add(pos != nil, "- Position (x, z, y): #{format_position_xzy(pos)}")
+      |> Kernel.++(render_party_lines(party))
       |> Kernel.++(render_body_state_lines(body_state))
       |> Kernel.++(render_caster_lines(caster))
       |> Kernel.++(render_recent_hits_lines(hits))
@@ -399,8 +401,11 @@ defmodule NpcServer.MindCore.Render do
         conv = get_field(m, :conversation_id, 0)
         turn = get_field(m, :turn)
         turn_str = if is_integer(turn), do: ", turn=#{turn}", else: ""
+        channel = get_field(m, :channel)
+        chan_str = if channel in [:party, "party"], do: "[party] ", else: ""
         text = get_field(m, :text, "")
-        "  * #{sname} (speaker_id=#{sid}, conversation_id=#{conv}#{turn_str}): \"#{text}\""
+
+        "  * #{chan_str}#{sname} (speaker_id=#{sid}, conversation_id=#{conv}#{turn_str}): \"#{text}\""
       end)
 
     ["- Recent dialogue / heard:"] ++ lines
@@ -421,17 +426,80 @@ defmodule NpcServer.MindCore.Render do
     ["- People nearby:"] ++ lines
   end
 
-  defp render_balances_lines([]), do: ["- Balances: (empty)"]
+  defp render_party_lines(nil), do: []
 
-  defp render_balances_lines(balances) do
-    desc =
-      Enum.map_join(balances, ", ", fn {mat, bal, cost} ->
-        if is_integer(cost) and cost > 0,
-          do: "mat##{mat}=#{bal} (cost #{cost})",
-          else: "mat##{mat}=#{bal}"
+  defp render_party_lines(party) when is_map(party) do
+    name = get_field(party, :name, "party")
+    pid = get_field(party, :id)
+    members = get_field(party, :members, []) || []
+
+    member_desc =
+      Enum.map_join(members, ", ", fn m ->
+        cid = get_field(m, :cid, "?")
+        mname = get_field(m, :name) || "actor #{cid}"
+        role = get_field(m, :role)
+        tag = if role in [:leader, "leader"], do: " [leader]", else: ""
+        "#{mname}##{cid}#{tag}"
       end)
 
-    ["- Balances: #{desc}"]
+    id_str = if pid != nil, do: "id=#{pid}; ", else: ""
+
+    [
+      "- Party: #{name} (#{id_str}members: #{member_desc}; use party_say to talk across any distance)"
+    ]
+  end
+
+  defp render_party_lines(_), do: []
+
+  defp render_balances_lines([]), do: ["- Balances: (empty)"]
+
+  # 创世丰裕供给（>12 种非零材料且存在 >=1000 整格余额）时折叠丰裕项，避免 80+ 材料撑大每次 Prompt；
+  # 普通角色（<=12 种）或低余量材料保持逐项精确展开，100% 兼容既有渲染契约。
+  defp render_balances_lines(balances) when length(balances) > 12 do
+    {abundant, normal} = Enum.split_with(balances, &abundant_balance?/1)
+
+    if abundant == [] do
+      render_balances_verbatim(balances)
+    else
+      sample_ids =
+        abundant
+        |> Enum.take(6)
+        |> Enum.map_join(", ", fn {mat, _, _} -> "mat##{mat}" end)
+
+      more = if length(abundant) > 6, do: ", ...", else: ""
+
+      summary =
+        "abundant genesis supply (>=1000 full blocks each, no gathering needed) for #{length(abundant)} materials (#{sample_ids}#{more})"
+
+      case normal do
+        [] ->
+          ["- Balances: #{summary}"]
+
+        rest ->
+          rest_desc = format_balances_verbatim(rest)
+          ["- Balances: #{summary}; other: #{rest_desc}"]
+      end
+    end
+  end
+
+  defp render_balances_lines(balances), do: render_balances_verbatim(balances)
+
+  defp abundant_balance?({_mat, bal, cost}) when is_integer(bal) do
+    unit = if is_integer(cost) and cost > 0, do: cost, else: 16_777_216
+    bal >= unit * 1_000
+  end
+
+  defp abundant_balance?(_), do: false
+
+  defp render_balances_verbatim(balances),
+    do: ["- Balances: #{format_balances_verbatim(balances)}"]
+
+  defp format_balances_verbatim(balances) do
+    Enum.map_join(balances, ", ", fn {mat, bal, cost} ->
+      if is_integer(cost) and cost > 0,
+        do: "mat##{mat}=#{bal} (cost #{cost})",
+        else: "mat##{mat}=#{bal}"
+    end)
   end
 
   defp render_known_place(%Store{boot: %{known: known}}) when is_binary(known) and known != "" do

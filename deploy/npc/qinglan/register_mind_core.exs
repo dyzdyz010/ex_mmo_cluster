@@ -1,25 +1,27 @@
-# 青岚 MindCore 首批 3 位 NPC 登记脚本：运维经 release rpc 执行（核对、命令与停用见 deploy/README.md“青岚 NPC 登记包”）。
+# 青岚 MindCore 创世拓荒队登记脚本：运维经 release rpc 执行（核对、命令与停用见 deploy/README.md“青岚 NPC 登记包”）。
 #
 #   bin/voxim_server rpc 'Code.eval_string(File.read!("<dir>/register_mind_core.exs"), residents_file: "<dir>/residents_mind_core.json")'
 #
 # `residents_file` 是同目录 `residents_mind_core.json` 在 release 节点上的路径。
 # 登记参数的权威定义在 `NpcServer.Registry`（`brain("mind_core", _)`）；本脚本不复制业务校验，
-# 仅把 JSON 数据拼装成 `Registry.put/2` 入参并按与 `register.exs` 一致的幂等顺序发布 `designs` 中的预制体定义：
-#   0. 登记任何人之前，先读 `VoxelRegion.World.published_prefab_metadata/1` 核对 `designs` 中每项定义：
-#      - 尚未发布 → 待第 2 步以首位居民会话发布；
-#      - 已以同名发布 → 跳过发布；
-#      - 已以空名或不同名字发布 → 立即 raise，一人不登记（World 保留首个发布名，重发无法改名）。
-#   1. 登记首位居民（`brain: "mind_core"`），打印审计行 `npc_qinglan_mind_core_register`。
-#   2. 若存在待发布的预制体定义，最多等待 30 秒取得首位居民的正式 Scene 会话（`NpcServer.Body.skill_context/1`），
-#      逐项调用 `World.prefab_definition/2` 与 `World.publish_prefab/4` 发布并读回校验，打印 `npc_qinglan_mind_core_publish`。
-#   3. 登记其余居民；任一人返回 `{:error, _}` 时先打印各人结果行再统一 raise（rpc 非零退出）。
+# 仅按幂等顺序完成以下 5 步：
+#   0. 登记任何人之前，先读 `VoxelRegion.World.published_prefab_metadata/1` 核对 `designs` 中每项定义；
+#   1. 登记首位居民（`brain: "mind_core"`），打印审计行 `npc_qinglan_mind_core_register`；
+#   2. 若存在待发布预制体，等待首位居民取得 Scene 会话后发布并读回核对，打印 `npc_qinglan_mind_core_publish`；
+#   3. 登记其余居民（支持个人覆盖 `genesis` / `tools` / `groups` / `skills`）；
+#   4. 若配置了 `genesis_supply`，通过 `VoxelRegion.World.material_supply/4` 为全员幂等补足丰裕生产材料，
+#      打印 `npc_qinglan_mind_core_supply`；
+#   5. 若配置了 `party`，通过 `WorldServer.Party.ensure_party/5` 幂等建队并把全员编入同一队伍，
+#      打印 `npc_qinglan_mind_core_party`。
 #
-# 重跑：整份可幂等重跑。同名再登记保持同一 cid，重启 Body（MindCore 从 PG 恢复已持久化的 Store），
-# 第 0 步已同名发布的定义自动跳过。
+# 重跑：整份可幂等重跑。同名再登记保持同一 cid；`material_supply` 按 `{cid, supply_id}` 幂等防重；
+# `ensure_party` 按 `slug` 复用同一队伍；已同名发布的定义自动跳过。
 # 脚本返回 `[{注册名, cid 或 nil, Registry.put/2 的结果}]`。
 
 alias NpcServer.{Body, Registry}
-alias VoxelRegion.World
+alias VoxelRegion.{Phase, World}
+
+spec = residents_file |> File.read!() |> Jason.decode!()
 
 %{
   "scene_id" => scene_id,
@@ -29,7 +31,7 @@ alias VoxelRegion.World
   "designs" => designs,
   "known" => shared_known,
   "residents" => [first | rest]
-} = residents_file |> File.read!() |> Jason.decode!()
+} = spec
 
 published_names = fn world, id_bin ->
   for row <- World.published_prefab_metadata(world),
@@ -84,6 +86,7 @@ register = fn %{
     "designs" => designs,
     "roles" => Map.get(resident, "roles", []),
     "concerns" => Map.get(resident, "concerns", []),
+    "genesis" => Map.get(resident, "genesis", false),
     "tools" => Map.get(resident, "tools", tools),
     "groups" => Map.get(resident, "groups", groups),
     "skills" => Map.get(resident, "skills", skills)
@@ -100,7 +103,8 @@ register = fn %{
   cid = with {:ok, %{cid: cid}} <- result, do: cid, else: (_ -> nil)
 
   IO.puts(
-    "npc_qinglan_mind_core_register name=#{name} cid=#{inspect(cid)} result=#{inspect(result)}"
+    "npc_qinglan_mind_core_register name=#{name} cid=#{inspect(cid)} " <>
+      "genesis=#{inspect(Map.get(resident, "genesis", false))} result=#{inspect(result)}"
   )
 
   {name, cid, result}
@@ -169,6 +173,83 @@ failed = for {name, nil, result} <- results, do: {name, result}
 
 if failed != [] do
   raise "登记失败 #{length(failed)} 人：#{inspect(failed)}（其余已登记，见上面每人一行）"
+end
+
+# 第 4 步：创世丰裕材料补给（幂等按 {cid, supply_id}）。
+case Map.get(spec, "genesis_supply") do
+  %{
+    "supply_id" => supply_id,
+    "units_per_material" => units
+  } = supply_cfg
+  when is_binary(supply_id) and is_integer(units) and units > 0 ->
+    include_phase? = Map.get(supply_cfg, "include_phase", false) == true
+    props = World.material_catalog(World)
+    materials_meta = if is_map(props), do: Map.get(props, :materials, %{}), else: %{}
+    {_, first_cid, _} = hd(results)
+
+    production_ids =
+      for row <- World.material_balances(World, first_cid),
+          is_integer(row.material),
+          do: row.material
+
+    target_ids =
+      if include_phase? do
+        production_ids
+      else
+        Enum.reject(production_ids, fn id ->
+          case Map.get(materials_meta, id) do
+            %{} = meta -> Phase.enabled?(meta)
+            _ -> false
+          end
+        end)
+      end
+
+    quantities = Map.new(target_ids, &{&1, units})
+
+    for {name, cid, _} <- results do
+      case World.material_supply(World, cid, supply_id, quantities) do
+        {:ok, seq} ->
+          IO.puts(
+            "npc_qinglan_mind_core_supply name=#{name} cid=#{cid} supply_id=#{supply_id} " <>
+              "materials=#{map_size(quantities)} units=#{units} seq=#{seq}"
+          )
+
+        {:error, reason} ->
+          raise "为 #{name} (cid=#{cid}) 发放创世材料 #{supply_id} 失败：#{inspect(reason)}"
+      end
+    end
+
+  nil ->
+    :ok
+end
+
+# 第 5 步：将拓荒居民编入持久化队伍（WorldServer.Party，跨距离队内聊天）。
+case Map.get(spec, "party") do
+  %{"slug" => slug, "name" => party_name, "leader" => leader_name}
+  when is_binary(slug) and is_binary(party_name) and is_binary(leader_name) ->
+    cid_by_name = Map.new(results, fn {name, cid, _} -> {name, cid} end)
+    leader_cid = Map.fetch!(cid_by_name, leader_name)
+    member_cids = Enum.map(results, fn {_name, cid, _} -> cid end)
+
+    case WorldServer.Party.ensure_party(
+           WorldServer.Party,
+           slug,
+           party_name,
+           leader_cid,
+           member_cids
+         ) do
+      {:ok, party} ->
+        IO.puts(
+          "npc_qinglan_mind_core_party slug=#{slug} party_id=#{party.id} name=#{party.name} " <>
+            "leader=#{leader_cid} members=#{inspect(Enum.map(party.members, & &1.cid))}"
+        )
+
+      {:error, reason} ->
+        raise "编入队伍 #{slug} 失败：#{inspect(reason)}"
+    end
+
+  nil ->
+    :ok
 end
 
 results

@@ -253,6 +253,10 @@ defmodule NpcServer.Body do
        request_seq: 0,
        # 对话请求号独立于 Brain 的任意 term 命令 id；不自动重发。
        speech_seq: 0,
+       # 队内聊天请求号与当前所属队伍花名册（真值在 WorldServer.Party，由入队/变动通知与入场同步维护）。
+       party_seq: 0,
+       party: nil,
+       party_server: Keyword.get(opts, :party_server, WorldServer.Party),
        # World 返回的余额表原样；nil = 还没取过（`query_balances` 或任一次世界事务之后才有）。
        balances: nil,
        outcomes: []
@@ -278,7 +282,8 @@ defmodule NpcServer.Body do
          | identity: identity,
            player: player,
            player_monitor: Process.monitor(player),
-           world_ref: Map.get(route, :world_ref)
+           world_ref: Map.get(route, :world_ref),
+           party: fetch_party_roster(state.party_server, state.cid)
        }}
     else
       failure ->
@@ -404,7 +409,8 @@ defmodule NpcServer.Body do
         :outcomes,
         :body_state,
         :caster,
-        :speed_scale
+        :speed_scale,
+        :party
       ])
       |> Map.put(:recent_hits, Enum.reverse(state.recent_hits))
 
@@ -640,6 +646,22 @@ defmodule NpcServer.Body do
     )
 
     {:noreply, think(state, {event, message})}
+  end
+
+  # 跨 Scene 队伍花名册推送（由 WorldServer.Party 在建队/变动/解散时推送）。
+  def handle_info({:mmo_party_roster, party}, state) do
+    {:noreply, %{state | party: party}}
+  end
+
+  # 跨距离队内聊天（由 WorldServer.Party 投递，不依赖近场距离或同 Scene）；本人回声走 :said，队友来话走 :heard。
+  def handle_info({:mmo_party, %{} = message}, state) do
+    event = if message.speaker_id == state.cid, do: :said, else: :heard
+
+    Logger.info(
+      "party.speech receiver=#{state.cid} party_id=#{message.party_id} conversation_id=#{message.conversation_id} turn=#{message.turn} speaker=#{message.speaker_id} target=#{message.target_id}"
+    )
+
+    {:noreply, think(state, {event, Map.put(message, :channel, :party)})}
   end
 
   # 名字与关系（按本角色这个观察者算）只随 EntityEnter 来，保留到 Leave 或换代；Snapshot 只更新位置。
@@ -962,6 +984,7 @@ defmodule NpcServer.Body do
       view: Attention.view(state.attention, Player.eye_position(state.position)),
       targets: Map.take(state.attention, [:enemy, :friendly, :mark]),
       balances: state.balances,
+      party: state.party,
       pending:
         if(state.move, do: [Map.take(state.move, [:id, :verb])], else: []) ++
           if(state.pending_strike, do: [%{id: state.pending_strike.id, verb: :strike}], else: []) ++
@@ -1487,6 +1510,29 @@ defmodule NpcServer.Body do
     end
   end
 
+  # 跨距离队内聊天：形状校验与请求号分配在此，成员资格、频控与投递唯一归属 WorldServer.Party。
+  defp apply_command(state, %{id: id, verb: :party_say, text: text} = command)
+       when is_binary(text) do
+    target = Map.get(command, :target_id, 0)
+    conversation = Map.get(command, :conversation_id, 0)
+
+    if is_integer(target) and is_integer(conversation) do
+      seq = state.party_seq + 1
+
+      request = %{
+        request_id: seq,
+        target_id: target,
+        conversation_id: conversation,
+        text: text
+      }
+
+      submit(state, id, {:party_say, state.party_server, request})
+      %{state | party_seq: seq, world: Map.put(state.world, id, :party_say)}
+    else
+      invalid(state, command)
+    end
+  end
+
   # Brain 是可插拔的外部输入（含 LLM）：不合法的命令回报为拒绝，不让 Body 崩溃。
   defp apply_command(state, command), do: invalid(state, command)
 
@@ -1905,6 +1951,36 @@ defmodule NpcServer.Body do
     {result, nil}
   end
 
+  defp execute(session, {:party_say, party_server, request}, _ingress) do
+    Logger.info(
+      "party.request speaker=#{session.cid} request_id=#{request.request_id} conversation_id=#{request.conversation_id} target=#{request.target_id}"
+    )
+
+    result =
+      try do
+        WorldServer.Party.say(party_server, session.cid, request)
+      catch
+        :exit, {reason, {GenServer, :call, _}} ->
+          Logger.warning(
+            "party.delivery_unknown speaker=#{session.cid} request_id=#{request.request_id} reason=#{inspect(reason)}"
+          )
+
+          {:error, :delivery_unknown}
+      end
+
+    reason =
+      case result do
+        {:ok, _} -> :ok
+        {:error, reason} -> reason
+      end
+
+    Logger.info(
+      "party.result speaker=#{session.cid} request_id=#{request.request_id} reason=#{inspect(reason)}"
+    )
+
+    {result, nil}
+  end
+
   defp execute(session, :balances, _ingress) do
     balances = World.material_balances(session.world_ref, session.cid)
     {{:ok, %{balances: balances}}, balances}
@@ -1974,6 +2050,13 @@ defmodule NpcServer.Body do
   defp outcome(_intent, {:body, receipt}), do: {:ok, ToolAction.public_receipt(receipt)}
   defp outcome(_intent, {:area, seq, receipts}), do: {:ok, area_data(seq, receipts)}
   defp outcome(_intent, result), do: result
+
+  defp fetch_party_roster(party_server, cid) do
+    case WorldServer.Party.party_of(party_server, cid) do
+      {:ok, party} -> party
+      :none -> nil
+    end
+  end
 
   defp area_data(seq, receipts),
     do: %{seq: seq, receipts: Enum.map(receipts, &ToolAction.public_receipt/1)}

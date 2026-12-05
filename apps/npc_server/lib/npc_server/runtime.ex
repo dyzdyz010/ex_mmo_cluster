@@ -194,7 +194,7 @@ defmodule NpcServer.Runtime do
           if state.life, do: NpcServer.Life.speech(state.life, message)
           heard = Dialogue.append(state.heard, message)
           state = deliver(%{state | heard: heard}, {:dialogue, heard})
-          cid = state.observation && state.observation.self.entity_id
+          cid = (state.observation && state.observation.self.entity_id) || state.context.cid
 
           cond do
             kind == :heard and Dialogue.direct?(message, cid) ->

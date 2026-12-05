@@ -230,28 +230,48 @@ defmodule NpcServer.Brain.MindCore do
     dialogue = append_dialogue_dedup(state.dialogue, msg)
     speaker_id = field(msg, :speaker_id)
     speaker_name = field(msg, :speaker_name) || "actor #{speaker_id}"
+    speaker_kind = field(msg, :speaker_kind, 1)
     conversation_id = field(msg, :conversation_id, 0)
     target_id = field(msg, :target_id, 0)
     text = field(msg, :text, "")
+    channel = field(msg, :channel)
+    party? = channel in [:party, "party"]
 
     addressing =
       cond do
         is_integer(state.cid) and target_id == state.cid -> "addressed to you"
         is_integer(target_id) and target_id > 0 -> "addressed to actor #{target_id}, NOT to you"
+        party? -> "party broadcast"
         true -> "broadcast nearby"
       end
 
+    prefix =
+      if party? do
+        pname = field(msg, :party_name)
+        if is_binary(pname) and pname != "", do: "[party: #{pname}] ", else: "[party] "
+      else
+        ""
+      end
+
     fact_text =
-      "#{speaker_name} (speaker_id=#{speaker_id}, #{addressing}, conversation_id=#{conversation_id}) said: \"#{text}\""
+      "#{prefix}#{speaker_name} (speaker_id=#{speaker_id}, #{addressing}, conversation_id=#{conversation_id}) said: \"#{text}\""
+
+    # 防队内聊天风暴护栏：NPC 队内群发（target_id=0）只写入近期对话与事实供下次自然思考参考，
+    # 置 judged: true 绝不群起唤醒；显式点名本角色（target_id == cid）或真人玩家（speaker_kind == 0）才触发即时唤醒。
+    passive_party_broadcast? =
+      party? and speaker_kind == 1 and (not is_integer(target_id) or target_id == 0)
 
     store =
       Store.commit!(state.store, :body, :append_fact, %{
         kind: :heard,
         text: fact_text,
         at: state.now,
+        judged: passive_party_broadcast?,
         data: %{
+          "channel" => if(party?, do: "party", else: "nearby"),
           "speaker_id" => speaker_id,
           "speaker_name" => speaker_name,
+          "speaker_kind" => speaker_kind,
           "conversation_id" => conversation_id,
           "target_id" => target_id,
           "text" => text
@@ -1859,10 +1879,13 @@ defmodule NpcServer.Brain.MindCore do
         {:error, :missing_outer_endpoint}
 
       endpoint ->
+        party? = is_map(fact.data) and fact.data["channel"] == "party"
+        reply_tool_name = if party?, do: "party_say", else: "say"
+
         say_tools =
           profile
           |> Formats.outer_tools()
-          |> Enum.filter(&(get_in(&1, ["function", "name"]) == "say"))
+          |> Enum.filter(&(get_in(&1, ["function", "name"]) == reply_tool_name))
 
         recalled =
           recall_for_thinking(profile, cid, store, obs,
@@ -1874,8 +1897,8 @@ defmodule NpcServer.Brain.MindCore do
 
         system_prompt =
           "You are replying briefly while continuing your current task without stopping. " <>
-            "Respond naturally in character using the say tool once (reuse the speaker's conversation_id and target_id). " <>
-            "If the exchange has naturally wrapped up or you already gave the same greeting/farewell, stay silent (do not call say); avoid repeating stock phrasing verbatim. " <>
+            "Respond naturally in character using the #{reply_tool_name} tool once (reuse the speaker's conversation_id and target_id). " <>
+            "If the exchange has naturally wrapped up or you already gave the same greeting/farewell, stay silent (do not call #{reply_tool_name}); avoid repeating stock phrasing verbatim. " <>
             "Do not claim to stop working or promise actions you have not planned."
 
         user_prompt =
@@ -1902,8 +1925,8 @@ defmodule NpcServer.Brain.MindCore do
         ]
 
         case DeepSeek.chat_once(endpoint, messages, say_tools, chat_opts) do
-          {:ok, %{tool_calls: [%{name: "say", arguments: {:ok, args}} | _]}} ->
-            {:ok, args}
+          {:ok, %{tool_calls: [%{name: ^reply_tool_name, arguments: {:ok, args}} | _]}} ->
+            {:ok, if(party?, do: Map.put(args, "channel", "party"), else: args)}
 
           {:ok, _} ->
             :silent
@@ -2118,7 +2141,8 @@ defmodule NpcServer.Brain.MindCore do
     - When triggered by an open slot, # Open slot to fill lists the waiting item, slot, and candidates.
 
     Rules for acting:
-    - During thinking, do NOT execute world-changing actions directly; plan them instead. Only read-only queries (look, survey, inspect, query_balances, read_catalog, find_route, find_places, recall_memory) and say run immediately during thinking.
+    - During thinking, do NOT execute world-changing actions directly; plan them instead. Only read-only queries (look, survey, inspect, query_balances, read_catalog, find_route, find_places, recall_memory), say, and party_say run immediately during thinking.
+    - party_say: when you belong to a Party (shown under # Right now), use party_say to coordinate with teammates at any distance without walking over; leave target_id null for a quiet status broadcast, or set target_id to a teammate's cid when you need a direct reply.
     - recall_memory: actively search your long-term episodic memory when something you see, hear, or think reminds you of past people, places, or promises (pass null for actor_id or place when not filtering).
     - add_concern / update_concern: maintain your self-chosen long-term directions, promises, or ongoing concerns (title and brief phase/context only — never steps, windows, or how). Fixed [duty: ...] items from boot cannot be modified or closed.
     - add_plan_item: create a todo (window: null), a schedule item (use window only for time-bound activities; use after for ordering dependencies), or a subgoal (parent). Every leaf item needs how (or subgoals added under it) to run; leaving a leaf with how: null only creates an unexecutable no_way placeholder. At night or after a long day awake, you can rest overnight by setting how: {"sleep_until": {"day": "tomorrow", "time": "06:00"}} (or {"day": "today", "time": "06:00"} after midnight); if you plan tonight's sleep earlier in the day (>12 game hours before wake-up), attach an evening window (e.g. 20:00-23:59) or not_before so it does not start immediately in daytime. Optionally pass for: "<duty_id or concern_id>" to link the item to a duty or active concern. Pass bindings: [] to let the runtime bind parameters, or [{"param": ..., "value": ...}] to pre-bind non-handle slots.
@@ -3349,10 +3373,12 @@ defmodule NpcServer.Brain.MindCore do
 
   defp build_say_command(state, payload) do
     {cmd_id, state} = alloc_cmd_id(state)
+    channel = field(payload, :channel)
+    verb = if channel in [:party, "party"], do: :party_say, else: :say
 
     cmd = %{
       id: cmd_id,
-      verb: :say,
+      verb: verb,
       text: field(payload, :text, ""),
       target_id: field(payload, :target_id) || 0,
       conversation_id: field(payload, :conversation_id) || 0
@@ -3434,7 +3460,9 @@ defmodule NpcServer.Brain.MindCore do
       fact_data = if is_map(fact && fact.data), do: fact.data, else: %{}
       target_id = field(payload, :target_id) || field(fact_data, :speaker_id) || 0
       conv_id = field(payload, :conversation_id) || field(fact_data, :conversation_id) || 0
-      {:ok, %{text: text, target_id: target_id, conversation_id: conv_id}}
+      channel = field(payload, :channel) || field(fact_data, :channel)
+
+      {:ok, %{text: text, target_id: target_id, conversation_id: conv_id, channel: channel}}
     end
   end
 
@@ -3454,7 +3482,7 @@ defmodule NpcServer.Brain.MindCore do
 
       last ->
         if conv != nil and turn != nil and field(last, :conversation_id) == conv and
-             field(last, :turn) == turn do
+             field(last, :turn) == turn and field(last, :channel) == field(msg, :channel) do
           list
         else
           Dialogue.append(list, msg)
