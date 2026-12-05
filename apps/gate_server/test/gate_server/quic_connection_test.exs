@@ -1309,8 +1309,9 @@ defmodule M4aGateTransferTest do
       {:ok, gate}
     end
 
+    # 登记处在独立提交进程里调用本函数（异步 commit_transfer），所以回报给登记了名字的测试进程而非 self()。
     def commit_transfer(old, fresh) do
-      send(self(), {:committed, old, fresh})
+      send(:m4a_transfer_owner, {:committed, old, fresh})
       :ok
     end
   end
@@ -1621,9 +1622,19 @@ defmodule M4aGateTransferTest do
   end
 
   test "listener reserves epoch while old owner stays authoritative until commit" do
+    Process.register(self(), :m4a_transfer_owner)
     {old, fresh} = identities()
-    owner = %{identity: old, pid: self(), scene_ref: :source_scene}
-    state = %{characters: %{101 => owner}, next_epoch: 11, opts: [route_module: Router]}
+
+    # 与 `WorldServer.Session` 登记的 owner 同形（pid / player / identity / scene / scene_ref）。
+    owner = %{
+      identity: old,
+      pid: self(),
+      player: :source_player,
+      scene: :source_scene_module,
+      scene_ref: :source_scene
+    }
+
+    state = %Claims{characters: %{101 => owner}, next_epoch: 11, opts: [route_module: Router]}
     artifact = %{id: 101}
 
     assert {:reply, {:ok, ^fresh, route, target}, prepared} =
@@ -1639,16 +1650,23 @@ defmodule M4aGateTransferTest do
     assert_receive {:prepared, ^old, ^fresh, ^artifact}
     refute_receive {:committed, _, _}
 
-    assert {:reply, :ok, committed} =
-             Claims.handle_call(
-               {:commit_transfer, old, fresh, 101},
-               {self(), make_ref()},
-               prepared
-             )
+    # 提交异步执行：登记处先不回复，router 提交完成前旧 owner 仍是权威。
+    tag = make_ref()
 
+    assert {:noreply, committing} =
+             Claims.handle_call({:commit_transfer, old, fresh, 101}, {self(), tag}, prepared)
+
+    assert committing.characters[101] == owner
+    assert_receive {:committed, ^old, ^fresh}
+    refute_received {^tag, _}
+
+    # 提交进程回执后才切换 owner 并回复调用方；目标 Player 取自 prepare 时登记的那一个。
+    assert_receive {:commit_transfer_done, _commit_ref, :ok} = done
+    assert {:noreply, committed} = Claims.handle_info(done, committing)
+    assert_receive {^tag, :ok}
     assert committed.characters[101].identity == fresh
     assert committed.characters[101].scene_ref == :target_scene
-    assert_receive {:committed, ^old, ^fresh}
+    assert committed.characters[101].player == target
   end
 
   test "a duplicate claim makes old Gate prepare and commit fail the owner CAS" do
