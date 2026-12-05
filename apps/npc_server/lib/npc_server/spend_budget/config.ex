@@ -10,9 +10,9 @@ defmodule NpcServer.SpendBudget.Config do
 
   | 变量 | 形状 | 结构体字段 |
   |---|---|---|
-  | `NPC_SPEND_LIMIT_USD` | 每天上限（美元，正的十进制数，至多 9 位小数） | `limit_nano` |
+  | `NPC_SPEND_LIMIT_CNY` | 每天上限（人民币元，正的十进制数，至多 9 位小数） | `limit_nano` |
   | `NPC_SPEND_STOP_RATIO` | 后台停止线占上限的比例，`(0, 1]` | `stop_nano` = ⌊limit × ratio⌋ |
-  | `NPC_SPEND_PRICES` | JSON：`{模型名: {"peak": {"miss", "hit", "out"}, "off_peak": {同}}}`，每百万 token 的美元价，≥ 0、至多 6 位小数 | `prices`（每 token 的 pico-USD） |
+  | `NPC_SPEND_PRICES_CNY` | JSON：`{模型名: {"peak": {"miss", "hit", "out"}, "off_peak": {同}}}`，每百万 token 多少人民币元，≥ 0、至多 6 位小数 | `prices`（每 token 的 pico-CNY） |
   | `NPC_SPEND_PEAK_UTC` | 可缺省：按 UTC 的高峰规则（下述）；缺省即每一刻都按高峰（多计，安全侧） | `peak`（`Price.peak()`） |
 
   `NPC_SPEND_PEAK_UTC` 的形状：一条或多条规则，分号分隔；每条是 `星期 时段[,时段…]`。星期写一天（`mon` … `sun`）或一段
@@ -25,7 +25,16 @@ defmodule NpcServer.SpendBudget.Config do
   另核产品经 `NpcServer.ModelUsage` 发出的模型都在价目表里：选择位置与写作位置（`NPC_REFLECT_MODEL`），配了哪个核哪个；
   `ModelUsage` 按请求时配置的模型名计价（不按应答里回报的名字），所以这里核过的名字就是计价时查表的名字。
   Hindsight 自己用的模型不在产品的运行环境里，读回时遇到价目表没有的模型由 `SpendBudget` 按 `:unpriced` 停后台。
+
+  ## 币种：人民币（2026-12-05 起）
+
+  额度与价目都按人民币元配（DeepSeek 官方按人民币标价，免去汇率折算）；结构体里的整数单位随之是 nano-CNY / pico-CNY。
+  2026-11-19 至 2026-12-05 用过的美元变量 `NPC_SPEND_LIMIT_USD`、`NPC_SPEND_PRICES` 不再读取：运行环境里还留着任一个即 raise——
+  价目变量换名正是为此，旧的美元价目若被当成人民币读，会把花费少算约 6.67 倍，额度形同虚设。
   """
+
+  # 已退役的美元变量：留着即说明部署配置没跟着改币种，显式失败而不是静默按错误单位计价。
+  @retired_usd_env ["NPC_SPEND_LIMIT_USD", "NPC_SPEND_PRICES"]
 
   @enforce_keys [:hindsight_url, :limit_nano, :stop_nano, :prices, :peak]
   defstruct @enforce_keys
@@ -40,8 +49,8 @@ defmodule NpcServer.SpendBudget.Config do
   @type rates :: NpcServer.SpendBudget.Price.rates()
 
   @nano 1_000_000_000
-  # 每百万 token 的美元价 → 每 token 的 pico-USD：p / 10⁶ × 10¹² = p × 10⁶。
-  @pico_per_usd_per_million 1_000_000
+  # 每百万 token 多少人民币元 → 每 token 的 pico-CNY：p / 10⁶ × 10¹² = p × 10⁶。
+  @pico_per_yuan_per_million 1_000_000
   @weekdays %{"mon" => 1, "tue" => 2, "wed" => 3, "thu" => 4, "fri" => 5, "sat" => 6, "sun" => 7}
 
   @doc "读运行环境（缺省 `System.get_env/0`）构造配置；没配 `NPC_LIFE_HINDSIGHT_URL` 为 `:disabled`。非法即 raise `ArgumentError`。"
@@ -52,6 +61,7 @@ defmodule NpcServer.SpendBudget.Config do
         :disabled
 
       {:ok, url} ->
+        retired_usd!(env)
         limit = limit!(env)
         prices = prices!(env)
         products!(env, prices)
@@ -66,6 +76,14 @@ defmodule NpcServer.SpendBudget.Config do
     end
   end
 
+  defp retired_usd!(env) do
+    for name <- @retired_usd_env, Map.has_key?(env, name) do
+      invalid!(name, "已改为人民币计价，请删去并改配 NPC_SPEND_LIMIT_CNY / NPC_SPEND_PRICES_CNY（元 / 百万 token）")
+    end
+
+    :ok
+  end
+
   defp url!(url) do
     case NpcServer.Registry.hindsight_url(url) do
       {:ok, url} -> url
@@ -74,13 +92,13 @@ defmodule NpcServer.SpendBudget.Config do
   end
 
   defp limit!(env) do
-    with {:ok, text} <- Map.fetch(env, "NPC_SPEND_LIMIT_USD"),
+    with {:ok, text} <- Map.fetch(env, "NPC_SPEND_LIMIT_CNY"),
          {:ok, usd} <- decimal(text),
          true <- Decimal.gt?(usd, 0),
          {:ok, nano} <- scaled(usd, @nano) do
       nano
     else
-      _ -> invalid!("NPC_SPEND_LIMIT_USD", "必填，正的美元数，至多 9 位小数")
+      _ -> invalid!("NPC_SPEND_LIMIT_CNY", "必填，正的人民币元数，至多 9 位小数")
     end
   end
 
@@ -97,7 +115,7 @@ defmodule NpcServer.SpendBudget.Config do
   end
 
   defp prices!(env) do
-    name = "NPC_SPEND_PRICES"
+    name = "NPC_SPEND_PRICES_CNY"
 
     with {:ok, text} <- Map.fetch(env, name),
          {:ok, %{} = table} when map_size(table) > 0 <- Jason.decode(text, floats: :decimals) do
@@ -111,21 +129,21 @@ defmodule NpcServer.SpendBudget.Config do
     do: %{peak: rates!(peak), off_peak: rates!(off_peak)}
 
   defp tiers!(_),
-    do: invalid!("NPC_SPEND_PRICES", "每个模型恰有 peak 与 off_peak 两档")
+    do: invalid!("NPC_SPEND_PRICES_CNY", "每个模型恰有 peak 与 off_peak 两档")
 
   defp rates!(%{"miss" => miss, "hit" => hit, "out" => out} = rates) when map_size(rates) == 3,
     do: %{miss: rate!(miss), hit: rate!(hit), out: rate!(out)}
 
   defp rates!(_),
-    do: invalid!("NPC_SPEND_PRICES", "每档恰有 miss / hit / out 三项")
+    do: invalid!("NPC_SPEND_PRICES_CNY", "每档恰有 miss / hit / out 三项")
 
   defp rate!(value) do
     with {:ok, price} <- number(value),
          false <- Decimal.negative?(price),
-         {:ok, pico} <- scaled(price, @pico_per_usd_per_million) do
+         {:ok, pico} <- scaled(price, @pico_per_yuan_per_million) do
       pico
     else
-      _ -> invalid!("NPC_SPEND_PRICES", "价是每百万 token 的美元数，≥ 0、至多 6 位小数")
+      _ -> invalid!("NPC_SPEND_PRICES_CNY", "价是每百万 token 多少人民币元，≥ 0、至多 6 位小数")
     end
   end
 
@@ -134,7 +152,7 @@ defmodule NpcServer.SpendBudget.Config do
         model = env[name],
         model != nil,
         not Map.has_key?(prices, model),
-        do: invalid!(name, "这个产品模型不在 NPC_SPEND_PRICES 的价目表里")
+        do: invalid!(name, "这个产品模型不在 NPC_SPEND_PRICES_CNY 的价目表里")
 
     :ok
   end

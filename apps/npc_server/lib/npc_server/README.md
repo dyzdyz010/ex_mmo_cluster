@@ -954,7 +954,7 @@ rg -o --no-filename 'npc_model_request \{.*\}$' release.log | cut -d' ' -f2-
 **是什么**：一天（北京自然日）花在模型上的钱到了停止线（用户定上限 $65 × 90% = $58.5），就停掉“没人在等”的后台工作，
 NPC 仍能被看见、能动、能回话。**怎么量**：产品回执（`ModelUsage` 每次有用量就 `SpendBudget.record/1`）加 Hindsight 自己的
 LLM 追踪（每 60 秒读一轮 `npc-life-*` / `npc-reflect-*` 各库的 `llm-requests`，游标往回多读 10 分钟、按行 id 去重），按完成时刻
-定高峰档与归日，整数 nano-USD 落账（`npc_spend_ledger`）；重启从账本恢复。
+定高峰档与归日，整数 nano-CNY 落账（`npc_spend_ledger`）；重启从账本恢复。
 
 ```mermaid
 flowchart LR
@@ -993,14 +993,14 @@ flowchart LR
 - `SpendBudget` 自身崩溃：只重启它自己（它是最后一个子进程）。结论连同 owner 进程一起发布，owner 不在时 `background/0` 一律给无法计量，
   不会读到崩溃前留下的 `:open`；重启后从账本恢复。
 
-**配置**（NPC 启用——即配了 `NPC_LIFE_HINDSIGHT_URL`——时必填，缺或非法 release 启动失败，错误只点变量名）：`NPC_SPEND_LIMIT_USD`、
-`NPC_SPEND_STOP_RATIO`、`NPC_SPEND_PRICES`（JSON：模型 → `peak` / `off_peak` 的 `miss` / `hit` / `out`，美元 / 百万 token）、
+**配置**（NPC 启用——即配了 `NPC_LIFE_HINDSIGHT_URL`——时必填，缺或非法 release 启动失败，错误只点变量名）：`NPC_SPEND_LIMIT_CNY`、
+`NPC_SPEND_STOP_RATIO`、`NPC_SPEND_PRICES_CNY`（JSON：模型 → `peak` / `off_peak` 的 `miss` / `hit` / `out`，元 / 百万 token）、
 `NPC_SPEND_PEAK_UTC`（按 UTC 星期与时段的高峰规则，如 DeepSeek 的 `mon-fri 01:00-04:00,06:00-10:00`；可缺省 = 每一刻按高峰；
 中国法定节假日不建模，按高峰多计），形状见 `SpendBudget.Config` 与 `deploy/.env.example`；启动时按 `Registry` 的同一份规则核 Hindsight 地址与
 产品的选择、写作模型都在价目表里（产品回执按请求时配置的模型名计价）。
 Hindsight 侧 `HINDSIGHT_API_LLM_TRACE_ENABLED`（追踪，读回的来源）与 `ENABLE_BANK_CONFIG_API`（巩固开关）不得关。
 
-**可观测**：`npc_spend day= product_usd= hindsight_usd= total_usd= stop_usd= limit_usd= state= reason= hindsight_read= hindsight_age_ms=
+**可观测**：`npc_spend day= product_cny= hindsight_cny= total_cny= stop_cny= limit_cny= state= reason= hindsight_read= hindsight_age_ms=
 unpriced= unsaved= consolidation=`（每轮读回一行，状态变化另一行）；CLI 经 release RPC：
 
 ```sh

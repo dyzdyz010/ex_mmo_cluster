@@ -13,8 +13,8 @@ defmodule NpcServer.SpendBudget.Price do
   产品回执在 `NpcServer.ModelUsage`（不合法的那一笔记为未定价），Hindsight 追踪行在 `Life.Hindsight.llm_requests/3`（不合法整次读失败）；
   之后 `charge/4` 与 `cost/2` 只收合法的四项，不再复核。
 
-  金额用整数：价目在配置边界折成每 token 多少 pico-USD（10⁻¹² 美元，`SpendBudget.Config`），一次调用的总额折成 nano-USD
-  （10⁻⁹ 美元）时**向上**取整——宁多计不少计（额度是用户定的硬约束）。
+  金额用整数：价目在配置边界折成每 token 多少 pico-CNY（10⁻¹² 元，`SpendBudget.Config`），一次调用的总额折成 nano-CNY
+  （10⁻⁹ 元）时**向上**取整——宁多计不少计（额度是用户定的硬约束）。
 
   ## 定档与归日
 
@@ -33,7 +33,7 @@ defmodule NpcServer.SpendBudget.Price do
   # 1970-01-01 是星期四（ISO 星期几 = 4）。
   @epoch_weekday 4
 
-  @typedoc "每 token 的价（pico-USD）。"
+  @typedoc "每 token 的价（pico-CNY）。"
   @type rates :: %{miss: non_neg_integer(), hit: non_neg_integer(), out: non_neg_integer()}
   @typedoc "一次调用的 token（见 moduledoc 的计量口径）；只经 `tokens/1` 构造。"
   @type tokens :: %{
@@ -62,7 +62,7 @@ defmodule NpcServer.SpendBudget.Price do
   def tokens(_), do: :error
 
   @doc """
-  按配置的价目给一次调用计价：`{:ok, nano_usd}`；模型不在价目表里（或回执里没有模型名）→ `:unpriced`。
+  按配置的价目给一次调用计价：`{:ok, nano_cny}`；模型不在价目表里（或回执里没有模型名）→ `:unpriced`。
   档位由 `ended_ms`（完成时刻，Unix 毫秒）按配置的高峰规则定。
   """
   @spec charge(NpcServer.SpendBudget.Config.t(), String.t() | nil, tokens(), integer()) ::
@@ -74,7 +74,7 @@ defmodule NpcServer.SpendBudget.Price do
     end
   end
 
-  @doc "按一档价目计一次调用的 nano-USD（向上取整）。"
+  @doc "按一档价目计一次调用的 nano-CNY（向上取整）。"
   @spec cost(rates(), tokens()) :: non_neg_integer()
   def cost(rates, %{input: input, cached: cached, output: output, thoughts: thoughts}) do
     pico = (input - cached) * rates.miss + cached * rates.hit + (output + thoughts) * rates.out

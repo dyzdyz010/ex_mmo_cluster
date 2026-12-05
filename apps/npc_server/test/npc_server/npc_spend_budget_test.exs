@@ -49,7 +49,7 @@ defmodule NpcServer.NpcSpendBudgetTest do
     def list_banks(_config, _query), do: raise("测试注入：读回 worker 崩溃")
   end
 
-  # 高峰：800 × 0.3 + 200 × 0.006 + 150 × 1.2（美元 / 百万 token）= 421.2 微美元。
+  # 高峰：800 × 0.3 + 200 × 0.006 + 150 × 1.2（元 / 百万 token）= 421.2 微元。
   @row_nano 421_200
   @off_peak_nano 210_600
   # 北京 10:00，高峰。
@@ -85,7 +85,7 @@ defmodule NpcServer.NpcSpendBudgetTest do
 
     assert [{"product", "activity_selection", "deepseek-flash", 421_200}] ==
              ledger()
-             |> Enum.map(&{&1.source, &1.operation, &1.model, &1.nano_usd})
+             |> Enum.map(&{&1.source, &1.operation, &1.model, &1.nano_cny})
              |> Enum.uniq()
 
     assert length(ledger()) == 2
@@ -223,7 +223,7 @@ defmodule NpcServer.NpcSpendBudgetTest do
 
     assert log =~ "npc_spend_unpriced source=hindsight model=mystery day=2026-11-18"
     assert {:paused, %{reason: :unpriced}} = SpendBudget.background()
-    assert [%{model: "mystery", nano_usd: nil}] = ledger()
+    assert [%{model: "mystery", nano_cny: nil}] = ledger()
   end
 
   test "重启：当日总额从账本恢复；各库首个 start_date = 账本游标 − 回看；巩固开关全量再打一轮" do
@@ -334,10 +334,10 @@ defmodule NpcServer.NpcSpendBudgetTest do
 
   test "写不进账本：没写进的行照样计入当日总额（花了就是花了），产品继续花到停止线照停" do
     clock = clock(@t0)
-    # 停止线 0.001 美元 × 90% = 900_000 nano：第三条回执（3 × 421_200）才到线。
+    # 停止线 0.001 元 × 90% = 900_000 nano：第三条回执（3 × 421_200）才到线。
     start_budget(hindsight(%{}), clock,
       ledger: FlakyLedger,
-      env: %{"NPC_SPEND_LIMIT_USD" => "0.001"}
+      env: %{"NPC_SPEND_LIMIT_CNY" => "0.001"}
     )
 
     FlakyLedger.fail([:insert_new])
@@ -434,7 +434,7 @@ defmodule NpcServer.NpcSpendBudgetTest do
 
     start_budget(hindsight(%{}), clock(@t0),
       env: %{
-        "NPC_SPEND_PRICES" =>
+        "NPC_SPEND_PRICES_CNY" =>
           Jason.encode!(%{"jev-test" => %{"peak" => rates, "off_peak" => rates}}),
         "NPC_JEV_API" => nil,
         "NPC_JEV_MODEL" => nil,
@@ -443,7 +443,7 @@ defmodule NpcServer.NpcSpendBudgetTest do
       }
     )
 
-    # Answers 形状（TypeSafe）：1000 × 0.3 + 150 × 1.2（美元 / 百万 token）= 480 微美元。
+    # Answers 形状（TypeSafe）：1000 × 0.3 + 150 × 1.2（元 / 百万 token）= 480 微元。
     ModelUsage.request(
       %{url: "http://127.0.0.1:9/answers", model: "jev-test", lane: :interactive},
       %{},
@@ -455,7 +455,7 @@ defmodule NpcServer.NpcSpendBudgetTest do
     )
 
     assert %{state: :open, unpriced: 0, nano: %{product: 480_000}} = SpendBudget.observe()
-    assert [%{model: "jev-test", nano_usd: 480_000}] = ledger()
+    assert [%{model: "jev-test", nano_cny: 480_000}] = ledger()
   end
 
   test "产品回执命中多于输入：按非法用量记为未定价（不算出负金额），打日志，后台按未定价停" do
@@ -485,7 +485,7 @@ defmodule NpcServer.NpcSpendBudgetTest do
     assert log =~
              "npc_spend_unpriced source=product model=deepseek-flash day=2026-11-18 reason=invalid_usage"
 
-    assert [%{model: "deepseek-flash", nano_usd: nil}] = ledger()
+    assert [%{model: "deepseek-flash", nano_cny: nil}] = ledger()
   end
 
   test "Hindsight 追踪行不合格：这个库这一轮读失败（不丢行入账），日志带库名与行 id、不带内容" do
@@ -649,7 +649,7 @@ defmodule NpcServer.NpcSpendBudgetTest do
           source_id: l.source_id,
           operation: l.operation,
           model: l.model,
-          nano_usd: l.nano_usd
+          nano_cny: l.nano_cny
         }
       )
     )

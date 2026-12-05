@@ -5,7 +5,7 @@ defmodule DataService.NpcSpend do
 
   一行一次模型调用：`source` 是 `"product"`（产品经 `NpcServer.ModelUsage` 发出的请求）或 `"hindsight"`（Hindsight 的 LLM 追踪行），
   `source_id` 在同一来源里唯一（`unique(source, source_id)`：重读同一行只记一次）；`day` 是按完成时刻归的北京自然日；
-  `nano_usd` 是按价目折出的 nano-USD，null = 未定价。只保留最近 7 天（`prune/1`，由 owner 在启动与切日时调用）。
+  `nano_cny` 是按价目折出的 nano-CNY，null = 未定价。只保留最近 7 天（`prune/1`，由 owner 在启动与切日时调用）。
 
   与 `DataService.NpcMemory` 同范式：直接走 `DataService.Repo` 的模块函数；数据库失败照常 raise，由调用方决定怎么处理。
   """
@@ -28,12 +28,12 @@ defmodule DataService.NpcSpend do
           cached_tokens: non_neg_integer(),
           output_tokens: non_neg_integer(),
           thoughts_tokens: non_neg_integer(),
-          nano_usd: non_neg_integer() | nil
+          nano_cny: non_neg_integer() | nil
         }
 
   @doc """
   插入一批行，已有同一 `{source, source_id}` 的跳过（`ON CONFLICT DO NOTHING`）；返回**真正新插入**的行
-  `[%{source:, source_id:, model:, day:, nano_usd:}]`——调用方只把这些累加进当日总额，重读不重计。
+  `[%{source:, source_id:, model:, day:, nano_cny:}]`——调用方只把这些累加进当日总额，重读不重计。
   """
   @spec insert_new([row()]) :: [map()]
   def insert_new([]), do: []
@@ -45,7 +45,7 @@ defmodule DataService.NpcSpend do
       Repo.insert_all(@table, Enum.map(rows, &Map.put(&1, :inserted_at, now)),
         on_conflict: :nothing,
         conflict_target: [:source, :source_id],
-        returning: [:source, :source_id, :model, :day, :nano_usd]
+        returning: [:source, :source_id, :model, :day, :nano_cny]
       )
 
     inserted
@@ -64,8 +64,8 @@ defmodule DataService.NpcSpend do
           where: l.day == ^day,
           group_by: l.source,
           select:
-            {l.source, fragment("COALESCE(SUM(?), 0)::bigint", l.nano_usd),
-             fragment("COUNT(*) - COUNT(?)", l.nano_usd)}
+            {l.source, fragment("COALESCE(SUM(?), 0)::bigint", l.nano_cny),
+             fragment("COUNT(*) - COUNT(?)", l.nano_cny)}
         )
       )
 

@@ -18,7 +18,7 @@ defmodule NpcServer.NpcSpendPriceTest do
   test "手算：入 1,000,000（命中 400,000）、出 100,000、思考 50,000，高峰 362_400_000 nano，非高峰一半" do
     config = Config.load!(env())
 
-    # 高峰：600,000 × 0.3 + 400,000 × 0.006 + 150,000 × 1.2 = 0.18 + 0.0024 + 0.18 = 0.3624 美元。
+    # 高峰：600,000 × 0.3 + 400,000 × 0.006 + 150,000 × 1.2 = 0.18 + 0.0024 + 0.18 = 0.3624 元。
     assert {:ok, 362_400_000} =
              Price.charge(config, "deepseek-flash", @tokens, ms("2026-11-18T02:00:00Z"))
 
@@ -32,7 +32,8 @@ defmodule NpcServer.NpcSpendPriceTest do
     config =
       Config.load!(
         env(%{
-          "NPC_SPEND_PRICES" => Jason.encode!(%{"m" => %{"peak" => rates, "off_peak" => rates}}),
+          "NPC_SPEND_PRICES_CNY" =>
+            Jason.encode!(%{"m" => %{"peak" => rates, "off_peak" => rates}}),
           "NPC_JEV_MODEL" => "m",
           "NPC_REFLECT_MODEL" => "m"
         })
@@ -181,26 +182,26 @@ defmodule NpcServer.NpcSpendPriceTest do
     secret = "SECRET-VALUE-7731"
 
     cases = [
-      {"NPC_SPEND_LIMIT_USD", %{"NPC_SPEND_LIMIT_USD" => nil}},
-      {"NPC_SPEND_LIMIT_USD", %{"NPC_SPEND_LIMIT_USD" => secret}},
-      {"NPC_SPEND_LIMIT_USD", %{"NPC_SPEND_LIMIT_USD" => "0"}},
-      {"NPC_SPEND_LIMIT_USD", %{"NPC_SPEND_LIMIT_USD" => "-5"}},
-      {"NPC_SPEND_LIMIT_USD", %{"NPC_SPEND_LIMIT_USD" => "0.0000000001"}},
+      {"NPC_SPEND_LIMIT_CNY", %{"NPC_SPEND_LIMIT_CNY" => nil}},
+      {"NPC_SPEND_LIMIT_CNY", %{"NPC_SPEND_LIMIT_CNY" => secret}},
+      {"NPC_SPEND_LIMIT_CNY", %{"NPC_SPEND_LIMIT_CNY" => "0"}},
+      {"NPC_SPEND_LIMIT_CNY", %{"NPC_SPEND_LIMIT_CNY" => "-5"}},
+      {"NPC_SPEND_LIMIT_CNY", %{"NPC_SPEND_LIMIT_CNY" => "0.0000000001"}},
       {"NPC_SPEND_STOP_RATIO", %{"NPC_SPEND_STOP_RATIO" => nil}},
       {"NPC_SPEND_STOP_RATIO", %{"NPC_SPEND_STOP_RATIO" => "1.5"}},
       {"NPC_SPEND_STOP_RATIO", %{"NPC_SPEND_STOP_RATIO" => "0"}},
       {"NPC_SPEND_STOP_RATIO", %{"NPC_SPEND_STOP_RATIO" => secret}},
-      {"NPC_SPEND_PRICES", %{"NPC_SPEND_PRICES" => nil}},
-      {"NPC_SPEND_PRICES", %{"NPC_SPEND_PRICES" => "{not json " <> secret}},
-      {"NPC_SPEND_PRICES", %{"NPC_SPEND_PRICES" => "{}"}},
-      {"NPC_SPEND_PRICES",
+      {"NPC_SPEND_PRICES_CNY", %{"NPC_SPEND_PRICES_CNY" => nil}},
+      {"NPC_SPEND_PRICES_CNY", %{"NPC_SPEND_PRICES_CNY" => "{not json " <> secret}},
+      {"NPC_SPEND_PRICES_CNY", %{"NPC_SPEND_PRICES_CNY" => "{}"}},
+      {"NPC_SPEND_PRICES_CNY",
        %{
-         "NPC_SPEND_PRICES" =>
+         "NPC_SPEND_PRICES_CNY" =>
            Jason.encode!(%{secret => %{"peak" => %{"miss" => 1, "hit" => 1, "out" => 1}}})
        }},
-      {"NPC_SPEND_PRICES",
+      {"NPC_SPEND_PRICES_CNY",
        %{
-         "NPC_SPEND_PRICES" =>
+         "NPC_SPEND_PRICES_CNY" =>
            Jason.encode!(%{
              "m" => %{
                "peak" => %{"miss" => -1, "hit" => 1, "out" => 1},
@@ -208,9 +209,9 @@ defmodule NpcServer.NpcSpendPriceTest do
              }
            })
        }},
-      {"NPC_SPEND_PRICES",
+      {"NPC_SPEND_PRICES_CNY",
        %{
-         "NPC_SPEND_PRICES" =>
+         "NPC_SPEND_PRICES_CNY" =>
            Jason.encode!(%{
              "m" => %{
                "peak" => %{"miss" => 0.0000001, "hit" => 1, "out" => 1},
@@ -239,6 +240,19 @@ defmodule NpcServer.NpcSpendPriceTest do
     for {name, overrides} <- cases do
       error = assert_raise ArgumentError, fn -> Config.load!(env(overrides)) end
       assert error.message =~ name, "#{inspect(overrides)} → #{error.message}"
+      refute error.message =~ secret
+    end
+  end
+
+  # 2026-12-05 起按人民币计：旧的美元变量留在部署配置里，说明配置没跟着改币种。尤其旧的美元价目若被当成人民币读，
+  # 会把花费少算约 6.67 倍——必须启动失败并点名，不能静默忽略。
+  test "Config.load!：退役的美元变量还在即 raise，点名变量、不带原值" do
+    secret = "SECRET-VALUE-7731"
+
+    for name <- ["NPC_SPEND_LIMIT_USD", "NPC_SPEND_PRICES"] do
+      error = assert_raise ArgumentError, fn -> Config.load!(env(%{name => secret})) end
+      assert error.message =~ name
+      assert error.message =~ "人民币"
       refute error.message =~ secret
     end
   end

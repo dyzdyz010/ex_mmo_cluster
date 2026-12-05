@@ -38,7 +38,7 @@ defmodule NpcServer.SpendBudget do
   下一次后台触发时读到）。
 
   结论经 `:persistent_term` 发布（只在状态或日子变化时写一次），连同发布它的 owner 进程：`background/0` 给 `:open` 或
-  `{:paused, %{day:, reason:, total_usd:, stop_usd:}}`（金额是转入这个状态那一刻的，账本没读到时为 nil；实时数见 `observe/0`）。
+  `{:paused, %{day:, reason:, total_cny:, stop_cny:}}`（金额是转入这个状态那一刻的，账本没读到时为 nil；实时数见 `observe/0`）。
   owner 不在（还没起来、已停、崩溃后正在重启）时 `background/0` 一律是“无法计量”，不读上一个 owner 留下的结论。
   拒绝点不在这里：只有 Life 在自己的后台触发处读这个结论（刷新槽、反思、日计划）；选择、说话、召回不过闸门，
   `ModelUsage` 也不拦请求。
@@ -67,7 +67,7 @@ defmodule NpcServer.SpendBudget do
 
   ## 可观测
 
-  一行 `npc_spend day= product_usd= hindsight_usd= total_usd= stop_usd= limit_usd= state= reason= hindsight_read= hindsight_age_ms=
+  一行 `npc_spend day= product_cny= hindsight_cny= total_cny= stop_cny= limit_cny= state= reason= hindsight_read= hindsight_age_ms=
   unpriced= unsaved= unsaved_age_ms= consolidation= ledger=`：每轮读回结束一行；状态变化时另一行（转停为 warning）。金额含 `unsaved`
   的行；账本没读到时金额为 `-`、`ledger=unloaded`。另有 `npc_spend_read_failed`、`npc_spend_bank_missing`、
   `npc_spend_unpriced`（每日每模型每种原因一行，`reason=no_price | invalid_usage`）、`npc_spend_unsaved`、`npc_spend_ledger_failed`、
@@ -97,8 +97,8 @@ defmodule NpcServer.SpendBudget do
              %{
                day: Date.t() | nil,
                reason: :limit | :unpriced | :unmeasured,
-               total_usd: float() | nil,
-               stop_usd: float() | nil
+               total_cny: float() | nil,
+               stop_cny: float() | nil
              }}
 
   @doc """
@@ -110,7 +110,7 @@ defmodule NpcServer.SpendBudget do
 
   @doc """
   此刻后台开还是停（读 `:persistent_term`，不进本进程邮箱，Life 每次后台触发都可以调）：`:open` 或
-  `{:paused, %{day:, reason:, total_usd:, stop_usd:}}`，`reason` ∈ `:limit | :unpriced | :unmeasured`。
+  `{:paused, %{day:, reason:, total_cny:, stop_cny:}}`，`reason` ∈ `:limit | :unpriced | :unmeasured`。
   发布这份结论的 owner 不在了（还没启动、已停、崩溃后正在重启）或从没发布过时同未启用：`{:paused, %{reason: :unmeasured, day: nil, …}}`
   ——没有活着的 owner 就无法计量。
   """
@@ -133,10 +133,10 @@ defmodule NpcServer.SpendBudget do
   def sync(timeout \\ @sync_timeout_ms), do: GenServer.call(__MODULE__, :sync, timeout)
 
   @doc """
-  当前视图：`npc_spend` 日志行的各字段（`day`、`product_usd` 等金额串（含 `unsaved` 的行；账本没读到为 `"-"`）、`state`、`reason`、
+  当前视图：`npc_spend` 日志行的各字段（`day`、`product_cny` 等金额串（含 `unsaved` 的行；账本没读到为 `"-"`）、`state`、`reason`、
   `hindsight_read`（`:none` 还没读过 / `:ok` / `{:failed, 失败库数或 :list | :ledger}`）、`hindsight_age_ms`、`unpriced`、`unsaved`、
   `unsaved_age_ms`、`consolidation`（`:unknown` / `:ok` / `{:pending, 库数}`）、`ledger`（`:ok` / `:unloaded`））另加
-  `banks`（上一轮列到的计量库数）、`running`（读回在途）与 `nano`（各金额的 nano-USD 整数，账本没读到为 nil）。
+  `banks`（上一轮列到的计量库数）、`running`（读回在途）与 `nano`（各金额的 nano-CNY 整数，账本没读到为 nil）。
   未启用时为 `%{enabled: false, state: :paused, reason: :unmeasured}`。
   """
   def observe, do: GenServer.call(__MODULE__, :observe)
@@ -175,7 +175,7 @@ defmodule NpcServer.SpendBudget do
       poll_ms: Keyword.get(opts, :poll_ms, @poll_ms),
       # 产品回执的 source_id 前缀：ModelUsage 的请求号只在一次启动内唯一。
       boot: Base.url_encode64(:crypto.strong_rand_bytes(9), padding: false),
-      # 已入账的当日总额 `%{day:, product:, hindsight:, unpriced:}`（nano-USD）；nil = 当日账本还没读到。
+      # 已入账的当日总额 `%{day:, product:, hindsight:, unpriced:}`（nano-CNY）；nil = 当日账本还没读到。
       booked: nil,
       # 各库读回游标；nil = 启动时还没从账本读到（这期间只开关巩固、不读用量）。
       cursors: nil,
@@ -519,7 +519,7 @@ defmodule NpcServer.SpendBudget do
     })
   end
 
-  # 一次调用 → `{账本行, 未定价的原因或 nil}`：模型不在价目表里为 `:no_price`，用量不合法为 `:invalid_usage`（`nano_usd` 都为空）。
+  # 一次调用 → `{账本行, 未定价的原因或 nil}`：模型不在价目表里为 `:no_price`，用量不合法为 `:invalid_usage`（`nano_cny` 都为空）。
   defp ledger_row(config, call) do
     {tokens, priced} =
       case call.tokens do
@@ -547,7 +547,7 @@ defmodule NpcServer.SpendBudget do
       cached_tokens: tokens.cached,
       output_tokens: tokens.output,
       thoughts_tokens: tokens.thoughts,
-      nano_usd: nano
+      nano_cny: nano
     }
 
     {row, unpriced}
@@ -587,12 +587,12 @@ defmodule NpcServer.SpendBudget do
 
   # 把一行加进某日的总额（别的日子的行只落账，不加）。
   defp add(%{day: day} = totals, %{day: row_day}) when row_day != day, do: totals
-  defp add(totals, %{nano_usd: nil}), do: %{totals | unpriced: totals.unpriced + 1}
+  defp add(totals, %{nano_cny: nil}), do: %{totals | unpriced: totals.unpriced + 1}
 
-  defp add(totals, %{source: "product", nano_usd: nano}),
+  defp add(totals, %{source: "product", nano_cny: nano}),
     do: %{totals | product: totals.product + nano}
 
-  defp add(totals, %{nano_usd: nano}), do: %{totals | hindsight: totals.hindsight + nano}
+  defp add(totals, %{nano_cny: nano}), do: %{totals | hindsight: totals.hindsight + nano}
 
   # 当日总额 = 已入账 + 还没写进账本的当日行（花了就是花了）；账本没读到为 nil。
   defp totals(%{booked: nil}), do: nil
@@ -655,8 +655,8 @@ defmodule NpcServer.SpendBudget do
        %{
          day: day,
          reason: reason,
-         total_usd: total && total / 1.0e9,
-         stop_usd: stop && stop / 1.0e9
+         total_cny: total && total / 1.0e9,
+         stop_cny: stop && stop / 1.0e9
        }}
 
   defp publish(value), do: :persistent_term.put(@published, {self(), value})
@@ -675,11 +675,11 @@ defmodule NpcServer.SpendBudget do
 
     %{
       day: today(s),
-      product_usd: usd(totals && totals.product),
-      hindsight_usd: usd(totals && totals.hindsight),
-      total_usd: usd(total),
-      stop_usd: usd(s.config.stop_nano),
-      limit_usd: usd(s.config.limit_nano),
+      product_cny: yuan(totals && totals.product),
+      hindsight_cny: yuan(totals && totals.hindsight),
+      total_cny: yuan(total),
+      stop_cny: yuan(s.config.stop_nano),
+      limit_cny: yuan(s.config.limit_nano),
       state: state,
       reason: reason,
       hindsight_read: s.read,
@@ -707,8 +707,8 @@ defmodule NpcServer.SpendBudget do
   end
 
   defp line(v) do
-    "npc_spend day=#{v.day} product_usd=#{v.product_usd} hindsight_usd=#{v.hindsight_usd} " <>
-      "total_usd=#{v.total_usd} stop_usd=#{v.stop_usd} limit_usd=#{v.limit_usd} state=#{v.state} " <>
+    "npc_spend day=#{v.day} product_cny=#{v.product_cny} hindsight_cny=#{v.hindsight_cny} " <>
+      "total_cny=#{v.total_cny} stop_cny=#{v.stop_cny} limit_cny=#{v.limit_cny} state=#{v.state} " <>
       "reason=#{v.reason || "none"} hindsight_read=#{field(v.hindsight_read)} " <>
       "hindsight_age_ms=#{v.hindsight_age_ms} unpriced=#{v.unpriced || "-"} unsaved=#{v.unsaved} " <>
       "unsaved_age_ms=#{v.unsaved_age_ms} consolidation=#{field(v.consolidation)} ledger=#{v.ledger}"
@@ -717,10 +717,10 @@ defmodule NpcServer.SpendBudget do
   defp field({kind, detail}), do: "#{kind}:#{detail}"
   defp field(value), do: to_string(value)
 
-  # nano-USD → 6 位小数的美元串（整数运算，不经浮点）；未知（账本没读到）为 "-"。
-  defp usd(nil), do: "-"
+  # nano-CNY → 6 位小数的元串（整数运算，不经浮点）；未知（账本没读到）为 "-"。
+  defp yuan(nil), do: "-"
 
-  defp usd(nano) do
+  defp yuan(nano) do
     micro = div(nano, 1000)
     "#{div(micro, 1_000_000)}." <> String.pad_leading("#{rem(micro, 1_000_000)}", 6, "0")
   end

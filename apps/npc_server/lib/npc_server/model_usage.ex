@@ -19,7 +19,7 @@ defmodule NpcServer.ModelUsage do
 
   这里是产品用量进花费额度的信任边界：四项计数按 `SpendBudget.Price.tokens/1`（与 Hindsight 追踪行同一份规则）校验一次。
   不合法（如命中多于输入）时打 `npc_model_usage_invalid`（只带计数，不带内容），返回给调用方的用量为 nil，这一笔仍交给额度、
-  按未定价记账（`nano_usd` 为空，当日后台按 `:unpriced` 停）——不能算出负金额，也不能当没花过。
+  按未定价记账（`nano_cny` 为空，当日后台按 `:unpriced` 停）——不能算出负金额，也不能当没花过。
   """
   def request(
         endpoint,

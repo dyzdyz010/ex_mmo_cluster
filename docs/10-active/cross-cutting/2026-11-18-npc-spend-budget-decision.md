@@ -218,3 +218,16 @@ Hindsight 的用量是事后读到的：读回间隔内、以及到线那一刻�
   资源：UDP 起跑前 87、峰值 97、收尾 90，Tcpip 4266 记录号 127958 未变；私有库 / 私有 Hindsight 与两卷 / scope / ext4 目录全部回收，泄漏扫描 840 文件 0 命中，容器 key 为本轮令牌。
   **遗留**（产品可观测性，评审第 6 条，未改）：转停发生在读回落栏（`land/3`）时清空了确认集但没重置 `pending`，可观测面会短暂报 `consolidation=ok` 而 PATCH 尚未发出；本轮转停经产品回执、PATCH 在 105 ms 内真实发出，未受影响。
   证据 `runs/spend3-01/`（`verdict.json`、`resources.json`、`bank-config.jsonl`、`put-probe.json`、`ledger.json`、`hindsight-metrics.json`）与 README。
+
+- 2026-12-05：**改为人民币原生计价**（用户定，原话：“用人民币计”“改成人民币原生计价”；青岚生产上限 ¥50，停止比例沿用 0.9）。
+  - 起因：青岚生产上限一直是 `NPC_SPEND_LIMIT_USD=3.0`（不是本稿 Q-6 的 $65），12-05 北京下午 4 人拓荒约 1 h 45 min 花到 $2.95、触线停后台；
+    账本按用途拆：Hindsight `consolidation` 46%（含 0.72 M 思考 token）、`mind_core_outer` 20%（平均 36.5 k 入、92% 命中缓存）、
+    `retain` 11%、`fact_stop` / `tier` / `slot` 约 20%（每次 7–9 k 入、几乎不命中缓存）。降本另议，本条只改币种。
+  - 依据：DeepSeek 官方价目页（api-docs.deepseek.com/zh-cn/quick_start/pricing，12-05 核对）按人民币标价，deepseek-flash 高峰
+    miss 2 / hit 0.04 / out 8 元、空闲各半，高峰时段与 `NPC_SPEND_PEAK_UTC` 现值一致。原美元价目恰是人民币价 × 0.15。
+  - 实现：变量换名 `NPC_SPEND_LIMIT_CNY`、`NPC_SPEND_PRICES_CNY`（元 / 百万 token）；旧的 `NPC_SPEND_LIMIT_USD` / `NPC_SPEND_PRICES` 留在
+    运行环境里即启动失败（价目若沿用旧名，美元价会被当人民币读、少计约 6.67 倍）。内部整数单位不变、只改标签（nano-CNY / pico-CNY），
+    日志字段 `*_usd` → `*_cny`，`background/0` 的 `total_cny` / `stop_cny`。账本列 `nano_usd` → `nano_cny`（迁移 `20261205000002`），
+    已有行 × 20/3 向上取整——按上面的倍数关系即官方人民币价重算，当日总额不断档。
+  - 验证：WSL 私有 PG16 上迁到 `20261205000001` 插 4 行（含未定价）→ 迁移后 ¥2 / ¥0.04 / 零头 1→7 / null 保持；回滚还原；
+    `npc_spend_price_test` 新增退役变量拒绝用例；计费相关 14 个文件 187 例、`data_service` 账本 3 例通过，两 app `--warnings-as-errors` 编译通过。

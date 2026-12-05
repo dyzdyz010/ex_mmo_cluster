@@ -14,7 +14,7 @@ defmodule NpcServer.NpcSpendLifeTest do
   写作函数（`profile.write_journal`，把每次写作交给测试进程）、额度读回的 Hindsight 服务（`HttpStub`：两库、没有追踪行，PATCH 照收）、
   时钟（Agent，Life 与额度共用，测试拨动）。观察由测试自己发（`Life.observation/2`，S1-X2 第 4 轮的真实原始观察，游戏钟换成用例的值）。
 
-  上限设得很低（$0.001，停止线 90% = 900_000 nano）：一条 1 万入向 token 的产品回执（北京 23:00，非高峰 0.15 美元 / 百万）
+  上限设得很低（$0.001，停止线 90% = 900_000 nano）：一条 1 万入向 token 的产品回执（北京 23:00，非高峰 0.15 元 / 百万）
   = 1_500_000 nano 即到线。不证明：真实 Hindsight 的巩固开关效果与在途残余（T4）。
   """
   use ExUnit.Case, async: false
@@ -77,7 +77,7 @@ defmodule NpcServer.NpcSpendLifeTest do
     url = HttpStub.start(&serve(banks, &1, &2, &3))
 
     config =
-      Config.load!(env(%{"NPC_LIFE_HINDSIGHT_URL" => url, "NPC_SPEND_LIMIT_USD" => "0.001"}))
+      Config.load!(env(%{"NPC_LIFE_HINDSIGHT_URL" => url, "NPC_SPEND_LIMIT_CNY" => "0.001"}))
 
     start_supervised!({SpendBudget, config: config, clock: now, poll_ms: :manual})
     assert %{state: :open} = SpendBudget.sync()

@@ -134,8 +134,8 @@ Gate 重启不重启 NPC；正式服务启动由 `NpcServer.Bootstrap` 恢复 en
 `deploy/` 的部署模板（compose 的 `hindsight` 服务、`.env.example` 的 Hindsight 与 NPC 两组）已备好；青岚落地属 E9、另行授权
 （见“Hindsight”的“青岚落地”），启用 `"npc"` 登记之前要先把这些变量填进部署环境。
 
-**每天花费额度（2026-11-19 起）**：配了 `NPC_LIFE_HINDSIGHT_URL` 即视为启用 NPC，此时 `NPC_SPEND_LIMIT_USD`、`NPC_SPEND_STOP_RATIO`、
-`NPC_SPEND_PRICES` 必填（`NPC_SPEND_PEAK_UTC` 可选，按 UTC 星期与时段写高峰规则），缺或非法 **release 启动失败**；没配 `NPC_LIFE_HINDSIGHT_URL` 时额度不读这些变量，
+**每天花费额度（2026-11-19 起；2026-12-05 起按人民币计）**：配了 `NPC_LIFE_HINDSIGHT_URL` 即视为启用 NPC，此时 `NPC_SPEND_LIMIT_CNY`（元）、`NPC_SPEND_STOP_RATIO`、
+`NPC_SPEND_PRICES_CNY`（元 / 百万 token）必填；旧的美元变量 `NPC_SPEND_LIMIT_USD` / `NPC_SPEND_PRICES` 还留着即启动失败（`NPC_SPEND_PEAK_UTC` 可选，按 UTC 星期与时段写高峰规则），缺或非法 **release 启动失败**；没配 `NPC_LIFE_HINDSIGHT_URL` 时额度不读这些变量，
 Life 的后台工作按“无法计量”一直停着（现状生产不受影响）。形状与取值见 `.env.example` 的花费额度一组，行为见
 [NPC 运行时说明](../apps/npc_server/lib/npc_server/README.md)“每天花费额度”。额度要读 Hindsight 自己的 LLM 追踪并按库开关自动巩固，
 所以 Hindsight 容器的 `HINDSIGHT_API_LLM_TRACE_ENABLED` 与 `HINDSIGHT_API_ENABLE_BANK_CONFIG_API` **不得关**（`voxim-hindsight` 镜像已设为

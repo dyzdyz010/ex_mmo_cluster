@@ -1,7 +1,7 @@
 defmodule DataService.NpcSpendTest do
   @moduledoc """
   只测试（存储层，DB-backed）：NPC 模型花费账本的去重插入、按日累计、读回游标与保留期。
-  行的形状同 `NpcServer.SpendBudget` 写入的那种（产品回执行与 Hindsight 追踪行），金额是手写的 nano-USD。
+  行的形状同 `NpcServer.SpendBudget` 写入的那种（产品回执行与 Hindsight 追踪行），金额是手写的 nano-CNY。
   """
   use ExUnit.Case, async: false
   alias DataService.NpcSpend
@@ -20,7 +20,7 @@ defmodule DataService.NpcSpendTest do
     a = row("hindsight", "a", ~D[2026-11-18], 100)
     b = row("hindsight", "b", ~D[2026-11-18], 200)
 
-    assert [%{source_id: "a", nano_usd: 100}, %{source_id: "b", nano_usd: 200}] =
+    assert [%{source_id: "a", nano_cny: 100}, %{source_id: "b", nano_cny: 200}] =
              Enum.sort_by(NpcSpend.insert_new([a, b]), & &1.source_id)
 
     # 同一批里有已入账的两行（Hindsight 回看重读）和一行新的；另一来源同名 id 是另一行。
@@ -82,7 +82,7 @@ defmodule DataService.NpcSpendTest do
       cached_tokens: 0,
       output_tokens: 1,
       thoughts_tokens: 0,
-      nano_usd: nano
+      nano_cny: nano
     }
   end
 end
