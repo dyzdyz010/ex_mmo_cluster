@@ -471,15 +471,18 @@ defmodule SceneServer.Movement.VoximInstrumentationTest do
     [character] = after_run.characters
     assert character.identity == current
     assert after_run.old_identity >= 1001
-    assert after_run.rejected_inputs == 1
+
+    # 两次拒收：改写已定 1 号槽的那一包，以及 10000 号——它超出 `InputSlots` 未来窗口
+    # （已处理／到期序号 + `max_future_horizon()` = 600 帧，决策稿 D7④ / S4），整批显式拒收、不进 pending。
+    assert after_run.rejected_inputs == 2
 
     # Hello33 截止：只有 1 号是真实输入，其后每个到期槽都以保持／归零替代帧最终处理（不因重复包多出时间）；
-    # 未来的 10000 号仍挂起未执行。
+    # 10000 号未被接纳，也就不会挂起或执行。
     assert character.processed_input_seq ==
              character.simulation_tick - input_start.origin_tick + 1
 
     assert character.substitutions == character.processed_input_seq - 1
-    assert character.pending_inputs == 1
+    assert character.pending_inputs == 0
 
     assert after_run.physics_steps - before.physics_steps <=
              div((after_us - before_us) * 60, 1_000_000) + 1
