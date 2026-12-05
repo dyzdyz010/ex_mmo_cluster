@@ -47,6 +47,7 @@ defmodule VoxelRegion.ResidencyLoggingTest do
             macro_owner_regions: %{},
             attachment_regions: %{},
             attachment_owners: %{},
+            beacons: %{},
             page_load: %{PageLoad.new() | preparations: %{make_ref() => %{needs: {[], [], [{999, 1}]}}}}
           })
           |> maintain()
@@ -75,7 +76,8 @@ defmodule VoxelRegion.ResidencyLoggingTest do
             pages: Pages.new(),
             page_store: %{cut: nil, published: 0},
             resident: MapSet.new(),
-            retire_epoch: 0
+            retire_epoch: 0,
+            beacons: %{}
           })
           |> maintain()
 

@@ -139,5 +139,10 @@ flowchart LR
   与 Caffeine `expireAfterAccess` 同类的按空闲时长淘汰。`Residency` 只在页**连续无需求满 τ**（`residency_idle_s`，默认 30 s，大于信标读条 6.86 s 与提交到窗口登记的空档）后退休；
   需求来源与闭包不变，τ 只推迟退休；最早到期时刻由 World 时钟定时器唤醒维护，安静世界也按时收回内存；显式 `maintain_residency/1` 不等窗口。
   内存上界从 O(当前需求) 变为 O(最近 τ 内的需求)，仍满足“常驻 O(活跃区域) + 有界缓存”。
-- **未覆盖**：冷目的地的首次装入（如园整树约 13 s @1.8 CPU）不受 τ 影响，仍是首个传送者的读条前等待；是否常驻信标落点或缩小信标核心校验闭包是独立决策。
-- **验证**：`apps/voxel_region/test/page_eviction_test.exs` 新增工作集窗口回归（改前红、改后绿）；本地 WSL 原生服务端 + 同一打包客户端信标实跑见同目录 `smoke-fix-*`。
+- **信标核心闭包常驻（第二处，可独立回退）**：τ 不覆盖冷目的地的首次装入——如园整树约 13 s，在读条开始前等待；客户端读条与加载
+  计时从点击起算，服务端结果晚于客户端出发，客户端改走迟到的视野覆盖与更大的远景请求，加载 60 s 超时。`Beacons.residency_dependencies/1`
+  把全部信标核心的出发校验闭包（与 `prepare_beacon` / `commit_beacon` 同一 `Closure.beacon_seeds/2`，含核心所在实例整树）列为常驻需求，
+  规模 O(信标数)（当前 2 座；如园约 151 页），远小于 20261204 前的全量常驻。这是驻留策略取舍，需用户确认后随版本发布。
+- **验证**：`page_eviction_test.exs` 工作集窗口回归与 `beacon_world_test.exs` 信标常驻回归（均改前红、改后绿）；
+  本地 WSL 原生服务端（base = dfed94e0 / fix = 本分支）+ 同一打包客户端信标实跑：
+  `Voxim/Saved/Playtest/release-20261204-qinglan-r2/smoke-fix-20261205/`。

@@ -232,6 +232,24 @@ defmodule VoxelRegion.BeaconWorldTest do
     assert {:error, :beacon_lost} = travel(w, :prepare_beacon, {12.5, 1.9, 0.5}, %{from: "ruyuan", to: "qinglan"})
   end
 
+  # 回归（2026-12-05 信标传送）：目的地如园整树退休后，每次出发都要在读条开始前冷装 13 s。信标核心闭包是常驻需求：
+  # 其余需求全部释放后显式维护（不等工作集窗口）仍保留两座核心所在页，同时照常退休无需求的远处页。
+  # 手算：核心宏格 (0,2,0) 与 (10,2,0) 都在 L0 页 {0,0,0}；宏格 (1282,129,-127) 在 L0 页 {20,2,-2}。
+  test "信标核心读取闭包常驻：其余需求释放后显式维护只退休非信标页", c do
+    w = c |> start() |> build()
+    {:ok, _} = World.beacon_install(w, "q1", @qinglan)
+    {:ok, _} = World.beacon_install(w, "r1", @ruyuan)
+    {:ok, _} = World.apply_edits(w, [{{1282, 129, -127}, @stone}])
+    assert :ok = World.compact(w)
+
+    status = World.maintain_residency(w)
+    state = :sys.get_state(w)
+    assert status.status == :ready
+    assert VoxelRegion.World.Pages.resident?(state, {0, {0, 0, 0}})
+    refute VoxelRegion.World.Pages.resident?(state, {0, {20, 2, -2}})
+    assert status.reasons[:beacons] > 0
+  end
+
   # 开发期部署开关（用户 2026-10-30）：未到访的角色也视为已调谐全部信标，不写调谐账；其余校验照旧。
   test "全员已调谐开关：未到访角色目录全为已调谐、可直接出发，不写调谐账；距离与完好校验照旧", c do
     w = c |> start(beacons_all_attuned: true) |> build()

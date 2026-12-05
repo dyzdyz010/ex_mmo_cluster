@@ -79,7 +79,8 @@ defmodule VoxelRegion.ResidencyRequiredTest do
       macro_region_owners: %{dense_page => %{child => 50_000}},
       attachment_regions: %{dense_page => %{{0, 0, {0, 0, 0}} => {aid, 11}}},
       attachment_region_aids: %{dense_page => %{aid => 1}},
-      attachment_owners: %{aid => {child, 0}}
+      attachment_owners: %{aid => {child, 0}},
+      beacons: %{}
     }
 
     {{elapsed_us, result}, calls} =

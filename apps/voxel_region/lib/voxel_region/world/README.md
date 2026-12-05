@@ -273,3 +273,4 @@ sequenceDiagram
 - **切点（cut）**：一次把脏页写进 PostgreSQL 并发布的边界；页只有在切点发布后才能退休。
 - **驻留（resident）**：页的内存表示已装入 World；**退休**是释放不再需要的页。自动维护只退休连续无需求满工作集窗口 τ
   （`residency_idle_s`，默认 30 s）的页，避免同一操作分段读同一批页时反复退休重装；显式 `maintain_residency/1` 不等窗口。
+  信标核心的出发校验闭包（`Beacons.residency_dependencies/1`）是常驻需求，传送目的地不随无人停留而冷却。

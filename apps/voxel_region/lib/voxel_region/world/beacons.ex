@@ -80,6 +80,16 @@ defmodule VoxelRegion.World.Beacons do
     end
   end
 
+  @doc """
+  驻留需求：全部信标核心的出发校验读取闭包（含核心所在实例整树）常驻，规模 O(信标数)。
+  传送目的地通常无人停留，按需冷装要在读条开始前等整棵实例树（如园约 1900 行、13 s @1.8 CPU），
+  客户端读条与加载计时却从点击起算；常驻后出发两次校验与 20261204 前全量常驻时一样即时。
+  """
+  def residency_dependencies(state) do
+    {keys, ids} = VoxelRegion.World.Closure.beacon_seeds(state, Map.keys(state.beacons))
+    {keys, [], ids}
+  end
+
   @doc "部署开关：开发期全员视为已调谐全部信标（用户 2026-10-30）。"
   def all_attuned?, do: Application.get_env(:voxel_region, :beacons_all_attuned, false) == true
 
