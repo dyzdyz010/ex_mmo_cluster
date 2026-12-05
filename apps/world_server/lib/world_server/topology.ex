@@ -308,7 +308,8 @@ defmodule WorldServer.Topology do
   defp check_pairwise_disjoint(endpoints) do
     Enum.find_value(endpoints, :ok, fn {id_a, ep_a} ->
       Enum.find_value(endpoints, fn {id_b, ep_b} ->
-        if id_a < id_b and not SceneServer.Movement.Authority.disjoint?(ep_a.authority, ep_b.authority) do
+        if id_a < id_b and
+             not SceneServer.Movement.Authority.disjoint?(ep_a.authority, ep_b.authority) do
           {:error, {:overlapping_authorities, id_a, ep_a.authority, id_b, ep_b.authority}}
         end
       end)
@@ -374,7 +375,8 @@ defmodule WorldServer.Topology do
     Enum.find_value(endpoints, :ok, fn {id_a, ep_a} ->
       Enum.find_value(endpoints, fn {id_b, ep_b} ->
         if id_a < id_b and closures_touch?(ep_a.authority, ep_b.authority) and
-             not (id_b in Map.get(ep_a, :neighbours, []) and id_a in Map.get(ep_b, :neighbours, [])) do
+             not (id_b in Map.get(ep_a, :neighbours, []) and
+                    id_a in Map.get(ep_b, :neighbours, [])) do
           {:error, {:missing_touching_neighbours, id_a, id_b}}
         end
       end)
@@ -409,11 +411,15 @@ defmodule WorldServer.Topology do
 
   # 返回严格小于有限数 x 的数值（|x| >= 2^53 或 binary64 极值时用任意精度整数 trunc(x) - 1，永不舍入或溢出）。
   defp prev_finite_sample(x) when is_integer(x), do: x - 1
-  defp prev_finite_sample(x) when is_float(x), do: if(x - 1.0 < x, do: x - 1.0, else: trunc(x) - 1)
+
+  defp prev_finite_sample(x) when is_float(x),
+    do: if(x - 1.0 < x, do: x - 1.0, else: trunc(x) - 1)
 
   # 返回严格大于有限数 x 的数值（|x| >= 2^53 或 binary64 极值时用任意精度整数 trunc(x) + 1，永不舍入或溢出）。
   defp next_finite_sample(x) when is_integer(x), do: x + 1
-  defp next_finite_sample(x) when is_float(x), do: if(x + 1.0 > x, do: x + 1.0, else: trunc(x) + 1)
+
+  defp next_finite_sample(x) when is_float(x),
+    do: if(x + 1.0 > x, do: x + 1.0, else: trunc(x) + 1)
 
   defp route(scene_ref, world), do: %{scene_ref: scene_ref, world_ref: world, scene_epoch: 1}
 

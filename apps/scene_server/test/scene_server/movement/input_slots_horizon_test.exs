@@ -28,7 +28,10 @@ defmodule SceneServer.Movement.InputSlotsHorizonTest do
 
     # 超出窗口 1 格即整批显式拒绝，且不改动 pending
     too_far = %InputBatch{identity: identity(), frames: [frame(2), frame(horizon + 1)]}
-    assert {same_slots, :future_horizon, decisions} = InputSlots.receive_batch_observed(slots, too_far)
+
+    assert {same_slots, :future_horizon, decisions} =
+             InputSlots.receive_batch_observed(slots, too_far)
+
     assert same_slots == slots
     assert Enum.all?(decisions, fn {_f, disposition} -> disposition == :future_horizon end)
     refute Map.has_key?(same_slots.pending, horizon + 1)
@@ -43,6 +46,7 @@ defmodule SceneServer.Movement.InputSlotsHorizonTest do
 
   test "移交 :prepared 等待 20s 期间 processed_input_seq 暂停时，以 closed_tick 锚定正常接纳实时输入且仍拒绝极端远期序号" do
     slots = InputSlots.new(identity(), 100)
+
     # 模拟移交等待 20 s（1200 ticks）后，当前服务端闭拍 tick = 1300，对应实时序号 1201
     closed_tick = 1_300
     realtime_batch = %InputBatch{identity: identity(), frames: [frame(1_202), frame(1_203)]}
@@ -73,7 +77,10 @@ defmodule SceneServer.Movement.InputSlotsHorizonTest do
     Application.delete_env(:gate_server, :transfer_ready_timeout_ms)
     Application.delete_env(:scene_server, :transfer_ready_timeout_ms)
     per_transfer_slots = InputSlots.with_ready_timeout(InputSlots.new(identity(), 100), 60_000)
-    assert {accepted_override, :accepted} = InputSlots.receive_batch(per_transfer_slots, at_45s, 100 + 2_700)
+
+    assert {accepted_override, :accepted} =
+             InputSlots.receive_batch(per_transfer_slots, at_45s, 100 + 2_700)
+
     assert Map.has_key?(accepted_override.pending, 2_702)
   end
 end

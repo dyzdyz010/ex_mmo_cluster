@@ -51,13 +51,14 @@ defmodule WorldServer.Movement do
       if a.scene_id == a_id and b.scene_id == b_id and
            a.scene_epoch == a_route.scene_epoch and b.scene_epoch == b_route.scene_epoch and
            a.content_version == b.content_version and a.profile == b.profile and
-           streaming? == (Map.get(b, :streaming_radius, 0) > 0) do
+           streaming? == Map.get(b, :streaming_radius, 0) > 0 do
         a_had_b? = b_id in Map.get(a, :neighbours, [])
         b_had_a? = a_id in Map.get(b, :neighbours, [])
 
         with {:ok, cluster_published?, staged_snapshot} <-
                prevalidate_live_link(a_id, a, b_id, b, streaming?, publish?),
-             :ok <- wire_bidirectional_link(a_id, a_route, a, a_had_b?, b_id, b_route, b, b_had_a?) do
+             :ok <-
+               wire_bidirectional_link(a_id, a_route, a, a_had_b?, b_id, b_route, b, b_had_a?) do
           # 若预校验已冻结单代完整流送快照，则直接按同一代次同步邻区权威并发布全分区路由表；
           # 同步或发布任一环失败时回滚本次新增连边并恢复旧拓扑路由，绝不留下新旧割裂状态。
           result =
@@ -279,7 +280,9 @@ defmodule WorldServer.Movement do
   （两两互斥、完整覆盖 ℝ³ 无空洞、相接邻区均双向连邻），通过后携各区 `authority_version` 向量版本发布完整跨区移交路由表。
   若分区无效或因并发撕裂读产生重叠/空洞，显式返回 `{:error, reason}` 且不覆盖现有路由表。
   """
-  def publish_transfer_targets(routes \\ Application.get_env(:world_server, :movement_routes, %{})) do
+  def publish_transfer_targets(
+        routes \\ Application.get_env(:world_server, :movement_routes, %{})
+      ) do
     :global.trans(
       {{__MODULE__, :topology}, self()},
       fn -> publish_transfer_targets_locked(routes) end,
@@ -386,11 +389,15 @@ defmodule WorldServer.Movement do
   end
 
   defp normalize_partition_result(:ok), do: :ok
+
   defp normalize_partition_result({:error, {:overlapping_authorities, _, _, _, _}}),
     do: {:error, :overlapping_authorities}
+
   defp normalize_partition_result({:error, {:overlapping_at_point, _, _}}),
     do: {:error, :overlapping_authorities}
+
   defp normalize_partition_result({:error, {:uncovered_hole, _}}), do: {:error, :uncovered_hole}
+
   defp normalize_partition_result({:error, {:missing_touching_neighbours, _, _}}),
     do: {:error, :missing_touching_neighbours}
 

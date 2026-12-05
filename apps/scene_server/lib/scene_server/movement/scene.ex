@@ -443,7 +443,11 @@ defmodule SceneServer.Movement.Scene do
     # 同步登记 same_l0_neighbour_boxes，供断连/回滚时从 base_travel + 剩余同 L0 邻盒无损重算 travel。
     same_l0_neighbour_boxes =
       if endpoint.l0 == state.config.l0 do
-        Map.put(Map.get(state.config, :same_l0_neighbour_boxes, %{}), endpoint.scene_id, peer_base)
+        Map.put(
+          Map.get(state.config, :same_l0_neighbour_boxes, %{}),
+          endpoint.scene_id,
+          peer_base
+        )
       else
         Map.delete(Map.get(state.config, :same_l0_neighbour_boxes, %{}), endpoint.scene_id)
       end
@@ -498,7 +502,12 @@ defmodule SceneServer.Movement.Scene do
     }
 
     versions =
-      Map.update(state.neighbour_authority_versions, endpoint.scene_id, peer_version, &max(&1, peer_version))
+      Map.update(
+        state.neighbour_authority_versions,
+        endpoint.scene_id,
+        peer_version,
+        &max(&1, peer_version)
+      )
 
     push_topology_config(state.characters, config)
 
@@ -786,7 +795,9 @@ defmodule SceneServer.Movement.Scene do
               do: state.world_api.authority_ref(state.world_ref)
             ),
           food_receipt_ref:
-            if(Code.ensure_loaded?(state.world_api) and function_exported?(state.world_api, :authority_ref, 1),
+            if(
+              Code.ensure_loaded?(state.world_api) and
+                function_exported?(state.world_api, :authority_ref, 1),
               do: state.world_api.authority_ref(state.world_ref)
             )
         ]
@@ -963,7 +974,8 @@ defmodule SceneServer.Movement.Scene do
 
           versions =
             if is_map(version),
-              do: Map.merge(state.transfer_targets_versions, version, fn _k, a, b -> max(a, b) end),
+              do:
+                Map.merge(state.transfer_targets_versions, version, fn _k, a, b -> max(a, b) end),
               else: state.transfer_targets_versions
 
           push_topology_config(state.characters, config)
@@ -1015,7 +1027,8 @@ defmodule SceneServer.Movement.Scene do
       state
       | config: config,
         authority_version: state.authority_version + 1,
-        neighbour_authority_versions: Map.delete(state.neighbour_authority_versions, peer_scene_id)
+        neighbour_authority_versions:
+          Map.delete(state.neighbour_authority_versions, peer_scene_id)
     }
   end
 

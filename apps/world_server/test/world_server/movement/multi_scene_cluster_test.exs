@@ -175,9 +175,13 @@ defmodule WorldServer.Movement.MultiSceneClusterTest do
     {:ok, e2} = Scene.neighbour_endpoint(scenes[2])
     {:ok, e3} = Scene.neighbour_endpoint(scenes[3])
 
-    assert e1.authority == {{:neg_infinity, :neg_infinity, :neg_infinity}, {40.0, :infinity, :infinity}}
+    assert e1.authority ==
+             {{:neg_infinity, :neg_infinity, :neg_infinity}, {40.0, :infinity, :infinity}}
+
     assert e2.authority == {{40.0, :neg_infinity, :neg_infinity}, {80.0, :infinity, :infinity}}
-    assert e3.authority == {{80.0, :neg_infinity, :neg_infinity}, {:infinity, :infinity, :infinity}}
+
+    assert e3.authority ==
+             {{80.0, :neg_infinity, :neg_infinity}, {:infinity, :infinity, :infinity}}
 
     # 中区同时持有 1 和 3 两个邻居，且两端都收到中区收紧后的最终权威域 [40, 80)
     s1_state = :sys.get_state(scenes[1])
@@ -193,7 +197,9 @@ defmodule WorldServer.Movement.MultiSceneClusterTest do
     next = %Session.Identity{session_epoch: 2, scene_id: 2, scene_epoch: 1}
 
     non_stream_cut = %{identity: old, stream: nil}
-    assert {:error, :incompatible_transfer} = WorldServer.Movement.prepare_transfer(old, next, non_stream_cut, self())
+
+    assert {:error, :incompatible_transfer} =
+             WorldServer.Movement.prepare_transfer(old, next, non_stream_cut, self())
 
     # 流送模式放行路由层（目标 Scene 只因合成 cut 缺 content_version/position 而拒绝，而非被路由层 ae.l0 != be.l0 拦死）
     stream_cut = %{
@@ -202,14 +208,22 @@ defmodule WorldServer.Movement.MultiSceneClusterTest do
       id: 9001,
       content_version: 77,
       config: s1_state.config,
-      state: %Session.State{position: {50.0, 10.0, 10.0}, velocity: {0.0, 0.0, 0.0}, grounded: 1, yaw: 0},
+      state: %Session.State{
+        position: {50.0, 10.0, 10.0},
+        velocity: {0.0, 0.0, 0.0},
+        grounded: 1,
+        yaw: 0
+      },
       collision_checkpoint: %{baseline_transaction_seq: 0, revision: 1, domains: [], updates: []}
     }
 
     # 仅验证路由层不再因 l0 不同拒收：进入 Scene.prepare_transfer 后坐标在 S2 权威域内且兼容检查通过
     # （完整移交流程由 voxim_transfer_test 覆盖；此处用非法坐标对比证明已进入 Scene 内部判定）
     bad_pos_cut = put_in(stream_cut.state.position, {10.0, 10.0, 10.0})
-    assert {:error, :incompatible_transfer} = WorldServer.Movement.prepare_transfer(old, next, bad_pos_cut, self())
+
+    assert {:error, :incompatible_transfer} =
+             WorldServer.Movement.prepare_transfer(old, next, bad_pos_cut, self())
+
     assert Authority.contains?({50.0, 10.0, 10.0}, e2.authority)
   end
 
@@ -314,8 +328,8 @@ defmodule WorldServer.Movement.MultiSceneClusterTest do
 
     assert_receive {:"$gen_cast",
                     {:update_topology_config,
-                     {{:neg_infinity, :neg_infinity, :neg_infinity}, {40.0, :infinity, :infinity}},
-                     [%{scene_id: 21}], _travel, _targets}},
+                     {{:neg_infinity, :neg_infinity, :neg_infinity},
+                      {40.0, :infinity, :infinity}}, [%{scene_id: 21}], _travel, _targets}},
                    200
 
     # 清掉伪字符避免退出时 terminate_child 报错
@@ -325,14 +339,19 @@ defmodule WorldServer.Movement.MultiSceneClusterTest do
     {:ok, ep21} = Scene.neighbour_endpoint(dyn[21])
     stale_auth = {{999.0, 0.0, 0.0}, {1000.0, 10.0, 10.0}}
     :ok = Scene.sync_neighbour_authority(dyn[20], 21, stale_auth, 0)
+
     # 先推送较新版本，再推旧版本，确认旧 sync 与旧 connect 均不会回写覆盖
     :ok = Scene.sync_neighbour_authority(dyn[20], 21, ep21.authority, ep21.authority_version + 5)
     :ok = Scene.sync_neighbour_authority(dyn[20], 21, stale_auth, ep21.authority_version + 1)
-    assert Enum.find(:sys.get_state(dyn[20]).config.neighbours, &(&1.scene_id == 21)).authority == ep21.authority
+
+    assert Enum.find(:sys.get_state(dyn[20]).config.neighbours, &(&1.scene_id == 21)).authority ==
+             ep21.authority
 
     stale_ep = %{ep21 | authority: stale_auth, authority_version: ep21.authority_version + 1}
     :ok = Scene.connect_neighbour(dyn[20], ep21.pid, 0, stale_ep)
-    assert Enum.find(:sys.get_state(dyn[20]).config.neighbours, &(&1.scene_id == 21)).authority == ep21.authority
+
+    assert Enum.find(:sys.get_state(dyn[20]).config.neighbours, &(&1.scene_id == 21)).authority ==
+             ep21.authority
 
     # 场景 E：风车型 4 盒中心空洞（两两互斥但中心 [10,20)×[10,20) 无任何 Scene 拥有）必须被覆盖校验显式拒绝
     {_world4, _pinwheel} =
@@ -388,7 +407,11 @@ defmodule WorldServer.Movement.MultiSceneClusterTest do
 
     s53_targets = :sys.get_state(strip[53]).config.transfer_targets
     assert Enum.map(s53_targets, & &1.scene_id) == [51, 52]
-    assert Authority.contains?({20.0, 10.0, 10.0}, Enum.find(s53_targets, &(&1.scene_id == 51)).authority)
+
+    assert Authority.contains?(
+             {20.0, 10.0, 10.0},
+             Enum.find(s53_targets, &(&1.scene_id == 51)).authority
+           )
 
     # 场景 I：非邻区移交（S53 -> S51）不得在源区 Replication 留下永不退休的切点桥，
     # 且邻区移交调用 retire_transfer_bridge 后立即清空源桥
@@ -445,28 +468,51 @@ defmodule WorldServer.Movement.MultiSceneClusterTest do
       )
 
     await(fn -> Scene.observe(s54).initialized end)
-    extended_routes = Map.put(strip_routes, 54, %{scene_ref: s54, world_ref: strip_routes[53].world_ref, scene_epoch: 1})
+
+    extended_routes =
+      Map.put(strip_routes, 54, %{
+        scene_ref: s54,
+        world_ref: strip_routes[53].world_ref,
+        scene_epoch: 1
+      })
+
     Application.put_env(:world_server, :movement_routes, extended_routes)
     assert :ok = WorldServer.Movement.connect_neighbours(53, 54)
 
     s51_targets = :sys.get_state(strip[51]).config.transfer_targets
-    target_at_140 = Enum.find(s51_targets, &Authority.contains?({140.0, 10.0, 10.0}, &1.authority))
+
+    target_at_140 =
+      Enum.find(s51_targets, &Authority.contains?({140.0, 10.0, 10.0}, &1.authority))
+
     assert target_at_140.scene_id == 54
-    refute Authority.contains?({140.0, 10.0, 10.0}, Enum.find(s51_targets, &(&1.scene_id == 53)).authority)
+
+    refute Authority.contains?(
+             {140.0, 10.0, 10.0},
+             Enum.find(s51_targets, &(&1.scene_id == 53)).authority
+           )
 
     # 场景 K：乱序迟到的旧版本/无版本 transfer_targets 快照均不得把 X=140 覆写回 S53；
     # 存在两区重叠时 publish_transfer_targets 与已运行集群的在线非法 connect_neighbours 均必须显式返回 {:error, :overlapping_authorities}
     stale_targets = [
-      %{scene_id: 52, authority: {{40.0, :neg_infinity, :neg_infinity}, {80.0, :infinity, :infinity}}},
-      %{scene_id: 53, authority: {{80.0, :neg_infinity, :neg_infinity}, {:infinity, :infinity, :infinity}}}
+      %{
+        scene_id: 52,
+        authority: {{40.0, :neg_infinity, :neg_infinity}, {80.0, :infinity, :infinity}}
+      },
+      %{
+        scene_id: 53,
+        authority: {{80.0, :neg_infinity, :neg_infinity}, {:infinity, :infinity, :infinity}}
+      }
     ]
 
     :ok = Scene.set_transfer_targets(strip[51], stale_targets, %{51 => 1, 52 => 2, 53 => 1})
     :ok = Scene.set_transfer_targets(strip[51], stale_targets)
     still_targets = :sys.get_state(strip[51]).config.transfer_targets
-    assert Enum.find(still_targets, &Authority.contains?({140.0, 10.0, 10.0}, &1.authority)).scene_id == 54
 
-    assert {:error, :overlapping_authorities} = WorldServer.Movement.publish_transfer_targets(l_routes)
+    assert Enum.find(still_targets, &Authority.contains?({140.0, 10.0, 10.0}, &1.authority)).scene_id ==
+             54
+
+    assert {:error, :overlapping_authorities} =
+             WorldServer.Movement.publish_transfer_targets(l_routes)
 
     # 在已发布的 4 区集群上追加重叠区 S55 [120, 160) 并错误连到 S51：
     # connect_neighbours 必须零副作用拒绝（不修改 S51 的 neighbours/transfer_targets），
@@ -516,7 +562,11 @@ defmodule WorldServer.Movement.MultiSceneClusterTest do
     Application.put_env(:world_server, :movement_routes, bad_routes)
     assert {:error, :overlapping_authorities} = WorldServer.Movement.connect_neighbours(51, 55)
     assert :sys.get_state(strip[51]).config.neighbours == s51_neighbours_before
-    assert Enum.find(:sys.get_state(strip[51]).config.transfer_targets, &Authority.contains?({140.0, 10.0, 10.0}, &1.authority)).scene_id == 54
+
+    assert Enum.find(
+             :sys.get_state(strip[51]).config.transfer_targets,
+             &Authority.contains?({140.0, 10.0, 10.0}, &1.authority)
+           ).scene_id == 54
 
     assert {:error, :overlapping_authorities} = WorldServer.Movement.connect_neighbours(55, 56)
     assert :sys.get_state(s55).config.neighbours == []
@@ -530,10 +580,17 @@ defmodule WorldServer.Movement.MultiSceneClusterTest do
     assert_receive {:DOWN, ^dead_ep_ref, :process, ^dead_ep, _}, 200
 
     dead_ep_routes =
-      Map.put(extended_routes, 55, %{scene_ref: dead_ep, world_ref: strip_routes[53].world_ref, scene_epoch: 1})
+      Map.put(extended_routes, 55, %{
+        scene_ref: dead_ep,
+        world_ref: strip_routes[53].world_ref,
+        scene_epoch: 1
+      })
 
     Application.put_env(:world_server, :movement_routes, dead_ep_routes)
-    assert {:error, {:scene_not_ready, 55, {:noproc, _}}} = WorldServer.Movement.connect_neighbours(54, 55)
+
+    assert {:error, {:scene_not_ready, 55, {:noproc, _}}} =
+             WorldServer.Movement.connect_neighbours(54, 55)
+
     Application.put_env(:world_server, :movement_routes, bad_routes)
 
     :sys.replace_state(s54, &%{&1 | initialized: false})
@@ -619,10 +676,17 @@ defmodule WorldServer.Movement.MultiSceneClusterTest do
     _ = :sys.get_state(s53_rep)
 
     exit_routes =
-      Map.put(strip_routes, 52, %{scene_ref: dead_target, world_ref: strip_routes[53].world_ref, scene_epoch: 1})
+      Map.put(strip_routes, 52, %{
+        scene_ref: dead_target,
+        world_ref: strip_routes[53].world_ref,
+        scene_epoch: 1
+      })
 
     Application.put_env(:world_server, :movement_routes, exit_routes)
-    assert {:error, {:activate_failed, {:noproc, _}}} = WorldServer.Movement.commit_transfer(exit_old, exit_next)
+
+    assert {:error, {:activate_failed, {:noproc, _}}} =
+             WorldServer.Movement.commit_transfer(exit_old, exit_next)
+
     assert :sys.get_state(s53_rep).bridges == %{}
 
     # 场景 L2：4 个并发移交提交同时命中被挂起（>5s 超时）的源区时：
@@ -645,7 +709,14 @@ defmodule WorldServer.Movement.MultiSceneClusterTest do
             restart: :temporary
           })
 
-        SceneServer.Movement.Replication.join(s53_rep, old_id, cid, 30 + idx * 2, fake_player, self())
+        SceneServer.Movement.Replication.join(
+          s53_rep,
+          old_id,
+          cid,
+          30 + idx * 2,
+          fake_player,
+          self()
+        )
 
         SceneServer.Movement.Replication.result(s53_rep, %{
           identity: old_id,
@@ -654,7 +725,12 @@ defmodule WorldServer.Movement.MultiSceneClusterTest do
           player_pid: fake_player,
           kind: 0,
           profile: MmoContracts.Relation.blank(),
-          state: %{position: {90.0 + idx, 2.0, 10.0}, velocity: {0.0, 0.0, 0.0}, yaw: 0.0, flags: 0},
+          state: %{
+            position: {90.0 + idx, 2.0, 10.0},
+            velocity: {0.0, 0.0, 0.0},
+            yaw: 0.0,
+            flags: 0
+          },
           simulation_tick: 1,
           collision_revision: 1,
           life_generation: 1,
@@ -794,7 +870,10 @@ defmodule WorldServer.Movement.MultiSceneClusterTest do
       )
 
     assert Process.alive?(preempt_session)
-    assert {:ok, new_fresh, _, _} = WorldServer.Session.prepare_transfer(preempt_session, new_id, 52, %{id: 8850})
+
+    assert {:ok, new_fresh, _, _} =
+             WorldServer.Session.prepare_transfer(preempt_session, new_id, 52, %{id: 8850})
+
     assert :ok = WorldServer.Session.commit_transfer(preempt_session, new_id, new_fresh, 8850)
     assert {:error, {:detach_failed, :simulated_stall}} = Task.await(old_owner, 2000)
     assert :sys.get_state(preempt_session).characters[8850].identity == new_fresh
@@ -851,8 +930,22 @@ defmodule WorldServer.Movement.MultiSceneClusterTest do
       ])
 
     # 手工把两区权威设为 [−∞, 40.0) 与 [next_40, +∞)（模拟差 1 ULP 的精确间隙）
-    :sys.replace_state(ulp[61], &put_in(&1.config.authority, {{:neg_infinity, :neg_infinity, :neg_infinity}, {40.0, :infinity, :infinity}}))
-    :sys.replace_state(ulp[62], &put_in(&1.config.authority, {{next_40, :neg_infinity, :neg_infinity}, {:infinity, :infinity, :infinity}}))
+    :sys.replace_state(
+      ulp[61],
+      &put_in(
+        &1.config.authority,
+        {{:neg_infinity, :neg_infinity, :neg_infinity}, {40.0, :infinity, :infinity}}
+      )
+    )
+
+    :sys.replace_state(
+      ulp[62],
+      &put_in(
+        &1.config.authority,
+        {{next_40, :neg_infinity, :neg_infinity}, {:infinity, :infinity, :infinity}}
+      )
+    )
+
     ulp_routes = Application.fetch_env!(:world_server, :movement_routes)
 
     assert_raise ArgumentError, ~r/uncovered streaming authority hole/, fn ->

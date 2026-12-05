@@ -52,7 +52,9 @@ defmodule WorldServer.Session do
   def claim(server, scene, route, character, timeout \\ 15_000) do
     # 在调用方冻结截止时间，防止队列排队导致调用方已超时后仍驱逐在线 owner。
     req_ref = make_ref()
-    deadline_ms = System.monotonic_time(:millisecond) + max(timeout - min(250, div(timeout, 5)), 1)
+
+    deadline_ms =
+      System.monotonic_time(:millisecond) + max(timeout - min(250, div(timeout, 5)), 1)
 
     try do
       GenServer.call(
@@ -264,7 +266,9 @@ defmodule WorldServer.Session do
     do: handle_call({:claim, scene, route, character, 15_000}, from, state)
 
   def handle_call({:claim, scene, route, character, timeout}, from, state) do
-    deadline_ms = System.monotonic_time(:millisecond) + max(timeout - min(250, div(timeout, 5)), 1)
+    deadline_ms =
+      System.monotonic_time(:millisecond) + max(timeout - min(250, div(timeout, 5)), 1)
+
     handle_call({:claim_deadline, make_ref(), deadline_ms, scene, route, character}, from, state)
   end
 
@@ -316,7 +320,11 @@ defmodule WorldServer.Session do
           case router.prepare_transfer(old, fresh, artifact, pid) do
             {:ok, player} ->
               prepared =
-                Map.put(state.prepared_players, fresh, %{cid: artifact.id, pid: pid, player: player})
+                Map.put(state.prepared_players, fresh, %{
+                  cid: artifact.id,
+                  pid: pid,
+                  player: player
+                })
 
               {:reply, {:ok, fresh, route, player}, %{state | prepared_players: prepared}}
 
@@ -431,7 +439,9 @@ defmodule WorldServer.Session do
       %{state | active_claims: Map.delete(state.active_claims, cid)}
       |> restore_previous(cid, job.previous)
 
-    if job.kind == :claim, do: reply_if_live(job, {job.identity, {:error, {:claim_crashed, reason}}})
+    if job.kind == :claim,
+      do: reply_if_live(job, {job.identity, {:error, {:claim_crashed, reason}}})
+
     {:noreply, maybe_drain_next(state, cid)}
   end
 
@@ -475,7 +485,10 @@ defmodule WorldServer.Session do
 
       {_worker, mon_ref} =
         spawn_monitor(fn ->
-          send(session_pid, {:evict_done, cid, evict_ref, evict_all_durable(evict_list, deadline_ms)})
+          send(
+            session_pid,
+            {:evict_done, cid, evict_ref, evict_all_durable(evict_list, deadline_ms)}
+          )
         end)
 
       job = %{
@@ -550,7 +563,8 @@ defmodule WorldServer.Session do
       true ->
         case evict_all_durable(evict_list, req.deadline_ms) do
           :ok ->
-            if not Process.alive?(req.pid) or System.monotonic_time(:millisecond) >= req.deadline_ms do
+            if not Process.alive?(req.pid) or
+                 System.monotonic_time(:millisecond) >= req.deadline_ms do
               {:error, :claim_expired}
             else
               try do
@@ -641,7 +655,12 @@ defmodule WorldServer.Session do
 
       list ->
         kept = Enum.reject(list, &(&1.identity == identity))
-        draining = if kept == [], do: Map.delete(state.draining, cid), else: Map.put(state.draining, cid, kept)
+
+        draining =
+          if kept == [],
+            do: Map.delete(state.draining, cid),
+            else: Map.put(state.draining, cid, kept)
+
         %{state | draining: draining}
     end
   end
@@ -657,7 +676,12 @@ defmodule WorldServer.Session do
 
       list ->
         kept = Enum.reject(list, &MapSet.member?(ids, &1.identity))
-        draining = if kept == [], do: Map.delete(state.draining, cid), else: Map.put(state.draining, cid, kept)
+
+        draining =
+          if kept == [],
+            do: Map.delete(state.draining, cid),
+            else: Map.put(state.draining, cid, kept)
+
         %{state | draining: draining}
     end
   end
@@ -724,7 +748,11 @@ defmodule WorldServer.Session do
         if length(kept) == length(list) do
           {false, queues}
         else
-          next = if kept == [], do: Map.delete(queues, cid), else: Map.put(queues, cid, :queue.from_list(kept))
+          next =
+            if kept == [],
+              do: Map.delete(queues, cid),
+              else: Map.put(queues, cid, :queue.from_list(kept))
+
           {true, next}
         end
     end
