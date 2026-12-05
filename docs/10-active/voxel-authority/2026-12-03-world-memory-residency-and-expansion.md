@@ -149,4 +149,33 @@ flowchart LR
   原生同夹具（taskset 2 核）：old = 60b0dc4e 通道 0 s / 出发 6.86 s / 落点 14.5 s / 客户端加载完成 33.3 s；
   base = dfed94e0 13.3 / 33.6 / 34.0 s / 60 s 超时；fix（两处）0 / 6.86 / 16.3 s / 58.3 s（未超时）。
 - **未解决（另立议题）**：fix 落点后客户端 ready 仍需 40.9 s（old 17.6 s）。服务端远景服务总量相同（511 次 serve、准备耗时 11–13 s），
-  但出发后 serve 吞吐由 old 峰值 30–35 次/s 降为 6–17 次/s，客户端按回包节奏请求；Gate 可靠出站预算无溢出日志。根因待查。
+  但出发后 serve 吞吐由 old 峰值 30–35 次/s 降为 6–17 次/s，客户端按回包节奏请求；Gate 可靠出站预算无溢出日志。根因见 §4.4（已修）。
+
+### 4.4 回归修复：每次 serve 释放都做全量驻留求值，出发后远景吞吐下降（2026-12-05）
+
+- **根因**：公共 `serve` 每个请求结束时 `release_preparation` → `Residency.request` + `maintain`，每次维护对全部需求 owner
+  （观察、准备、热、信标……）重算整树闭包。60b0dc4e 因 `GeneratedStore` 全局阻退在 `required/1` 第一步就返回错误，求值近乎零成本；
+  S2 解除阻退后每次求值约 40–60 ms（如园驻留时需求约 1746 页）。
+  证据（诊断计时构建，`n-instr1`）：出发后 World 每秒 500–850 ms 花在驻留维护上，维护次数 ≈ serve 次数，
+  多于 serve 准备本身（200–300 ms/s）；World 输入排队等待屡见 0.6–1.1 s。peer `ERL_FLAGS` 隔离不在此链路：远景 serve 走主节点 World
+  （`ingame_controller.ex` 固定 `voxel_scene_id`）。
+- **决策与依据**：采样工作集。需求集合按采样周期 Δ = min(τ, 1 s) 求值（Denning 1968 以采样间隔近似 W(t, τ)；WSClock，
+  Carr & Hennessy, SOSP 1981 按周期扫描引用位）。生命周期边界只登记请求，Δ 内合并为一次，由 World 时钟唤醒；采样间隙内开始又结束的
+  准备作用域按“引用位”记下需求与释放时刻，下次采样计入，使其页从释放时刻重新计时（逐边界求值时这类短准备从未被观察到存活，反而不重置计时）。
+  τ = 0 时 Δ = 0，仍逐边界立即求值。`residency_status/1` 新增 `evaluations` 与 `evaluate_us`。
+- **验证**：`page_eviction_test.exs`“采样工作集”：逐边界求值时 10 次 serve 求值 30 次（上限 1）失败；去掉引用位时页在 30 s 退休
+  （应 50 s）失败；本修复通过。原生同夹具（同一打包客户端、taskset 2 核、MemoryMax 4600M）：
+
+  | 运行 | 出发 | 客户端落点 | 落点后 ready | 加载完成 | 出发后 serve 峰值 / 511 次完成于 |
+  |---|---|---|---|---|---|
+  | old `n-old2` / `n-old3` | 6.86 / 6.87 s | 14.5 / 14.9 s | 17.6 / 19.7 s | 33.3 / 35.7 s | 69 / 57 次/s；25 / 27 s |
+  | fix（两处，修前）`n-fix3` | 6.86 s | 16.2 s | 40.9 s | 58.3 s | 20 次/s；50 s |
+  | fix2（本修复）`n-fix2-1` / `n-fix2-2` | 6.86 / 6.86 s | 17.0 / 16.8 s | 18.3 / 19.2 s | 36.4 / 37.1 s | 44 / 63 次/s；28 / 29 s |
+
+  证据：`Voxim/Saved/Playtest/release-20261204-qinglan-r2/smoke-fix-20261205/{n-instr1,n-fix2-1,n-fix2-2,n-old3}/`。
+- **剩余差异（驻留取舍，非吞吐）**：加载完成仍比 old 平均多约 2 s，全部在落点前：目的地碰撞窗口周边页冷装
+  （fix2：678 + 383 行、5.8 MB，1.79 + 1.63 s；old 全量常驻，同两轮 `rows=0`，0.10 + 0.04 s）。这是 D4 解除全局常驻的代价；
+  若要消除，需把信标落点窗口并入常驻需求（与 §4.3 信标核心常驻同类取舍），待用户决定。
+- **同期修正的既有红灯（dfed94e0 即红）**：`voxel_region` 全套 8 例——`page_write_budget` 7 例为手造 World 状态缺 `anima` /
+  `quote_admissions`（S3 起 `PageCut.maybe_open/1` 先清理二者），夹具补 World 初始值；`thermal_invalidation:37` 期望仍是 D5④ 之前
+  “收缩保留离域几何”的旧契约，按 D5④ 改为手算的休眠热点六邻域重读。另有 13 个 S1–S4 文件未过 `mix format --check-formatted`，已格式化（AST 不变）。
