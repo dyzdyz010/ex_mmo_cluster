@@ -286,3 +286,15 @@ flowchart LR
   - **60h 长跑新捕获的 1 项行为缺陷及信任边界修复（`SLEEP-WIN-1`）**：
     - **根因**：Day 3 石砚（`06:44`）与林眺（`14:06`）在白天提前排入次日 `06:00` 睡眠时未带晚间 `window`/`not_before`，使其作为立即就绪 `:todo` 在白天被 `Decide` 启动长达 16–23 小时的睡眠。
     - **修复（先 RED 后 GREEN）**：在 `apps/npc_server/lib/npc_server/mind_core/accept.ex` 的 `accept_add_plan_item` 增加 `check_sleep_schedule/4`（要求 `0 < wake - max(now, window.from | not_before) <= 12h`，超 12h 显式拒收 `:sleep_duration_too_long`，早于起点拒收 `:sleep_until_before_start`），同步更新 `formats.ex` 与 `brain/mind_core.ex` 提示词；新增 `SLEEP-WIN-1` 单测先 RED 后全绿，WSL prod release 已同步重建。
+- **2026-12-05（合并 `master` Hello 57 + 如园内存驻留/N-Scene 进 `npc-life-20261111`，提交 `5198bf3d`）**：
+  - **合入范围**：合并 `master`（`dfed94e0`，含 `3a86c68c`/`55124111` 动量 Slice 4 表面响应历史与纯水阻力 Hello 57、`60b0dc4e` `hand_sensor/3` 竞态修复、`ffba7879` 世界内存驻留 / 如园 `O(owners)` 闭包 / N-Scene 扩展与 peer `ERL_FLAGS` 隔离），全部 MindCore/青岚/1a/1b/P0-P2/SLEEP-WIN-1 成果无损保留。
+  - **冲突与隐式交互收口**：
+    1. `apps/voxel_region/lib/voxel_region/collision_stream.ex`：同时保留 P0-A `owner_monitor` + `attach/4` 原子切换与 `master` 空队列 `:hibernate` 优化；
+    2. `apps/scene_server/lib/scene_server/movement/player.ex`：`{:activate, ...}` 保留 `master` 的 `store.claim` + `boundary_miss_logged: false` 与 1b `sync_embedded_to_controller/1`；`:embedded` 分支 `energy` 元组升级为 Hello 57 10-tuple（补齐 `water_immersion=0.0`、`foot_surface_class=0`）；`consume_food/2` 与 `maybe_ack_pending_food/1` 对可选 `:authority_ref` 统一使用 `Map.get(..., :authority_ref)`；
+    3. `apps/voxel_region/lib/voxel_region/world.ex`：`:material_snapshot` 同步恢复 `decoded_before` 与 `master` 新增的 `decoded_lru_before`，保持 P2-DEC-1 与 `DecodedCache` 一致；
+    4. `apps/npc_server/test/npc_server/{npc_body_events_test,npc_body_cast_test,npc_body_crash_domain_test,npc_strike_test}.exs`：替身 `claims` 断言同步对齐 `master` `WorldServer.Session.claim/5` 的 `{:claim_deadline, ...}` 协议与 15s 默认超时。
+  - **双端运动核身份与 WSL Linux 验证（OTP 29.1.2 / Elixir 1.20.5 / rustc 1.98.1）**：
+    - `../Voxim/Plugins/VoximMovement/Native/tools/kernel_identity.py` 校验 `kernel_id = 80c931e77178af8ccb120313db456e759d1454d499710966ae5d1bea5af41ae6`（`177,768` 字节），与 `../Voxim/Docs/M1/runtime/P1/kernel-manifest.sha256` **逐字节一致**（未触动 `../Voxim` 工作区）；
+    - `mix format --check-formatted` 通过、`MIX_ENV=test mix compile --warnings-as-errors` **0 警告**；
+    - 跨 app 回归全绿：`mmo_contracts`（3 文件）**30/30**、`voxel_region`（5 文件）**17/17**、`gate_server`（`quic_connection_bounds_test`）**5/5**、`world_server`（`session_test`）**3/3**、`scene_server`（含 `voxim_native`/`surface_response`/`voxim_collision_transfer`/`voxim_scene`/`authority_multi_scene`/`geometry_recovery`/`teleport_to_spawn`）**51/51**、`npc_server`（12 文件含 `npc_body_*`/`npc_strike`/`route_embedded`/全部 `mind_core_*`/`qinglan_mind_core_package`）**147/147**；
+    - WSL Hello 57 prod release 重建通过（`~/npc-mindcore-ue-20261202/voxim_server`，Linux NIF `voxim_movement_nif.so` `sha256 = 98aa2c8ce8242b76c433613963c1fc475c242e6231ee3e40bd3de0b4b0ed8c5f`）。
