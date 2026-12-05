@@ -34,11 +34,15 @@ defmodule VoxelRegion.ThermalInvalidationTest do
     assert ThermalWork.drop(work, [origin], 8).sights == Map.take(sights, outside)
   end
 
-  test "热域收缩不让未变几何失效，休眠期间的编辑仍须重读" do
+  # 2026-12-03 决策 D5④（world-memory-residency 决策稿）：整域收缩把派生几何裁剪到当前候选域，geometry 随活动域收缩、
+  # 不再缓存离域格；旧契约“收缩后恢复零重读”随之作废。仍在域内的格不重读，休眠热点恢复时完整重读其六邻域。
+  test "热域收缩裁剪离域几何，恢复只重读休眠热点六邻域，留域格不重读" do
     a = {0, 0, 0}
     b = {30, 0, 0}
     ka = {0, {0, 0, 0}}
     kb = {0, {240, 0, 0}}
+    # 手算：b 与其六个面邻格；与 a 相距 30 格，两域不相交。
+    b_domain = MapSet.new([b, {29, 0, 0}, {31, 0, 0}, {30, -1, 0}, {30, 1, 0}, {30, 0, -1}, {30, 0, 1}])
     work = %{ThermalWork.new() | hot: MapSet.new([a, b])}
     plan = ThermalWork.plan(work, %{}, %{}, %{})
     geometry = Map.new(plan.cells, &{&1, []}) |> Map.put(a, [{ka, %{contacts: []}}]) |> Map.put(b, [{kb, %{contacts: []}}])
@@ -48,13 +52,17 @@ defmodule VoxelRegion.ThermalInvalidationTest do
     {cold, true} = ThermalWork.refresh(work, plan, plan.geometry, %{})
     refute MapSet.member?(cold.cells, b)
     refute Map.has_key?(cold.solid_nodes, kb)
+    assert MapSet.disjoint?(MapSet.new(Map.keys(cold.geometry)), b_domain)
+    assert Map.has_key?(cold.geometry, a)
     resumed = %{cold | hot: MapSet.new([a, b])}
     plan = ThermalWork.plan(resumed, %{}, %{}, %{})
-    assert plan.missing == MapSet.new()
-    {warm, true} = ThermalWork.refresh(resumed, plan, plan.geometry, %{})
+    assert plan.missing == b_domain
+    reread = Map.new(b_domain, &{&1, []}) |> Map.put(b, [{kb, %{contacts: []}}])
+    {warm, true} = ThermalWork.refresh(resumed, plan, Map.merge(plan.geometry, reread), %{})
     assert warm.solid_nodes == %{ka => %{contacts: []}, kb => %{contacts: []}}
+    # 休眠期间对 b 的编辑不能复用任何旧几何。
     edited = ThermalWork.drop(cold, [b], 8)
     plan = ThermalWork.plan(%{edited | hot: resumed.hot}, %{}, %{}, %{})
-    assert plan.missing == MapSet.new([b])
+    assert plan.missing == b_domain
   end
 end
