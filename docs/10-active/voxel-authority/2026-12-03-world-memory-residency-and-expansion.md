@@ -146,3 +146,7 @@ flowchart LR
 - **验证**：`page_eviction_test.exs` 工作集窗口回归与 `beacon_world_test.exs` 信标常驻回归（均改前红、改后绿）；
   本地 WSL 原生服务端（base = dfed94e0 / fix = 本分支）+ 同一打包客户端信标实跑：
   `Voxim/Saved/Playtest/release-20261204-qinglan-r2/smoke-fix-20261205/`。
+  原生同夹具（taskset 2 核）：old = 60b0dc4e 通道 0 s / 出发 6.86 s / 落点 14.5 s / 客户端加载完成 33.3 s；
+  base = dfed94e0 13.3 / 33.6 / 34.0 s / 60 s 超时；fix（两处）0 / 6.86 / 16.3 s / 58.3 s（未超时）。
+- **未解决（另立议题）**：fix 落点后客户端 ready 仍需 40.9 s（old 17.6 s）。服务端远景服务总量相同（511 次 serve、准备耗时 11–13 s），
+  但出发后 serve 吞吐由 old 峰值 30–35 次/s 降为 6–17 次/s，客户端按回包节奏请求；Gate 可靠出站预算无溢出日志。根因待查。
