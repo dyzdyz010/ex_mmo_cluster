@@ -2474,14 +2474,14 @@ defmodule NpcServer.MindCoreLiveWiringTest do
       assert Brain.MindCore.observe(state).idle_gap_suppressed? == true
       refute_receive {:unexpected_outer, _}, 100
 
-      # 再喂观测与路人进入（:world_event -> :carry_on），同一转空段不得重问 idle_gap
+      # 再喂观测与路人玩家进入（:world_event -> :carry_on），同一转空段不得重问 idle_gap
       obs1 = %{
         obs0
         | entities: [
             %{
               entity_id: 9999,
               entity_epoch: 1,
-              kind: :npc,
+              kind: :player,
               name: "路人",
               position: {15.0, 513.0, 17.0}
             }

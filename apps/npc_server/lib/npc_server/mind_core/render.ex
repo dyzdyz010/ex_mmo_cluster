@@ -16,6 +16,7 @@ defmodule NpcServer.MindCore.Render do
   alias NpcServer.MindCore.{Formats, QueueView, Store}
 
   @max_facts 20
+  @max_jev_facts 8
   @max_diary 24
   @terminal_display_window_minutes 12 * 60
   @natural_terminal_states [:done, :failed, :expired, :upstream_failed]
@@ -67,7 +68,34 @@ defmodule NpcServer.MindCore.Render do
     Enum.join(sections, "\n\n")
   end
 
-  @doc "渲染里思考使用的紧凑心智视图（此刻状态、长期召回记忆、近期事实、方式与统计、认识与日记）。"
+  @doc """
+  渲染 Jev 分类判断（`fact_stop` / `tier` / `slot` / `idle_gap`）专用的精简心智视图。
+
+  省略 Jev 分类无需的大段冗余节（日记、完整 Ways / Basic actions、图纸、区域与料源清单），
+  截短近期事实至最近 #{@max_jev_facts} 条，并将静态/低频段排在最前、`# Right now` 置于尾部，
+  配合 `Jev` 固定输出契约 system prompt 压低输入 token 量并提升跨请求前缀缓存命中率。
+  """
+  @spec jev_view(Store.t(), map(), map(), keyword()) :: String.t()
+  def jev_view(%Store{} = store, observe, now, opts \\ []) when is_map(observe) do
+    norm_now = Store.normalize_time(now)
+    qv = QueueView.compute(store, norm_now)
+
+    [
+      render_who_i_am(store, observe, opts),
+      render_known_place(store),
+      render_understanding(store.understanding),
+      render_directions(store),
+      render_today_schedule(store, qv, norm_now),
+      render_plan_items(store, qv, norm_now),
+      render_active_calls(store),
+      render_recent_facts(store.facts, @max_jev_facts),
+      render_right_now(store, observe, norm_now)
+    ]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.join("\n\n")
+  end
+
+  @doc "渲染里思考使用的紧凑心智视图（静态/低频段在前，动态事实、长期召回与此刻状态在后）。"
   @spec inner_view(Store.t(), map(), map(), keyword()) :: String.t()
   def inner_view(%Store{} = store, observe, now, opts \\ []) when is_map(observe) do
     norm_now = Store.normalize_time(now)
@@ -81,12 +109,12 @@ defmodule NpcServer.MindCore.Render do
       end
 
     [
-      render_right_now(store, observe, norm_now),
       render_directions(store),
-      render_recalled(Keyword.get(opts, :recalled)),
-      render_recent_facts(recent_facts),
       render_ways(store, %{}),
-      render_understanding_and_diary(store)
+      render_understanding_and_diary(store),
+      render_recent_facts(recent_facts),
+      render_recalled(Keyword.get(opts, :recalled)),
+      render_right_now(store, observe, norm_now)
     ]
     |> Enum.reject(&is_nil/1)
     |> Enum.join("\n\n")
@@ -600,8 +628,8 @@ defmodule NpcServer.MindCore.Render do
 
   defp render_recalled(_), do: nil
 
-  defp render_recent_facts(facts) do
-    bounded = Enum.take(facts, -@max_facts)
+  defp render_recent_facts(facts, limit \\ @max_facts) do
+    bounded = Enum.take(facts, -limit)
 
     body =
       case bounded do

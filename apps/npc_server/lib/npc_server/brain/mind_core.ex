@@ -48,6 +48,7 @@ defmodule NpcServer.Brain.MindCore do
   @max_billing_retry_ms 300_000
   @default_retain_batch_min 10
   @default_retain_batch_chars 1_800
+  @default_retain_chars_per_episode 180
   @default_retain_debounce_ms 45_000
   @default_memory_retry_base_ms 5_000
   @max_memory_retry_ms 60_000
@@ -1141,7 +1142,8 @@ defmodule NpcServer.Brain.MindCore do
   end
 
   defp dispatch_action(state, {:request_inner, reason}) do
-    state = maybe_schedule_memory_retain(state, true)
+    # 仅过夜入睡强制落盘待写记忆；白天短发呆遵守合批与防抖阈值，避免频繁碎写触发 Hindsight 抽取与巩固。
+    state = maybe_schedule_memory_retain(state, reason == :sleep)
 
     if state.workers.inner != nil do
       {[], state}
@@ -1830,9 +1832,9 @@ defmodule NpcServer.Brain.MindCore do
         }
       end
 
-    # 视图在前、这次的新事实在后：易变内容不打断与其他判定共享的缓存前缀（见 Render.mind/4 的段落次序）。
+    # 视图在前、这次的新事实在后：易变内容不打断与其他判定共享的缓存前缀（使用精简的 Render.jev_view/4）。
     situation =
-      Render.mind(store, obs, now, persona: persona_text(profile), profile: profile) <>
+      Render.jev_view(store, obs, now, persona: persona_text(profile), profile: profile) <>
         "\n\nNew fact [##{fact.id} #{fact.kind}]: #{fact.text}"
 
     case ask_real_jev_choice(
@@ -1871,7 +1873,7 @@ defmodule NpcServer.Brain.MindCore do
     until_str = format_game_time(gap.until)
 
     situation =
-      Render.mind(store, obs, now, persona: persona_text(profile), profile: profile) <>
+      Render.jev_view(store, obs, now, persona: persona_text(profile), profile: profile) <>
         "\n\nCurrent situation: You have finished what you were doing and have no ready task right now.\n" <>
         "Your next scheduled item is [#{gap.node_id}] \"#{gap.what}\", starting at #{until_str} (#{gap.gap_minutes} minutes from now).\n" <>
         "Nothing else in your plan is scheduled to start before then."
@@ -1973,7 +1975,8 @@ defmodule NpcServer.Brain.MindCore do
           activities: activities
         }
 
-        situation = Render.mind(store, obs, now, persona: persona_text(profile), profile: profile)
+        situation =
+          Render.jev_view(store, obs, now, persona: persona_text(profile), profile: profile)
 
         case ask_real_jev_choice(
                profile,
@@ -2004,7 +2007,7 @@ defmodule NpcServer.Brain.MindCore do
     }
 
     situation =
-      Render.mind(store, obs, now, persona: persona_text(profile), profile: profile) <>
+      Render.jev_view(store, obs, now, persona: persona_text(profile), profile: profile) <>
         "\n\nPlan item #{root_id}: #{node && node.what} (why: #{node && node.why})"
 
     case ask_real_jev_choice(profile, cid, :mind_core_tier, jev_profile, situation, 2) do
@@ -2152,10 +2155,10 @@ defmodule NpcServer.Brain.MindCore do
   defp outer_system_prompt do
     """
     You are the outer thinking mind of a resident in a voxel world.
-    Your message contains your current mind snapshot:
-    - # Who I am, # My duties & ongoing concerns (fixed boot duties that cannot be closed, plus your self-chosen concerns with derived last-acted facts), # Right now (time, position, vitals, injuries, nearby people, dialogue, balances)
-    - # Regions, # Sources, # Designs, # What I remember (recalled long-term subjective memories, if present), # Recent facts, # Understanding, # Journal
-    - # Today's schedule, # Plan items, # Active calls, # Ways I know, and # Basic actions the world provides
+    Your message contains your current mind snapshot (stable context first, volatile current state last):
+    - # Who I am, # Ways I know, # Basic actions the world provides, # What I know about this place, # Regions, # Sources, # Designs, # Understanding, # Journal
+    - # My duties & ongoing concerns (fixed boot duties that cannot be closed, plus your self-chosen concerns with derived last-acted facts), # Today's schedule, # Plan items, # Active calls
+    - # What I remember (recalled long-term subjective memories, if present), # Recent facts, and # Right now (time, position, vitals, injuries, nearby people, dialogue, balances)
     - When triggered by an open slot, # Open slot to fill lists the waiting item, slot, and candidates.
 
     Rules for acting:
@@ -2255,6 +2258,19 @@ defmodule NpcServer.Brain.MindCore do
             {:error, {:unknown_query, other}}
         end
 
+        inner_opts =
+          [
+            now: now,
+            profile: profile,
+            cid: cid,
+            trigger: reason,
+            query_fn: inner_query_fn,
+            check_spend: true,
+            spend_fn: Map.get(profile, :spend_fn, &NpcServer.SpendBudget.background/0),
+            request: Map.get(profile, :request, &NpcServer.Http.request/2)
+          ]
+          |> maybe_put_daydream_effort(reason, endpoint)
+
         DeepSeek.run_session(
           store,
           :inner,
@@ -2262,17 +2278,21 @@ defmodule NpcServer.Brain.MindCore do
           system_prompt,
           user_prompt,
           Formats.inner_tools(),
-          now: now,
-          profile: profile,
-          cid: cid,
-          trigger: reason,
-          query_fn: inner_query_fn,
-          check_spend: true,
-          spend_fn: Map.get(profile, :spend_fn, &NpcServer.SpendBudget.background/0),
-          request: Map.get(profile, :request, &NpcServer.Http.request/2)
+          inner_opts
         )
     end
   end
+
+  # 白天短发呆（:daydream）频次高于过夜入睡，在未显式配置 NPC_MIND_CORE_INNER_EFFORT 时缺省用 "low"，避免反复高档思考烧额度。
+  defp maybe_put_daydream_effort(opts, :daydream, endpoint) do
+    if Map.get(endpoint, :reasoning_effort) == nil do
+      Keyword.put(opts, :reasoning_effort, "low")
+    else
+      opts
+    end
+  end
+
+  defp maybe_put_daydream_effort(opts, _reason, _endpoint), do: opts
 
   # 里思考按触发语境（睡眠反思 / 白天短发呆反思）区分系统提示，严格遵守 U-17（仅可沉淀理解或评估/退役方式，不可改计划树）。
   defp inner_system_prompt(:daydream) do
@@ -2580,20 +2600,25 @@ defmodule NpcServer.Brain.MindCore do
             name = field(person, :name)
             label = if is_binary(name) and name != "", do: name, else: "actor #{id}"
 
+            # 仅真人玩家进入视野触发即时 Jev 判停（迎新/交互）；NPC 同伴或路人 NPC 进出视野只记事实（judged: true），
+            # 避免多 NPC 聚居地反复互相走近走远产生大量无意义 Jev 调用。
             Store.commit!(acc, :slot, :append_fact, %{
               kind: :world_event,
               text: "#{label} (actor #{id}) appeared nearby.",
               at: now,
+              judged: npc_entity?(person),
               data: %{"event" => "person_entered", "entity_id" => id, "name" => label}
             })
           end)
 
         store2 =
           Enum.reduce(left, store1, fn id, acc ->
+            # 人物离开视野只记事实（judged: true），无需为离开事件单独付费唤醒 Jev。
             Store.commit!(acc, :slot, :append_fact, %{
               kind: :world_event,
               text: "Actor #{id} left nearby.",
               at: now,
+              judged: true,
               data: %{"event" => "person_left", "entity_id" => id}
             })
           end)
@@ -2601,6 +2626,9 @@ defmodule NpcServer.Brain.MindCore do
         {%{state | nearby_people: curr_ids, store: store2}, length(entered) + length(left)}
     end
   end
+
+  defp npc_entity?(person) when is_map(person),
+    do: field(person, :kind) in [:npc, "npc", 1]
 
   defp schedule_next_timer(state) do
     queue_target = QueueView.next_timer(state.store, state.now)
@@ -3266,11 +3294,14 @@ defmodule NpcServer.Brain.MindCore do
                     positive_int_env("NPC_RETAIN_BATCH_MIN", @default_retain_batch_min)
                   )
 
+                default_batch_chars =
+                  max(@default_retain_batch_chars, batch_min * @default_retain_chars_per_episode)
+
                 batch_chars =
                   Map.get(
                     state.profile,
                     :retain_batch_chars,
-                    positive_int_env("NPC_RETAIN_BATCH_CHARS", @default_retain_batch_chars)
+                    positive_int_env("NPC_RETAIN_BATCH_CHARS", default_batch_chars)
                   )
 
                 debounce_ms =
