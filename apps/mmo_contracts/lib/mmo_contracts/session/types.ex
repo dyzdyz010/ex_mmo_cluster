@@ -205,13 +205,13 @@ defmodule MmoContracts.Session.ToolState do
 end
 
 defmodule MmoContracts.Session.Say do
-  @moduledoc "全局对话 Hello40：已鉴权角色的发言意图；0 目标为附近公开，0 会话为新话题。"
+  @moduledoc "全局对话 Hello40 / Hello58：已鉴权角色的发言意图；channel 0 = 附近公开（0 目标为附近公开），1 = 密语私聊；0 会话为新话题。"
   @enforce_keys [:identity, :request_id, :target_id, :conversation_id, :text]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [channel: 0]
 end
 
 defmodule MmoContracts.Session.Speech do
-  @moduledoc "全局对话 Hello40：权威发言；identity 是接收者，conversation_id/turn 是事件唯一键。"
+  @moduledoc "全局对话 Hello40 / Hello58：权威发言；identity 是接收者，conversation_id/turn 是事件唯一键；channel 0 = 附近公开，1 = 密语私聊。"
   @enforce_keys [
     :identity,
     :conversation_id,
@@ -224,11 +224,11 @@ defmodule MmoContracts.Session.Speech do
     :at_ms,
     :text
   ]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [channel: 0]
 end
 
 defmodule MmoContracts.Session.SayResult do
-  @moduledoc "全局对话 Hello40：request_id 关联受理回执；reason=ok 表示排入当时听众的可靠出口。"
+  @moduledoc "全局对话 Hello40 / Hello58：request_id 关联受理回执；reason=ok 表示排入当时听众的可靠出口，密语新增 target_offline / invalid_target。"
   @enforce_keys [:identity, :request_id, :conversation_id, :turn, :reason]
   defstruct @enforce_keys
 end
@@ -518,5 +518,14 @@ defmodule MmoContracts.Session.ContractResult do
   status: 0=ok, 1=rejected, 2=failed。
   """
   @enforce_keys [:identity, :request_id, :status, :reason, :contract_id, :balance, :world_seq]
+  defstruct @enforce_keys
+end
+
+defmodule MmoContracts.Session.NpcStatus do
+  @moduledoc """
+  全局对话 Hello58：NPC 当前活动与思考中状态投影（仅控制流推送给同 Scene 可用玩家）。
+  flags: bit 0 = thinking (0/1)；activity: 当前活动简短中文短语（UTF-8 <= 128 bytes，空闲为空串）。
+  """
+  @enforce_keys [:identity, :entity_id, :entity_epoch, :flags, :activity]
   defstruct @enforce_keys
 end

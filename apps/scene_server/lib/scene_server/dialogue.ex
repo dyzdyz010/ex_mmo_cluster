@@ -99,13 +99,16 @@ defmodule SceneServer.Dialogue do
     end
   end
 
-  @doc "按当前权威角色表裁决一次请求。内部定向请求可带目标代次。返回 {状态, 结果, 本次投递身份}。"
-  def say(state, identity, request, roster, now_ms, at_ms, new_conversation_id) do
+  @doc "按当前权威角色表裁决一次请求。内部定向请求可带目标代次；密语跨 Scene 目标可由 `opts[:external_target]` 提供。返回 {状态, 结果, 本次投递目标}。"
+  def say(state, identity, request, roster, now_ms, at_ms, new_conversation_id, opts \\ []) do
     state = expire(state, now_ms)
 
     with {:ok, actor} <- speaker(roster, identity),
          :ok <- request_shape(request, identity) do
-      fingerprint = Map.take(request, [:target_id, :target_epoch, :conversation_id, :text])
+      fingerprint =
+        request
+        |> Map.take([:target_id, :target_epoch, :conversation_id, :text])
+        |> Map.put(:channel, Map.get(request, :channel, 0))
 
       case Map.get(state.requests, identity) do
         %{id: id, fingerprint: ^fingerprint, result: result} when id == request.request_id ->
@@ -119,7 +122,17 @@ defmodule SceneServer.Dialogue do
 
         _ ->
           {next, result, recipients} =
-            accept(state, identity, actor, request, roster, now_ms, at_ms, new_conversation_id)
+            accept(
+              state,
+              identity,
+              actor,
+              request,
+              roster,
+              now_ms,
+              at_ms,
+              new_conversation_id,
+              opts
+            )
 
           cache = %{id: request.request_id, fingerprint: fingerprint, result: result}
           {%{next | requests: Map.put(next.requests, identity, cache)}, result, recipients}
@@ -144,8 +157,11 @@ defmodule SceneServer.Dialogue do
               target <= @max_u64 and
               is_integer(conversation) and conversation >= 0 and conversation <= @max_u64 and
               is_binary(text) do
+    channel = Map.get(request, :channel, 0)
+
     cond do
       Map.get(request, :identity, identity) != identity -> {:error, :invalid_session}
+      not (is_integer(channel) and channel in 0..1) -> {:error, :invalid_channel}
       valid_target_epoch?(target, Map.fetch(request, :target_epoch)) -> :ok
       true -> {:error, :invalid_request}
     end
@@ -158,11 +174,13 @@ defmodule SceneServer.Dialogue do
   defp valid_target_epoch?(target, {:ok, epoch}),
     do: target > 0 and is_integer(epoch) and epoch >= 0 and epoch <= @max_u64
 
-  defp accept(state, identity, actor, request, roster, now_ms, at_ms, new_id) do
+  defp accept(state, identity, actor, request, roster, now_ms, at_ms, new_id, opts) do
+    channel = Map.get(request, :channel, 0)
+
     with :ok <- if(actor.available, do: :ok, else: {:error, :not_ready}),
          {:ok, text} <- text(request.text),
          :ok <- interval(state.last_said[identity], now_ms, @limits.interval_ms, :rate_limited),
-         {:ok, recipients} <- audience(actor, request, roster),
+         {:ok, recipients} <- audience(actor, identity, request, roster, opts),
          {:ok, id, conversation} <-
            conversation(state, identity, actor, request.conversation_id, now_ms, new_id) do
       speech = %{
@@ -174,14 +192,21 @@ defmodule SceneServer.Dialogue do
         speaker_name: actor.name,
         target_id: request.target_id,
         at_ms: at_ms,
-        text: text
+        text: text,
+        channel: channel
       }
+
+      heard_identities =
+        Enum.map(recipients, fn
+          {:external, _pid, target_identity} -> target_identity
+          local_identity -> local_identity
+        end)
 
       conversation = %{
         turn: speech.turn,
         npc_turns: if(actor.kind == 1, do: conversation.npc_turns + 1, else: 0),
         last_ms: now_ms,
-        heard: MapSet.union(conversation.heard, MapSet.new(recipients))
+        heard: MapSet.union(conversation.heard, MapSet.new(heard_identities))
       }
 
       state = %{
@@ -225,23 +250,54 @@ defmodule SceneServer.Dialogue do
     end
   end
 
-  defp audience(actor, %{target_id: target} = request, roster) do
+  defp audience(actor, identity, %{target_id: target} = request, roster, opts) do
+    channel = Map.get(request, :channel, 0)
     epoch = Map.get(request, :target_epoch)
 
-    recipients = for {identity, other} <- roster, hears?(actor, other), do: identity
+    case channel do
+      0 ->
+        recipients = for {id, other} <- roster, hears?(actor, other), do: id
 
-    cond do
-      target == 0 ->
-        {:ok, recipients}
+        cond do
+          target == 0 ->
+            {:ok, recipients}
 
-      Enum.any?(recipients, &target?(roster[&1], target, epoch)) ->
-        {:ok, recipients}
+          Enum.any?(recipients, &target?(roster[&1], target, epoch)) ->
+            {:ok, recipients}
 
-      Enum.any?(roster, fn {_, other} -> other.available and target?(other, target, epoch) end) ->
-        {:error, :target_out_of_range}
+          Enum.any?(roster, fn {_, other} -> other.available and target?(other, target, epoch) end) ->
+            {:error, :target_out_of_range}
 
-      true ->
-        {:error, :target_unavailable}
+          true ->
+            {:error, :target_unavailable}
+        end
+
+      1 ->
+        cond do
+          target == 0 or target == actor.id ->
+            {:error, :invalid_target}
+
+          local =
+              Enum.find_value(roster, fn {other_id, other} ->
+                if other.available and target?(other, target, epoch), do: other_id
+              end) ->
+            {:ok, [identity, local]}
+
+          match?(
+            %{pid: pid, identity: %MmoContracts.Session.Identity{}} when is_pid(pid),
+            Keyword.get(opts, :external_target)
+          ) ->
+            ext = Keyword.fetch!(opts, :external_target)
+
+            if epoch == nil or ext.identity.session_epoch == epoch do
+              {:ok, [identity, {:external, ext.pid, ext.identity}]}
+            else
+              {:error, :target_offline}
+            end
+
+          true ->
+            {:error, :target_offline}
+        end
     end
   end
 

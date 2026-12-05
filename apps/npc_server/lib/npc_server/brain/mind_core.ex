@@ -3381,7 +3381,8 @@ defmodule NpcServer.Brain.MindCore do
       verb: verb,
       text: field(payload, :text, ""),
       target_id: field(payload, :target_id) || 0,
-      conversation_id: field(payload, :conversation_id) || 0
+      conversation_id: field(payload, :conversation_id) || 0,
+      channel: field(payload, :channel) || 0
     }
 
     {cmd, state}

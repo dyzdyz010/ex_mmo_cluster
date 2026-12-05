@@ -11,9 +11,12 @@ defmodule WorldServer.Session do
   use GenServer
   alias MmoContracts.Session.Identity
 
+  @online_table :world_session_online
+
   defstruct opts: [],
             next_epoch: 0,
             characters: %{},
+            online_table: nil,
             draining: %{},
             active_claims: %{},
             claim_queues: %{},
@@ -27,6 +30,7 @@ defmodule WorldServer.Session do
           opts: keyword(),
           next_epoch: integer(),
           characters: %{optional(integer()) => map()},
+          online_table: atom() | :ets.tid() | nil,
           draining: %{optional(integer()) => [map()]},
           active_claims: %{optional(integer()) => map()},
           claim_queues: %{optional(integer()) => :queue.queue()},
@@ -35,6 +39,17 @@ defmodule WorldServer.Session do
           player_monitors: %{optional(reference()) => owner_tag()},
           disconnected: %{optional(node()) => [{owner_tag(), pid()}]}
         }
+
+  @doc "无锁只读查询在线角色会话（直读 ETS，绝不 GenServer.call）；表不存在或角色离线返回 nil。"
+  @spec lookup_online(integer(), atom() | :ets.tid()) :: map() | nil
+  def lookup_online(cid, table \\ @online_table) when is_integer(cid) do
+    case :ets.lookup(table, cid) do
+      [{^cid, entry}] -> entry
+      [] -> nil
+    end
+  rescue
+    ArgumentError -> nil
+  end
 
   @doc "启动唯一会话登记处；生产由 WorldServer 监督，测试可使用独立名字。"
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -103,7 +118,22 @@ defmodule WorldServer.Session do
   @impl true
   def init(opts) do
     if Node.alive?(), do: :ok = :net_kernel.monitor_nodes(true)
-    {:ok, %__MODULE__{opts: opts, next_epoch: System.system_time(:microsecond)}}
+
+    table =
+      case Keyword.fetch(opts, :online_table) do
+        {:ok, name} when is_atom(name) and name != nil ->
+          :ets.new(name, [:set, :protected, :named_table, read_concurrency: true])
+
+        :error ->
+          if Keyword.get(opts, :name) == __MODULE__ do
+            :ets.new(@online_table, [:set, :protected, :named_table, read_concurrency: true])
+          else
+            :ets.new(@online_table, [:set, :protected, read_concurrency: true])
+          end
+      end
+
+    {:ok,
+     %__MODULE__{opts: opts, next_epoch: System.system_time(:microsecond), online_table: table}}
   end
 
   # ---- 异步工作进程完成回执 ----
@@ -150,14 +180,14 @@ defmodule WorldServer.Session do
 
               if Process.alive?(claim.pid) and not expired? and not queued_next? do
                 GenServer.reply(claim.from, {claim.identity, result})
-                %{state | characters: Map.put(state.characters, cid, owner)}
+                put_character(state, cid, owner)
               else
                 if not claim.cancelled and Process.alive?(claim.pid) do
                   GenServer.reply(claim.from, {claim.identity, {:error, :stale_owner}})
                 end
 
                 if queued_next? do
-                  %{state | characters: Map.put(state.characters, cid, owner)}
+                  put_character(state, cid, owner)
                 else
                   Process.demonitor(owner.monitor, [:flush])
                   start_down_eviction(state, cid, owner)
@@ -206,7 +236,7 @@ defmodule WorldServer.Session do
             }
 
             GenServer.reply(commit.from, :ok)
-            {:noreply, %{state | characters: Map.put(state.characters, commit.cid, owner)}}
+            {:noreply, put_character(state, commit.cid, owner)}
 
           {:ok, _} ->
             # 提交期间原 owner 已变更：目标已激活 Player，纳入 draining 等待确认退场。
@@ -448,7 +478,7 @@ defmodule WorldServer.Session do
               %{identity: ^identity, pid: gate_pid} ->
                 if Process.alive?(gate_pid),
                   do: {cid, state},
-                  else: {cid, %{state | characters: Map.delete(state.characters, cid)}}
+                  else: {cid, delete_character(state, cid)}
 
               _ ->
                 {cid, state}
@@ -493,7 +523,7 @@ defmodule WorldServer.Session do
 
     state =
       Enum.reduce(down_owners, state, fn {cid, owner}, acc ->
-        acc = %{acc | characters: Map.delete(acc.characters, cid)}
+        acc = delete_character(acc, cid)
         start_down_eviction(acc, cid, owner)
       end)
 
@@ -504,7 +534,7 @@ defmodule WorldServer.Session do
 
   defp start_down_eviction(state, cid, owner) do
     if Map.has_key?(state.active_claims, cid) do
-      %{state | characters: Map.put(state.characters, cid, owner)}
+      put_character(state, cid, owner)
     else
       evict_list = collect_evict_targets(state, cid, owner)
       deadline_ms = System.monotonic_time(:millisecond) + 5_000 * max(length(evict_list), 1)
@@ -537,7 +567,8 @@ defmodule WorldServer.Session do
       if Process.alive?(req.pid), do: GenServer.reply(req.from, {nil, {:error, :claim_expired}})
       drain_next_claim(state, cid)
     else
-      {previous, characters} = Map.pop(state.characters, cid)
+      previous = Map.get(state.characters, cid)
+      state = delete_character(state, cid)
       if previous != nil, do: send(previous.pid, {:mmo_close, previous.identity, 2})
 
       evict_list = collect_evict_targets(state, cid, previous)
@@ -577,7 +608,6 @@ defmodule WorldServer.Session do
       %{
         state
         | next_epoch: state.next_epoch + 1,
-          characters: characters,
           active_claims: Map.put(state.active_claims, cid, claim)
       }
     end
@@ -657,7 +687,7 @@ defmodule WorldServer.Session do
     if Map.has_key?(state.characters, cid) do
       state
     else
-      next = %{state | characters: Map.put(state.characters, cid, previous)}
+      next = put_character(state, cid, previous)
 
       if Process.alive?(previous.pid),
         do: next,
@@ -718,7 +748,7 @@ defmodule WorldServer.Session do
     cond do
       node(player_pid) == node() and not Process.alive?(player_pid) ->
         case tag do
-          {:owner, cid, _} -> %{state | characters: Map.delete(state.characters, cid)}
+          {:owner, cid, _} -> delete_character(state, cid)
           {:draining, cid, identity} -> remove_draining(state, cid, identity)
         end
 
@@ -854,5 +884,24 @@ defmodule WorldServer.Session do
     end
   catch
     :exit, _ -> :ok
+  end
+
+  defp put_character(state, cid, owner) do
+    if state.online_table != nil do
+      :ets.insert(
+        state.online_table,
+        {cid, %{pid: owner.pid, identity: owner.identity, scene: owner.scene}}
+      )
+    end
+
+    %{state | characters: Map.put(state.characters, cid, owner)}
+  end
+
+  defp delete_character(state, cid) do
+    if state.online_table != nil do
+      :ets.delete(state.online_table, cid)
+    end
+
+    %{state | characters: Map.delete(state.characters, cid)}
   end
 end

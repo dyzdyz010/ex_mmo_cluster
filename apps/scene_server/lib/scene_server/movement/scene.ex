@@ -16,8 +16,12 @@ defmodule SceneServer.Movement.Scene do
   def leave(scene, identity, reason \\ 1), do: GenServer.call(scene, {:leave, identity, reason})
   @doc "只读标量统计与角色状态，不暴露可变 NIF resource。"
   def observe(scene), do: GenServer.call(scene, :observe)
-  @doc "玩家与 NPC 共用的附近发言入口；只以本 Scene 最新权威观察接纳并可靠投递。"
+  @doc "玩家与 NPC 共用的发言入口（channel 0=附近公开 / 1=密语私聊）；只以本 Scene 最新权威观察接纳并可靠投递。"
   def say(scene, identity, request), do: GenServer.call(scene, {:say, identity, request})
+  @doc "对话扩展（Hello 58）：NPC 异步上报当前活动与思考中状态；变更时广播给同 Scene 可用玩家。"
+  def update_npc_status(scene, identity, status),
+    do: GenServer.cast(scene, {:update_npc_status, identity, status})
+
   @doc "读取当前 Scene 内可听见 NPC 新话题的 `{entity_id, entity_epoch}`；提交时由 say 裁决。"
   def dialogue_topic_targets(scene, cid),
     do: GenServer.call(scene, {:dialogue_topic_targets, cid})
@@ -200,6 +204,7 @@ defmodule SceneServer.Movement.Scene do
       world_ref: Keyword.fetch!(opts, :world_ref),
       world_api: Keyword.get(opts, :world_api, VoxelRegion.World),
       sink: Keyword.get(opts, :sink, MmoContracts.Session.Outbound),
+      online_lookup: Keyword.get(opts, :online_lookup, &default_online_lookup/1),
       body_store: Keyword.get(opts, :body_store, {DataService.BodyStore, []}),
       clock: clock,
       config: config,
@@ -316,6 +321,7 @@ defmodule SceneServer.Movement.Scene do
     monotonic_ms = div(now(state), 1000)
     {time_us, _} = Clock.sample(state)
     roster = dialogue_roster(state)
+    external_target = resolve_whisper_target(state, identity, request, roster)
 
     {dialogue, result, recipients} =
       Dialogue.say(
@@ -325,7 +331,8 @@ defmodule SceneServer.Movement.Scene do
         roster,
         monotonic_ms,
         div(time_us, 1000),
-        new_conversation_id(state.dialogue)
+        new_conversation_id(state.dialogue),
+        external_target: external_target
       )
 
     state = %{state | dialogue: dialogue} |> schedule_dialogue()
@@ -334,6 +341,7 @@ defmodule SceneServer.Movement.Scene do
       request_id: Map.get(request, :request_id),
       speaker_id: if(roster[identity], do: roster[identity].id),
       target_id: Map.get(request, :target_id),
+      channel: Map.get(request, :channel, 0),
       session_epoch: identity.session_epoch,
       conversation_id:
         case result do
@@ -355,26 +363,50 @@ defmodule SceneServer.Movement.Scene do
 
     case result do
       {:ok, speech} ->
+        speaker_tick = state.characters[identity].observation.simulation_tick
+
         for recipient <- recipients do
-          c = Map.fetch!(state.characters, recipient)
+          case recipient do
+            {:external, target_pid, target_identity} ->
+              state.sink.reliable(
+                target_pid,
+                target_identity,
+                :control,
+                struct!(Session.Speech, Map.put(speech, :identity, target_identity))
+              )
 
-          state.sink.reliable(
-            c.gate,
-            recipient,
-            :control,
-            struct!(Session.Speech, Map.put(speech, :identity, recipient))
-          )
+              runtime_event(
+                state,
+                :"dialogue.speech",
+                Map.merge(speech, %{
+                  request_id: request.request_id,
+                  receiver_id: request.target_id,
+                  receiver_epoch: target_identity.session_epoch,
+                  speaker_observation_tick: speaker_tick
+                })
+              )
 
-          runtime_event(
-            state,
-            :"dialogue.speech",
-            Map.merge(speech, %{
-              request_id: request.request_id,
-              receiver_id: c.id,
-              receiver_epoch: recipient.session_epoch,
-              speaker_observation_tick: state.characters[identity].observation.simulation_tick
-            })
-          )
+            local_identity ->
+              c = Map.fetch!(state.characters, local_identity)
+
+              state.sink.reliable(
+                c.gate,
+                local_identity,
+                :control,
+                struct!(Session.Speech, Map.put(speech, :identity, local_identity))
+              )
+
+              runtime_event(
+                state,
+                :"dialogue.speech",
+                Map.merge(speech, %{
+                  request_id: request.request_id,
+                  receiver_id: c.id,
+                  receiver_epoch: local_identity.session_epoch,
+                  speaker_observation_tick: speaker_tick
+                })
+              )
+          end
         end
 
       {:error, _} ->
@@ -443,7 +475,11 @@ defmodule SceneServer.Movement.Scene do
     # 同步登记 same_l0_neighbour_boxes，供断连/回滚时从 base_travel + 剩余同 L0 邻盒无损重算 travel。
     same_l0_neighbour_boxes =
       if endpoint.l0 == state.config.l0 do
-        Map.put(Map.get(state.config, :same_l0_neighbour_boxes, %{}), endpoint.scene_id, peer_base)
+        Map.put(
+          Map.get(state.config, :same_l0_neighbour_boxes, %{}),
+          endpoint.scene_id,
+          peer_base
+        )
       else
         Map.delete(Map.get(state.config, :same_l0_neighbour_boxes, %{}), endpoint.scene_id)
       end
@@ -498,7 +534,12 @@ defmodule SceneServer.Movement.Scene do
     }
 
     versions =
-      Map.update(state.neighbour_authority_versions, endpoint.scene_id, peer_version, &max(&1, peer_version))
+      Map.update(
+        state.neighbour_authority_versions,
+        endpoint.scene_id,
+        peer_version,
+        &max(&1, peer_version)
+      )
 
     push_topology_config(state.characters, config)
 
@@ -627,7 +668,8 @@ defmodule SceneServer.Movement.Scene do
         player: player,
         monitor: Process.monitor(player),
         source_scene_id: cut.identity.scene_id,
-        observation: nil
+        observation: nil,
+        npc_status: %{thinking: false, activity: ""}
       }
 
       # 移交封口携带的大块碰撞 checkpoint 已导入并转交 Player，回收 Scene 旧堆二进制引用避免长驻。
@@ -786,7 +828,9 @@ defmodule SceneServer.Movement.Scene do
               do: state.world_api.authority_ref(state.world_ref)
             ),
           food_receipt_ref:
-            if(Code.ensure_loaded?(state.world_api) and function_exported?(state.world_api, :authority_ref, 1),
+            if(
+              Code.ensure_loaded?(state.world_api) and
+                function_exported?(state.world_api, :authority_ref, 1),
               do: state.world_api.authority_ref(state.world_ref)
             )
         ]
@@ -803,7 +847,8 @@ defmodule SceneServer.Movement.Scene do
               gate: gate,
               player: player,
               monitor: Process.monitor(player),
-              observation: nil
+              observation: nil,
+              npc_status: %{thinking: false, activity: ""}
             }
 
             Replication.join(state.replication, identity, cid, character.epoch, player, gate)
@@ -927,6 +972,25 @@ defmodule SceneServer.Movement.Scene do
   def handle_cast({:set_transfer_targets, targets, version}, state),
     do: {:noreply, do_set_transfer_targets(state, targets, version)}
 
+  def handle_cast({:update_npc_status, identity, status}, state) do
+    case Map.get(state.characters, identity) do
+      %{kind: 1} = npc ->
+        normalized = normalize_npc_status(status)
+
+        if normalized != npc.npc_status do
+          npc = %{npc | npc_status: normalized}
+          state = %{state | characters: Map.put(state.characters, identity, npc)}
+          broadcast_npc_status(state, npc)
+          {:noreply, state}
+        else
+          {:noreply, state}
+        end
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   defp do_set_transfer_targets(state, targets, version) do
     cond do
       is_integer(version) ->
@@ -963,7 +1027,8 @@ defmodule SceneServer.Movement.Scene do
 
           versions =
             if is_map(version),
-              do: Map.merge(state.transfer_targets_versions, version, fn _k, a, b -> max(a, b) end),
+              do:
+                Map.merge(state.transfer_targets_versions, version, fn _k, a, b -> max(a, b) end),
               else: state.transfer_targets_versions
 
           push_topology_config(state.characters, config)
@@ -1015,7 +1080,8 @@ defmodule SceneServer.Movement.Scene do
       state
       | config: config,
         authority_version: state.authority_version + 1,
-        neighbour_authority_versions: Map.delete(state.neighbour_authority_versions, peer_scene_id)
+        neighbour_authority_versions:
+          Map.delete(state.neighbour_authority_versions, peer_scene_id)
     }
   end
 
@@ -1142,6 +1208,13 @@ defmodule SceneServer.Movement.Scene do
           state
           | characters: Map.put(state.characters, result.identity, %{c | observation: result})
         }
+
+        was_available = previous != nil and previous.dialogue_available
+        now_available = result.dialogue_available and state.failure == nil
+
+        if c.kind == 0 and not was_available and now_available do
+          push_existing_npc_statuses(state, result.identity, c.gate)
+        end
 
         state =
           if map_size(state.trade.trades) > 0 do
@@ -1439,6 +1512,95 @@ defmodule SceneServer.Movement.Scene do
            observation != nil and observation.dialogue_available and state.failure == nil,
          position: if(observation && observation.state, do: observation.state.position)
        }}
+    end)
+  end
+
+  defp resolve_whisper_target(state, identity, request, roster) do
+    channel = Map.get(request, :channel, 0)
+    target_id = Map.get(request, :target_id, 0)
+    speaker = roster[identity]
+
+    if channel == 1 and speaker != nil and is_integer(target_id) and target_id > 0 and
+         target_id != speaker.id and
+         not Enum.any?(roster, fn {_, other} -> other.id == target_id end) do
+      state.online_lookup.(target_id)
+    else
+      nil
+    end
+  end
+
+  defp default_online_lookup(cid) when is_integer(cid) do
+    if Code.ensure_loaded?(WorldServer.Session) and
+         function_exported?(WorldServer.Session, :lookup_online, 1) do
+      apply(WorldServer.Session, :lookup_online, [cid])
+    else
+      case :ets.lookup(:world_session_online, cid) do
+        [{^cid, entry}] -> entry
+        [] -> nil
+      end
+    end
+  rescue
+    ArgumentError -> nil
+  end
+
+  defp normalize_npc_status(%{thinking: thinking, activity: activity})
+       when is_boolean(thinking) and is_binary(activity) do
+    %{thinking: thinking, activity: truncate_utf8_bytes(activity, 128)}
+  end
+
+  defp normalize_npc_status(_), do: %{thinking: false, activity: ""}
+
+  defp truncate_utf8_bytes(str, max_bytes) when byte_size(str) <= max_bytes, do: str
+
+  defp truncate_utf8_bytes(str, max_bytes) do
+    str
+    |> String.graphemes()
+    |> Enum.reduce_while({[], 0}, fn g, {acc, size} ->
+      gsize = byte_size(g)
+
+      if size + gsize <= max_bytes,
+        do: {:cont, {[g | acc], size + gsize}},
+        else: {:halt, {acc, size}}
+    end)
+    |> elem(0)
+    |> Enum.reverse()
+    |> IO.iodata_to_binary()
+  end
+
+  defp npc_status_frame(recipient, %{
+         id: id,
+         epoch: epoch,
+         npc_status: %{thinking: thinking, activity: activity}
+       }) do
+    %Session.NpcStatus{
+      identity: recipient,
+      entity_id: id,
+      entity_epoch: epoch,
+      flags: if(thinking, do: 1, else: 0),
+      activity: activity
+    }
+  end
+
+  defp broadcast_npc_status(state, npc) do
+    if state.failure == nil do
+      for {recipient, c} <- state.characters,
+          c.kind == 0 and c.observation != nil and c.observation.dialogue_available do
+        state.sink.reliable(c.gate, recipient, :control, npc_status_frame(recipient, npc))
+      end
+    end
+
+    :ok
+  end
+
+  defp push_existing_npc_statuses(state, recipient, gate) do
+    state.characters
+    |> Map.values()
+    |> Enum.filter(fn c ->
+      c.kind == 1 and (c.npc_status.thinking or c.npc_status.activity != "")
+    end)
+    |> Enum.sort_by(& &1.id)
+    |> Enum.each(fn npc ->
+      state.sink.reliable(gate, recipient, :control, npc_status_frame(recipient, npc))
     end)
   end
 

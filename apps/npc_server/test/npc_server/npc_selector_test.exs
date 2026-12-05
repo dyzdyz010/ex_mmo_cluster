@@ -230,6 +230,8 @@ defmodule NpcServer.NpcSelectorTest do
       send(s.owner, {:runtime_outcome, outcome})
       {:noreply, s}
     end
+
+    def handle_info({:npc_status_changed, _status}, s), do: {:noreply, s}
   end
 
   setup context do
