@@ -1,7 +1,10 @@
-# 当前会话接力：NPC 四层认知自驱与长期方向（2026-12-04）
+# 当前会话接力：青岚 `20261205-qinglan-r8`（Hello 60）全线收口上线与后续方向（2026-12-05）
 
-**当前停点（分支 `npc-life-20261111` + 同级 `../Voxim` `main`）**：
-- **本轮已完成（2026-12-04）**：**6 批生产修复原子提交（`18c42e4c` → `e0d49592`）+ 修复后 48 游戏小时跨日复测全量通过**：
+**当前停点（双仓主干统一：`ex_mmo_cluster` `master` + 同级 `../Voxim` `main`，历史已合入分支与 worktree 已清理）**：
+- **最新全线收口与上线（2026-12-05，`20261205-qinglan-r8`，Hello 60）**：
+  - **全线合入主干并推送 `origin`**：融合 `r6`/`r7` 与 MindCore 降本增强（`41cc394d`）、Hello 59 自我伤口促愈（`3dc3f9fe` / `2b87fecb`，魔法目录 `52ef1a0e…` 20 预设含 `self_wound_repair`）、施法符文分阶段视觉特效（`24873809`）与 S1–S4 服务端权威时空天气（`6d86d204` / `f89a7a09`，Hello 60：`WorldClock kind 35` + `WeatherFrame kind 36`，保留 70 分钟游戏日 `day_duration_s=4200`，退役 `DA_WeatherClimate_TestOnly`）；清理双仓全部已合入分支与 worktree（保留 4 条历史 stash、`Voxim` 实验分支 `dyzdyz010/npc-locomotion-mm-probe` 及未跟踪素材 `Captures/*` / `Docs/UI/Prototypes/*`）。
+  - **青岚生产已上线**：`voxim-server:20261205-qinglan-r8` + `Package-20261205-qinglan-r8` 通过包边界 8/8、本地同镜像硬门禁 23/23、生产零玩家门禁全量备份热切 27/27（Hindsight 未重启，4/4 NPC 运行中，0 报错）与公网启动器 `public` 频道激活及 HTTPS Ed25519 增量升级校验（87/87，仅 26.73 MiB）；详见 `../Voxim/Docs/Playtest/release-20261205-qinglan-r8.md`。
+- **前序已完成（2026-12-04）**：**6 批生产修复原子提交（`18c42e4c` → `e0d49592`）+ 修复后 48 游戏小时跨日复测全量通过**：
   - **已本地提交（`18c42e4c`..`e0d49592`）**：
     1. `18c42e4c`：稳态前置修复（`SB-1/2` 单槽互斥 + 冷启动孤儿帧恢复、`QV-PERF-1` `QueueView` 线性索引）。
     2. `5a1a86c6`：P0-A（`CS-1` `CollisionStream` 监视 `owner` 与 `attach/4` 原子切换、`FS-1` `find_spawn/3` 有界水平+垂直回退、`Body` `commit_transfer` 失败释放 `fresh`）。
