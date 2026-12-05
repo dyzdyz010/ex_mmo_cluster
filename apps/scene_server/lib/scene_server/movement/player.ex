@@ -61,6 +61,7 @@ defmodule SceneServer.Movement.Player do
 
   @push_attribution_ttl_ticks 600
   @push_attribution_steady_ticks 90
+  @body_step_s 1.0
   # 动量切片 3c（C4）：静止结构单向载荷聚合刷新间隔（15 模拟拍 ≈ 250 ms）。
   @structure_load_flush_interval_ticks 15
 
@@ -297,6 +298,7 @@ defmodule SceneServer.Movement.Player do
         food_receipts_unacked: false,
         boundary_miss_logged: false,
         body_heat: %{q_j: 0.0, tissue_j: 0.0, max_contact_k: nil, sole_k: nil, immersed: 0.0},
+        body_repair: {0.0, 0.0},
         body_exchange_j: 0.0,
         body_sent: nil,
         # 冻伤／腿伤与输入限幅的已发布变化点（新到旧）；固定步按自己的 tick 消费，积压不追溯应用新身体状态。
@@ -1410,6 +1412,25 @@ defmodule SceneServer.Movement.Player do
     {:noreply, persist_body_periodic(%{next | body_heat: heat}, false)}
   end
 
+  # 只收当前 World 为这一生命结算的有效时段。把半秒拍折算成这一身体步的额外修复秒数。
+  def handle_info(
+        {:body_repair, world, life, factor, duration_s},
+        %{
+          authority_ref: world,
+          life_generation: life,
+          body: %{status: status},
+          body_owned: true,
+          transfer: nil,
+          body_repair: {elapsed_s, extra_s}
+        } = state
+      )
+      when is_pid(world) and status != :dead and factor > 1.0 and duration_s > 0.0 do
+    dt = min(duration_s, @body_step_s - elapsed_s)
+    {:noreply, %{state | body_repair: {elapsed_s + dt, extra_s + (factor - 1.0) * dt}}}
+  end
+
+  def handle_info({:body_repair, _, _, _, _}, state), do: {:noreply, state}
+
   def handle_info(
         {:projectile_receipt, identity, life, hit, seq},
         %{identity: identity, life_generation: life} = state
@@ -1994,7 +2015,7 @@ defmodule SceneServer.Movement.Player do
 
   defp maybe_ack_pending_food(state), do: state
 
-  # 1 Hz：Body 推进 1 s（修复账 → 体温，`Body.Repair.tick/4`，M 恒 1；吃进累计接触热；无接触时接触温度 = 空气）→ 把身体几何与新皮肤温度报给 World 算下一秒接触
+  # 1 Hz：Body 推进 1 s（按这一秒内已结算的促愈与接触热修复 → 体温）→ 把身体几何与新皮肤温度报给 World 算下一秒接触
   # → 推导视图有变化才下发 BodyState。无热环境的世界不推进身体。
   # 身体闭环 H2：死亡那一秒照常下发 status 2 并通知 World 掉落、开始回会话出生点；下一秒换成统一复活身体（`Body.revive/0`）。
   # 施法相干度系数每秒报给 World，携带本人会话身份；变化时由 World 复用 0x83 推送权威状态。
@@ -2006,6 +2027,8 @@ defmodule SceneServer.Movement.Player do
   defp body_tick(state) do
     state = if state.body.status == :dead, do: revive(state), else: state
     heat = state.body_heat
+    {repair_effect_s, extra_repair_s} = state.body_repair
+    repair_factor = 1.0 + extra_repair_s / @body_step_s
     before = state.body.status
     {px, py, pz} = state.state.position
 
@@ -2015,7 +2038,7 @@ defmodule SceneServer.Movement.Player do
     {body, account} =
       Body.Repair.tick(
         state.body,
-        1.0,
+        @body_step_s,
         %{
           q_j: heat.q_j,
           tissue_j: heat.tissue_j,
@@ -2023,7 +2046,7 @@ defmodule SceneServer.Movement.Player do
           wind_mps: wind,
           immersed: heat.immersed
         },
-        1.0
+        repair_factor
       )
 
     if body.status != before,
@@ -2047,7 +2070,7 @@ defmodule SceneServer.Movement.Player do
     coherence = Body.coherence_factor(body)
     state = publish_movement_scale(state, body)
     {movement_apply_tick, movement_factor, _} = hd(state.movement_scales)
-    report = Body.report(body, 1.0)
+    report = Body.report(body, repair_factor)
 
     if report.key != state.body_sent, do: publish_body(state, report)
 
@@ -2084,6 +2107,8 @@ defmodule SceneServer.Movement.Player do
       frost_heal: body.frost_heal,
       burn_age_s: body.burn_age_s,
       repair_protein_g: account.repair_protein_g,
+      repair_factor: repair_factor,
+      repair_effect_s: repair_effect_s,
       synth_j: account.synth_j,
       synth_glycogen_j: account.synth_glycogen_j,
       synth_fat_j: account.synth_fat_j,
@@ -2100,6 +2125,7 @@ defmodule SceneServer.Movement.Player do
       state
       | body: body,
         body_heat: %{q_j: 0.0, tissue_j: 0.0, max_contact_k: nil, sole_k: nil, immersed: 0.0},
+        body_repair: {0.0, 0.0},
         body_sent: report.key
     }
 
@@ -2142,6 +2168,7 @@ defmodule SceneServer.Movement.Player do
       feet: {x, y - state.config.profile.half_height, z},
       tick_us: Clock.deadline(state, 1) - Clock.deadline(state, 0),
       coherence_factor: Body.coherence_factor(state.body),
+      body_repair_ready: Body.Repair.available?(state.body),
       life_generation: state.life_generation,
       # 本场战斗范围（`MmoContracts.Harm`）：施法快照带进 World，结构存下施放时的值，驱散脉冲作用于他人结构与他人前摇前据此判
       # （魔法 v2 切片 6，决策稿 §6.1、Q6-3）。
@@ -2593,6 +2620,7 @@ defmodule SceneServer.Movement.Player do
     %{
       state
       | body: Body.revive(),
+        body_repair: {0.0, 0.0},
         brace_recover_until_tick: nil,
         life_generation: state.life_generation + 1
     }
@@ -2730,7 +2758,7 @@ defmodule SceneServer.Movement.Player do
   defp highest(k, nil), do: k
   defp highest(a, b), do: max(a, b)
 
-  defp schedule_body, do: Process.send_after(self(), :body_tick, 1_000)
+  defp schedule_body, do: Process.send_after(self(), :body_tick, round(@body_step_s * 1_000))
 
   defp input_start(
          %{state: value, ready: true, clock_ready: true, origin: nil, failure: nil} = state

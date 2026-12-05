@@ -157,6 +157,43 @@ defmodule VoxelRegion.MagicV3WorldTest do
   defp observe(w), do: VoxelRegion.TestSupport.observe(w, [@cid], @box)
   defp tick(c), do: Map.get(observe(c.w).thermal, :commit_tick, 0)
 
+  test "自身促愈先验伤再扣费并在热提交后只发给当前角色" do
+    c = setup_world([{{0, 0, 0}, @stone}])
+    fund(c, 1)
+    bytes = preset_bytes(c.catalog, "self_wound_repair")
+    a = actor(%{position: {0.5, 1.9, 0.5}, life_generation: 3, body_repair_ready: false})
+    c = %{c | a: a}
+    {:ok, balance} = World.caster_state(c.w, @cid)
+    assert {:error, :no_repairable_wound} = spell(c, @battery_micro, bytes, at: 2_000_000)
+    assert {:ok, ^balance} = World.caster_state(c.w, @cid)
+
+    a = actor(%{position: {0.5, 1.9, 0.5}, life_generation: 3, body_repair_ready: true})
+    c = %{c | a: a}
+    w = c.w
+    World.caster_presence(w, @cid, :present)
+    World.caster_presence(w, @other_cid, :present)
+    subscribe(c)
+    {_id, record} = cast_structure(c, @battery_micro, bytes, 3_000_000)
+    assert %{anchor_type: 2, anchor_ref: <<0::96>>, origin: {0.5, 1.9, 0.5}} = record
+    {_second, _record} = cast_structure(c, @battery_micro, bytes, 4_000_000)
+    refute_received {:body_repair, ^w, _, _, _}
+    commit(c)
+    assert_receive {:body_repair, ^w, 3, effective_k, 0.5}, 1_000
+    assert effective_k > 1.0 and effective_k <= 2.5
+    refute_received {:body_repair, ^w, _, _, _}
+
+    {:ok, spent_balance} = World.caster_state(w, @cid)
+    :ok = stop_supervised(w_id(c.root))
+    restored = start_world(c.root, c.clock)
+    :ok = VoxelRegion.TestSupport.activate_simulation(restored, @simulation_box)
+    assert {:ok, ^spent_balance} = World.caster_state(restored, @cid)
+    World.caster_presence(restored, @cid, :present)
+    commit(%{c | w: restored})
+    assert_receive {:body_repair, ^restored, 3, effective_k, 0.5}, 1_000
+    assert effective_k > 1.0 and effective_k <= 2.5
+    refute_received {:body_repair, ^restored, _, _, _}
+  end
+
   defp aim(a, {x, y, z}) do
     {ex, ey, ez} = a.eye
     {dx, dy, dz} = {(x + 0.5) / 8 - ex, (y + 0.5) / 8 - ey, (z + 0.5) / 8 - ez}

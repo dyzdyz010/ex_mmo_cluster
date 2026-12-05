@@ -934,7 +934,7 @@ defmodule VoxelRegion.World.Casting do
     case Structures.launch(state, launch_actor, request, group, checked.effect.target, quote, state.magic) do
       {:ok, launch, state} ->
         body =
-          Structures.body(group, state.magic, Map.take(actor, [:cid, :controller]), launch,
+          Structures.body(group, state.magic, actor, launch,
             MmoContracts.ServerTime.server_us(state.server_clock), Map.get(actor, :combat_scope))
           |> Structures.sampled(actor)
 
@@ -1157,6 +1157,7 @@ defmodule VoxelRegion.World.Casting do
     with {:ok, session} <- admit_cast(previous, request, actor, state.magic),
          :ok <- MagicAdmission.admit(state, actor, program),
          {:ok, effect, state} <- spell_effect(state, actor, request, program),
+         :ok <- repairable_wound(effect, actor),
          {:ok, foot, state} <- foot_target(state, actor),
          :ok <- spell_subject(state, effect),
          # 作用格不全是本笔写集（〈附〉的结构到切片 4 才落地），提交入口查不到，所以在意图处按作用格判定。
@@ -1173,6 +1174,12 @@ defmodule VoxelRegion.World.Casting do
       {:error, reason, _} -> {:error, reason}
     end
   end
+
+  defp repairable_wound(%{kind: :structure, anchor: :body}, actor) do
+    if Map.get(actor, :body_repair_ready) == true, do: :ok, else: {:error, :no_repairable_wound}
+  end
+
+  defp repairable_wound(_effect, _actor), do: :ok
 
   # 施法间隔与工具同一 GCRA（Gate 入口时钟、一个权威 tick 的相位借用）；过快即 cast_too_soon。
   defp admit_cast(previous, request, actor, magic) do
@@ -1247,6 +1254,29 @@ defmodule VoxelRegion.World.Casting do
     {:ok,
      %{kind: :structure, target: nil, formation: cell, formation_distance_m: 0.0, cells: [cell]},
      state}
+  end
+
+  defp spell_effect(state, actor, _request, %Program{
+         kind: :structure,
+         groups: [%{form_anchor: %{id: "anchor.body"}}]
+       }) do
+    case actor do
+      %{position: {x, y, z}, life_generation: life} when is_integer(life) and life >= 0 ->
+        cell = {floor(x), floor(y), floor(z)}
+
+        {:ok,
+         %{
+           kind: :structure,
+           anchor: :body,
+           target: nil,
+           formation: cell,
+           formation_distance_m: 0.0,
+           cells: []
+         }, state}
+
+      _ ->
+        {:error, :invalid_caster, state}
+    end
   end
 
   defp spell_effect(state, actor, request, %Program{

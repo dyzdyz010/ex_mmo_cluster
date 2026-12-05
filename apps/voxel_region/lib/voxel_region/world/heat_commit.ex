@@ -10,7 +10,7 @@ defmodule VoxelRegion.World.HeatCommit do
   alias VoxelRegion.Prefab
   alias VoxelRegion.{Combustion, Protection, ThermalWork, Transform}
   import VoxelRegion.World.Canonical
-  alias VoxelRegion.World.{Observation, Log, Edits, Prefabs, Liquids}
+  alias VoxelRegion.World.{Observation, Log, Edits, Prefabs, Liquids, Structures}
 
   @micro VoxelRegion.Spatial.micro_resolution()
 
@@ -53,7 +53,7 @@ defmodule VoxelRegion.World.HeatCommit do
           "voxel_thermal_callback elapsed_us=#{commit.busy_us + now - committing} wall_us=#{now - commit.started} kernel_steps=#{commit.steps} transform_us=#{now - transformed} sim_s=#{state.thermal.elapsed_s} seq=#{state.seq}"
         )
 
-    state
+    Structures.publish_body_repair(state)
   end
 
   def thermal_commit(state, rows, extra \\ %{}) do

@@ -92,9 +92,9 @@ defmodule MmoContracts.VoximM1ContractTest do
     end
   end
 
-  test "历史双方 v42..v57 Hello、旧 SessionStart 与旧 Voxel solids 帧拒绝；Hello 58 匹配 v2 profile_id" do
+  test "历史双方 v42..v58 Hello、旧 SessionStart 与旧 Voxel solids 帧拒绝；Hello 59 匹配 v2 profile_id" do
     {1, value, current} = packet("hello")
-    assert value.protocol_version == 58
+    assert value.protocol_version == 59
     assert {:ok, ^value} = Codec.decode(current)
 
     for {version, fixtures} <- [
@@ -107,7 +107,8 @@ defmodule MmoContracts.VoximM1ContractTest do
           {54, @v54},
           {55, @v55},
           {56, @v56},
-          {57, @v57}
+          {57, @v57},
+          {58, @v58}
         ],
         File.dir?(fixtures),
         producer <- ["elixir", "ue"] do
@@ -115,13 +116,13 @@ defmodule MmoContracts.VoximM1ContractTest do
       assert binary_part(old, 9, 2) == <<version::16>>
       assert {:error, :invalid_m1_message} = Codec.decode(old)
 
-      if version == 57 do
-        # Hello 58 与 v57 的 Hello 帧仅改变 protocol_version 字段（57 -> 58）。
-        assert replace(old, 9, <<58::16>>) == current
+      if version in [57, 58] do
+        # Hello 59 只改变 Hello 帧本身的 protocol_version。
+        assert replace(old, 9, <<59::16>>) == current
       end
     end
 
-    # 旧 122 B / 285 B SessionStart 与旧版 60 B 或无 solids 的 Voxel 帧在 Hello 58 解码器上必须显式拒绝。
+    # 旧 122 B / 285 B SessionStart 与旧版 60 B 或无 solids 的 Voxel 帧在当前解码器上必须显式拒绝。
     for producer <- ["elixir", "ue"] do
       for fixtures <- [@fixtures, @v53, @v54], File.dir?(fixtures) do
         old_start = File.read!(Path.join(fixtures, "#{producer}_session_start.bin"))
@@ -137,10 +138,12 @@ defmodule MmoContracts.VoximM1ContractTest do
       end
     end
 
-    # 若 movement-wire-v58 已捕获则全量逐字节对拍；否则对拍 v57/v56/v55 的全部非 hello 矢量与 profile/profile_id。
+    # 保持历史样本不变，用最新快照对拍全部非 Hello 矢量与 profile/profile_id。
     cond do
       File.dir?(@v58) ->
-        for {name, domain, value} <- VoximM1Vectors.vectors(), producer <- ["elixir", "ue"] do
+        for {name, domain, value} <- VoximM1Vectors.vectors(),
+            name != "hello",
+            producer <- ["elixir", "ue"] do
           golden = File.read!(Path.join(@v58, "#{producer}_#{name}.bin"))
           assert {:ok, ^value} = VoximM1Vectors.decode(domain, golden)
           assert {:ok, ^golden} = VoximM1Vectors.encode(domain, value)

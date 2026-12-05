@@ -1459,13 +1459,13 @@ defmodule MmoContracts.Voxel.Codec do
           22 flags:u8 (位 0 ends_on_contact / 位 1 massless) | 23 size1_m:f64 | 31 temperature_k:f64 (T_port，无〈热〉为 0)
           39 glow_w:f64 (本拍实际光功率) | 47 origin:f64×3 | 71 velocity:f64×3 | 95 t0_us:u64 | 103 flight_s:f64
           111 rest:f64×3 | 135 size2_mm:u16 | 137 size3_mm:u16 | 139 proto_id:u16 | 141 coupling_mask:u16
-          143 load:u8 | 144 coherence:u8 | 145 status:u8 | 146 failed_segments:u8 | 147 anchor_type:u8 (0 手边 / 1 格面)
+          143 load:u8 | 144 coherence:u8 | 145 status:u8 | 146 failed_segments:u8 | 147 anchor_type:u8 (0 手边 / 1 格面 / 2 施法者身体)
           148 anchor_ref:12 B
 
   记录（`live` 1–6）的键：`live caster shape ends_on_contact massless size1_m temperature_k glow_w origin velocity t0_us
   flight_s rest size2_mm size3_mm proto_id coupling load coherence status failed_segments anchor_type anchor_ref`。
   `coupling`、`status` 是名字列表（`structure_couplings/0`、`structure_status_bits/0`），`load`、`coherence` 是已量化的
-  u8（round(x·255)、round(clamp(C, 0, 1)·255)），`anchor_ref` 是 12 B 二进制（P1 全 0）。
+  u8（round(x·255)、round(clamp(C, 0, 1)·255)），`anchor_ref` 是 12 B 二进制。身体锚使用 `caster` 确定角色，`anchor_ref` 全 0。
 
   - `nil` 是无事件删除：id + `live = 0` + 147 B 全 0。
   - `live` 1 存在；2–6 是终止事件（`structure_end_live/1`），一律带终态完整快照，客户端无需先有存在记录。
@@ -1593,7 +1593,7 @@ defmodule MmoContracts.Voxel.Codec do
   end
 
   # 编码与解码共用的唯一约束（Hello 46）：live 1–6（live 2 须 ends_on_contact）；shape 0–2 且球的尺寸 2、3 为 0、
-  # 块与板为正；flags、coupling_mask、status 的保留位为 0；size1 > 0；温度、发光、飞行时长非负；anchor_type 0–1；
+  # 块与板为正；flags、coupling_mask、status 的保留位为 0；size1 > 0；温度、发光、飞行时长非负；anchor_type 0–2；
   # 整数字段在各自宽度内（编码端防截断）。
   defp structure_fields_valid?(f) do
     f.live in 1..6 and (f.live != 2 or Bitwise.band(f.flags, 1) == 1) and
@@ -1605,7 +1605,7 @@ defmodule MmoContracts.Voxel.Codec do
       ) and
       f.size1_m > 0 and f.temperature_k >= 0 and f.glow_w >= 0 and f.flight_s >= 0 and
       f.proto_id in 0..0xFFFF and f.load in 0..255 and f.coherence in 0..255 and
-      f.failed_segments in 0..255 and f.anchor_type in 0..1 and
+      f.failed_segments in 0..255 and f.anchor_type in 0..2 and
       f.caster in 0..0xFFFF_FFFF_FFFF_FFFF and f.t0_us in 0..0xFFFF_FFFF_FFFF_FFFF and
       byte_size(f.anchor_ref) == 12
   end

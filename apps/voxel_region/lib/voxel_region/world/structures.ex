@@ -169,6 +169,8 @@ defmodule VoxelRegion.World.Structures do
   @doc "热提交拍号（Q4-9）：最近一次完成的热提交；没有提交过为 0。"
   def commit_tick(%{thermal: thermal}), do: Map.get(thermal, :commit_tick, 0)
 
+  @body_anchor 2
+
   @doc "全部结构的存量（mJ）：账目闭合式的 Δstored 项。"
   def stored_mj(structures),
     do:
@@ -199,6 +201,9 @@ defmodule VoxelRegion.World.Structures do
     horizon = fn {_, y, _} -> flight_horizon_s(quote, velocity, massless, drop_m(actor, y)) end
 
     case group.form_anchor.id do
+      "anchor.body" ->
+        {:ok, launch({:free, actor.position}, eye, velocity, massless), state}
+
       "anchor.hand" ->
         # 静止承力结构（如随身护盾）沿施法者水平面朝方向在正前方展开并贴齐脚下地面，
         # 避免必须低头找地板、刷进角色胶囊或下半截沉入地底；其他手边结构保持原有手边点。
@@ -482,7 +487,7 @@ defmodule VoxelRegion.World.Structures do
   def body(
         %Group{} = group,
         %Catalog{} = catalog,
-        %{cid: caster, controller: controller},
+        %{cid: caster, controller: controller} = actor,
         launch,
         t0_us,
         combat_scope
@@ -490,6 +495,11 @@ defmodule VoxelRegion.World.Structures do
     direction = Map.get(launch, :direction, {1.0, 0.0, 0.0})
     shape = oriented_shape(shape_params(group), direction, has_contact_coupling?(group))
     flying = launch.velocity != {0.0, 0.0, 0.0} and launch.flight_s > 0
+    anchor_type =
+      Map.fetch!(
+        %{"anchor.hand" => 0, "anchor.surface" => 1, "anchor.body" => @body_anchor},
+        group.form_anchor.id
+      )
 
     %{
       caster: caster,
@@ -524,7 +534,7 @@ defmodule VoxelRegion.World.Structures do
           Enum.any?(group.quality, &(&1.id == id)),
           do: name
         ),
-      anchor_type: Map.fetch!(%{"anchor.hand" => 0, "anchor.surface" => 1}, group.form_anchor.id),
+      anchor_type: anchor_type,
       origin: launch.origin,
       velocity: launch.velocity,
       t0_us: t0_us,
@@ -533,7 +543,13 @@ defmodule VoxelRegion.World.Structures do
       contact: if(flying, do: nil, else: launch.contact),
       flight: if(flying, do: %{age_s: 0.0, source: nil})
     }
+    |> bind_body_life(anchor_type, actor)
   end
+
+  defp bind_body_life(body, @body_anchor, actor),
+    do: Map.put(body, :target_life_generation, actor.life_generation)
+
+  defp bind_body_life(body, _anchor_type, _actor), do: body
 
   @doc """
   人物采样的来源（决策稿 Q5-4：只对 `ends_on_contact` 结构；沿 v1 只有 Player 形状的施法者——带 `life_generation`——才采样，
@@ -1037,6 +1053,7 @@ defmodule VoxelRegion.World.Structures do
          {:ok, %Structure{id: ^id} = s} <- Structure.from_record(s, magic),
          true <- s.last_tick == commit_tick or delivery != nil or {:error, :tick_or_id},
          true <- body?(body) or {:error, :body},
+         true <- body_rate?(body, s.rate_mods) or {:error, :body_rate},
          true <- wire?(wire) or {:error, :wire},
          true <- delivery == nil or delivery?(delivery) or {:error, :delivery},
          true <- deferred?(Map.get(record, :deferred, []), s, commit_tick) or {:error, :deferred},
@@ -1054,8 +1071,10 @@ defmodule VoxelRegion.World.Structures do
   @body_keys ~w(caster controller combat_scope shape half size1_m size2_mm size3_mm mass_g massless ends_on_contact coupling anchor_type
                origin velocity t0_us flight_s rest contact flight)a
 
-  defp body?(%{shape: shape, half: {a, b, c}, flight_s: flight, caster: caster} = body) do
-    Enum.sort(Map.keys(body)) == Enum.sort(@body_keys) and shape in 0..2 and
+  defp body?(%{shape: shape, half: {a, b, c}, flight_s: flight, caster: caster, anchor_type: anchor} = body) do
+    keys = if anchor == @body_anchor, do: [:target_life_generation | @body_keys], else: @body_keys
+
+    Enum.sort(Map.keys(body)) == Enum.sort(keys) and shape in 0..2 and
       Enum.all?([a, b, c], &(is_number(&1) and &1 > 0)) and
       is_number(flight) and flight >= 0 and is_integer(caster) and
       body.controller in MagicAdmission.controllers() and
@@ -1066,6 +1085,15 @@ defmodule VoxelRegion.World.Structures do
   end
 
   defp body?(_), do: false
+
+  defp body_rate?(
+         %{anchor_type: @body_anchor, target_life_generation: life, flight: nil, contact: nil},
+         %{bio_metabolism: bp} = mods
+       ),
+    do: is_integer(life) and life >= 0 and is_integer(bp) and bp > 10_000 and map_size(mods) == 1
+
+  defp body_rate?(%{anchor_type: anchor}, mods),
+    do: anchor in [0, 1] and not Map.has_key?(mods, :bio_metabolism)
 
   defp scope?(nil), do: true
   defp scope?({low, high}), do: vector?(low) and vector?(high)
@@ -1201,13 +1229,13 @@ defmodule VoxelRegion.World.Structures do
     |> Enum.reduce(%{}, fn {_id, entry}, acc ->
       %{structure: s, body: body} = entry
 
-      if s.status == :running and s.rate_mods != %{} and not Map.has_key?(entry, :delivery) do
+      if s.status == :running and body.anchor_type != @body_anchor and s.rate_mods != %{} and
+           not Map.has_key?(entry, :delivery) do
         coh = Structure.coherence_value(s, catalog) |> max(0.0) |> min(1.0)
         cells = rate_cells(state, body, rm.max_cells)
 
         Enum.reduce(s.rate_mods, acc, fn {block, k_bp}, acc ->
-          k_cmd = k_bp / 10_000.0
-          k_eff = (1.0 + (k_cmd - 1.0) * coh) |> max(k_min) |> min(k_max)
+          k_eff = rate_multiplier(k_bp, coh, k_min, k_max)
 
           if abs(k_eff - 1.0) < 1.0e-9 do
             acc
@@ -1228,6 +1256,56 @@ defmodule VoxelRegion.World.Structures do
   end
 
   def rate_modifiers(_state), do: %{}
+
+  # 同一身体、同一热拍只接收一个倍率。倍率读取刚提交的造物，不另存效果副本。
+  @doc "提交后，向在场角色送出本热拍内有效的最大促愈倍率及其绑定生命。"
+  def publish_body_repair(%{magic: %Catalog{rate_modulation: %{} = rm} = catalog} = state) do
+    k_min = rm.rate_k_bp_min / 10_000.0
+    k_max = rm.rate_k_bp_max / 10_000.0
+    dt_s = Structure.tick_ms() / 1000.0
+
+    rates =
+      all(state)
+      |> Enum.reduce(%{}, fn
+        {_id,
+         %{
+           body: %{anchor_type: @body_anchor, caster: cid, target_life_generation: life},
+           structure: %Structure{status: :running, rate_mods: %{bio_metabolism: bp}} = structure
+         } = entry},
+        acc
+        when not is_map_key(entry, :delivery) ->
+          case state.magic_presence do
+            %{^cid => %{pid: pid}} ->
+              coh = Structure.coherence_value(structure, catalog) |> max(0.0) |> min(1.0)
+              k = rate_multiplier(bp, coh, k_min, k_max)
+              Map.update(acc, {cid, life, pid}, k, &max(&1, k))
+
+            _ ->
+              acc
+          end
+
+        _, acc ->
+          acc
+      end)
+
+    Enum.each(rates, fn {{cid, life, pid}, effective_k} ->
+      if effective_k > 1.0 do
+        send(pid, {:body_repair, self(), life, effective_k, dt_s})
+
+        Logger.info(
+          "voxel_body_repair seq=#{state.seq} tick=#{commit_tick(state)} cid=#{cid} " <>
+            "life_generation=#{life} effective_k=#{effective_k} dt_s=#{dt_s}"
+        )
+      end
+    end)
+
+    state
+  end
+
+  def publish_body_repair(state), do: state
+
+  defp rate_multiplier(k_bp, coherence, k_min, k_max),
+    do: (1.0 + (k_bp / 10_000.0 - 1.0) * coherence) |> max(k_min) |> min(k_max)
 
   defp rate_cells(state, body, max_cells) do
     Semblance.span(body)
@@ -1775,8 +1853,7 @@ defmodule VoxelRegion.World.Structures do
         k_bp when is_integer(k_bp) and s.status == :running and not is_map_key(entry, :delivery) ->
           if Semblance.contains_point?(point, body.rest, body.half) do
             coh = Structure.coherence_value(s, catalog) |> max(0.0) |> min(1.0)
-            k_cmd = k_bp / 10_000.0
-            k_eff = (1.0 + (k_cmd - 1.0) * coh) |> max(k_min) |> min(k_max)
+            k_eff = rate_multiplier(k_bp, coh, k_min, k_max)
             {(k_acc * k_eff) |> max(k_min) |> min(k_max), [fid | ids]}
           else
             {k_acc, ids}
@@ -2220,6 +2297,8 @@ defmodule VoxelRegion.World.Structures do
   end
 
   # 速率耦合扰乱反噬（目录 v6 R5）：共处可写体素内活跃燃烧功率 + 本拍黏滞减速耗散功率按 disturbance_per_kw 计入结构 env。
+  defp rate_disturbance_env(_state, _s, %{anchor_type: @body_anchor}, _catalog), do: 0.0
+
   defp rate_disturbance_env(state, %Structure{id: id, rate_mods: mods}, body, %Catalog{
          rate_modulation: %{} = rm
        })
@@ -2742,6 +2821,10 @@ defmodule VoxelRegion.World.Structures do
   #    不留残余（没有魔法的世界 `thermal` 因此不出现这个键）。
   # 2. 能量爆发（Hello 49，规则在 `World.Bursts`）：同一释放位置、同一 E，温度取终态记录的端口温度 `temperature_k`，
   #    t0 取服务器时间线此刻。返回 `{state, 爆发增量}`，调用方把爆发随终止记录放进同一笔事务（只广播、不落盘）。
+  # 自身锚没有世界接触格，也不产生爆发或邻近造物的释放扰乱剂量。
+  defp release(state, _id, _position, _released_mj, %{anchor_type: @body_anchor}, _temperature_k),
+    do: {state, %{}}
+
   defp release(state, id, position, released_mj, body, temperature_k) do
     event = %{
       id: id,

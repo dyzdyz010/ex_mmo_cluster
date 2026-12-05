@@ -30,6 +30,27 @@ defmodule VoxelRegion.MagicV3PortsTest do
     %{v5: v5, v6: v6, v6_data: v6_data}
   end
 
+  test "自身促愈预设仅允许本人锚和生物代谢耦合", c do
+    assert %{name: "伤口促愈", program: bytes} = Enum.find(c.v6.presets, &(&1.id == "self_wound_repair"))
+    assert {:ok, %{groups: [group]} = program} = Program.diagnose_ir(bytes, c.v6)
+    assert group.form_anchor.id == "anchor.body"
+    assert [%{id: "cpl.rate", params: %{"block" => "bio_metabolism", "rate_k_bp" => 25_000}}] = group.quality
+    quote = Cost.quote_structure(program, c.v6, %{@site | formation_distance_m: 0.0})
+    assert quote.rejects == []
+    assert quote.life_s > 50 and quote.life_s < 70, "预计促愈寿命为 #{quote.life_s} s"
+
+    assert <<2, 1, 1, 10::16, rest::binary>> = bytes
+    assert {:error, {:signature, [%{symbol: "cpl.rate", check: :requires_by_param}]}} =
+             Program.diagnose_ir(<<2, 1, 1, 7::16, rest::binary>>, c.v6)
+
+    earthly = :binary.replace(bytes, <<62::16, 3, 25_000::16>>, <<62::16, 0, 25_000::16>>)
+    assert {:error, {:signature, violations}} = Program.diagnose_ir(earthly, c.v6)
+    assert Enum.any?(violations, &(&1.symbol == "anchor.body" and &1.check == :requires_all))
+
+    slowed = :binary.replace(bytes, <<62::16, 3, 25_000::16>>, <<62::16, 3, 2_500::16>>)
+    assert {:error, {:dependent_range, _, "rate_k_bp", 2_500}} = Program.diagnose_ir(slowed, c.v6)
+  end
+
   defp dec(val) do
     {e, m} =
       Enum.find_value(0..15, fn e ->
@@ -77,13 +98,13 @@ defmodule VoxelRegion.MagicV3PortsTest do
 
     assert c.v6.version == 6
     assert Base.encode16(c.v6.digest, case: :lower) == @v6_digest
-    assert map_size(c.v6.symbols) == 20
-    assert map_size(c.v6.reserved) == 27
+    assert map_size(c.v6.symbols) == 21
+    assert map_size(c.v6.reserved) == 26
     assert map_size(c.v6.retired) == 18
     assert length(@retired_indices) == 18
     assert c.v6.limits.counts.n_rule == 4
 
-    # 20 已发布 + 27 预留 + 18 封存 = 65，恰好覆盖 0..64 无空洞。
+    # 已发布、预留与封存共同覆盖 0..64，无空洞。
     all_indices =
       (Map.keys(c.v6.symbols) ++ Map.keys(c.v6.reserved) ++ Map.keys(c.v6.retired))
       |> Enum.sort()

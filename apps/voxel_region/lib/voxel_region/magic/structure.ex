@@ -298,7 +298,7 @@ defmodule VoxelRegion.Magic.Structure do
   @v6_record_keys @v5_record_keys ++ [:rate_mods, :knob_cooldowns, :thermal_enabled]
   @v6_contact_record_keys @v6_record_keys ++ [:contact_layer, :failed_segments]
   @record_keys @v6_contact_record_keys ++ [:hinge]
-  @rate_blocks [:thermal_transport, :combustion_chem, :mech_dissipation]
+  @rate_blocks [:thermal_transport, :combustion_chem, :mech_dissipation, :bio_metabolism]
   @signal_ops [:trigger, :gt, :lt, :eq, :rise, :fall]
 
   @doc """
@@ -707,7 +707,8 @@ defmodule VoxelRegion.Magic.Structure do
          %{
            "thermal_transport" => :thermal_transport,
            "combustion_chem" => :combustion_chem,
-           "mech_dissipation" => :mech_dissipation
+           "mech_dissipation" => :mech_dissipation,
+           "bio_metabolism" => :bio_metabolism
          },
          block
        ), bp}

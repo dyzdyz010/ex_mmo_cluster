@@ -23,6 +23,7 @@ defmodule VoxelRegion.MomentumSlice4bTest do
 
   @prev_digest "8d44dedb28a496e7800d24b5b8562f5a2a4554150aea17fe68c83a2659b00732"
   @expected_digest "d59b76c4d00bf7ea3932e8a0045894e29d9091e04d1662475f00ef6a55f271a9"
+  @published_slice_path Path.expand("../priv/magic/#{@expected_digest}.json", __DIR__)
 
   @site %{
     ambient_k: 293.15,
@@ -41,7 +42,7 @@ defmodule VoxelRegion.MomentumSlice4bTest do
   end
 
   setup_all do
-    catalog = Catalog.load(Catalog.published_path())
+    catalog = Catalog.load(@published_slice_path)
 
     prev_path =
       Path.expand("../priv/magic/#{@prev_digest}.json", __DIR__)
@@ -176,10 +177,8 @@ defmodule VoxelRegion.MomentumSlice4bTest do
 
   test "目录 v6 增量：SHA-256 摘要、geo.hinge (index 5)、hinge.angle (sig 7)、hinge.target_angle (knob 4)、旧 16 预设不变、新 3 预设合法报价",
        %{catalog: catalog, prev_catalog: prev_catalog} do
-    assert Catalog.published_digest() == @expected_digest
-
     file_digest =
-      Catalog.published_path()
+      @published_slice_path
       |> File.read!()
       |> then(&:crypto.hash(:sha256, &1))
       |> Base.encode16(case: :lower)

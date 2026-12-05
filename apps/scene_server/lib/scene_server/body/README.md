@@ -68,6 +68,8 @@ flowchart LR
 
 ## 修复账与进食（身体闭环 H1，2026-09-26）
 
+自身促愈沿用同一修复账。World 在结构热拍提交后向当前角色 owner 发布该生命代次的有效秒数与倍率。Player 在下一次身体步累加额外修复时间，照常消耗组织修复的蛋白与合成能，并以 `body_state.repair_factor` 和 `repair_effect_s` 记录本步采用的速率。无有效输入的身体步按 `1.0` 推进。施放与时序见 [自身促愈首片](../../../../../docs/10-active/magic/2026-12-05-self-wound-repair.md)。
+
 分类：Global system。模块 `SceneServer.Body.Repair`；热模型方程与校准参数不变，只给 `Thermo.step/3` 加可选输入 `core_j`（进核心节点的外来热，入账 `stored_j`）。
 
 - **状态**：`Body` 追加 `protein_g`（蛋白质储备 = 玩家看到的“营养”，上限 100 g，新身体满）、`burn_heal`、`frost_heal`（愈合进度 0..1）。

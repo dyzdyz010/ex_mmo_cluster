@@ -16,7 +16,8 @@ defmodule MmoContracts.Session.Codec do
   # Hello 57：动量切片 4——voxim-blocking-v3 纳入表面响应表与每材质 surface_class、冰面滑行、软垫减伤与纯水体阻力。
   # Hello 58：对话扩展——Session.Say（kind 15）与 Session.Speech（kind 16）末尾追加 channel: :u8（0=附近公开，1=密语私聊），
   #           Session.SayResult（kind 17）新增 target_offline / invalid_target，新增 control 流 kind 34 Session.NpcStatus。
-  @protocol_version 58
+  # Hello 59：PropertyBatch 结构记录的 anchor_type 开放 2（施法者身体）；记录字节布局不变。
+  @protocol_version 59
   @doc "全局系统功能：当前 Hello 版本，部署组合与线编解码共用。"
   @spec protocol_version() :: pos_integer()
   def protocol_version, do: @protocol_version

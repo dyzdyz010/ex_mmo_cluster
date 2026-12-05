@@ -231,6 +231,43 @@ defmodule SceneServer.Movement.FallContactTest do
     assert braced.brace_recover_until_tick == nil
   end
 
+  test "有效的自身促愈只推进当前摔伤的修复步，照常消耗身体储备", ctx do
+    world = self()
+
+    injured =
+      ctx.body_store
+      |> player_at_height(10.0, 25)
+      |> Map.put(:authority_ref, world)
+      |> step_ticks(1..120)
+
+    assert injured.body.traumas[:legs].heal == 0.0
+
+    assert {:noreply, ^injured} =
+             Player.handle_info({:body_repair, world, injured.life_generation - 1, 2.5, 0.5}, injured)
+
+    assert {:noreply, ^injured} =
+             Player.handle_info({:body_repair, make_ref(), injured.life_generation, 2.5, 0.5}, injured)
+
+    {:noreply, natural} = Player.handle_info(:body_tick, injured)
+
+    {:noreply, primed} =
+      Player.handle_info({:body_repair, world, injured.life_generation, 2.5, 0.5}, injured)
+
+    {boosted, log} =
+      with_log([level: :info], fn ->
+        {:noreply, result} = Player.handle_info(:body_tick, primed)
+        result
+      end)
+
+    assert_in_delta boosted.body.traumas[:legs].heal, natural.body.traumas[:legs].heal * 1.75, 1.0e-12
+    assert boosted.body.protein_g < natural.body.protein_g
+    assert boosted.body.reserve_j < natural.body.reserve_j
+    assert log =~ ~s("repair_factor":1.75)
+
+    {_, log} = with_log([level: :info], fn -> Player.handle_info(:body_tick, boosted) end)
+    assert log =~ ~s("repair_factor":1.0)
+  end
+
   test "4 m 矮台跌落与平地起跳落地零伤且不发布 SpeedScale", ctx do
     low_fall = player_at_height(ctx.body_store, 4.0, 23) |> step_ticks(1..90)
     assert low_fall.state.grounded == 1

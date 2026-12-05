@@ -72,7 +72,7 @@ defmodule GateServer.SpellBookDispatchTest do
     listener =
       spawn_link(fn ->
         receive do
-          {:"$gen_call", from, {:claim_deadline, _, _, _, _, _}} ->
+          {:"$gen_call", from, {:claim_deadline, _, _, _, _, %{id: ^cid}}} ->
             GenServer.reply(from, {identity, {:ok, self()}})
         end
       end)

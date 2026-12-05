@@ -37,23 +37,24 @@ defmodule MmoContracts.MagicWireTest do
     do:
       Enum.find(@ir["samples"], &(&1["id"] == id))["program_hex"] |> Base.decode16!(case: :lower)
 
-  test "Hello 58：当前版本是 58，Hello 57 与更早版本在线边界拒绝" do
-    assert Session.Codec.protocol_version() == 58
+  test "Hello 59 接纳当前握手，拒绝 Hello 58 与更早版本" do
+    assert Session.Codec.protocol_version() == 59
 
     # 魔法 v2 冻结样本在 Hello 46 冻结，Hello 47 扩展 0x7E 灵炁后缀，Hello 48 追加经济帧 18..26、不改样本字节；
     # Hello 49 给 PropertyBatch 追加 bursts；Hello 50..53 演进动量与结构碰撞线契约；
     # Hello 54 合并云端法术书与技能栏帧 27..29，Hello 55 追加时间原点与运动学碰撞体，
-    # Hello 56 追加经济 E4 帧 30..33，Hello 57 升级 voxim-blocking-v3，Hello 58 扩展对话，不改 PropertyBatch 字节。
+    # Hello 56 追加经济 E4 帧 30..33，Hello 57 升级 voxim-blocking-v3，Hello 58 扩展对话。
+    # Hello 59 开放身体锚，PropertyBatch 布局保持不变。
     assert @wire["protocol_version"] == 46
     assert @wire["property_batch_protocol_version"] == 49
-    hello = %Session.Hello{protocol_version: 58, kernel_id: <<1::256>>, profile_id: <<2::256>>}
+    hello = %Session.Hello{protocol_version: 59, kernel_id: <<1::256>>, profile_id: <<2::256>>}
     {:ok, packet} = Session.Codec.encode(hello)
-    <<prefix::binary-size(9), 58::16, tail::binary>> = IO.iodata_to_binary(packet)
+    <<prefix::binary-size(9), 59::16, tail::binary>> = IO.iodata_to_binary(packet)
 
-    assert {:ok, %Session.Hello{protocol_version: 58}} =
-             Session.Codec.decode(prefix <> <<58::16>> <> tail)
+    assert {:ok, %Session.Hello{protocol_version: 59}} =
+             Session.Codec.decode(prefix <> <<59::16>> <> tail)
 
-    for old <- [57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 35, 29] do
+    for old <- [58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 35, 29] do
       assert {:error, :invalid_m1_message} = Session.Codec.decode(prefix <> <<old::16>> <> tail)
     end
   end
@@ -183,6 +184,26 @@ defmodule MmoContracts.MagicWireTest do
     assert_raise KeyError, fn -> Codec.structure_end_live(:expired) end
   end
 
+  test "Hello 59 接纳原位置的身体锚，余下结构字节保持冻结" do
+    lamp = bytes(sample("structure_record_v2_lamp_born"))
+    <<prefix::binary-size(147), 0, tail::binary-size(12)>> = lamp
+    body = prefix <> <<2>> <> tail
+    old_rejection = Enum.find(@wire["negatives"], &(&1["id"] == "structure_anchor_type_2"))
+    assert bytes(old_rejection) == body
+
+    [{id, fields}] =
+      Map.to_list(delta(sample("structure_record_v2_lamp_born"), &structure_fields/1))
+    attached = %{id => %{fields | anchor_type: 2}}
+
+    assert Codec.decode_structures(body) == {:ok, attached}
+    assert Codec.encode_structures(attached) == body
+    assert Codec.decode_structures(prefix <> <<3>> <> tail) == {:error, :invalid_structure}
+
+    assert_raise ArgumentError, fn ->
+      Codec.encode_structures(%{id => %{fields | anchor_type: 3}})
+    end
+  end
+
   test "结构记录 v2 编码端显式失败：live 7、live 2 无 ends_on_contact、shape 3、负温度、load 越界、表外状态位名" do
     [{id, lamp}] =
       Map.to_list(delta(sample("structure_record_v2_lamp_born"), &structure_fields/1))
@@ -268,10 +289,15 @@ defmodule MmoContracts.MagicWireTest do
     negatives =
       Enum.filter(
         @wire["negatives"],
-        &String.starts_with?(&1["id"], ["structure", "property_batch"])
+        fn fixture ->
+          id = fixture["id"]
+          # Hello 58 的冻结反例由上方 Hello 59 正例覆盖。
+          String.starts_with?(id, ["structure", "property_batch"]) and
+            id != "structure_anchor_type_2"
+        end
       )
 
-    assert length(negatives) == 20
+    assert length(negatives) == 19
 
     for n <- negatives do
       result =

@@ -6,7 +6,7 @@ defmodule SceneServer.Body.Repair do
   - **伤口** = 剂量（`burn_dose_s` / `frost_dose_k_s`，严重度由它推导）+ 愈合进度（`burn_heal` / `frost_heal`，0..1）。
     进度走到 1：剂量与进度同时归零、伤病消失。伤口总蛋白 = 组织块面积 × 深度（按严重度）× 密度 × 蛋白比例。
   - **速率**：`d(进度)/dt = M / T(严重度) × min(1, 循环功能水平)`，T = `Body.heal_s/2` 游戏内愈合时长
-    （clamp(30 s × 真实天数^0.7, 30 s, 1800 s)），M 为速率倍数（魔法“调”留口，本增量恒 1）。再受底物约束：本步进度 × 伤口总蛋白不超过蛋白质储备，
+    （clamp(30 s × 真实天数^0.7, 30 s, 1800 s)），M 为本步有效修复倍率，自然修复取 1。再受底物约束：本步进度 × 伤口总蛋白不超过蛋白质储备，
     × 合成能 `synthesis_j_per_g` 不超过糖原 + 脂肪——付不起就停在原处，不欠账。多处伤口按烧伤、冻伤顺序共用同一储备。
   - **合成能**：由糖原 / 脂肪按寒战同一规则付（`Body.fuel_split/2`），全部作为热经 `Thermo.step/3` 的 `core_j` 进核心节点。
   - **加重**：愈合中伤口严重度上升（再次烧到更深一度、浅冻伤冻成深冻伤）时进度归零——已沉积的组织随新坏死一起失去，不返还蛋白。
@@ -39,6 +39,14 @@ defmodule SceneServer.Body.Repair do
     p = Body.params()
     depth = p.wound_depth_m |> Map.fetch!(kind) |> Enum.at(severity - 1)
     p.contact_tissue_m2 * depth * p.tissue_density_kg_per_m3 * 1000 * p.tissue_protein_fraction
+  end
+
+  @doc "当前身体是否有伤口且具备修复所需的循环、蛋白质和合成能。"
+  @spec available?(Body.t()) :: boolean()
+  def available?(%Body{} = body) do
+    body.status != :dead and body.protein_g > 0 and body.reserve_j + body.fat_reserve_j > 0 and
+      (map_size(body.traumas) > 0 or Body.severity(body, :burn) > 0 or
+         Body.severity(body, :frostbite) > 0) and Body.systems(body).circulation > 0
   end
 
   @doc """

@@ -167,6 +167,12 @@ flowchart LR
 - 可观测：`voxel_magic_admission`（每次判定：原因、用量、预算、在场、NPC 合计、飞行、醒着的热节点）、`voxel_magic_presence`、
   `voxel_structure_triggers`、`voxel_structure_sleep`；`World.stats/1` 的 `magic_admission`。
 
+## 自身促愈
+
+自身促愈结构由同一施放事务扣费并绑定施法者的生命代次。热提交完成后，`Structures.publish_body_repair/1` 从尚有效的结构
+计算每个在场生命的最大倍率，并投递这一拍的促愈输入。身体 owner 负责身份接纳与实际修复付账。结构终止时沿现有散逸账结算，
+可按 `voxel_body_repair` 的 `cid`、`life_generation`、`tick` 核对投递。见 [自身促愈首片](../../../../../docs/10-active/magic/2026-12-05-self-wound-repair.md)。
+
 ## 飞行与〈遇〉（魔法 v2，切片 5、5b）
 
 决策稿 §5 与 §14 的用户答复（以答复为准）：**所有投掷结构都不设射程终点**（2026-11-26 批准，切片 5b 落地）：无质量者直线
