@@ -47,6 +47,8 @@ defmodule NpcServer.NpcWorldCoverageTest do
     send_caster_state: "Player ↔ World 内部施法者状态 0x83 推送同步，由权威自动触发",
     structure_contact_load: "Player ↔ World 内部静止魔法结构（护盾/形影桥）接触受力同步，由权威自动触发",
     retry_death_drop: "Player ↔ World 内部死亡掉落重试同步，由权威自动触发",
+    food_receipt_ack:
+      "Player ↔ World 内部进食收据退休回执（Player 持久化 food_cursors 后自动发出），由权威自动触发；NPC 进食走 eat",
     spell_intent: "旧式同步直写施法入口；正式 NPC 与玩家施法统一走 prepare_cast / authorize_cast / cancel_cast",
     quote_cast: "客户端 UI 施法前本地报价预览（0x82 action=0），NPC 施法直接经 cast_spell 走权威前摇结算",
     prepare_beacon: "第 3 批暂缓：信标传送准备阶段（当前仅玩家交互开放）",
