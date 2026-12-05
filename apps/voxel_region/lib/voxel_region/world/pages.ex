@@ -162,35 +162,100 @@ defmodule VoxelRegion.World.Pages do
   defp known_in(c, {:aid, aid}), do: MapSet.member?(c.aids, aid)
   defp known_in(c, id), do: MapSet.member?(c.records, id)
 
-  @doc "同级 27 邻页（含自身）：区域载荷的 core 与 ring 读这些页。"
+  @doc "同级 27 邻页（含自身）：区域载荷的 core 与 ring 读这些页。先对输入去重，避免多窗口重叠造成 27× 重复枚举。"
   def expand(keys) do
-    for {level, {x, y, z}} <- keys, dx <- -1..1, dy <- -1..1, dz <- -1..1, uniq: true, do: {level, {x + dx, y + dy, z + dz}}
+    for {level, {x, y, z}} <- Enum.uniq(keys), dx <- -1..1, dy <- -1..1, dz <- -1..1, uniq: true, do: {level, {x + dx, y + dy, z + dz}}
   end
 
   @doc "驻留需求按既有整树/附件归属闭合；未知身份显式失败，不能把半棵树当空。"
-  def residency_closure(state, keys, ids), do: close_residency(state, MapSet.new(keys), MapSet.new(), ids)
+  def residency_closure(state, keys, ids),
+    do: close_residency(state, MapSet.new(keys), MapSet.new(), MapSet.new(), ids)
 
-  defp close_residency(state, keys, seen, ids) do
-    fresh = MapSet.difference(keys, seen)
-    referenced = for {0, page} <- fresh,
-      id <- Enum.concat([MapSet.to_list(Map.get(state.pages.home_instances, page, MapSet.new())),
-        Map.keys(Map.get(state.refined_region_owners, page, %{})),
-        Map.values(Map.get(state.macro_owner_regions, page, %{})),
-        for({_, {aid, _}} <- Map.get(state.attachment_regions, page, %{}), Map.has_key?(state.attachment_owners, aid), do: {:aid, aid})]), do: id
+  defp close_residency(state, keys, seen_pages, seen_ids, extra_ids) do
+    fresh = MapSet.difference(keys, seen_pages)
 
-    roots = Enum.reduce_while(Enum.uniq(ids ++ referenced), {:ok, MapSet.new()}, fn id, {:ok, roots} ->
-      instance = case id do {:aid, aid} -> case state.attachment_owners[aid] do {owner, _} -> owner; nil -> nil end; id -> id end
-      case instance && chain_root(state.instances, instance) do
-        nil -> {:halt, {:error, {:identity_not_resident, id}}}
-        root -> {:cont, {:ok, MapSet.put(roots, root)}}
+    # 每页只读 O(唯一归属数) 的派生索引，并跳过前轮已闭合的身份，不再对单页十万级宏格做列表展开与 Enum.uniq。
+    candidates =
+      Enum.reduce(fresh, Enum.reduce(extra_ids, MapSet.new(), &maybe_put_unseen(&2, &1, seen_ids)), fn
+        {0, page}, acc ->
+          acc
+          |> put_unseen_enum(Map.get(state.pages.home_instances, page, []), seen_ids)
+          |> put_unseen_enum(Map.keys(Map.get(state.refined_region_owners, page, %{})), seen_ids)
+          |> put_unseen_enum(page_macro_owners(state, page), seen_ids)
+          |> put_unseen_attachment_aids(state, page, seen_ids)
+
+        _, acc ->
+          acc
+      end)
+
+    roots_result =
+      Enum.reduce_while(candidates, {:ok, MapSet.new()}, fn id, {:ok, roots} ->
+        instance =
+          case id do
+            {:aid, aid} ->
+              case state.attachment_owners[aid] do
+                {owner, _} -> owner
+                nil -> nil
+              end
+
+            id ->
+              id
+          end
+
+        case instance && chain_root(state.instances, instance) do
+          nil -> {:halt, {:error, {:identity_not_resident, id}}}
+          root -> {:cont, {:ok, MapSet.put(roots, root)}}
+        end
+      end)
+
+    with {:ok, roots} <- roots_result do
+      seen_ids = MapSet.union(seen_ids, candidates)
+      keys =
+        Enum.reduce(roots, keys, fn root, acc ->
+          Enum.reduce(Map.get(state.pages.covers, root, []), acc, &MapSet.put(&2, {0, &1}))
+        end)
+
+      seen_pages = MapSet.union(seen_pages, fresh)
+
+      if MapSet.subset?(keys, seen_pages),
+        do: {:ok, keys},
+        else: close_residency(state, keys, seen_pages, seen_ids, [])
+    end
+  end
+
+  defp maybe_put_unseen(acc, id, seen_ids) do
+    if MapSet.member?(seen_ids, id), do: acc, else: MapSet.put(acc, id)
+  end
+
+  defp put_unseen_enum(acc, enum, seen_ids) do
+    Enum.reduce(enum, acc, &maybe_put_unseen(&2, &1, seen_ids))
+  end
+
+  defp put_unseen_attachment_aids(acc, state, page, seen_ids) do
+    Enum.reduce(page_attachment_aids(state, page), acc, fn aid, a ->
+      case state.attachment_owners[aid] do
+        {owner, _} ->
+          if MapSet.member?(seen_ids, owner) or MapSet.member?(a, owner),
+            do: a,
+            else: maybe_put_unseen(a, {:aid, aid}, seen_ids)
+
+        nil ->
+          a
       end
     end)
+  end
 
-    with {:ok, roots} <- roots do
-      more = for root <- roots, page <- Map.get(state.pages.covers, root, MapSet.new()), do: {0, page}
-      keys = Enum.into(more, keys)
-      seen = MapSet.union(seen, fresh)
-      if MapSet.subset?(keys, seen), do: {:ok, keys}, else: close_residency(state, keys, seen, [])
+  defp page_macro_owners(state, page) do
+    case Map.fetch(state, :macro_region_owners) do
+      {:ok, index} -> Map.keys(Map.get(index, page, %{}))
+      :error -> state.macro_owner_regions |> Map.get(page, %{}) |> Map.values()
+    end
+  end
+
+  defp page_attachment_aids(state, page) do
+    case Map.fetch(state, :attachment_region_aids) do
+      {:ok, index} -> Map.keys(Map.get(index, page, %{}))
+      :error -> for {_, {aid, _}} <- Map.get(state.attachment_regions, page, %{}), do: aid
     end
   end
 
@@ -220,10 +285,10 @@ defmodule VoxelRegion.World.Pages do
     cells = for page <- l0, cell <- Map.keys(Map.get(state.refined_regions, page, %{})), into: MapSet.new(), do: cell
     refined_ids = for page <- l0, owner <- Map.keys(Map.get(state.refined_region_owners, page, %{})), into: MapSet.new(), do: owner
     macros = for page <- l0, cell <- Map.keys(Map.get(state.macro_owner_regions, page, %{})), into: MapSet.new(), do: cell
-    macro_ids = for page <- l0, owner <- Map.values(Map.get(state.macro_owner_regions, page, %{})), into: MapSet.new(), do: owner
+    macro_ids = for page <- l0, owner <- page_macro_owners(state, page), into: MapSet.new(), do: owner
     liquids = for page <- l0, cell <- Map.keys(Map.get(state.liquid_regions, page, %{})), do: cell
     slots = for page <- l0, slot <- Map.keys(Map.get(state.attachment_regions, page, %{})), do: slot
-    slot_aids = for slot <- slots, {aid, _} = Map.fetch!(state.attachments, slot), into: MapSet.new(), do: aid
+    slot_aids = for page <- l0, aid <- page_attachment_aids(state, page), into: MapSet.new(), do: aid
     instances = for page <- l0, id <- Map.get(state.pages.home_instances, page, MapSet.new()), do: id
     aids = for page <- l0, aid <- Map.get(state.pages.home_aids, page, MapSet.new()), do: aid
     # overlay_regions同时索引邻页ring；只退休core归本页的值，邻页索引仍由存活core拥有。
@@ -260,8 +325,8 @@ defmodule VoxelRegion.World.Pages do
         sources: Map.reject(remembered.sources || %{}, fn {cell, _} -> MapSet.member?(l0, region_of(cell)) end)}}
     state = %{state | resident: resident,
       page_load: %{state.page_load | staged: MapSet.difference(state.page_load.staged, keys)},
-      page_generation: Enum.reduce(keys, state.page_generation, &Map.update(&2, &1, 1, fn gen -> gen + 1 end)),
-      decoded: Map.drop(state.decoded, region_keys), region_bases: Map.drop(state.region_bases, region_keys),
+      retire_epoch: Map.get(state, :retire_epoch, 0) + if(MapSet.size(keys) > 0, do: 1, else: 0),
+      region_bases: Map.drop(state.region_bases, region_keys),
       snapshots: MapSet.difference(state.snapshots, keys), served_headers: Map.drop(state.served_headers, region_keys),
       liquid_adopted: Map.drop(state.liquid_adopted, MapSet.to_list(l0)),
       overlay: Map.drop(state.overlay, overlay), overlay_regions: overlay_regions,
@@ -277,6 +342,10 @@ defmodule VoxelRegion.World.Pages do
       epochs: Map.drop(state.epochs, chunks), placed_by: Map.drop(state.placed_by, chunks), damage: Map.drop(state.damage, damage), pages: index,
       anima: Map.reject(state.anima, fn {cell, _} -> MapSet.member?(l0, region_of(cell)) end),
       structure: Map.drop(state.structure, structure), structure_pages: Map.drop(state.structure_pages, fragments), canopy: Map.drop(state.canopy, fragments)}
+    state = VoxelRegion.World.DecodedCache.drop(state, region_keys)
+    l0_list = MapSet.to_list(l0)
+    state = if Map.has_key?(state, :macro_region_owners), do: Map.update!(state, :macro_region_owners, &Map.drop(&1, l0_list)), else: state
+    state = if Map.has_key?(state, :attachment_region_aids), do: Map.update!(state, :attachment_region_aids, &Map.drop(&1, l0_list)), else: state
     dead = Enum.reject(refined_ids, &Map.has_key?(owners, &1))
     state = Map.update(state, :component_cache, %{}, &Map.drop(&1, dead))
     state
@@ -573,7 +642,7 @@ defmodule VoxelRegion.World.Pages do
       (state.thermal != nil and
          (rows = page_damage(state, page)
           map_size(ThermalWork.hot_rows(rows, state.thermal.config)) > 0 or
-            Enum.any?(rows, fn {_, row} -> Combustion.exhausted?(row) or VoxelRegion.Circuit.candidate?(row, state.properties) end)))
+            Enum.any?(rows, fn {_, row} -> Combustion.exhausted?(row) or VoxelRegion.Circuit.active_row?(row, state.properties) end)))
   end
 
   defp page_damage(state, {px, py, pz} = page) do
@@ -799,7 +868,8 @@ defmodule VoxelRegion.World.Pages do
   新驻留根的覆盖页中未驻留者；要定位的 = 新页上引用、内存里没有记录的实例 / 附件 id。
   """
   def adopt(state, tokens, rows, located) do
-    keys = for {key, gen} <- tokens, not resident?(state, key), gen == Map.get(state.page_generation, key, 0), uniq: true, do: key
+    epoch = Map.get(state, :retire_epoch, 0)
+    keys = for {key, gen} <- tokens, not resident?(state, key), gen == epoch, uniq: true, do: key
     {state, new_instances, loaded_rows} = install(state, MapSet.new(keys), Enum.map(rows, &unit_value/1))
     state = mark_resident(state, keys)
     {state, follow_ups(state, keys, new_instances, located), loaded_rows}
@@ -950,15 +1020,14 @@ defmodule VoxelRegion.World.Pages do
   defp follow_ups(state, keys, new_instances, located) do
     homes = for {_, %{home: home}} <- located, not resident?(state, {0, home}), do: {0, home}
 
-    # 新页上引用的身份：细化槽与归属格的实例、附件槽的 aid；内存里没有记录的去定位。
+    # 新页上引用的身份：按页级唯一归属索引读取（O(唯一归属数)），不再逐微格/逐宏格扫描。
     l0 = for {0, page} <- keys, do: page
     referenced =
-      Enum.concat([
-        for(page <- l0, {_, slots} <- Map.get(state.refined_regions, page, %{}), {_, {_, owner}} <- slots, do: owner),
-        for(page <- l0, {_, owner} <- Map.get(state.macro_owner_regions, page, %{}), do: owner),
-        for(page <- l0, {_, {aid, _}} <- Map.get(state.attachment_regions, page, %{}), do: {:aid, aid})
-      ])
-      |> Enum.uniq()
+      Enum.reduce(l0, MapSet.new(), fn page, acc ->
+        acc = Enum.into(Map.keys(Map.get(state.refined_region_owners, page, %{})), acc)
+        acc = Enum.into(page_macro_owners(state, page), acc)
+        Enum.reduce(page_attachment_aids(state, page), acc, &MapSet.put(&2, {:aid, &1}))
+      end)
 
     unknown = for id <- referenced, not known?(state, id), do: id
 
@@ -1013,9 +1082,10 @@ defmodule VoxelRegion.World.Pages do
   defp put_unit(s, {:page, :activity, _}, _active), do: s
 
   # 地形基底与旧检查点换基底同一语义（`Log.rebase_region/2`）：进 `region_bases`、记为完整快照、丢源解码与缓存。
-  defp put_unit(s, {:page, :base, key}, base),
-    do: %{Payloads.cache_delete(s, key) | region_bases: Map.put(s.region_bases, key, base),
-      snapshots: MapSet.put(s.snapshots, key), decoded: Map.delete(s.decoded, key)}
+  defp put_unit(s, {:page, :base, key}, base) do
+    s = s |> Payloads.cache_delete(key) |> VoxelRegion.World.DecodedCache.delete(key)
+    %{s | region_bases: Map.put(s.region_bases, key, base), snapshots: MapSet.put(s.snapshots, key)}
+  end
 
   # 粗层片段：structure 项经唯一写入口装入；有 structure 或树冠的粗层区域（含 ring）按完整快照物化（与回放 structure 条目同一规则）。
   defp put_unit(s, {:fragment, :structure, _}, entries) do

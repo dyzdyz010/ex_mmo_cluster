@@ -20,12 +20,16 @@ defmodule VoxelRegion.WorldAttachmentIndexTest do
 
     state = Canonical.put_attachments(empty(), %{a => {1, 11}, b => {2, 24}, c => {1, 11}})
     assert state.attachment_regions == %{{0, 0, -1} => %{a => {1, 11}, c => {1, 11}}, {1, 0, 0} => %{b => {2, 24}}}
+    assert state.attachment_region_aids == %{{0, 0, -1} => %{1 => 2}, {1, 0, 0} => %{2 => 1}}
 
     # 改值不改归属；删除后空集合连键去掉；删不存在的槽不动索引。
     state = state |> Canonical.put_attachments(%{a => {3, 12}}) |> Canonical.drop_attachments([b, {0, 0, {0, 0, 0}}])
     assert state.attachments == %{a => {3, 12}, c => {1, 11}}
     assert state.attachment_regions == %{{0, 0, -1} => %{a => {3, 12}, c => {1, 11}}}
-    assert Canonical.index_attachments(state).attachment_regions == state.attachment_regions
+    assert state.attachment_region_aids == %{{0, 0, -1} => %{1 => 1, 3 => 1}}
+    rebuilt = Canonical.index_attachments(state)
+    assert rebuilt.attachment_regions == state.attachment_regions
+    assert rebuilt.attachment_region_aids == state.attachment_region_aids
   end
 
   # 跨正负坐标与区域边界（±512 微格附近）的随机附件表；固定种子。

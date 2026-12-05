@@ -61,8 +61,8 @@ defmodule VoxelRegion.ActivityResidencyDependenciesTest do
     assert {0, {2, -2, 3}} in keys
   end
 
-  test "天然活动尚未发布不能伪装成空依赖" do
-    assert {:error, {:natural_activity_unregistered, VoxelRegion.GeneratedStore}} =
+  test "方案 A：GeneratedStore 静息时按真实活动集返回空依赖，不再全局阻退" do
+    assert {:ok, {[], [], []}} =
       Thermal.residency_dependencies(%{thermal_state() | source: VoxelRegion.GeneratedStore})
   end
 

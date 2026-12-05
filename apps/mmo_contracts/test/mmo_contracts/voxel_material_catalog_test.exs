@@ -131,31 +131,49 @@ defmodule MmoContracts.VoxelMaterialCatalogTest do
   # 2026-09-21 契约：树叶与地面花草是非实体格——可选中、可攻击，但不挡移动。
   @passable ~w(air water oak_leaves birch_leaves maple_leaves spruce_leaves short_grass tall_grass fern poppy dandelion cornflower daisy allium willow_leaves pine_leaves bamboo_leaves peach_leaves)
 
-  test "blocking metadata has independent canonical bytes and never changes material identity" do
+  defp expected_surface_class(id, name) do
+    cond do
+      name in (@passable ++ ~w(lotus lotus_leaves)) -> 0
+      id == 20 -> 2
+      id in [2, 3, 4, 72, 75] -> 3
+      id in [5, 6, 82] -> 4
+      true -> 1
+    end
+  end
+
+  test "blocking metadata has independent canonical v3 bytes and never changes material identity" do
+    all = @table ++ @plants ++ @finishes ++ @beacon ++ @ores ++ @anima
+
     for %{"id" => id, "name" => name} <- @table ++ @plants do
       assert VoxelMaterialCatalog.blocks_movement?(id) ==
                name not in (@passable ++ ~w(lotus lotus_leaves))
     end
 
-    records =
-      for %{"id" => id, "name" => name} <- @table ++ @plants, into: <<>> do
-        <<id::16-big, if(name in (@passable ++ ~w(lotus lotus_leaves)), do: 0, else: 1),
-          if(name in @passable, do: 0, else: 1)>>
+    surface_responses_bin =
+      <<1::8, 0.6::float-big-64, 1.0::float-big-64, 0.0::float-big-64, 0.0::float-big-64>> <>
+        <<2::8, 0.05::float-big-64, 0.18::float-big-64, 0.0::float-big-64, 0.0::float-big-64>> <>
+        <<3::8, 0.55::float-big-64, 0.9::float-big-64, 0.0::float-big-64, 0.7::float-big-64>> <>
+        <<4::8, 0.75::float-big-64, 0.85::float-big-64, 0.0::float-big-64, 0.25::float-big-64>>
+
+    material_records =
+      for %{"id" => id, "name" => name} <- all, into: <<>> do
+        blocks = if name in (@passable ++ ~w(lotus lotus_leaves)), do: 0, else: 1
+        supports = if name in @passable, do: 0, else: 1
+        sc = expected_surface_class(id, name)
+        <<id::16-big, blocks::8, supports::8, sc::8>>
       end
 
-    finishes = for id <- 74..87, into: <<>>, do: <<id::16-big, 1, 1>>
-
     expected =
-      <<"voxim-blocking-v2\n", 92::16-big, records::binary, finishes::binary, 88::16-big, 1, 1,
-        89::16-big, 1, 1, 90::16-big, 1, 1, 91::16-big, 1, 1>>
+      <<"voxim-blocking-v3\n", 4::16-big, surface_responses_bin::binary, 92::16-big,
+        material_records::binary>>
 
     assert VoxelMaterialCatalog.blocking_bytes() == expected
     assert VoxelMaterialCatalog.blocking_hash() == :crypto.hash(:sha256, expected)
 
-    # 92项；MAT2a三种木材及封闭纸窗均阻挡/支撑，锚心石88、混合矿89–90与聚灵石91阻挡且支撑；冻结值由 Python struct/hashlib 按 JSON 独立复算
-    # （2026-11-28 灵炁场 U-1b：b"voxim-blocking-v2\n" + >H 项数 + 每项 >HBB）。
+    # 4 类表面响应 + 92 材质；冻结值由 Voxim generate_collision_materials.py 按 JSON 独立复算
+    # （2026-12-03 动量切片 4：b"voxim-blocking-v3\n" + >H 响应数 + 每项 >Bdddd + >H 材质数 + 每项 >HBBB）。
     assert Base.encode16(VoxelMaterialCatalog.blocking_hash(), case: :lower) ==
-             "e71305c283b9ae223b5c12a62af611e7c43735053f9502cb198ee7e34699b3fa"
+             "5daf8b36d13467403537386c76a078db423dfde51582b3cb68a505c5dfcbe464"
 
     IO.puts(
       "W1_MATERIAL " <>
@@ -164,5 +182,97 @@ defmodule MmoContracts.VoxelMaterialCatalogTest do
           blocking_hash: Base.encode16(VoxelMaterialCatalog.blocking_hash(), case: :lower)
         })
     )
+  end
+
+  test "表面响应表、surface_class、surface_stop_m 与 cell_code（含水体 0x80|layers = 129..136）契约" do
+    assert VoxelMaterialCatalog.surface_responses() == [
+             %{
+               id: 1,
+               name: "rigid",
+               friction_mu: 0.6,
+               traction_scale: 1.0,
+               restitution: 0.0,
+               stop_dist_m: 0.0
+             },
+             %{
+               id: 2,
+               name: "ice",
+               friction_mu: 0.05,
+               traction_scale: 0.18,
+               restitution: 0.0,
+               stop_dist_m: 0.0
+             },
+             %{
+               id: 3,
+               name: "cushion",
+               friction_mu: 0.55,
+               traction_scale: 0.9,
+               restitution: 0.0,
+               stop_dist_m: 0.7
+             },
+             %{
+               id: 4,
+               name: "soft_loose",
+               friction_mu: 0.75,
+               traction_scale: 0.85,
+               restitution: 0.0,
+               stop_dist_m: 0.25
+             }
+           ]
+
+    assert VoxelMaterialCatalog.surface_response(2).name == "ice"
+    assert VoxelMaterialCatalog.surface_stop_m(0) == 0.0
+    assert VoxelMaterialCatalog.surface_stop_m(1) == 0.0
+    assert VoxelMaterialCatalog.surface_stop_m(2) == 0.0
+    assert VoxelMaterialCatalog.surface_stop_m(3) == 0.7
+    assert VoxelMaterialCatalog.surface_stop_m(4) == 0.25
+
+    all = @table ++ @plants ++ @finishes ++ @beacon ++ @ores ++ @anima
+
+    for %{"id" => id, "name" => name} <- all do
+      assert VoxelMaterialCatalog.surface_class(id) == expected_surface_class(id, name)
+    end
+
+    # 关键材质表面分类与 cell_code
+    assert VoxelMaterialCatalog.cell_code(0) == 0
+    assert VoxelMaterialCatalog.cell_code(28) == 0
+    assert VoxelMaterialCatalog.cell_code(65) == 0
+    assert VoxelMaterialCatalog.cell_code(11) == 1
+    assert VoxelMaterialCatalog.cell_code(22) == 1
+    assert VoxelMaterialCatalog.cell_code(20) == 2
+    assert Enum.all?([2, 3, 4, 72, 75], &(VoxelMaterialCatalog.cell_code(&1) == 3))
+    assert Enum.all?([5, 6, 82], &(VoxelMaterialCatalog.cell_code(&1) == 4))
+
+    # 水体 8 层量化深度：0x80 | layers = 129..136
+    for layers <- 1..8 do
+      assert VoxelMaterialCatalog.water_cell_code(layers) == 128 + layers
+    end
+
+    assert VoxelMaterialCatalog.water_cell_code(0) == 129
+    assert VoxelMaterialCatalog.water_cell_code(-3) == 129
+    assert VoxelMaterialCatalog.water_cell_code(9) == 136
+    assert VoxelMaterialCatalog.water_cell_code(99) == 136
+
+    # 满水或无液体槽默认 8 层（136）
+    assert VoxelMaterialCatalog.cell_code(21) == 136
+    assert VoxelMaterialCatalog.cell_code(21, nil, 1000) == 136
+    assert VoxelMaterialCatalog.cell_code(21, 500, 0) == 136
+
+    for {units, expected_code} <- [
+          {1, 129},
+          {125, 129},
+          {126, 130},
+          {250, 130},
+          {375, 131},
+          {500, 132},
+          {625, 133},
+          {750, 134},
+          {875, 135},
+          {876, 136},
+          {1000, 136},
+          {1500, 136}
+        ] do
+      assert VoxelMaterialCatalog.cell_code(21, units, 1000) == expected_code
+    end
   end
 end

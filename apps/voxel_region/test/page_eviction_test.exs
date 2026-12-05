@@ -136,7 +136,7 @@ defmodule VoxelRegion.PageEvictionTest do
     assert {:ok, collision_before} = World.replica_snapshot_and_subscribe(c.world, a_box, collision_reader)
     Process.exit(collision_reader, :kill)
     await(fn -> :sys.get_state(c.world).replica_subs == %{} end)
-    old_generation = Map.get(:sys.get_state(c.world).page_generation, a_key, 0)
+    old_generation = :sys.get_state(c.world).retire_epoch
     assert Pages.resident?(:sys.get_state(c.world), a_key)
     assert Pages.resident?(:sys.get_state(c.world), b_key)
 
@@ -149,7 +149,7 @@ defmodule VoxelRegion.PageEvictionTest do
     refute Map.has_key?(retired.served_headers, a_key)
     refute MapSet.member?(retired.snapshots, a_key)
     refute Map.has_key?(retired.liquid_adopted, elem(a_key, 1))
-    assert Map.get(retired.page_generation, a_key, 0) > 0
+    assert retired.retire_epoch > old_generation
 
     # 接纳信任边界反例：真实已发布行携带退休前token，不得使旧页重新驻留。
     %{rows: old_rows} = OverlayLog.File.read_pages(Path.join(c.root, "overlay.log"), [a_key], Pages.fragment_codes())
@@ -283,7 +283,7 @@ defmodule VoxelRegion.PageEvictionTest do
     assert retired.refined_regions == %{}
     assert retired.pages.instance_home == %{}
     assert MapSet.size(retired.page_load.staged) == 0
-    assert Map.get(retired.page_generation, {0, {0, 0, 0}}, 0) > 0
+    assert retired.retire_epoch > 0
     assert {:ok, [{60, 2, 10}, {130, 2, 10}]} = World.instance_cells(world, instance)
   end
 

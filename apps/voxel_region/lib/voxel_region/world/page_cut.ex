@@ -16,7 +16,7 @@ defmodule VoxelRegion.World.PageCut do
   require Logger
 
   alias VoxelRegion.LogProjection
-  alias VoxelRegion.World.{Liquids, Log, Pages, PageWriter, Projectiles, Thermal}
+  alias VoxelRegion.World.{Casting, Liquids, Log, Pages, PageWriter, Projectiles, Thermal}
 
   # 发布后压实 core 稀疏格达到这个数的区域（`Log.rebase_overlay/2`）。
   @rebase_cells 4096
@@ -179,9 +179,16 @@ defmodule VoxelRegion.World.PageCut do
 
   @doc "`compact/1`：调用时的 seq 已发布就立即回复，否则等覆盖它的切点发布。"
   def compact(state, from) do
-    # 显式压实先把全部稀疏格并入基底（维护操作）。换基底只改表示、不改真值：变脏的基底页随下一个有新提交的切点写出，
-    # 不单独要求持久（切点 seq 必须高于已发布前缀）。
+    # 显式压实先把全部稀疏格并入基底（维护操作），并在合法提交边界上归一化已吸附的灵炁记录与过期报价窗。
+    # 换基底只改表示、不改真值；变脏的基底页随下一个有新提交的切点写出。
     state = Log.rebase_overlay(state, 1)
+
+    state =
+      if state.thermal_run == nil and state.page_store.cut == nil do
+        state |> Casting.prune_expired_anima() |> Casting.prune_quote_admissions()
+      else
+        state
+      end
 
     if covered?(state, state.seq) do
       GenServer.reply(from, :ok)
@@ -201,6 +208,7 @@ defmodule VoxelRegion.World.PageCut do
   end
 
   def maybe_open(state) do
+    state = state |> Casting.prune_expired_anima() |> Casting.prune_quote_admissions()
     store = state.page_store
 
     if covered?(state, state.seq) do

@@ -157,14 +157,8 @@ defmodule VoxelRegion.World.WindowSnapshot do
     }
   end
 
-  # 窗口只读 L0 区域及其 ring；GeneratedStore 的列索引是不可变来源元数据，
-  # 只携带本次读取可能使用的列。按键投影，不扫描全世界，也不改变未命中的原有读取语义。
-  defp source_view(%{index: %{bounds: bounds} = index} = source, keys) do
-    columns = Enum.map(keys, fn {level, {x, _y, z}} -> {level, x, z} end)
-    %{source | index: %{index | bounds: Map.take(bounds, columns)}}
-  end
-
-  defp source_view(source, _keys), do: source
+  # 窗口只读 L0 区域及其 ring；复用 `GeneratedStore.project_view/2` 仅携带本次所需列，避免全表复制。
+  defp source_view(source, keys), do: VoxelRegion.GeneratedStore.project_view(source, keys)
 
   # 这些容器中的自然记录表单独运输；保留原始输入形状，不引入通用递归序列化器。
   defp transport_fields(view) do

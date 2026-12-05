@@ -156,6 +156,63 @@ defmodule SceneServer.Movement.VoximCollisionTransferTest do
     assert retired.baseline_world == nil
   end
 
+  defmodule CountingNative do
+    def new_world, do: %{chunks: %{}}
+
+    def set_chunks(world, ops) do
+      send(self(), {:native_set_chunks, ops})
+
+      chunks =
+        Enum.reduce(ops, world.chunks, fn
+          {:remove, coord}, acc -> Map.delete(acc, coord)
+          {:set, coord, _n, _s, _o, cells}, acc -> Map.put(acc, coord, cells)
+        end)
+
+      %{world | chunks: chunks}
+    end
+  end
+
+  @tag :streaming
+  test "stream seed reuses unchanged border chunks on initialize_stream and multi-revision import_stream_checkpoint" do
+    c0 = chunk(0, :floor)
+    c1 = chunk(1, :floor)
+    c2 = chunk(2, :floor)
+
+    seed_snap = %CanonicalSnapshot{
+      content_version: 7,
+      transaction_seq: 40,
+      l0_min: {0, 0, 0},
+      l0_max_exclusive: {1, 1, 1},
+      regions: [],
+      chunks: [c0, c1]
+    }
+
+    seed = CollisionUpdates.new(CountingNative) |> CollisionUpdates.initialize_stream_seed(seed_snap)
+    assert_received {:native_set_chunks, init_ops}
+    assert length(init_ops) == 2
+
+    # initialize_stream 复用 seed 中未变的 c0/c1，仅增量写入新增的 c2
+    player_snap = %{seed_snap | chunks: [c0, c1, c2]}
+    streamed = CollisionUpdates.initialize_stream(seed, player_snap)
+    assert_received {:native_set_chunks, join_ops}
+    assert Enum.map(join_ops, &elem(&1, 1)) == [{2, 0, 0}]
+    assert streamed.seed_chunks == nil
+
+    # 多版本 checkpoint 导入：第 1 版仅增量补 c2，第 2 版仅增量删 c0（不从 new_world 全量重建两次）
+    moved_snap = %{seed_snap | chunks: [c1, c2]}
+    streamed = CollisionUpdates.replace_window(streamed, moved_snap, 9)
+    assert_received {:native_set_chunks, _}
+
+    cut = CollisionUpdates.export_stream_checkpoint(streamed, 8)
+    imported = CollisionUpdates.import_stream_checkpoint(seed, cut)
+    assert_received {:native_set_chunks, rev1_ops}
+    assert_received {:native_set_chunks, rev2_ops}
+    assert Enum.map(rev1_ops, &elem(&1, 1)) == [{2, 0, 0}]
+    assert rev2_ops == [{:remove, {0, 0, 0}}]
+    assert imported.seed_chunks == nil
+    assert Map.keys(imported.world.chunks) |> Enum.sort() == [{1, 0, 0}, {2, 0, 0}]
+  end
+
   defp initialized(seq \\ 40) do
     CollisionUpdates.new(Native)
     |> CollisionUpdates.initialize(%CanonicalSnapshot{

@@ -40,10 +40,12 @@ defmodule SceneServer.Movement.Player do
     :body,
     :body_heat,
     :food_cursors,
+    :food_receipts_unacked,
     :body_exchange_j,
     :climate,
     :probe,
     :authority_ref,
+    :food_receipt_ref,
     :revive,
     :movement_scales,
     :brace_recover_until_tick,
@@ -61,6 +63,14 @@ defmodule SceneServer.Movement.Player do
   @push_attribution_steady_ticks 90
   # 动量切片 3c（C4）：静止结构单向载荷聚合刷新间隔（15 模拟拍 ≈ 250 ms）。
   @structure_load_flush_interval_ticks 15
+
+  @doc "动态拓扑变更（connect_neighbour / sync_neighbour_authority / set_transfer_targets）时同步在线/预备角色的权威、邻居与全分区路由表。"
+  def update_topology_config(player, authority, neighbours, travel, transfer_targets \\ nil),
+    do:
+      GenServer.cast(
+        player,
+        {:update_topology_config, authority, neighbours, travel, transfer_targets}
+      )
 
   @doc "由 Scene 的 DynamicSupervisor 创建；断线不从派生状态重启。"
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -219,12 +229,16 @@ defmodule SceneServer.Movement.Player do
 
   @doc "只读完整身体与持久化游标，不包含移动或碰撞状态。"
   def body_snapshot(player), do: GenServer.call(player, :body_snapshot)
-  @doc "停止接收身体作用并完成存档后退出；供重连交接同步等待。"
+  @doc "停止接收身体作用并完成存档后退出；供重连交接同步等待。仅进程已退出或确认落盘停机才返回 :ok，超时显式返回错误。"
   def stop(player) do
     GenServer.call(player, :stop)
   catch
     :exit, {:noproc, _} -> :ok
     :exit, {:normal, _} -> :ok
+    :exit, {:shutdown, _} -> :ok
+    :exit, {{:shutdown, _}, _} -> :ok
+    :exit, {:timeout, _} = reason -> {:error, {:stop_timeout, reason}}
+    :exit, reason -> {:error, {:stop_failed, reason}}
   end
 
   @doc """
@@ -280,6 +294,8 @@ defmodule SceneServer.Movement.Player do
         body_owned: false,
         body_fence: nil,
         food_cursors: %{},
+        food_receipts_unacked: false,
+        boundary_miss_logged: false,
         body_heat: %{q_j: 0.0, tissue_j: 0.0, max_contact_k: nil, sole_k: nil, immersed: 0.0},
         body_exchange_j: 0.0,
         body_sent: nil,
@@ -296,6 +312,9 @@ defmodule SceneServer.Movement.Player do
         # 动量切片 3c（C4）：静止结构单向载荷聚合器（%{{seq, n} => %{impulse_ns, support_ticks, max_approach_mps, hit_count}}）与上次刷新拍号。
         pending_structure_loads: %{},
         structure_load_flush_tick: 0,
+        # 动量切片 4：最近固定步的水体淹没比例与脚下表面响应分类（只读遥测）。
+        water_immersion: 0.0,
+        foot_surface_class: 0,
         action: nil,
         action_seq: 0,
         # 只持有本Player转交的施法/报价等待；World接纳和支付真值仍由原owner维护。
@@ -320,18 +339,25 @@ defmodule SceneServer.Movement.Player do
         body_persisted_at_ms: 0
       })
 
-    state =
-      case Keyword.get(opts, :import) do
-        nil ->
-          restore_body(state)
+    case Keyword.get(opts, :import) do
+      nil ->
+        case restore_body(state) do
+          {:ok, restored} -> {:ok, finish_init(restored, opts)}
+          {:error, :stale_owner} -> {:stop, :stale_owner}
+        end
 
-        cut ->
+      cut ->
+        imported_slots =
+          %{cut.slots | identity: state.identity}
+          |> InputSlots.with_ready_timeout(Map.get(cut, :transfer_ready_timeout_ms))
+
+        imported =
           Map.merge(state, %{
             state: cut.state,
             baseline: {cut.transaction_seq, cut.simulation_revision},
             ready: true,
             clock_ready: true,
-            slots: %{cut.slots | identity: state.identity},
+            slots: imported_slots,
             origin: cut.origin,
             simulation_tick: cut.simulation_tick,
             simulation_revision: cut.simulation_revision,
@@ -344,8 +370,12 @@ defmodule SceneServer.Movement.Player do
           |> Map.merge(Map.take(cut, @carried_fields))
           |> tap(fn _ -> schedule_body() end)
           |> enqueue_tail(Keyword.fetch!(opts, :tail))
-      end
 
+        {:ok, finish_init(imported, opts)}
+    end
+  end
+
+  defp finish_init(state, opts) do
     state =
       case Keyword.get(opts, :import) do
         %{stream: stream} = cut when stream != nil ->
@@ -404,7 +434,7 @@ defmodule SceneServer.Movement.Player do
     Process.monitor(state.gate)
 
     # cut与tail已分别导入碰撞/输入及有序队列；不再保留交接前的完整副本。
-    {:ok, Map.drop(state, [:import, :tail])}
+    Map.drop(state, [:import, :tail])
   end
 
   @impl true
@@ -674,21 +704,39 @@ defmodule SceneServer.Movement.Player do
 
   def handle_call({:activate, identity}, _, %{identity: identity, transfer: :prepared} = state) do
     {store, opts} = state.body_store
-    {:ok, _} = store.claim(state.id, state.identity.session_epoch, opts)
-    state = persist_body(%{state | body_owned: true})
-    for {tick, events} <- Enum.reverse(state.deferred), do: emit_transactions(state, tick, events)
 
-    state =
-      %{state | transfer: nil, deferred: [], body_owned: true}
-      |> register_body_contact()
-      |> advance()
-      |> publish()
-      |> sync_embedded_to_controller()
-      # 移交后的新 owner 在激活时接替在场（旧 owner seal 时已推 :absent；World 按 pid 登记，先后无关）。
-      |> push_presence(:present)
+    case store.claim(state.id, state.identity.session_epoch, opts) do
+      {:ok, _} ->
+        state = persist_body(%{state | body_owned: true})
 
-    fence(state)
-    {:reply, :ok, state}
+        if state.body_owned do
+          state = maybe_ack_pending_food(state)
+
+          for {tick, events} <- Enum.reverse(state.deferred),
+              do: emit_transactions(state, tick, events)
+
+          state =
+            %{state | transfer: nil, deferred: [], body_owned: true, boundary_miss_logged: false}
+            |> register_body_contact()
+            |> advance()
+            |> publish()
+            |> sync_embedded_to_controller()
+            # 移交后的新 owner 在激活时接替在场（旧 owner seal 时已推 :absent；World 按 pid 登记，先后无关）。
+            |> push_presence(:present)
+
+          fence(state)
+          {:reply, :ok, state}
+        else
+          {:stop, :normal, {:error, :stale_owner}, state}
+        end
+
+      {:error, :stale_owner} ->
+        Logger.warning(
+          "voxim_player body_activate_superseded id=#{state.id} session_epoch=#{state.identity.session_epoch}"
+        )
+
+        {:stop, :normal, {:error, :stale_owner}, %{state | body_owned: false}}
+    end
   end
 
   # `cast_spell/5` 的异步形：与同步施法同一处理，立即回复改由 GenServer.reply 发给调用方给的 reply_to。
@@ -857,6 +905,25 @@ defmodule SceneServer.Movement.Player do
       end
 
     finish(state)
+  end
+
+  def handle_cast(
+        {:update_topology_config, authority, neighbours, travel, transfer_targets},
+        state
+      ) do
+    config = %{
+      state.config
+      | authority: authority,
+        neighbours: neighbours,
+        travel: travel,
+        transfer_targets:
+          if(is_nil(transfer_targets),
+            do: Map.get(state.config, :transfer_targets, []),
+            else: transfer_targets
+          )
+    }
+
+    {:noreply, %{state | config: config, boundary_miss_logged: false}}
   end
 
   def handle_cast(:stop, state), do: begin_body_detach(state, :stop, nil)
@@ -1254,6 +1321,8 @@ defmodule SceneServer.Movement.Player do
           end
       end
 
+    # 流送首窗的 27 区 VXR4 载荷已发出且不留存 state，立即回收旧堆二进制引用。
+    if state.stream != nil, do: :erlang.garbage_collect(self())
     finish(state)
   end
 
@@ -1794,9 +1863,23 @@ defmodule SceneServer.Movement.Player do
 
   defp restore_body(state) do
     {store, opts} = state.body_store
-    {:ok, bytes} = store.claim(state.id, state.identity.session_epoch, opts)
-    state = if bytes, do: Map.merge(state, Snapshot.decode!(bytes)), else: state
-    persist_body(%{state | body_owned: true})
+
+    case store.claim(state.id, state.identity.session_epoch, opts) do
+      {:ok, bytes} ->
+        state = if bytes, do: Map.merge(state, Snapshot.decode!(bytes)), else: state
+        persisted = persist_body(%{state | body_owned: true})
+
+        if persisted.body_owned,
+          do: {:ok, persisted},
+          else: {:error, :stale_owner}
+
+      {:error, :stale_owner} ->
+        Logger.warning(
+          "voxim_player body_claim_superseded id=#{state.id} session_epoch=#{state.identity.session_epoch}"
+        )
+
+        {:error, :stale_owner}
+    end
   end
 
   # 周期落盘节流（5 秒）：常态行走时不每秒在 60 Hz 移动 owner 进程内同步 fsync PostgreSQL；
@@ -1808,8 +1891,19 @@ defmodule SceneServer.Movement.Player do
 
   defp persist_body(state) do
     {store, opts} = state.body_store
-    :ok = store.save(state.id, state.identity.session_epoch, Snapshot.encode(state), opts)
-    Map.put(state, :body_persisted_at_ms, System.monotonic_time(:millisecond))
+
+    case store.save(state.id, state.identity.session_epoch, Snapshot.encode(state), opts) do
+      :ok ->
+        Map.put(state, :body_persisted_at_ms, System.monotonic_time(:millisecond))
+
+      {:error, :stale_owner} ->
+        # 跨区顶号或已被更高 session_epoch 接管时优雅交出身体写权，不抛 MatchError 穿透 Player.stop 击穿 Scene。
+        Logger.warning(
+          "voxim_player body_persist_superseded id=#{state.id} session_epoch=#{state.identity.session_epoch}"
+        )
+
+        %{state | body_owned: false}
+    end
   end
 
   defp persist_body_periodic(%{body_owned: false} = state, _force), do: state
@@ -1827,41 +1921,78 @@ defmodule SceneServer.Movement.Player do
   end
 
   defp consume_food(state, artifact) do
-    receipts = Map.get(artifact, :food_receipts, %{}) |> Map.get(state.id, %{}) |> Enum.sort()
+    receipts =
+      artifact
+      |> Map.get(:food_receipts, %{})
+      |> Map.get(state.id, %{})
+      |> Enum.reject(fn {_seq, food} -> is_nil(food) end)
+      |> Enum.sort()
 
-    Enum.reduce(receipts, state, fn {seq, food}, current ->
-      if seq > Map.get(current.food_cursors, current.content_version, 0) do
-        {body, account} = Body.Repair.eat(current.body, food.protein_g, food.energy_j)
+    next =
+      Enum.reduce(receipts, state, fn {seq, food}, current ->
+        if seq > Map.get(current.food_cursors, current.content_version, 0) do
+          {body, account} = Body.Repair.eat(current.body, food.protein_g, food.energy_j)
 
-        next =
-          %{
-            current
-            | body: body,
-              food_cursors: Map.put(current.food_cursors, current.content_version, seq)
-          }
-          |> persist_body()
+          next =
+            %{
+              current
+              | body: body,
+                food_cursors: Map.put(current.food_cursors, current.content_version, seq)
+            }
+            |> persist_body()
 
-        character_event(
-          next,
-          next,
-          :body_food,
-          Map.merge(account, %{
-            world_seq: seq,
-            content_version: next.content_version,
-            protein_in_g: food.protein_g,
-            energy_in_j: food.energy_j,
-            protein_g: body.protein_g,
-            reserve_j: body.reserve_j,
-            fat_reserve_j: body.fat_reserve_j
-          })
-        )
+          character_event(
+            next,
+            next,
+            :body_food,
+            Map.merge(account, %{
+              world_seq: seq,
+              content_version: next.content_version,
+              protein_in_g: food.protein_g,
+              energy_in_j: food.energy_j,
+              protein_g: body.protein_g,
+              reserve_j: body.reserve_j,
+              fat_reserve_j: body.fat_reserve_j
+            })
+          )
 
+          next
+        else
+          current
+        end
+      end)
+
+    # 只有在当前进程真正拥有身体（body_owned == true 且非 :prepared 移交预备态）且本地已持久游标后，
+    # 才回执 World 退休收据；若处于 :prepared 预备态仅记账待激活落盘后补发，防止移交取消导致永久丢食物。
+    cursor = Map.get(next.food_cursors, next.content_version, 0)
+    has_ackable? = cursor > 0 and Enum.any?(receipts, fn {seq, _} -> seq <= cursor end)
+    receipt_ref = Map.get(next, :authority_ref) || Map.get(next, :food_receipt_ref)
+
+    cond do
+      not has_ackable? or receipt_ref == nil ->
         next
-      else
-        current
-      end
-    end)
+
+      next.body_owned and next.transfer == nil ->
+        VoxelRegion.World.ack_food_receipts(receipt_ref, next.id, cursor)
+        %{next | food_receipts_unacked: false}
+
+      true ->
+        %{next | food_receipts_unacked: true}
+    end
   end
+
+  defp maybe_ack_pending_food(%{food_receipts_unacked: true, body_owned: true} = state) do
+    cursor = Map.get(state.food_cursors, state.content_version, 0)
+    receipt_ref = Map.get(state, :authority_ref) || Map.get(state, :food_receipt_ref)
+
+    if cursor > 0 and receipt_ref != nil do
+      VoxelRegion.World.ack_food_receipts(receipt_ref, state.id, cursor)
+    end
+
+    %{state | food_receipts_unacked: false}
+  end
+
+  defp maybe_ack_pending_food(state), do: state
 
   # 1 Hz：Body 推进 1 s（修复账 → 体温，`Body.Repair.tick/4`，M 恒 1；吃进累计接触热；无接触时接触温度 = 空气）→ 把身体几何与新皮肤温度报给 World 算下一秒接触
   # → 推导视图有变化才下发 BodyState。无热环境的世界不推进身体。
@@ -2587,7 +2718,8 @@ defmodule SceneServer.Movement.Player do
 
       send(
         authority,
-        {:body_coherence, state.id, Body.coherence_factor(state.body), state.gate, state.identity}
+        {:body_coherence, state.id, self(), Body.coherence_factor(state.body), state.gate,
+         state.identity}
       )
     end
 
@@ -2749,7 +2881,9 @@ defmodule SceneServer.Movement.Player do
             if recovery_status == :embedded do
               # 显式 Embedded：冻结普通步进并清零速度，消灭假重力与撞击累积；保留输入 ACK、yaw 更新与碰撞推进。
               frozen = {state.state.position, {0.0, 0.0, 0.0}, 0}
-              {0, frozen, [], {{0.0, 0.0, 0.0}, 0.0, 0.0, 0.0, 0, 0, 0, 0.0}, frozen, true}
+
+              {0, frozen, [], {{0.0, 0.0, 0.0}, 0.0, 0.0, 0.0, 0, 0, 0, 0.0, 0.0, 0}, frozen,
+               true}
             else
               step_time_us = Clock.step_time_us(state, tick)
 
@@ -2779,7 +2913,7 @@ defmodule SceneServer.Movement.Player do
           next = from_pod(constrained, yaw)
 
           {_v_pre, impulse_dk, _fric_j, _cap_j, _dropped, _support_seq, _support_n,
-           _support_work_j} = energy
+           _support_work_j, water_immersion, foot_surface_class} = energy
 
           state = %{
             state
@@ -2796,7 +2930,9 @@ defmodule SceneServer.Movement.Player do
                 state.substitutions + if(selection in [:held, :neutral], do: 1, else: 0),
               movement_scales: retire_movement_scales(state.movement_scales, tick),
               pending_impulses: remaining_impulses,
-              updates: CollisionUpdates.retire_before(state.updates, tick)
+              updates: CollisionUpdates.retire_before(state.updates, tick),
+              water_immersion: water_immersion,
+              foot_surface_class: foot_surface_class
           }
 
           state = maybe_notify_embedded(state, prev_embedded, :step)
@@ -2835,7 +2971,7 @@ defmodule SceneServer.Movement.Player do
   # Body.mechanical_wound/1 产伤；受伤或蓄势缓冲收势当拍立即发布 SpeedScale（I5、I4），不等 1 Hz body_tick。
   defp apply_movement_contacts(state, tick, revision, action_flags, result, contacts, energy) do
     {v_pre, _impulse_dk, _fric_j, safety_cap_removed_j, _dropped, _support_seq, _support_n,
-     _support_work_j} = energy
+     _support_work_j, water_immersion, _foot_surface_class} = energy
 
     {_pos, v_post, _grounded} = result
     pt = state.config.profile_tuple
@@ -2851,6 +2987,7 @@ defmodule SceneServer.Movement.Player do
         v_post: Tuple.to_list(v_post),
         contact_kind: :clamped_by_safety_cap,
         source: :kcc_effective_estimate,
+        water_immersion: water_immersion,
         dissipated_j: safety_cap_removed_j,
         body_depth: 0.0,
         life_before: Body.life(state.body),
@@ -2880,7 +3017,18 @@ defmodule SceneServer.Movement.Player do
               rep = Enum.max_by(group, &elem(&1, 3))
 
               {point, normal, _local_y, u_n, _u_t, impulse_n_ns, _dj, _kind, _walkable,
-               _struct_seq, _struct_n} = rep
+               surface_class, _struct_seq, _struct_n} = rep
+
+              # 同部位同拍合并多接触时按耗散能加权 surface_stop_m（单接触精确等于该 surface_class 的 d_surface）。
+              surface_stop_m =
+                if dissipated_j > 0.0 do
+                  Enum.reduce(group, 0.0, fn c, acc ->
+                    acc +
+                      elem(c, 6) * MmoContracts.VoxelMaterialCatalog.surface_stop_m(elem(c, 9))
+                  end) / dissipated_j
+                else
+                  MmoContracts.VoxelMaterialCatalog.surface_stop_m(surface_class)
+                end
 
               life_before = Body.life(acc_body)
 
@@ -2893,7 +3041,8 @@ defmodule SceneServer.Movement.Player do
                          dissipated_j: dissipated_j,
                          mass_kg: mass_kg,
                          contact_kind: :blunt,
-                         braced: braced
+                         braced: braced,
+                         surface_stop_m: surface_stop_m
                        }) do
                     nil ->
                       {acc_body, 0.0}
@@ -2922,6 +3071,9 @@ defmodule SceneServer.Movement.Player do
                 u_n: u_n,
                 impulse_n_ns: impulse_n_ns,
                 dissipated_j: dissipated_j,
+                surface_class: surface_class,
+                surface_stop_m: surface_stop_m,
+                water_immersion: water_immersion,
                 braced: part == :legs and braced,
                 body_depth: wound_depth,
                 life_before: life_before,
@@ -2982,8 +3134,8 @@ defmodule SceneServer.Movement.Player do
   # 动量切片 3c/4b（C4/C5）：从固定步接触、支撑与运动学正机械功事实聚合结构接触载荷；
   # 存在新鲜法向冲量或距上次汇报满 @structure_load_flush_interval_ticks（15 拍 / ~250 ms）即单向刷新到 World。
   defp accumulate_structure_loads(state, tick, contacts, energy) do
-    {_v_pre, _impulse_dk, _fric_j, _cap_j, _dropped, support_seq, support_n, support_work_j} =
-      energy
+    {_v_pre, _impulse_dk, _fric_j, _cap_j, _dropped, support_seq, support_n, support_work_j,
+     _water_immersion, _foot_surface_class} = energy
 
     work_mj = round(max(0.0, support_work_j * 1.0) * 1000.0)
 
@@ -2997,7 +3149,8 @@ defmodule SceneServer.Movement.Player do
 
     {loads, fresh_impact?, best_contact} =
       Enum.reduce(contacts, {state.pending_structure_loads, false, nil}, fn
-        {_p, _n, _ly, approach_mps, _t, impulse_n_ns, _dj, _kind, _walkable, seq, n},
+        {_p, _n, _ly, approach_mps, _t, impulse_n_ns, _dj, _kind, _walkable, _surface_class, seq,
+         n},
         {acc, hit?, best}
         when seq > 0 ->
           key = {seq, n}
@@ -3094,22 +3247,51 @@ defmodule SceneServer.Movement.Player do
     do: state.transfer != :prepared and state.origin != nil and state.tick >= state.origin
 
   defp boundary(state) do
+    outside? = state.origin != nil and not inside?(state.state.position, state.config.authority)
+
     target =
-      if state.origin != nil and not inside?(state.state.position, state.config.authority),
-        do: Enum.find(state.config.neighbours, &inside?(state.state.position, &1.authority))
+      if outside? do
+        Enum.find(state.config.neighbours, &inside?(state.state.position, &1.authority)) ||
+          Enum.find(
+            Map.get(state.config, :transfer_targets, []),
+            &inside?(state.state.position, &1.authority)
+          )
+      end
 
-    if target do
-      send(state.gate, {:mmo_transfer_request, state.identity, self(), target.scene_id})
+    cond do
+      target != nil ->
+        send(state.gate, {:mmo_transfer_request, state.identity, self(), target.scene_id})
 
-      character_event(state, state, :transfer_cut, %{
-        target_scene_id: target.scene_id,
-        cut_tick: state.simulation_tick,
-        processed_input_seq: state.slots.processed_input_seq
-      })
+        character_event(state, state, :transfer_cut, %{
+          target_scene_id: target.scene_id,
+          cut_tick: state.simulation_tick,
+          processed_input_seq: state.slots.processed_input_seq
+        })
 
-      %{state | transfer: :requested} |> publish()
-    else
-      state
+        %{state | transfer: :requested, boundary_miss_logged: false} |> publish()
+
+      outside? ->
+        unless state.boundary_miss_logged do
+          Logger.warning(
+            Jason.encode!(%{
+              schema: "voxim-scene-v1",
+              event: "transfer_target_missing",
+              scene_id: state.scene_id,
+              entity_id: state.id,
+              position: Tuple.to_list(state.state.position),
+              neighbours: Enum.map(state.config.neighbours, & &1.scene_id)
+            })
+          )
+        end
+
+        # 越出本区权威域且无任何邻居接管时显式终止会话，绝不在无权威归属区域继续模拟。
+        fail(%{state | boundary_miss_logged: true}, 4)
+
+      state.boundary_miss_logged ->
+        %{state | boundary_miss_logged: false}
+
+      true ->
+        state
     end
   end
 
@@ -3256,6 +3438,11 @@ defmodule SceneServer.Movement.Player do
       if events == [], do: state, else: %{state | deferred: [{tick, events} | state.deferred]}
     else
       emit_transactions(state, tick, events)
+
+      if state.stream != nil and Enum.any?(events, &match?({:window, _, _}, &1)) do
+        :erlang.garbage_collect(self())
+      end
+
       state
     end
   end
@@ -3286,6 +3473,8 @@ defmodule SceneServer.Movement.Player do
       input_limit: input_limit,
       movement_apply_tick: movement_apply_tick,
       movement_speed: elem(state.config.profile_tuple, 2) * movement_factor,
+      water_immersion: state.water_immersion,
+      foot_surface_class: state.foot_surface_class,
       collision_revision: state.simulation_revision,
       embedded: state.embedded,
       recovery_checks: state.recovery_checks,

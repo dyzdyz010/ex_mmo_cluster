@@ -550,14 +550,26 @@ defmodule VoxelRegion.World.Payloads do
 
   defp collision_reader(state, region) do
     with {:ok, payload, state} <- decoded(state, 0, region) do
-      {:ok, fn cell ->
-        material = case Map.fetch(state.overlay, {0, cell}) do
-          {:ok, {material, _}} -> material
-          :error -> Payload.material(payload, Payload.local(region, cell))
-        end
-        {material, CollisionSource.phase_slots(material, Map.get(state.refined, cell, RefinedSlots.empty()),
-          Map.get(state.liquid_units, cell), liquid_capacity(state))}
-      end}
+      capacity = liquid_capacity(state)
+
+      {:ok,
+       fn cell ->
+         material =
+           case Map.fetch(state.overlay, {0, cell}) do
+             {:ok, {material, _}} -> material
+             :error -> Payload.material(payload, Payload.local(region, cell))
+           end
+
+         quantity = Map.get(state.liquid_units, cell)
+
+         {material,
+          CollisionSource.phase_slots(
+            material,
+            Map.get(state.refined, cell, RefinedSlots.empty()),
+            quantity,
+            capacity
+          ), quantity, capacity}
+       end}
     end
   end
 end

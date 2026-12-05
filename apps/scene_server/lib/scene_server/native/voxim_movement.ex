@@ -28,7 +28,7 @@ defmodule SceneServer.Native.VoximMovement do
   @doc "返回当前世界所有活跃运动学结构的最大表面速度上界（m/s）；无运动结构时为 0.0。"
   def kinematic_dv_bound(_world), do: :erlang.nif_error(:nif_not_loaded)
 
-  @doc "按 entity_id 升序以 1/60 秒各推进一次（输入项为 {id, state, {x, z, action_flags}, movement_factor, input_limit, impulses, step_time_us}，亦兼容省略 step_time_us 的 6-tuple），返回同序 {id, state, contacts, energy}（8-tuple 含 support_work_j）。"
+  @doc "按 entity_id 升序以 1/60 秒各推进一次（输入项为 {id, state, {x, z, action_flags}, movement_factor, input_limit, impulses, step_time_us}，亦兼容省略 step_time_us 的 6-tuple），返回同序 {id, state, contacts, energy}（contacts 每项为 12-tuple 含 surface_class，energy 为 10-tuple 含 support_work_j、water_immersion 与 foot_surface_class）。"
   def step_characters(_world, _profile, _characters), do: :erlang.nif_error(:nif_not_loaded)
 
   @doc "返回共享内核本步查询的保守米制 AABB（impulse_dv_bound 为本步外力冲量 Δv 上界，kinematic_dv_bound 为活跃运动学结构最大表面速度上界）。"

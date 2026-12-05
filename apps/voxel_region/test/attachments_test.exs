@@ -29,7 +29,7 @@ defmodule VoxelRegion.AttachmentsTest do
         _ -> {0, %{}}
       end)
       assert micro.n == 128
-      assert binary_part(micro.cells, 0, 4) == <<0, 1, 1, 0>>
+      assert binary_part(micro.cells, 0, 4) == <<0, 3, 1, 0>>
     end
   end
 

@@ -50,7 +50,10 @@ defmodule NpcServer.NpcBodyEventsTest do
       )
 
     player = stand_in()
-    assert_receive {:"$gen_call", from, {:claim, _, _, %{id: @npc, kind: "npc"}}}, 2_000
+
+    assert_receive {:"$gen_call", from, {:claim_deadline, _, _, _, _, %{id: @npc, kind: "npc"}}},
+                   2_000
+
     GenServer.reply(from, {@identity, {:ok, player}})
     assert_receive {:player, ^player, {:"$gen_cast", {:time_probe, @identity, _}}}, 2_000
 

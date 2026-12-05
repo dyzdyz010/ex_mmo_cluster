@@ -7,12 +7,12 @@ defmodule VoxelRegion.ResidencyLoggingTest do
   defp blocked do
     %{
       source: VoxelRegion.GeneratedStore,
-      thermal: %{},
+      thermal: nil,
       residency: Residency.new(),
       page_load: PageLoad.new(),
       liquid_active: MapSet.new(),
       liquid_bounds: nil,
-      pending_casts: %{},
+      pending_casts: %{1 => %{}},
       magic: nil
     }
   end
@@ -23,7 +23,7 @@ defmodule VoxelRegion.ResidencyLoggingTest do
     {state, log} = with_log(fn -> Enum.reduce(1..4, blocked(), fn _, s -> maintain(s) end) end)
     assert length(Regex.scan(~r/voxel_page_retire_blocked/, log)) == 1
     assert state.residency.last.status == :blocked
-    assert state.residency.last.reason =~ "natural_activity_unregistered"
+    assert state.residency.last.reason =~ "pending_cast_without_magic_catalog"
     assert state.residency.retired_pages == 0
   end
 
@@ -31,9 +31,28 @@ defmodule VoxelRegion.ResidencyLoggingTest do
     {_state, log} =
       with_log(fn ->
         first = maintain(blocked())
-        changed = maintain(%{first | thermal: nil, pending_casts: %{1 => %{}}})
-        assert changed.residency.last.reason =~ "pending_cast_without_magic_catalog"
-        maintain(%{changed | thermal: %{}, pending_casts: %{}})
+
+        changed =
+          first
+          |> Map.merge(%{
+            pending_casts: %{},
+            canonical_subs: %{},
+            replica_subs: %{},
+            simulation_windows: %{},
+            input_ready: :queue.new(),
+            input_current: nil,
+            pages: Pages.new(),
+            instances: %{},
+            refined_region_owners: %{},
+            macro_owner_regions: %{},
+            attachment_regions: %{},
+            attachment_owners: %{},
+            page_load: %{PageLoad.new() | preparations: %{make_ref() => %{needs: {[], [], [{999, 1}]}}}}
+          })
+          |> maintain()
+
+        assert changed.residency.last.reason =~ "preparing"
+        maintain(%{changed | page_load: PageLoad.new(), pending_casts: %{1 => %{}}})
       end)
 
     assert length(Regex.scan(~r/voxel_page_retire_blocked/, log)) == 3
@@ -47,7 +66,7 @@ defmodule VoxelRegion.ResidencyLoggingTest do
         ready =
           state
           |> Map.merge(%{
-            thermal: nil,
+            pending_casts: %{},
             canonical_subs: %{},
             replica_subs: %{},
             simulation_windows: %{},
@@ -55,12 +74,13 @@ defmodule VoxelRegion.ResidencyLoggingTest do
             input_current: nil,
             pages: Pages.new(),
             page_store: %{cut: nil, published: 0},
-            resident: MapSet.new()
+            resident: MapSet.new(),
+            retire_epoch: 0
           })
           |> maintain()
 
         assert ready.residency.last.status == :ready
-        maintain(%{ready | thermal: %{}})
+        maintain(%{ready | pending_casts: %{1 => %{}}})
       end)
 
     assert length(Regex.scan(~r/voxel_page_retire_blocked/, log)) == 2

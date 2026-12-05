@@ -63,9 +63,10 @@ defmodule VoxelRegion.PropertyObservation do
     do: Enum.any?(cells, &contains?(&1, box))
   def relevant?(row, box), do: contains?(Damage.macro(row), box)
 
-  @doc "投影属性与身份；保留事务本身及其进度。"
+  @doc "投影属性与身份；保留事务本身及其进度，并剥离全局 `:thermal` 防止本地订阅者/Replica 携带全图热状态。"
   def project(value, box) do
     value
+    |> Map.delete(:thermal)
     |> Map.update(:property_states, [], &Enum.filter(&1, fn row -> relevant?(row, box) end))
     |> project_falls(fn cell -> contains?(cell, box) end)
     |> project_operation(fn cell -> contains?(cell, box) end)

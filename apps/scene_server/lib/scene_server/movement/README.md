@@ -77,8 +77,11 @@ monitor 结束时清除其全部派生事实。canonical 源失败导致 Scene �
 Scene 显式关闭邻区通道；复制端点仍可观察，但迟到帧不能恢复已关闭的邻区。
 控制面连接操作不参与逐输入热路径。
 
-本增量已部署至在线 Demo，在同主机两个独立 BEAM VM、真实双 UE/QUIC/P1 上往返移交。
-相同 L0/profile/World 使用显式公共 tick 零点，连接后 prediction travel 取两区并集，
+本增量已扩展为通用 N 区拓扑（条带、2D 网格、3D 分层，不再写死两区半空间）：`SceneServer.Movement.Authority`
+以广义轴对齐盒（外侧开放端点 `:neg_infinity` / `:infinity`）按共享二维公共面从 `base_travel` 与全部已连邻居盒纯函数派生权威域，
+`WorldServer.Movement.connect_neighbours/2` 在连边后双向同步最新权威域，保证多区视图与连边顺序无关；流送碰撞模式
+（`collision_window_radius_tiles > 0`）下各 Scene 的驻留 `l0` 盒相互正交，移交（`cut.stream != nil`）不再强制共享同一块大 `l0` 盒。
+非流送相同 L0/profile/World 使用显式公共 tick 零点，连接后 prediction travel 取同 L0 邻区并集，
 authority 保留各自半开分区。Player 越界停步，Gate 按同发送者顺序 seal，目标使用本地
 共同基线加源 checkpoint 重建历史碰撞，并导入纯 InputSlots，Ready 前不积分。
 源切点之后已发布的碰撞版本保留其原 apply tick；目标的当前 N/R 可以领先或落后。

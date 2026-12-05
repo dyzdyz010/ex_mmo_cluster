@@ -11,7 +11,10 @@ defmodule WorldServer.SessionTest do
     end
 
     def leave(ref, identity, reason) do
-      send(ref, {:left, identity, reason})
+      if is_pid(ref) or (is_atom(ref) and Process.whereis(ref) != nil) do
+        send(ref, {:left, identity, reason})
+      end
+
       :ok
     end
   end

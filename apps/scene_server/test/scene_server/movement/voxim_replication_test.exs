@@ -447,4 +447,29 @@ defmodule SceneServer.Movement.M4aReplicationTransferTest do
     sample(source, 65)
     refute_received {:neighbour_frame, ^source, _, _}
   end
+
+  test "retire_bridge 与 remove_neighbour 显式清理未收口切点桥与断开邻区" do
+    source = start_supervised!({Replication, [sink: MmoContracts.Session.Outbound]})
+    peer = spawn(fn -> Process.sleep(:infinity) end)
+    on_exit(fn -> Process.exit(peer, :kill) end)
+
+    :ok = Replication.neighbour(source, peer, 0, 2)
+    a = value(1, 1, 1, 0.0)
+    b = value(2, 2, 1, 1.0)
+    fresh = %{a.identity | scene_id: 2, session_epoch: 3}
+    join(source, a)
+    join(source, b)
+    sample(source, 60)
+    discard_outputs()
+
+    Replication.take_observer(source, a.identity)
+    :ok = Replication.handoff(source, a.identity, fresh, 2)
+    :ok = Replication.retire_bridge(source, fresh)
+    sample(source, 63)
+    spectator = b.identity
+    assert_receive {:mmo_reliable, ^spectator, _, %Session.EntityLeave{entity_id: 1}}
+
+    :ok = Replication.remove_neighbour(source, 2)
+    assert :sys.get_state(source).neighbours == %{}
+  end
 end

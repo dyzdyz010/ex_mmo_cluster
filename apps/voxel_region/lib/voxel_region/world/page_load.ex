@@ -368,7 +368,8 @@ defmodule VoxelRegion.World.PageLoad do
         pages = Enum.reject(pages, &(state.page_load.pending[&1] == owner and owner != nil))
         # 已在内存但整树未闭合的身份（孤儿）仍要定位补根。
         ids = Enum.reject(Enum.uniq(ids), &Pages.tree_complete?(state, &1))
-        if pages == [] and ids == [], do: :ready, else: {:load, Enum.map(pages, &{&1, Map.get(state.page_generation, &1, 0)}), ids}
+        epoch = Map.get(state, :retire_epoch, 0)
+        if pages == [] and ids == [], do: :ready, else: {:load, Enum.map(pages, &{&1, epoch}), ids}
 
       other ->
         {:conflict, other}

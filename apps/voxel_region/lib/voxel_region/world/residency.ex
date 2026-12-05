@@ -46,24 +46,47 @@ defmodule VoxelRegion.World.Residency do
 
   defp project(_state, :none), do: {:ok, MapSet.new()}
   defp project(_state, :all), do: {:ok, :all}
+  defp project(_state, {[], [], []}), do: {:ok, MapSet.new()}
+
+  # 同一个 owner 内的多项需求（如多条 ready 输入或准备项）先合并去重再统一求一次整树闭包，避免重复展开同一高密度实例树。
   defp project(state, needs) when is_list(needs) do
-    Enum.reduce_while(needs, {:ok, MapSet.new()}, fn need, {:ok, pages} ->
-      case project(state, need) do
-        {:ok, :all} -> {:halt, {:ok, :all}}
-        {:ok, keys} -> {:cont, {:ok, MapSet.union(pages, keys)}}
-        error -> {:halt, error}
-      end
-    end)
+    case merge_needs(needs, [], [], []) do
+      :all -> {:ok, :all}
+      {[], [], []} -> {:ok, MapSet.new()}
+      merged -> project(state, merged)
+    end
   end
-  defp project(state, {keys, exact, ids}), do: Pages.residency_closure(state, Pages.expand(keys) ++ exact, ids)
+
+  defp project(state, {keys, exact, ids}),
+    do: Pages.residency_closure(state, Pages.expand(keys) ++ exact, ids)
+
+  defp merge_needs([], keys, exact, ids), do: {keys, exact, ids}
+  defp merge_needs([:all | _], _keys, _exact, _ids), do: :all
+  defp merge_needs([:none | rest], keys, exact, ids), do: merge_needs(rest, keys, exact, ids)
+
+  defp merge_needs([{k, e, i} | rest], keys, exact, ids),
+    do: merge_needs(rest, k ++ keys, e ++ exact, i ++ ids)
+
+  defp merge_needs([nested | rest], keys, exact, ids) when is_list(nested) do
+    case merge_needs(nested, keys, exact, ids) do
+      :all -> :all
+      {k, e, i} -> merge_needs(rest, k, e, i)
+    end
+  end
 
   @doc "只投影一次维护结果，不导出canonical页、逐槽或全state。"
   def observe(state), do: Map.merge(state.residency.last, %{retired_pages: state.residency.retired_pages,
-    generation_pages: map_size(state.page_generation), preparations: map_size(state.page_load.preparations)})
+    retire_epoch: Map.get(state, :retire_epoch, 0), preparations: map_size(state.page_load.preparations)})
 
-  @doc "有维护请求时在当前World合法回合中固定退休和generation，再开放后续输入。"
+  @doc "有维护请求时在当前World合法回合中固定退休和generation，再开放后续输入；装页任务在途时保留请求，待整批装页收口后再执行。"
   def maintain(%{residency: %{wanted: false}} = state), do: state
+
+  def maintain(%{page_load: %{tasks: tasks}} = state) when map_size(tasks) > 0, do: state
+
   def maintain(state), do: maintain_now(put_in(state.residency.wanted, false))
+
+  @doc "显式维护入口（`World.maintain_residency/1`）：立即执行一次驻留闭包评估与退页，不因在途装页推迟。"
+  def maintain_immediate(state), do: maintain_now(put_in(state.residency.wanted, false))
 
   defp maintain_now(state) do
     with {:ok, required, reasons} when required != :all <- required(state),

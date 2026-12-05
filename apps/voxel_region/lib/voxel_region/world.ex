@@ -32,7 +32,7 @@ defmodule VoxelRegion.World do
   alias VoxelRegion.{CollisionSource, FileStore, Prefab}
   alias VoxelRegion.{Access, Phase, Protection}
   alias MmoContracts.Voxel.{Codec, Payload}
-  alias VoxelRegion.World.{Admission, Cache, Clock, Residency, Thermal}
+  alias VoxelRegion.World.{Admission, Cache, Clock, DecodedCache, Residency, Thermal}
 
   alias VoxelRegion.World.{
     AttachmentOps,
@@ -677,6 +677,14 @@ defmodule VoxelRegion.World do
   def caster_presence(server, cid, status) when status in [:present, :absent],
     do: send(server, {:caster_presence, cid, self(), status})
 
+  @doc """
+  全局系统功能：Player 持久化完 `food_cursors` 后回执 World 退休 `seq <= cursor_seq` 的进食收据，
+  避免长期运行中 `food_receipts` 只增不减。异步、幂等。
+  """
+  def ack_food_receipts(server, cid, cursor_seq)
+      when is_integer(cursor_seq) and cursor_seq > 0,
+      do: send(server, {:food_receipt_ack, cid, cursor_seq})
+
   @doc "全局系统功能（魔法增量 1）：施法者状态（登录时下发一次）；世界未配置魔法目录时 `{:error, :magic_unavailable}`。"
   def caster_state(server, cid),
     do: VoxelRegion.World.PageLoad.call(server, {:caster_state, cid}, 300_000)
@@ -1021,6 +1029,17 @@ defmodule VoxelRegion.World do
             Application.get_env(:voxel_region, :payload_cache_bytes, @default_cache_bytes)
           )
 
+        decoded_limit =
+          Keyword.get(
+            opts,
+            :decoded_cache_bytes,
+            Application.get_env(
+              :voxel_region,
+              :decoded_cache_bytes,
+              DecodedCache.default_limit_bytes()
+            )
+          )
+
         # 缓存容量由Cache维护；二进制GC阈值沿用VM策略，不由缓存预算抬高回收下限。
         state = %{
           clock: Keyword.get(opts, :clock, {Clock, nil}),
@@ -1031,6 +1050,7 @@ defmodule VoxelRegion.World do
           source_state: source_state,
           cv: cv,
           decoded: %{},
+          decoded_lru: DecodedCache.new(decoded_limit),
           region_bases: %{},
           snapshots: MapSet.new(),
           cache: Cache.new(cache_limit),
@@ -1042,8 +1062,9 @@ defmodule VoxelRegion.World do
           refined_regions: %{},
           refined_region_owners: %{},
           attachments: %{},
-          # attachments 的派生索引（L0 区域 => 锚点在该区的槽），由 Canonical.put_attachments/drop_attachments 维护，不持久化。
+          # attachments 的派生索引（L0 区域 => 锚点在该区的槽 / 附件 id 计数），由 Canonical.put_attachments/drop_attachments 维护，不持久化。
           attachment_regions: %{},
+          attachment_region_aids: %{},
           attachment_serial: 0,
           attachment_owners: %{},
           # Global system: finite quantity is canonical state, never reconstructed from rendering.
@@ -1095,6 +1116,8 @@ defmodule VoxelRegion.World do
           caster_coherence: %{},
           # 在线施法者的最新 0x83 推送目标（cid => {gate, identity}），供灵炁场自然吐纳及时推送客户端；派生、不持久化。
           caster_recipients: %{},
+          # 上报 body_coherence 的 Player 进程监视器（cid => {pid, monitor}），保证平衡态 NPC / Ready 前崩溃也能清理且不误伤新会话。
+          caster_monitors: %{},
           # 灵炁场自然吐纳上次结算时刻（cid => server_us），控制 5 s 提交节流；派生、不持久化。
           passive_anima_at: %{},
           # 身体闭环 H2：死亡掉落概率（用户 2026-09-27 定：先留接口、不掉任何东西，默认 0；`death_drop/3`）。
@@ -1128,8 +1151,9 @@ defmodule VoxelRegion.World do
           # 溯源：花材料放下的 macro 格 => 放置者 cid。作者入口写的格、天然地形、液体流动改的格都无主；格一被别的编辑改动就清掉。
           placed_by: %{},
           macro_owners: %{},
-          # macro_owners 的派生索引（L0 区域 => 该区子表、归属 => 宏格），由 Canonical.put_macro_owner/3 维护，不持久化。
+          # macro_owners 的派生索引（L0 区域 => 该区子表 / 归属计数、归属 => 宏格），由 Canonical.put_macro_owner/3 维护，不持久化。
           macro_owner_regions: %{},
+          macro_region_owners: %{},
           macro_owner_cells: %{},
           # 受保护区域（全局系统）：唯一真值，随日志/检查点持久化；物理边界与意图许可都只读它。
           protection: Protection.new(),
@@ -1166,7 +1190,7 @@ defmodule VoxelRegion.World do
           owners_touched: MapSet.new(),
           # 驻留集（`:all`为全量迁移哨兵）、P1退休推进的页代数及装页任务；有限观察不改变活动资格。
           resident: :all,
-          page_generation: %{},
+          retire_epoch: 0,
           page_load: VoxelRegion.World.PageLoad.new(),
           residency: Residency.new(),
           # structure 的 `(level, L0 页)` 片段索引、L1–L5 树冠片段与附件 id 的区域计数（M2b 派生，可由驻留真值重算）。
@@ -1330,6 +1354,7 @@ defmodule VoxelRegion.World do
     :seq,
     :body_coherence,
     :caster_presence,
+    :food_receipt_ack,
     :body_contact,
     :structure_contact_load,
     :interactions_since,
@@ -1468,7 +1493,7 @@ defmodule VoxelRegion.World do
         "us=#{System.monotonic_time(:microsecond) - started}"
     )
 
-    state = Thermal.touch(state, loaded)
+    state = Thermal.touch_loaded(state, loaded)
 
     {:reply, {:ok, length(loaded)},
      if(ready == [], do: state, else: Liquids.schedule_liquid(state))}
@@ -1496,7 +1521,7 @@ defmodule VoxelRegion.World do
       "voxel_page_adopt pages=#{length(tokens)} rows=#{length(rows)} us=#{System.monotonic_time(:microsecond) - started}"
     )
 
-    {:reply, follow, state |> Thermal.touch(loaded) |> Liquids.schedule_liquid()}
+    {:reply, follow, state |> Thermal.touch_loaded(loaded) |> Liquids.schedule_liquid()}
   end
 
   defp call(:page_resident_all, _from, state), do: {:reply, :ok, %{state | resident: :all}}
@@ -1506,7 +1531,7 @@ defmodule VoxelRegion.World do
   defp call(:residency_status, _from, state), do: {:reply, Residency.observe(state), state}
 
   defp call(:maintain_residency, _from, state) do
-    state = state |> Residency.request() |> Residency.maintain()
+    state = Residency.maintain_immediate(state)
     {:reply, Residency.observe(state), state}
   end
 
@@ -1572,7 +1597,8 @@ defmodule VoxelRegion.World do
 
     token = make_ref()
     state = VoxelRegion.World.PageLoad.prepare(state, token, caller, keys)
-    {:reply, {token, state.source, state.source_state, missing}, state}
+    source_view = VoxelRegion.GeneratedStore.project_view(state.source_state, missing)
+    {:reply, {token, state.source, source_view, missing}, state}
   end
 
   defp call({:adopt_liquid, regions}, _, state) do
@@ -1597,8 +1623,10 @@ defmodule VoxelRegion.World do
           token = make_ref()
           state = VoxelRegion.World.PageLoad.prepare(state, token, elem(from, 0), keys)
 
-          {:reply, {:prepare, token, state.source, state.source_state, keys, missing, undecoded},
-           state}
+          source_view =
+            VoxelRegion.GeneratedStore.project_view(state.source_state, missing ++ undecoded)
+
+          {:reply, {:prepare, token, state.source, source_view, keys, missing, undecoded}, state}
         end
 
       error ->
@@ -1607,15 +1635,16 @@ defmodule VoxelRegion.World do
   end
 
   defp call({:prepared_intent, keys, message, decoded}, from, state) do
-    decoded =
-      for {key, payload} <- decoded,
-          Edits.needs_source?(state, key),
-          into: state.decoded,
-          do: {key, payload}
+    state =
+      Enum.reduce(decoded, state, fn {key, payload}, acc ->
+        if Edits.needs_source?(acc, key),
+          do: DecodedCache.put(acc, key, payload),
+          else: acc
+      end)
 
     state =
       Liquids.adopt_liquid_regions(
-        %{state | decoded: decoded},
+        state,
         Enum.uniq(for {0, region} <- keys, do: region)
       )
 
@@ -1759,8 +1788,9 @@ defmodule VoxelRegion.World do
     do: call({:material_snapshot, characters, cells, :summary}, from, state)
 
   defp call({:material_snapshot, characters, cells, detail}, _, state) do
-    # 只读体素采样（NPC look/survey/find_route）：与 :serve_item 同口径，查询结束后不把瞬时解码页永久滞留在 state.decoded。
+    # 只读体素采样（NPC look/survey/find_route）：与 :serve_item 同口径，查询结束后不把瞬时解码页永久滞留在 state.decoded / decoded_lru。
     decoded_before = state.decoded
+    decoded_lru_before = state.decoded_lru
 
     {occupancy, state} =
       Enum.map_reduce(cells, state, fn cell, s ->
@@ -1819,7 +1849,7 @@ defmodule VoxelRegion.World do
       probe_occupancy: occupancy
     }
 
-    {:reply, snapshot, %{state | decoded: decoded_before}}
+    {:reply, snapshot, %{state | decoded: decoded_before, decoded_lru: decoded_lru_before}}
   end
 
   defp call({:simulation_snapshot, characters, box}, _, state) do
@@ -2357,6 +2387,9 @@ defmodule VoxelRegion.World do
         overlay_regions: map_size(state.overlay_regions),
         snapshot_regions: MapSet.size(state.snapshots),
         decoded_regions: map_size(state.decoded),
+        decoded_bytes: state.decoded_lru.bytes,
+        decoded_cache: DecodedCache.stats(state.decoded_lru),
+        thermal_domain: VoxelRegion.ThermalDomain.stats(state.thermal_work.domain),
         region_bases: map_size(state.region_bases),
         refined_macros: map_size(state.refined),
         attachment_slots: map_size(state.attachments),
@@ -2395,7 +2428,8 @@ defmodule VoxelRegion.World do
             "hit=#{Payloads.cached?(state, {item.level, item.region})} us=#{System.monotonic_time(:microsecond) - started}"
         )
 
-        {:reply, {:ok, Map.put(job, :cache_ref, ref)}, %{served | decoded: state.decoded}}
+        {:reply, {:ok, Map.put(job, :cache_ref, ref)},
+         %{served | decoded: state.decoded, decoded_lru: state.decoded_lru}}
     end
   end
 
@@ -2511,7 +2545,6 @@ defmodule VoxelRegion.World do
       from: from,
       seq: state.seq,
       properties: state.properties,
-      page_generation: state.page_generation,
       cursor: VoxelRegion.World.WindowSnapshot.freeze(state, box)
     }
 
@@ -2553,11 +2586,11 @@ defmodule VoxelRegion.World do
         {:reply, :ok, state}
 
       {%{feed: ^feed} = job, jobs} ->
-        # 旧观察切点只用于发送，不能把缓存写回后来已变化的世界。
+        # 旧观察切点只用于发送，不能把缓存写回后来已变化的世界；无关远端页退休不废弃本窗口驻留页的合法载荷。
         state =
           if result == :ok and state.seq == job.seq do
             Enum.reduce(payloads, state, fn {key, {bytes, header}}, acc ->
-              if Map.get(job.page_generation, key, 0) == Map.get(acc.page_generation, key, 0),
+              if VoxelRegion.World.Pages.resident?(acc, key),
                 do: Payloads.cache_put(acc, key, bytes, header),
                 else: acc
             end)
@@ -2582,10 +2615,10 @@ defmodule VoxelRegion.World do
   defp call({:window_geometry, token, rows}, {feed, _}, state) do
     state =
       case Map.get(state.canonical_snapshots, token) do
-        %{feed: ^feed, seq: seq, properties: properties, page_generation: generations}
-        when seq == state.seq and properties == state.properties and
-               generations == state.page_generation ->
-          VoxelRegion.World.Observation.remember_component_geometry(state, rows)
+        %{feed: ^feed, seq: seq, properties: properties}
+        when seq == state.seq and properties == state.properties ->
+          live_rows = Enum.filter(rows, fn {owner, _} -> Map.has_key?(state.refined_owners, owner) end)
+          VoxelRegion.World.Observation.remember_component_geometry(state, live_rows)
 
         _ ->
           state
@@ -2790,10 +2823,10 @@ defmodule VoxelRegion.World do
   def handle_info(message, state) do
     tag = if is_tuple(message), do: elem(message, 0), else: message
 
+    # `:thermal_step` 属于进行中的分步热提交，步间不能退休热页；仅在回合边界请求驻留维护，避免装页或热演化期间高频空转。
     state =
       if tag in [
            :thermal_tick,
-           :thermal_step,
            :thermal_commit,
            :liquid_tick,
            :liquid_commit,
@@ -2945,42 +2978,62 @@ defmodule VoxelRegion.World do
   defp info({:structure_contact_load, _cid, _ref, _loads}, state), do: {:noreply, state}
 
   # 全局系统功能：Scene seal/退出等待此 fence，先吸收旧 owner 已收到的热量，再交接身体。
-  # 热内核每步同步回传；后续步从当前 bodies 取节点。迟到的旧 PID 不得摘掉新 Scene 的接触。
+  # 热内核每步同步回传；后续步从当前 bodies 取节点。迟到的旧 PID 不得摘掉新 Scene 的接触或新会话的施法缓存。
   defp info({:body_detach, cid, pid, ref}, state) do
-    bodies =
+    {bodies, detached?} =
       case Map.get(state.bodies, cid) do
-        %{pid: ^pid} -> Thermal.detach_body(state.bodies, cid)
-        _ -> state.bodies
+        %{pid: ^pid} -> {Thermal.detach_body(state.bodies, cid), true}
+        _ -> {state.bodies, false}
       end
 
-    send(pid, {:body_detached, ref})
+    state = %{state | bodies: bodies}
+    state = maybe_clear_caster_cache(state, cid, pid, detached?)
 
-    {:noreply,
-     %{state | bodies: bodies, passive_anima_at: Map.delete(state.passive_anima_at, cid)}}
+    send(pid, {:body_detached, ref})
+    {:noreply, state}
   end
 
   # 身体系数变化沿既有 0x83 推送本人；request 0 只刷新状态，报价与支出仍属于各自请求。
-  # 会话身份交给 Gate 的既有出站边界拒旧；seal/stop 的 body_detach fence 已排在旧 owner 的消息之后。
-  defp info({:body_coherence, cid, factor, gate, identity}, state) do
-    value = {identity, factor}
-    changed = Map.get(state.caster_coherence, cid) != value
+  # 拒绝旧 session_epoch 覆盖新会话缓存，并监视上报者 pid 以确保平衡态 NPC 或 Ready 前崩溃亦能自动清理。
+  defp info({:body_coherence, cid, factor, gate, identity}, state),
+    do: info({:body_coherence, cid, nil, factor, gate, identity}, state)
 
-    state = %{
-      state
-      | caster_coherence: Map.put(state.caster_coherence, cid, value),
-        caster_recipients: Map.put(state.caster_recipients, cid, {gate, identity})
-    }
+  defp info({:body_coherence, cid, pid, factor, gate, identity}, state) do
+    stale? =
+      case Map.get(state.caster_coherence, cid) do
+        {%{session_epoch: existing_epoch}, _} when existing_epoch > identity.session_epoch -> true
+        _ -> false
+      end
 
-    if changed and state.magic != nil do
-      Casting.publish_caster_state({gate, identity}, 0, Casting.caster_status(state, cid))
+    if stale? do
+      {:noreply, state}
+    else
+      value = {identity, factor}
+      changed = Map.get(state.caster_coherence, cid) != value
+      monitors = track_caster_monitor(state.caster_monitors, cid, pid)
+
+      state = %{
+        state
+        | caster_coherence: Map.put(state.caster_coherence, cid, value),
+          caster_recipients: Map.put(state.caster_recipients, cid, {gate, identity}),
+          caster_monitors: monitors
+      }
+
+      if changed and state.magic != nil do
+        Casting.publish_caster_state({gate, identity}, 0, Casting.caster_status(state, cid))
+      end
+
+      {:noreply, state}
     end
-
-    {:noreply, state}
   end
 
   # 魔法 v2 切片 7：在场集合只读写派生状态，不读写属性记录（所以在 @unflushed 里）。
   defp info({:caster_presence, cid, pid, status}, state),
     do: {:noreply, VoxelRegion.World.MagicAdmission.presence(state, cid, pid, status)}
+
+  # 进食收据退休回执：角色持久完 food_cursors 后通知 World 以墓碑事务清理历史收据。
+  defp info({:food_receipt_ack, cid, cursor_seq}, state),
+    do: {:noreply, Production.ack_food_receipts(state, cid, cursor_seq)}
 
   # 身体闭环 H2：角色死亡（Scene 送来脚位），按 `death_drop/3` 裁决掉落并记账。
   defp info({:body_death, cid, feet}, state) do
@@ -3280,6 +3333,12 @@ defmodule VoxelRegion.World do
       end)
 
     detached = for {cid, body} <- state.bodies, body.pid == pid, do: cid
+    monitored_casters = for {cid, {^pid, _ref}} <- state.caster_monitors, do: cid
+
+    state =
+      Enum.reduce(monitored_casters, state, fn cid, acc ->
+        maybe_clear_caster_cache(acc, cid, pid, false)
+      end)
 
     state = %{
       state
@@ -3317,6 +3376,57 @@ defmodule VoxelRegion.World do
   defp info({:retry_death_drop, input}, state), do: {:noreply, replay(input, state, 1)}
 
   defp info(_msg, state), do: {:noreply, state}
+
+  defp track_caster_monitor(monitors, _cid, nil), do: monitors
+
+  defp track_caster_monitor(monitors, cid, pid) when is_pid(pid) do
+    case Map.get(monitors, cid) do
+      {^pid, _ref} ->
+        monitors
+
+      {_other_pid, ref} ->
+        Process.demonitor(ref, [:flush])
+        Map.put(monitors, cid, {pid, Process.monitor(pid)})
+
+      nil ->
+        Map.put(monitors, cid, {pid, Process.monitor(pid)})
+    end
+  end
+
+  defp maybe_clear_caster_cache(state, cid, pid, detached?) do
+    # 退出/摘离的 pid 必须先无条件移除自己持有的 caster_monitors，防止重叠会话按任意顺序双双退出时
+    # 已死进程残留在 caster_monitors 里阻塞另一侧释放缓存。
+    {owns_monitor?, monitors} =
+      case Map.get(state.caster_monitors, cid) do
+        {^pid, ref} ->
+          Process.demonitor(ref, [:flush])
+          {true, Map.delete(state.caster_monitors, cid)}
+
+        _ ->
+          {false, state.caster_monitors}
+      end
+
+    state = %{state | caster_monitors: monitors}
+
+    other_owner? =
+      match?(%{pid: other} when other != pid, Map.get(state.magic_presence, cid)) or
+        match?(%{pid: other} when other != pid, Map.get(state.bodies, cid)) or
+        match?({other, _} when other != pid, Map.get(monitors, cid))
+
+    if not other_owner? and
+         (detached? or owns_monitor? or match?(%{pid: ^pid}, Map.get(state.magic_presence, cid)) or
+            (not Map.has_key?(state.bodies, cid) and not Map.has_key?(state.magic_presence, cid) and
+               not Map.has_key?(monitors, cid))) do
+      %{
+        state
+        | passive_anima_at: Map.delete(state.passive_anima_at, cid),
+          caster_coherence: Map.delete(state.caster_coherence, cid),
+          caster_recipients: Map.delete(state.caster_recipients, cid)
+      }
+    else
+      state
+    end
+  end
 
   # 投射物采样结果（`Projectiles.poll/1` 的任务回复）要按飞行弦段读世界：同样过闸。
   defp projectile_result?({ref, _results}, %{projectile_task: %Task{ref: ref}}), do: true
@@ -3574,10 +3684,15 @@ defmodule VoxelRegion.World do
     state = %{state | input_current: nil}
     message = Admission.message(input)
 
+    keepalive? =
+      is_tuple(message) and
+        elem(message, 0) in [:body_contact, :body_coherence, :caster_presence, :structure_contact_load]
+
     state =
-      if VoxelRegion.World.PageLoad.input_dependencies(state, input) != :none or
-           physical_input?(message) or
-           VoxelRegion.World.PageLoad.order_key(message) != nil,
+      if not keepalive? and
+           (VoxelRegion.World.PageLoad.input_dependencies(state, input) != :none or
+              physical_input?(message) or
+              VoxelRegion.World.PageLoad.order_key(message) != nil),
          do: Residency.request(state),
          else: state
 

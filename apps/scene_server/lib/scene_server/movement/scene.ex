@@ -59,6 +59,30 @@ defmodule SceneServer.Movement.Scene do
   def connect_neighbour(scene, peer, offset, endpoint),
     do: GenServer.call(scene, {:connect_neighbour, peer, offset, endpoint})
 
+  @doc "双边连边中途失败时回滚单侧已写入的邻接、复制端点与权威推导，保证不遗留半连拓扑。"
+  def disconnect_neighbour(scene, peer_scene_id),
+    do: GenServer.call(scene, {:disconnect_neighbour, peer_scene_id})
+
+  @doc "异步有序回滚邻接（用于连边超时后沿同发送者 FIFO 序撤销迟到连边）。"
+  def disconnect_neighbour_async(scene, peer_scene_id),
+    do: GenServer.cast(scene, {:disconnect_neighbour, peer_scene_id})
+
+  @doc "多区拓扑连边导致某邻区权威域收紧时，按单调版本号同步其最新权威域到已连邻区，拒绝乱序旧版本回写。"
+  def sync_neighbour_authority(scene, scene_id, authority, version \\ nil),
+    do: GenServer.call(scene, {:sync_neighbour_authority, scene_id, authority, version})
+
+  @doc "拓扑完成全分区校验或在线扩区后按向量版本号下发完整跨区移交路由表（与 AOI 复制 neighbours 正交），拒绝乱序旧快照覆盖。"
+  def set_transfer_targets(scene, targets, version_map \\ nil),
+    do: GenServer.call(scene, {:set_transfer_targets, targets, version_map})
+
+  @doc "目标区激活确认或移交取消后退休源区复制切点桥并立即冲刷导出。"
+  def retire_transfer_bridge(scene, fresh),
+    do: GenServer.call(scene, {:retire_transfer_bridge, fresh})
+
+  @doc "异步有序退休源区切点桥（利用同发送者 FIFO 顺序跟在超时的 detach_transfer 后执行，不阻塞或二次超时）。"
+  def retire_transfer_bridge_async(scene, fresh),
+    do: GenServer.cast(scene, {:retire_transfer_bridge, fresh})
+
   def prepare_transfer(scene, identity, cut, gate),
     do: GenServer.call(scene, {:prepare_transfer, identity, cut, gate})
 
@@ -106,13 +130,16 @@ defmodule SceneServer.Movement.Scene do
       {float_tuple(Map.fetch!(raw, "travel_min_m")),
        float_tuple(Map.fetch!(raw, "travel_max_exclusive_m"))}
 
+    streaming_radius = Map.get(raw, "collision_window_radius_tiles", 0)
+    true = is_integer(streaming_radius) and streaming_radius >= 0
+
     true =
-      Map.get(raw, "collision_window_radius_tiles", 0) > 0 or
-        Enum.all?(0..2, fn axis ->
-          elem(elem(bounds, 0), axis) < elem(elem(travel, 0), axis) and
-            elem(elem(travel, 0), axis) < elem(elem(travel, 1), axis) and
-            elem(elem(travel, 1), axis) < elem(elem(bounds, 1), axis)
-        end)
+      Enum.all?(0..2, &(elem(elem(travel, 0), &1) < elem(elem(travel, 1), &1))) and
+        (streaming_radius > 0 or
+           Enum.all?(0..2, fn axis ->
+             elem(elem(bounds, 0), axis) < elem(elem(travel, 0), axis) and
+               elem(elem(travel, 1), axis) < elem(elem(bounds, 1), axis)
+           end))
 
     probes = Enum.map(Map.fetch!(raw, "spawn_probes_m"), &float_tuple/1)
     true = probes != [] and Enum.all?(probes, &inside?(&1, travel))
@@ -124,10 +151,18 @@ defmodule SceneServer.Movement.Scene do
       profile_tuple: profile_tuple,
       l0: l0,
       bounds: bounds,
+      base_travel: travel,
       travel: travel,
-      authority: travel,
-      streaming_radius: Map.get(raw, "collision_window_radius_tiles", 0),
+      authority:
+        if(streaming_radius > 0,
+          do: SceneServer.Movement.Authority.unbounded(),
+          else: travel
+        ),
+      streaming_radius: streaming_radius,
       neighbours: [],
+      neighbour_boxes: %{},
+      same_l0_neighbour_boxes: %{},
+      transfer_targets: [],
       probes: probes,
       spawn_min_y: min_y,
       combat_scope:
@@ -168,6 +203,10 @@ defmodule SceneServer.Movement.Scene do
       body_store: Keyword.get(opts, :body_store, {DataService.BodyStore, []}),
       clock: clock,
       config: config,
+      authority_version: 0,
+      neighbour_authority_versions: %{},
+      transfer_targets_versions: %{},
+      transfer_targets_gen: 0,
       updates: CollisionUpdates.new(Keyword.get(opts, :native, SceneServer.Native.VoximMovement)),
       initial_ref: initial_ref,
       initialized: false,
@@ -223,7 +262,15 @@ defmodule SceneServer.Movement.Scene do
         content_version: state.content_version,
         profile: state.config.profile,
         l0: state.config.l0,
-        authority: state.config.authority
+        base_travel: state.config.base_travel,
+        authority: state.config.authority,
+        authority_version: state.authority_version,
+        streaming_radius: state.config.streaming_radius,
+        neighbours: Enum.map(state.config.neighbours, & &1.scene_id),
+        neighbour_boxes: state.config.neighbour_boxes,
+        transfer_targets: state.config.transfer_targets,
+        transfer_targets_published:
+          state.transfer_targets_gen > 0 or map_size(state.transfer_targets_versions) > 0
       }}, state}
   end
 
@@ -388,40 +435,115 @@ defmodule SceneServer.Movement.Scene do
   end
 
   def handle_call({:connect_neighbour, peer, offset, endpoint}, _, state) do
+    alias SceneServer.Movement.Authority
     :ok = Replication.neighbour(state.replication, peer, offset, endpoint.scene_id)
-    # 相同 resident L0 内提前允许跨分区预测，authority 分界仍独立保留。
-    config =
+    peer_base = Map.get(endpoint, :base_travel, endpoint.authority)
+
+    # 相同 resident L0 内提前允许跨分区预测，authority 分界仍独立保留；
+    # 同步登记 same_l0_neighbour_boxes，供断连/回滚时从 base_travel + 剩余同 L0 邻盒无损重算 travel。
+    same_l0_neighbour_boxes =
       if endpoint.l0 == state.config.l0 do
-        {lo, hi} = state.config.travel
-        {other_lo, other_hi} = endpoint.authority
-
-        travel =
-          {List.to_tuple(for i <- 0..2, do: min(elem(lo, i), elem(other_lo, i))),
-           List.to_tuple(for i <- 0..2, do: max(elem(hi, i), elem(other_hi, i)))}
-
-        %{
-          state.config
-          | travel: travel,
-            neighbours: [
-              Map.take(endpoint, [:scene_id, :authority])
-              | Enum.reject(state.config.neighbours, &(&1.scene_id == endpoint.scene_id))
-            ]
-        }
+        Map.put(Map.get(state.config, :same_l0_neighbour_boxes, %{}), endpoint.scene_id, peer_base)
       else
-        state.config
+        Map.delete(Map.get(state.config, :same_l0_neighbour_boxes, %{}), endpoint.scene_id)
       end
 
-    config =
-      if config.streaming_radius > 0 do
-        {own, peer} =
-          SceneServer.Movement.Authority.partition(state.config.travel, endpoint.authority)
+    travel = recompute_travel(state.config.base_travel, same_l0_neighbour_boxes)
 
-        %{config | authority: own, neighbours: [%{scene_id: endpoint.scene_id, authority: peer}]}
+    peer_version = Map.get(endpoint, :authority_version, 0)
+    existing_version = Map.get(state.neighbour_authority_versions, endpoint.scene_id, -1)
+    existing_entry = Enum.find(state.config.neighbours, &(&1.scene_id == endpoint.scene_id))
+
+    # 若本条 connect_neighbour 携带的端点版本号落后于已同步的更高版本，保留已有权威域（只收紧不放宽），防旧端点覆盖新视图。
+    peer_base_authority =
+      if existing_entry != nil and peer_version < existing_version,
+        do: existing_entry.authority,
+        else: endpoint.authority
+
+    {neighbour_boxes, own_authority, peer_authority} =
+      if state.config.streaming_radius > 0 do
+        {boxes, own} =
+          Authority.with_neighbour(
+            state.config.base_travel,
+            state.config.neighbour_boxes,
+            endpoint.scene_id,
+            peer_base
+          )
+
+        peer_from_edge = Authority.derive(peer_base, [state.config.base_travel])
+        {boxes, own, Authority.intersect(peer_base_authority, peer_from_edge)}
       else
-        config
+        {Map.put(state.config.neighbour_boxes, endpoint.scene_id, peer_base),
+         state.config.authority, peer_base_authority}
       end
 
-    {:reply, :ok, %{state | config: config}}
+    neighbours =
+      if state.config.streaming_radius > 0 or endpoint.l0 == state.config.l0 do
+        [
+          %{scene_id: endpoint.scene_id, authority: peer_authority}
+          | Enum.reject(state.config.neighbours, &(&1.scene_id == endpoint.scene_id))
+        ]
+        |> Enum.sort_by(& &1.scene_id)
+      else
+        state.config.neighbours
+      end
+
+    config = %{
+      state.config
+      | travel: travel,
+        authority: own_authority,
+        neighbours: neighbours,
+        neighbour_boxes: neighbour_boxes,
+        same_l0_neighbour_boxes: same_l0_neighbour_boxes
+    }
+
+    versions =
+      Map.update(state.neighbour_authority_versions, endpoint.scene_id, peer_version, &max(&1, peer_version))
+
+    push_topology_config(state.characters, config)
+
+    {:reply, :ok,
+     %{
+       state
+       | config: config,
+         authority_version: state.authority_version + 1,
+         neighbour_authority_versions: versions
+     }}
+  end
+
+  def handle_call({:disconnect_neighbour, peer_scene_id}, _, state),
+    do: {:reply, :ok, do_disconnect_neighbour(state, peer_scene_id)}
+
+  def handle_call({:set_transfer_targets, targets, version}, _, state),
+    do: {:reply, :ok, do_set_transfer_targets(state, targets, version)}
+
+  def handle_call({:retire_transfer_bridge, fresh}, _, state) do
+    :ok = Replication.retire_bridge(state.replication, fresh)
+    :ok = Replication.flush(state.replication)
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:sync_neighbour_authority, scene_id, authority, version}, _, state) do
+    current_version = Map.get(state.neighbour_authority_versions, scene_id, -1)
+
+    if version != nil and version < current_version do
+      {:reply, :ok, state}
+    else
+      neighbours =
+        Enum.map(state.config.neighbours, fn
+          %{scene_id: ^scene_id} = entry -> %{entry | authority: authority}
+          entry -> entry
+        end)
+
+      versions =
+        if version != nil,
+          do: Map.put(state.neighbour_authority_versions, scene_id, version),
+          else: state.neighbour_authority_versions
+
+      config = %{state.config | neighbours: neighbours}
+      push_topology_config(state.characters, config)
+      {:reply, :ok, %{state | config: config, neighbour_authority_versions: versions}}
+    end
   end
 
   def handle_call({:prepare_transfer, identity, cut, gate}, _, state) do
@@ -504,8 +626,12 @@ defmodule SceneServer.Movement.Scene do
         gate: gate,
         player: player,
         monitor: Process.monitor(player),
+        source_scene_id: cut.identity.scene_id,
         observation: nil
       }
+
+      # 移交封口携带的大块碰撞 checkpoint 已导入并转交 Player，回收 Scene 旧堆二进制引用避免长驻。
+      :erlang.garbage_collect(self())
 
       {:reply, {:ok, player},
        %{state | characters: Map.put(state.characters, identity, character)}}
@@ -560,20 +686,39 @@ defmodule SceneServer.Movement.Scene do
         {:reply, {:error, :stale_transfer}, state}
 
       c ->
-        Replication.join(state.replication, identity, c.id, c.epoch, c.player, c.gate)
-        :ok = Replication.put_observer(state.replication, identity, c.gate, observer)
-        :ok = Player.activate(c.player, identity)
+        case activate_player_safe(c.player, identity) do
+          :ok ->
+            Replication.join(state.replication, identity, c.id, c.epoch, c.player, c.gate)
 
-        # Player 的异步 result 与本调用不同发送者，显式屏障保证首帧已安装。
-        result = Player.observe(c.player)
-        Replication.result(state.replication, result)
-        :ok = Replication.flush(state.replication)
-        {:reply, :ok, state}
+            :ok = Replication.put_observer(state.replication, identity, c.gate, observer)
+
+            # Player 的异步 result 与本调用不同发送者，显式屏障保证首帧已安装。
+            result = Player.observe(c.player)
+            Replication.result(state.replication, result)
+            :ok = Replication.flush(state.replication)
+            {:reply, :ok, state}
+
+          {:error, :stale_owner} ->
+            # 预备态已被更高 epoch 取代并自行正常退出：仅清理本成员，绝不击穿目标 Scene 与其他无关玩家。
+            next = drop_without_stop(state, identity, 2)
+            {:reply, {:error, :stale_owner}, next}
+
+          {:error, reason} ->
+            # 激活超时或异常时，预备 Player 可能仍在邮箱中排队并随后抢占 BodyStore 所有权；
+            # 必须在返回失败前同步彻底终止该预备 Player，杜绝迟到激活窃取持久身体所有权。
+            terminate_prepared_player_sync(state.players, c.player)
+            next = drop_without_stop(state, identity, 2)
+            {:reply, {:error, reason}, next}
+        end
     end
   end
 
-  def handle_call({:leave, identity, reason}, _, state),
-    do: {:reply, :ok, drop(state, identity, reason)}
+  def handle_call({:leave, identity, reason}, _, state) do
+    case drop_durable(state, identity, reason) do
+      {:ok, next} -> {:reply, :ok, next}
+      {:error, stop_reason, unchanged} -> {:reply, {:error, stop_reason}, unchanged}
+    end
+  end
 
   def handle_call({:join, identity, %{id: cid} = character, gate}, _, state) do
     # 显式出生点（NPC）不占 probe 名额；普通角色按空闲 probe 槽出生。
@@ -639,37 +784,50 @@ defmodule SceneServer.Movement.Scene do
           authority_ref:
             if(state.config.streaming_radius > 0,
               do: state.world_api.authority_ref(state.world_ref)
+            ),
+          food_receipt_ref:
+            if(Code.ensure_loaded?(state.world_api) and function_exported?(state.world_api, :authority_ref, 1),
+              do: state.world_api.authority_ref(state.world_ref)
             )
         ]
 
-        {:ok, player} = DynamicSupervisor.start_child(state.players, {Player, opts})
+        case DynamicSupervisor.start_child(state.players, {Player, opts}) do
+          {:ok, player} ->
+            character = %{
+              id: cid,
+              identity: identity,
+              epoch: identity.session_epoch,
+              kind: Keyword.fetch!(opts, :kind),
+              name: Keyword.fetch!(opts, :profile).name || "",
+              slot: slot,
+              gate: gate,
+              player: player,
+              monitor: Process.monitor(player),
+              observation: nil
+            }
 
-        character = %{
-          id: cid,
-          identity: identity,
-          epoch: identity.session_epoch,
-          kind: Keyword.fetch!(opts, :kind),
-          name: Keyword.fetch!(opts, :profile).name || "",
-          slot: slot,
-          gate: gate,
-          player: player,
-          monitor: Process.monitor(player),
-          observation: nil
-        }
+            Replication.join(state.replication, identity, cid, character.epoch, player, gate)
 
-        Replication.join(state.replication, identity, cid, character.epoch, player, gate)
+            state = %{
+              state
+              | characters: Map.put(state.characters, identity, character),
+                requests: Map.put(state.requests, request, identity)
+            }
 
-        state = %{
-          state
-          | characters: Map.put(state.characters, identity, character),
-            requests: Map.put(state.requests, request, identity)
-        }
+            if state.config.streaming_radius > 0 do
+              {:reply, {:ok, player}, %{state | requests: Map.delete(state.requests, request)}}
+            else
+              {:reply, {:ok, player},
+               if(state.initialized, do: request_snapshot(state, request), else: state)}
+            end
 
-        if state.config.streaming_radius > 0 do
-          {:reply, {:ok, player}, %{state | requests: Map.delete(state.requests, request)}}
-        else
-          {:reply, {:ok, player},
-           if(state.initialized, do: request_snapshot(state, request), else: state)}
+          {:error, :stale_owner} ->
+            close_sink(state, gate, identity, 2)
+            {:reply, {:error, :stale_owner}, state}
+
+          {:error, reason} ->
+            close_sink(state, gate, identity, 11)
+            {:reply, {:error, reason}, state}
         end
     end
   end
@@ -748,8 +906,118 @@ defmodule SceneServer.Movement.Scene do
   end
 
   @impl true
-  def handle_cast({:leave, identity, reason}, state),
-    do: {:noreply, drop(state, identity, reason)}
+  def handle_cast({:leave, identity, reason}, state) do
+    # 异步 leave 同样必须确认 Player.stop 完成身体落盘再移除成员；
+    # 若 Player.stop 超时（如慢 body_detach），保留成员待后续 leave 或 Player :DOWN 确认，绝不提前摘除导致丢身体数据。
+    case drop_durable(state, identity, reason) do
+      {:ok, next} -> {:noreply, next}
+      {:error, _stop_reason, unchanged} -> {:noreply, unchanged}
+    end
+  end
+
+  def handle_cast({:retire_transfer_bridge, fresh}, state) do
+    :ok = Replication.retire_bridge(state.replication, fresh)
+    :ok = Replication.flush(state.replication)
+    {:noreply, state}
+  end
+
+  def handle_cast({:disconnect_neighbour, peer_scene_id}, state),
+    do: {:noreply, do_disconnect_neighbour(state, peer_scene_id)}
+
+  def handle_cast({:set_transfer_targets, targets, version}, state),
+    do: {:noreply, do_set_transfer_targets(state, targets, version)}
+
+  defp do_set_transfer_targets(state, targets, version) do
+    cond do
+      is_integer(version) ->
+        if version < state.transfer_targets_gen do
+          state
+        else
+          config = %{state.config | transfer_targets: Enum.sort_by(targets, & &1.scene_id)}
+          push_topology_config(state.characters, config)
+          %{state | config: config, transfer_targets_gen: version}
+        end
+
+      true ->
+        stale? =
+          cond do
+            state.transfer_targets_gen > 0 ->
+              true
+
+            map_size(state.transfer_targets_versions) == 0 ->
+              false
+
+            not is_map(version) ->
+              true
+
+            true ->
+              Enum.any?(state.transfer_targets_versions, fn {id, v} ->
+                Map.get(version, id, -1) < v
+              end)
+          end
+
+        if stale? do
+          state
+        else
+          config = %{state.config | transfer_targets: Enum.sort_by(targets, & &1.scene_id)}
+
+          versions =
+            if is_map(version),
+              do: Map.merge(state.transfer_targets_versions, version, fn _k, a, b -> max(a, b) end),
+              else: state.transfer_targets_versions
+
+          push_topology_config(state.characters, config)
+          %{state | config: config, transfer_targets_versions: versions}
+        end
+    end
+  end
+
+  defp recompute_travel(base_travel, same_l0_boxes) do
+    Enum.reduce(same_l0_boxes, base_travel, fn {_id, {other_lo, other_hi}}, {lo, hi} ->
+      {List.to_tuple(for i <- 0..2, do: min(elem(lo, i), elem(other_lo, i))),
+       List.to_tuple(for i <- 0..2, do: max(elem(hi, i), elem(other_hi, i)))}
+    end)
+  end
+
+  defp do_disconnect_neighbour(state, peer_scene_id) do
+    alias SceneServer.Movement.Authority
+    :ok = Replication.remove_neighbour(state.replication, peer_scene_id)
+
+    {neighbour_boxes, own_authority} =
+      if state.config.streaming_radius > 0 do
+        Authority.without_neighbour(
+          state.config.base_travel,
+          state.config.neighbour_boxes,
+          peer_scene_id
+        )
+      else
+        {Map.delete(state.config.neighbour_boxes, peer_scene_id), state.config.authority}
+      end
+
+    same_l0_neighbour_boxes =
+      Map.delete(Map.get(state.config, :same_l0_neighbour_boxes, %{}), peer_scene_id)
+
+    travel = recompute_travel(state.config.base_travel, same_l0_neighbour_boxes)
+    neighbours = Enum.reject(state.config.neighbours, &(&1.scene_id == peer_scene_id))
+
+    config = %{
+      state.config
+      | travel: travel,
+        authority: own_authority,
+        neighbours: neighbours,
+        neighbour_boxes: neighbour_boxes,
+        same_l0_neighbour_boxes: same_l0_neighbour_boxes
+    }
+
+    push_topology_config(state.characters, config)
+
+    %{
+      state
+      | config: config,
+        authority_version: state.authority_version + 1,
+        neighbour_authority_versions: Map.delete(state.neighbour_authority_versions, peer_scene_id)
+    }
+  end
 
   @impl true
   def handle_info({:timeout, timer, :dialogue_expire}, %{dialogue_timer: {timer, _}} = state) do
@@ -788,7 +1056,13 @@ defmodule SceneServer.Movement.Scene do
         %{initial_ref: ref, initialized: false} = state
       ) do
     received = now(state)
-    updates = CollisionUpdates.initialize(state.updates, snapshot)
+
+    updates =
+      if state.config.streaming_radius > 0 do
+        CollisionUpdates.initialize_stream_seed(state.updates, snapshot)
+      else
+        CollisionUpdates.initialize(state.updates, snapshot)
+      end
 
     state = %{
       state
@@ -1065,38 +1339,90 @@ defmodule SceneServer.Movement.Scene do
     }
   end
 
+  defp activate_player_safe(player, identity) do
+    Player.activate(player, identity)
+  catch
+    :exit, reason -> {:error, {:activate_exit, reason}}
+  end
+
+  defp terminate_prepared_player_sync(_players_sup, player) when is_pid(player) do
+    if Process.alive?(player) do
+      # 预备态 Player 尚未进入活跃模拟，超时失败时无需再排队等待 5s 优雅停机以免阻塞全区 tick；
+      # 直接终止进程并以短屏障等待 :DOWN，保证返回错误后不再迟到抢占 BodyStore 所有权。
+      mon = Process.monitor(player)
+      Process.exit(player, :kill)
+
+      receive do
+        {:DOWN, ^mon, :process, ^player, _} -> :ok
+      after
+        200 ->
+          Process.demonitor(mon, [:flush])
+          :ok
+      end
+    else
+      :ok
+    end
+  end
+
+  defp drop_durable(state, identity, reason) do
+    case Map.get(state.characters, identity) do
+      nil ->
+        {:ok, state}
+
+      c ->
+        # 必须先确认 Player.stop 完成身体落盘停机，再移除成员并返回 :ok；
+        # 若 Player.stop 超时（例如 body_detach 阻塞），保留成员并返回错误，避免上层误认已落盘而丢身体数据。
+        case Player.stop(c.player) do
+          :ok ->
+            {:ok, finish_drop(state, identity, c, reason)}
+
+          {:error, stop_reason} ->
+            {:error, stop_reason, state}
+        end
+    end
+  end
+
   defp drop(state, identity, reason) do
-    case Map.pop(state.characters, identity) do
-      {nil, _} ->
+    case Map.get(state.characters, identity) do
+      nil ->
         state
 
-      {c, characters} ->
-        runtime_event(state, :session_end, %{
-          session_epoch: identity.session_epoch,
-          entity_id: c.id,
-          entity_epoch: c.epoch,
-          reason: reason,
-          content_version: state.content_version
-        })
-
-        Process.demonitor(c.monitor, [:flush])
-
-        # 先通知会话 owner，再停止 Player；否则 owner 的 DOWN 会抢先丢失正式关闭原因。
-        close_sink(state, c.gate, identity, reason)
-        :ok = Player.stop(c.player)
-        Replication.leave(state.replication, identity, c.id, c.epoch, state.tick)
-        {trade, trade_updates} = Trade.leave(state.trade, identity)
-
-        next = %{
-          state
-          | characters: characters,
-            dialogue: Dialogue.leave(state.dialogue, identity),
-            trade: trade
-        }
-
-        push_trade_updates(next, trade_updates)
-        schedule_trade(next)
+      c ->
+        _ = Player.stop(c.player)
+        finish_drop(state, identity, c, reason)
     end
+  end
+
+  defp drop_without_stop(state, identity, reason) do
+    case Map.get(state.characters, identity) do
+      nil -> state
+      c -> finish_drop(state, identity, c, reason)
+    end
+  end
+
+  defp finish_drop(state, identity, c, reason) do
+    runtime_event(state, :session_end, %{
+      session_epoch: identity.session_epoch,
+      entity_id: c.id,
+      entity_epoch: c.epoch,
+      reason: reason,
+      content_version: state.content_version
+    })
+
+    Process.demonitor(c.monitor, [:flush])
+    close_sink(state, c.gate, identity, reason)
+    Replication.leave(state.replication, identity, c.id, c.epoch, state.tick)
+    {trade, trade_updates} = Trade.leave(state.trade, identity)
+
+    next = %{
+      state
+      | characters: Map.delete(state.characters, identity),
+        dialogue: Dialogue.leave(state.dialogue, identity),
+        trade: trade
+    }
+
+    push_trade_updates(next, trade_updates)
+    schedule_trade(next)
   end
 
   defp dialogue_roster(state) do
@@ -1214,6 +1540,18 @@ defmodule SceneServer.Movement.Scene do
           },
           facts
         )
+      )
+    end)
+  end
+
+  defp push_topology_config(characters, config) do
+    Enum.each(characters, fn {_identity, character} ->
+      Player.update_topology_config(
+        character.player,
+        config.authority,
+        config.neighbours,
+        config.travel,
+        Map.get(config, :transfer_targets, [])
       )
     end)
   end

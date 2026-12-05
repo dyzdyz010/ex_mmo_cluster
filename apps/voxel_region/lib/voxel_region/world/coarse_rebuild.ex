@@ -9,7 +9,7 @@ defmodule VoxelRegion.World.CoarseRebuild do
   alias VoxelRegion.{Attachments, Thermal}
   alias VoxelRegion.World.{AttachmentOps, Canonical, Edits, Log, PageCut, Pages, Payloads}
 
-  @metadata [:seq, :cv, :refined, :instances, :macro_owners, :macro_owner_regions, :macro_owner_cells, :attachments, :attachment_regions,
+  @metadata [:seq, :cv, :refined, :instances, :macro_owners, :macro_owner_regions, :macro_region_owners, :macro_owner_cells, :attachments, :attachment_regions, :attachment_region_aids,
     :attachment_serial, :attachment_owners, :liquid_units, :liquid_regions, :liquid_active,
     :damage, :epochs, :material_balances, :caster_energy, :anima, :anima_ledger, :material_supplies, :trade_receipts,
     :craft_ledger, :food_ledger, :food_receipts, :placed_by, :protection,
@@ -111,8 +111,11 @@ defmodule VoxelRegion.World.CoarseRebuild do
     # 丢弃的 structure 片段也要写（写成空），否则页表里的旧片段会在装页时复活。
     state = Enum.reduce(Map.keys(state.structure_pages), state, &Pages.mark(&2, {:fragment, :structure, &1}))
     state = %{state | structure_pages: %{}}
+    coarse_decoded = for {level, _} = key <- Map.keys(state.decoded), level > 0, do: key
+    state = VoxelRegion.World.DecodedCache.drop(state, coarse_decoded)
+
     %{state | overlay: l0(state.overlay), overlay_regions: l0(state.overlay_regions),
-      region_bases: l0(state.region_bases), decoded: l0(state.decoded),
+      region_bases: l0(state.region_bases),
       snapshots: MapSet.filter(state.snapshots, fn {level, _} -> level == 0 end),
       served_headers: l0(state.served_headers), structure: %{}}
   end

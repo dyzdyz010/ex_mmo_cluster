@@ -258,4 +258,138 @@ defmodule SceneServer.Movement.P0BodyLifecycleTest do
     assert Player.body_snapshot(returned) == saved
     assert :ok = Player.stop(returned)
   end
+
+  test "吸收进食收据并持久化游标后向 authority_ref 回执退休，墓碑 delta 不报错也不重复回执", ctx do
+    cid = ctx.cid
+
+    snapshot =
+      Map.put(ctx.snapshot, :food_receipts, %{
+        cid => %{9 => %{protein_g: 0.0, energy_j: 1000.0}}
+      })
+
+    {player, _} = open(Map.put(ctx, :authority_ref, self()), 1, snapshot)
+    assert_receive {:food_receipt_ack, ^cid, 9}
+
+    stopping = Task.async(fn -> Player.stop(player) end)
+    assert_receive {:body_detach, ^cid, ^player, fence}
+    send(player, {:body_detached, fence})
+    assert :ok = Task.await(stopping)
+
+    # 重入若遇到仅含 nil 墓碑的快照，Player 不应崩溃也不应重复发送 ack
+    tombstone_snapshot = Map.put(ctx.snapshot, :food_receipts, %{cid => %{9 => nil}})
+    {player2, _} = open(Map.put(ctx, :authority_ref, self()), 2, tombstone_snapshot)
+    _ = Player.body_snapshot(player2)
+    refute_receive {:food_receipt_ack, ^cid, _}, 50
+
+    stopping2 = Task.async(fn -> Player.stop(player2) end)
+    assert_receive {:body_detach, ^cid, ^player2, fence2}
+    send(player2, {:body_detached, fence2})
+    assert :ok = Task.await(stopping2)
+  end
+
+  test "移交 :prepared 预备态不提前回执 food_receipts；激活持久化游标后才回执，未激活取消不丢食物", ctx do
+    cid = ctx.cid
+    {source, id1} = open(Map.put(ctx, :authority_ref, self()), 1, ctx.snapshot)
+
+    # 模拟源 Player 进入 :requested 状态后正常 seal 导出移交 cut
+    :sys.replace_state(source, fn s ->
+      %{s | transfer: :requested, origin: 0, slots: SceneServer.Movement.InputSlots.new(id1, 0)}
+    end)
+
+    sealing = Task.async(fn -> Player.seal(source, id1) end)
+    assert_receive {:body_detach, ^cid, ^source, fence}
+    send(source, {:body_detached, fence})
+    assert {:ok, cut} = Task.await(sealing)
+
+    # 目标 Player 以 :prepared 态导入带进食收据的 tail delta（此时 body_owned == false）
+    id2 = %Session.Identity{session_epoch: 2, scene_id: 1, scene_epoch: 1}
+    updates = CollisionUpdates.new(SceneServer.Native.VoximMovement) |> CollisionUpdates.initialize(ctx.snapshot)
+    now = System.monotonic_time(:microsecond)
+
+    food_delta = %Voxel.CanonicalDelta{
+      transaction_seq: 1,
+      transaction: %{
+        seq: 1,
+        entries: [],
+        coarse: [],
+        food_receipts: %{cid => %{1 => %{protein_g: 2.0, energy_j: 500.0}}}
+      },
+      chunks: []
+    }
+
+    target_opts = [
+      id: cid,
+      epoch: 2,
+      kind: 0,
+      scene: self(),
+      gate: self(),
+      replication: ctx.replication,
+      identity: id2,
+      config: ctx.config,
+      probe: {4.0, 10.0, 4.0},
+      updates: updates,
+      content_version: ctx.snapshot.content_version,
+      authority_ref: self(),
+      scene_id: 1,
+      scene_epoch: 1,
+      sink: MmoContracts.Session.Outbound,
+      clock: {SceneServer.Movement.Clock, nil},
+      time_origin: MmoContracts.ServerTime.server_us(),
+      time_mono_origin: now,
+      mono_origin: now,
+      import: cut,
+      tick: 0,
+      tail: [food_delta]
+    ]
+
+    prepared = start_supervised!({Player, target_opts}, id: :prepared_food_abort)
+    # 推一拍 timeline 让 :prepared 态在内存消费 tail 里的进食收据
+    send(prepared, {:timeline, 1, 1, 1, [], []})
+    assert Player.body_snapshot(prepared).food_cursors == %{731 => 1}
+
+    # 关键不变量：未激活（body_owned == false）时绝不能向 World 发 ack！
+    refute_receive {:food_receipt_ack, ^cid, _}, 50
+
+    # 模拟 Ready 超时取消移交：直接停掉预备 Player，DB 中 cursor 仍为空、World 未收到 ack
+    assert :ok = Player.stop(prepared)
+    refute_receive {:food_receipt_ack, ^cid, _}, 50
+
+    # 再开一个预备 Player，在 :prepared 态消费收据（仍不 ack），正式 activate 持久化后立即补发 {:food_receipt_ack, cid, 1}
+    id3 = %Session.Identity{session_epoch: 3, scene_id: 1, scene_epoch: 1}
+    prepared2 = start_supervised!({Player, Keyword.put(target_opts, :identity, id3) |> Keyword.put(:epoch, 3)}, id: :prepared_food_activate)
+    send(prepared2, {:timeline, 1, 1, 1, [], []})
+    assert Player.body_snapshot(prepared2).food_cursors == %{731 => 1}
+    refute_receive {:food_receipt_ack, ^cid, _}, 50
+
+    assert :ok = Player.activate(prepared2, id3)
+    assert_receive {:food_receipt_ack, ^cid, 1}, 200
+
+    stopping = Task.async(fn -> Player.stop(prepared2) end)
+    assert_receive {:body_detach, ^cid, ^prepared2, fence2}
+    send(prepared2, {:body_detached, fence2})
+    assert :ok = Task.await(stopping)
+    assert :ok = Player.stop(source)
+  end
+
+  test "跨 Scene 顶号重连遭遇延迟 body_detach 时，旧 Player 落盘收到 :stale_owner 优雅停机不击穿调用方", ctx do
+    cid = ctx.cid
+    {old_player, _} = open(Map.put(ctx, :authority_ref, self()), 1, ctx.snapshot)
+
+    # 旧 Player 开始停机并卡在 body_detach 围栏；此时新 Scene 抢先以更高 session_epoch=2 完成 BodyStore.claim
+    stopping = Task.async(fn -> Player.stop(old_player) end)
+    assert_receive {:body_detach, ^cid, ^old_player, fence}
+
+    {new_player, _} = open(Map.put(ctx, :authority_ref, self()), 2, ctx.snapshot)
+    assert Player.running?(new_player)
+
+    # 放行旧 Player 的延迟 body_detach：persist_body 命中 {:error, :stale_owner} 必须优雅退让、Player.stop 返回 :ok
+    send(old_player, {:body_detached, fence})
+    assert :ok = Task.await(stopping)
+    refute Player.running?(old_player)
+
+    stopping_new = Task.async(fn -> Player.stop(new_player) end)
+    assert_receive {:body_detach, ^cid, ^new_player, fence2}
+    send(new_player, {:body_detached, fence2})
+    assert :ok = Task.await(stopping_new)
+  end
 end

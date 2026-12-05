@@ -139,7 +139,7 @@ defmodule VoxelRegion.CollisionSourceTest do
                 Payload.local(coord, {trunc(ox) + x, trunc(oy) + y, trunc(oz) + z})
               )
 
-            <<if(Catalog.blocks_movement?(material), do: 1, else: 0)>>
+            <<Catalog.cell_code(material)>>
           end
 
         assert chunk.cells == expected

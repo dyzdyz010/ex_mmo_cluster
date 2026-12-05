@@ -739,8 +739,8 @@ defmodule VoxelRegion.PhaseWorldTest do
     assert seq==frozen.seq-1
     assert_receive {:canonical_delta,%{transaction_seq: seq,chunks: [chunk]}}
     assert seq==frozen.seq and chunk.n==128
-    # x=63 => chunk-local15, y=1; exact .25m => two occupied micro layers.
-    assert :binary.at(chunk.cells,120+128*(9+128*16))==1
+    # x=63 => chunk-local15, y=1; exact .25m => two occupied Ice (surface_class = 2) micro layers.
+    assert :binary.at(chunk.cells,120+128*(9+128*16))==2
     assert :binary.at(chunk.cells,120+128*(10+128*16))==0
     assert :ok=World.compact(c.w)
     stop_supervised!(World)
