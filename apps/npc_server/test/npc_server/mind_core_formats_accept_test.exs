@@ -1669,5 +1669,118 @@ defmodule NpcServer.MindCoreFormatsAcceptTest do
 
       assert has_code?(closed_for, :for_concern_closed)
     end
+
+    test "SLEEP-WIN-1: 白天无窗/无 not_before 的跨夜 sleep_until（>12h）被 Accept 信任边界显式拒绝；带晚间窗口、夜间入睡与短午休均放行" do
+      store = Store.new(experiences: G0.experiences())
+
+      sleep_tomorrow_0600 = %{
+        "what" => "Sleep until tomorrow morning",
+        "why" => "night rest",
+        "how" => %{"sleep_until" => %{"day" => "tomorrow", "time" => "06:00"}},
+        "bindings" => [],
+        "window" => nil,
+        "not_before" => nil,
+        "parent" => nil,
+        "after" => []
+      }
+
+      morning_0644 = %{day: 963, minute: 6 * 60 + 44}
+      afternoon_1406 = %{day: 963, minute: 14 * 60 + 6}
+      evening_2030 = %{day: 963, minute: 20 * 60 + 30}
+
+      # 1) 清晨 06:44（23h16m）与午后 14:06（15h54m）无 window / not_before 排次日 06:00 睡眠 → 拒绝
+      assert {:error, e_morn} =
+               Accept.accept(
+                 store,
+                 :outer,
+                 "add_plan_item",
+                 sleep_tomorrow_0600,
+                 morning_0644,
+                 @full_profile
+               )
+
+      assert has_code?(e_morn, :sleep_duration_too_long)
+
+      assert {:error, e_aft} =
+               Accept.accept(
+                 store,
+                 :outer,
+                 "add_plan_item",
+                 sleep_tomorrow_0600,
+                 afternoon_1406,
+                 @full_profile
+               )
+
+      assert has_code?(e_aft, :sleep_duration_too_long)
+
+      # 2) 醒来时刻早于或等于最早起睡时刻 → 拒绝
+      assert {:error, e_past} =
+               Accept.accept(
+                 store,
+                 :outer,
+                 "add_plan_item",
+                 %{
+                   sleep_tomorrow_0600
+                   | "how" => %{"sleep_until" => %{"day" => "today", "time" => "06:00"}}
+                 },
+                 morning_0644,
+                 @full_profile
+               )
+
+      assert has_code?(e_past, :sleep_until_before_start)
+
+      # 3) 清晨提前规划今晚睡眠且带晚间 window（20:00..23:59 → 10h <= 12h）→ 放行
+      assert {:ok, _s1, _} =
+               Accept.accept(
+                 store,
+                 :outer,
+                 "add_plan_item",
+                 %{
+                   sleep_tomorrow_0600
+                   | "window" => %{"day" => "today", "from" => "20:00", "to" => "23:59"}
+                 },
+                 morning_0644,
+                 @full_profile
+               )
+
+      # 4) 清晨提前规划今晚睡眠且带 not_before（20:30 → 9.5h <= 12h）→ 放行
+      assert {:ok, _s2, _} =
+               Accept.accept(
+                 store,
+                 :outer,
+                 "add_plan_item",
+                 %{
+                   sleep_tomorrow_0600
+                   | "not_before" => %{"day" => "today", "time" => "20:30"}
+                 },
+                 morning_0644,
+                 @full_profile
+               )
+
+      # 5) 夜间 20:30 立即排无窗睡眠（9.5h <= 12h）→ 放行
+      assert {:ok, _s3, _} =
+               Accept.accept(
+                 store,
+                 :outer,
+                 "add_plan_item",
+                 sleep_tomorrow_0600,
+                 evening_2030,
+                 @full_profile
+               )
+
+      # 6) 白天短午休（14:06 → 15:30，84m <= 12h）→ 放行
+      assert {:ok, _s4, _} =
+               Accept.accept(
+                 store,
+                 :outer,
+                 "add_plan_item",
+                 %{
+                   sleep_tomorrow_0600
+                   | "how" => %{"sleep_until" => %{"day" => "today", "time" => "15:30"}}
+                 },
+                 afternoon_1406,
+                 @full_profile
+               )
+    end
   end
 end

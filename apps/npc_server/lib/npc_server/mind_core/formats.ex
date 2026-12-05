@@ -890,7 +890,7 @@ defmodule NpcServer.MindCore.Formats do
                 "time" => hhmm_schema()
               }),
               "description",
-              "Rest/sleep overnight until the given wake time (e.g. tomorrow 06:00)."
+              "Rest/sleep until the given wake time (e.g. tomorrow 06:00). If planned more than 12 game hours before wake time, attach an evening window (e.g. 20:00-23:59) or not_before."
             )
         })
       ]

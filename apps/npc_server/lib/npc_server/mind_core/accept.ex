@@ -21,6 +21,9 @@ defmodule NpcServer.MindCore.Accept do
   @reserved_exp_names ["one_time_command"]
   @not_done_terminal [:closed, :failed, :upstream_failed, :expired]
   @max_say_chars 512
+  # 单次 sleep_until 从最早可起睡时刻（max(now, window.from | not_before)）至醒来时刻的最大游戏时长（12 游戏小时）：
+  # 防止白天无窗提前排入次日清晨睡眠而在上午/午后直接触发 16–23 小时跨日沉睡。
+  @max_sleep_span_minutes 12 * 60
 
   # 经验模板 U-13 禁止硬编码字面量的语义类型（由 Abilities.spatial_sems/0 与领域固定集合规则派生）。
   @u13_non_spatial_sems [:tool, :held_material, :recipe_product, :material, :prefab, :spell]
@@ -370,6 +373,7 @@ defmodule NpcServer.MindCore.Accept do
 
     {parsed_how, how_errs} = parse_and_check_how(store, raw_how, now, profile)
     errs = errs ++ how_errs
+    errs = errs ++ check_sleep_schedule(parsed_how, parsed_window, parsed_nb, now)
 
     {normalized_bindings, binding_errs} =
       cond do
@@ -998,6 +1002,44 @@ defmodule NpcServer.MindCore.Accept do
   end
 
   defp parse_and_check_how(_store, _other, _now, _profile), do: {nil, [:invalid_how]}
+
+  # 信任边界防呆（SLEEP-WIN-1）：sleep_until 醒来时刻必须晚于最早起睡时刻，且跨度不超过 12 游戏小时；
+  # 若白天提前规划当晚睡眠，须附带晚间 window 或 not_before，避免作为无窗 todo 在上午/午后立即入睡。
+  defp check_sleep_schedule(%{sleep_until: target}, parsed_window, parsed_nb, now) do
+    now_min = Store.to_game_minute(now)
+    target_min = Store.to_game_minute(target)
+
+    earliest_start =
+      cond do
+        parsed_window != nil ->
+          {win_from, _} = Store.window_bounds(parsed_window)
+          max(now_min, win_from)
+
+        parsed_nb != nil ->
+          max(now_min, Store.to_game_minute(parsed_nb))
+
+        true ->
+          now_min
+      end
+
+    span = target_min - earliest_start
+
+    cond do
+      span <= 0 ->
+        [{:sleep_until_before_start, "sleep_until wake time must be after start time"}]
+
+      span > @max_sleep_span_minutes ->
+        [
+          {:sleep_duration_too_long,
+           "sleep_until starts more than 12 game hours before wake time; attach an evening window (e.g. 20:00-23:59) or not_before"}
+        ]
+
+      true ->
+        []
+    end
+  end
+
+  defp check_sleep_schedule(_parsed_how, _parsed_window, _parsed_nb, _now), do: []
 
   # P1-1 修复：直接原子作为 how 时，所有必填槽必须要么可由 Candidates 列举，要么可经 BINDING_VALUE 直接绑定。
   defp direct_atom_bindable?(store, atom_name, profile) do
