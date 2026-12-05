@@ -18,7 +18,8 @@ authoritative overlay log, accounts/characters and NPC memories.
 | `hindsight/build-image.sh <version>` | 构建 `voxim-hindsight:<version>`（见“Hindsight”） |
 | `hindsight/Dockerfile` | 生产 Hindsight 镜像：0.10.3 slim（digest 钉死）+ 钉版本的 ONNX / flashrank 依赖 + 烘入的两个模型 + M-3c 配置 |
 | `hindsight/ort-bound/sitecustomize.py` | ORT 线程补丁（移植上游 b18f425，有退出条件） |
-| `npc/qinglan/residents.json`、`npc/qinglan/register.exs` | 青岚首批 3 位 NPC 的登记包（见“青岚 NPC 登记包”） |
+| `npc/qinglan/residents_mind_core.json`、`npc/qinglan/register_mind_core.exs` | 青岚首批 3 位 MindCore NPC 登记包（现行目标，见“青岚 NPC 登记包”） |
+| `npc/qinglan/residents.json`、`npc/qinglan/register.exs` | 青岚首批 3 位 NPC 登记包（2026-11-20 遗留 `brain: "npc"` 格式） |
 
 ## Domains
 
@@ -307,12 +308,19 @@ ORT 会话应有嵌入的 `model.onnx` 与 flashrank 的 `flashrank-MiniLM-L-12-
 
 ## 青岚 NPC 登记包
 
-`npc/qinglan/` 是青岚首批 3 位常驻 NPC 的登记包：
+`npc/qinglan/` 包含青岚首批 3 位常驻 NPC（石砚、柳莺、林眺）的登记包：
 
-- `residents.json` 是数据：Scene 1；三人各自的注册名、出生点、`who` 与人格卡；三人共用的 `tools` 与活动表。
-  三人能力相同、只是倾向不同（用户 2026-11-20 定），差别只来自人格卡，各人倾向直接看文件里的卡。
-- `register.exs` 经 release `rpc` 逐人调 `NpcServer.Registry.put/2` 登记，并把建造活动用的定义以该活动的 `place_name` 发布一次。
-  发布次序、理由、幂等与重跑语义只写在它的头注释里。
+- **现行 MindCore 登记包（推荐，2026-12-04）**：
+  - `residents_mind_core.json`：Scene 1 西门地台（复用 E8 核定出生点与地标坐标），以 `brain: "mind_core"` 登记三人共用的 `tools` / `groups` / `skills` / `designs`（石阶 `324e53ee…`）与 `known`，以及各人的 `who` / `persona` / `roles` / 初始 `concerns`；
+  - `register_mind_core.exs`：经 release `rpc` 逐人调 `NpcServer.Registry.put/2`（`brain: "mind_core"`）并幂等发布 `designs` 中的预制体定义，输出 `npc_qinglan_mind_core_register` / `npc_qinglan_mind_core_publish` 审计行：
+    ```sh
+    bin/voxim_server rpc 'Code.eval_string(File.read!("/srv/voxim/npc/qinglan/register_mind_core.exs"), residents_file: "/srv/voxim/npc/qinglan/residents_mind_core.json")'
+    ```
+- **遗留 `brain: "npc"` 登记包（2026-11-20，仅保留兼容参照）**：
+  - `residents.json` 是数据：Scene 1；三人各自的注册名、出生点、`who` 与人格卡；三人共用的 `tools` 与活动表。
+    三人能力相同、只是倾向不同（用户 2026-11-20 定），差别只来自人格卡，各人倾向直接看文件里的卡。
+  - `register.exs` 经 release `rpc` 逐人调 `NpcServer.Registry.put/2` 登记，并把建造活动用的定义以该活动的 `place_name` 发布一次。
+    发布次序、理由、幂等与重跑语义只写在它的头注释里。
 
 参数各键的含义以 [`NpcServer.Registry`](../apps/npc_server/lib/npc_server/registry.ex) 的 moduledoc 为准（人格卡词表见
 [`NpcServer.Persona`](../apps/npc_server/lib/npc_server/persona.ex)），这里不复述。
