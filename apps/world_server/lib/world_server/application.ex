@@ -14,6 +14,7 @@ defmodule WorldServer.Application do
 
     children = [
       {WorldServer.Session, name: WorldServer.Session},
+      {WorldServer.Party, name: WorldServer.Party},
       {WorldServer.Economy.Reconciler, name: WorldServer.Economy.Reconciler},
       {WorldServer.Market.Maintainer, name: WorldServer.Market.Maintainer}
       | children
