@@ -1,4 +1,4 @@
-defmodule VoxelRegion.PrefabDraftTest do
+defmodule VoxelRegion.PrefabDraftMicroTest do
   @moduledoc """
   只测试：Prefab.Draft 的 micro_fill / micro_walls 原子操作、material=0 清除、上限守卫与 Prefab.compile 编码往返。
   """

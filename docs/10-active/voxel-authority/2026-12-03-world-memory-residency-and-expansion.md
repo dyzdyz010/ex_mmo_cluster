@@ -126,3 +126,75 @@ flowchart LR
 2. **跨重启墙钟回拨下的灵炁瞬时值表示差异（#17）**：`AnimaField` 契约明确规定跨重启墙钟回拨时 `Δt = max(now_us - at_us, 0)` 且归一化删除已吸附记录时将 `rest - A₀` 兑现进 `field_background_j`。若进程在灵炁记录被归一化清理后发生跨重启墙钟回拨，已清理格按静息值求值（例如 `2000 J`），而未清理的退休页记录按旧地标求值（例如 `190 J`），虽每条记录的账目闭合式仍成立，但两者在回拨瞬间存在瞬时值差异。引入跨 `ServerTime` 持久化单调时钟下限属于跨子系统基础设施议题，不在本次内存驻留修复范围内，留作后续独立决策。
 3. **Scene 节点永久失联下的 CP 锁出策略**：为防止网络分区脑裂丢弃未落盘 `Body` 状态，`WorldServer.Session` 在 `:noconnection` 下保留 `characters` / `draining` 并在 `:nodeup` 重连后自动回收。若某个 Scene 节点硬件永久损毁且永不以同名重启，该节点上曾活跃的角色会持续拒绝重新登录直到 World 重启；后续运维化应增加显式、带审计日志的 `WorldServer.Session.release_node/2` 运维指令或与 `BodyStore` epoch fence 联动的有界租约。
 4. **软态跨区 AOI 呈现边界**：`Replication` 明确按软态视野呈现定位（非权威真值），单跳切点桥覆盖正常移交间隙；在极端多跳（3+ Scene）且跨链路消息严重滞留交错的罕见时序下，观察者视野允许短时闪现并在后续 tick 自然收敛，不再为软态呈现层维护复杂多跳异步围栏。
+
+### 4.3 回归修复：退页无工作集窗口导致信标传送反复冷装（2026-12-05）
+
+- **现象**：`voxim-server:20261205-qinglan`（本稿 S2 解除阻退后首次真正退页）同一打包客户端、同一夹具（4600m / 1.8 CPU）青岚驿 → 如园信标传送：
+  请求 → 读条开始 13.1 / 13.4 s（20261204 为 0 s），请求 → 出发 33.5 / 33.7 s（6.86 s），出发 → 落点 49.8 / 50.8 s（17.2 s），客户端加载 60 s 超时后重载。
+  证据：`Voxim/Saved/Playtest/release-20261204-qinglan-r2/smoke-20261205/{s1,s2}/server.log`。
+- **根因**：`Residency.maintain_now/1` 在最后需求释放的下一次维护即退休页。信标一次传送分三段读同一棵如园实例树（约 1900 行 / 24 MB）：
+  `prepare_beacon` 冷装 13.4 s → 0.5 s 后 `voxel_page_retire pages=151` → 读条结束 `commit_beacon` 再冷装 13.5 s → 0.5 s 后再退 151 页 → 目的地窗口再装 18.7 s。
+  20261204 及更早镜像因 `natural_activity_unregistered` 全局阻退，世界全量常驻，从未暴露。正常走动中同一 270 / 141 页集合 2 s 内反复退装亦同因。
+- **决策与依据**：采用 Denning 工作集模型（P. J. Denning, “The Working Set Model for Program Behavior”, CACM 11(5), 1968：保留最近 τ 内被引用的页以防抖动），
+  与 Caffeine `expireAfterAccess` 同类的按空闲时长淘汰。`Residency` 只在页**连续无需求满 τ**（`residency_idle_s`，默认 30 s，大于信标读条 6.86 s 与提交到窗口登记的空档）后退休；
+  需求来源与闭包不变，τ 只推迟退休；最早到期时刻由 World 时钟定时器唤醒维护，安静世界也按时收回内存；显式 `maintain_residency/1` 不等窗口。
+  内存上界从 O(当前需求) 变为 O(最近 τ 内的需求)，仍满足“常驻 O(活跃区域) + 有界缓存”。
+- **信标核心闭包常驻（第二处，可独立回退）**：τ 不覆盖冷目的地的首次装入——如园整树约 13 s，在读条开始前等待；客户端读条与加载
+  计时从点击起算，服务端结果晚于客户端出发，客户端改走迟到的视野覆盖与更大的远景请求，加载 60 s 超时。`Beacons.residency_dependencies/1`
+  把全部信标核心的出发校验闭包（与 `prepare_beacon` / `commit_beacon` 同一 `Closure.beacon_seeds/2`，含核心所在实例整树）列为常驻需求，
+  规模 O(信标数)（当前 2 座；如园约 151 页），远小于 20261204 前的全量常驻。这是驻留策略取舍，需用户确认后随版本发布。
+- **验证**：`page_eviction_test.exs` 工作集窗口回归与 `beacon_world_test.exs` 信标常驻回归（均改前红、改后绿）；
+  本地 WSL 原生服务端（base = dfed94e0 / fix = 本分支）+ 同一打包客户端信标实跑：
+  `Voxim/Saved/Playtest/release-20261204-qinglan-r2/smoke-fix-20261205/`。
+  原生同夹具（taskset 2 核）：old = 60b0dc4e 通道 0 s / 出发 6.86 s / 落点 14.5 s / 客户端加载完成 33.3 s；
+  base = dfed94e0 13.3 / 33.6 / 34.0 s / 60 s 超时；fix（两处）0 / 6.86 / 16.3 s / 58.3 s（未超时）。
+- **未解决（另立议题）**：fix 落点后客户端 ready 仍需 40.9 s（old 17.6 s）。服务端远景服务总量相同（511 次 serve、准备耗时 11–13 s），
+  但出发后 serve 吞吐由 old 峰值 30–35 次/s 降为 6–17 次/s，客户端按回包节奏请求；Gate 可靠出站预算无溢出日志。根因见 §4.4（已修）。
+
+### 4.4 回归修复：每次 serve 释放都做全量驻留求值，出发后远景吞吐下降（2026-12-05）
+
+- **根因**：公共 `serve` 每个请求结束时 `release_preparation` → `Residency.request` + `maintain`，每次维护对全部需求 owner
+  （观察、准备、热、信标……）重算整树闭包。60b0dc4e 因 `GeneratedStore` 全局阻退在 `required/1` 第一步就返回错误，求值近乎零成本；
+  S2 解除阻退后每次求值约 40–60 ms（如园驻留时需求约 1746 页）。
+  证据（诊断计时构建，`n-instr1`）：出发后 World 每秒 500–850 ms 花在驻留维护上，维护次数 ≈ serve 次数，
+  多于 serve 准备本身（200–300 ms/s）；World 输入排队等待屡见 0.6–1.1 s。peer `ERL_FLAGS` 隔离不在此链路：远景 serve 走主节点 World
+  （`ingame_controller.ex` 固定 `voxel_scene_id`）。
+- **决策与依据**：采样工作集。需求集合按采样周期 Δ = min(τ, 1 s) 求值（Denning 1968 以采样间隔近似 W(t, τ)；WSClock，
+  Carr & Hennessy, SOSP 1981 按周期扫描引用位）。生命周期边界只登记请求，Δ 内合并为一次，由 World 时钟唤醒；采样间隙内开始又结束的
+  准备作用域按“引用位”记下需求与释放时刻，下次采样计入，使其页从释放时刻重新计时（逐边界求值时这类短准备从未被观察到存活，反而不重置计时）。
+  τ = 0 时 Δ = 0，仍逐边界立即求值。`residency_status/1` 新增 `evaluations` 与 `evaluate_us`。
+- **验证**：`page_eviction_test.exs`“采样工作集”：逐边界求值时 10 次 serve 求值 30 次（上限 1）失败；去掉引用位时页在 30 s 退休
+  （应 50 s）失败；本修复通过。原生同夹具（同一打包客户端、taskset 2 核、MemoryMax 4600M）：
+
+  | 运行 | 出发 | 客户端落点 | 落点后 ready | 加载完成 | 出发后 serve 峰值 / 511 次完成于 |
+  |---|---|---|---|---|---|
+  | old `n-old2` / `n-old3` | 6.86 / 6.87 s | 14.5 / 14.9 s | 17.6 / 19.7 s | 33.3 / 35.7 s | 69 / 57 次/s；25 / 27 s |
+  | fix（两处，修前）`n-fix3` | 6.86 s | 16.2 s | 40.9 s | 58.3 s | 20 次/s；50 s |
+  | fix2（本修复）`n-fix2-1` / `n-fix2-2` | 6.86 / 6.86 s | 17.0 / 16.8 s | 18.3 / 19.2 s | 36.4 / 37.1 s | 44 / 63 次/s；28 / 29 s |
+
+  证据：`Voxim/Saved/Playtest/release-20261204-qinglan-r2/smoke-fix-20261205/{n-instr1,n-fix2-1,n-fix2-2,n-old3}/`。
+- **剩余差异（驻留取舍，非吞吐）**：加载完成仍比 old 平均多约 2 s，全部在落点前：目的地碰撞窗口周边页冷装
+  （fix2：678 + 383 行、5.8 MB，1.79 + 1.63 s；old 全量常驻，同两轮 `rows=0`，0.10 + 0.04 s）。这是 D4 解除全局常驻的代价；
+  若要消除，需把信标落点窗口并入常驻需求（与 §4.3 信标核心常驻同类取舍），待用户决定。
+- **同期修正的既有红灯（dfed94e0 即红）**：`voxel_region` 全套 8 例——`page_write_budget` 7 例为手造 World 状态缺 `anima` /
+  `quote_admissions`（S3 起 `PageCut.maybe_open/1` 先清理二者），夹具补 World 初始值；`thermal_invalidation:37` 期望仍是 D5④ 之前
+  “收缩保留离域几何”的旧契约，按 D5④ 改为手算的休眠热点六邻域重读。另有 13 个 S1–S4 文件未过 `mix format --check-formatted`，已格式化（AST 不变）。
+- **同期修正的既有红灯（gate / scene / npc 共 29 例，dfed94e0 即红、60b0dc4e 全绿，均为测试替身／期望落后于本稿已批准契约，产品代码未改）**：
+  ① 会话登记处替身仍拦旧 `{:claim, …}`，§4.2 第 7 条起 `WorldServer.Session.claim/5` 发 `{:claim_deadline, …}`（15 s 超时后 `cancel_claim`）——Gate 入场超时关闭连带 `quic_connection_test.exs` 6 例与法术书 2 例、NPC Body 15 例与崩溃域 1 例；
+  修好替身后冻结合同 `quic_connection_test.exs:1210`（`{current, pending, previous}` 标签）原样通过。
+  ② `:1621` 按 §4.2 第 7 条异步 `commit_transfer` 改为驱动提交回执。③ `body_coherence` 带上报 Player PID（§4.2 第 4 条）。
+  ④ 远期 `input_seq` 10000 按 D7④ 未来窗口拒收。⑤ 新 `:food_receipt_ack` 属 Player ↔ World 内部回执，按 NPC 覆盖门禁规则登记排除。
+
+### 4.5 生产证据：青岚 NPC 建造引发同一页集反复退装，玩家施法“等待报价”2–6 s（2026-12-05）
+
+- **现象**：`20261205-qinglan-r2`（07:51 UTC 上线）与 `20261205-qinglan-r3`（08:38 UTC 上线，= `fda167cd`）上，玩家普攻（施法报价，0x82 action 0）
+  在客户端停在“施法：等待报价”数秒。服务端 `mmo_edit_ingress` → `voxel_spell_quote phase=quote` 的间隔：11 次中 10 次 2.2–2.9 s、最长 6.2 s；
+  报价后施放再等一轮装页。主机资源、网络（服务端测 RTT 72 ms、近 2 分钟零丢包）、Scene 60 Hz tick 均正常。
+- **根因（与 §4.3 同一机制）**：4 位拓荒 NPC（`NpcServer.Body` 的 `world_calls`）以约 0.1–1 s 的间隔交替调用公共 `prepare`（每次 `keys=2`，
+  整树闭包后同一组 150 页 / 3,325,943 B）；最后一个准备作用域释放后下一次维护即 `voxel_page_retire pages=150`，下一次调用再冷装（解码 4.5–9 s）。
+  r2 上 50 分钟内退休 226 次、每 ~5.5 s 一轮；r3 上无真人在线时 8 分钟 48 次退休 / 37 次 ~150 页装载（无人节奏未消除）。玩家报价的射程闭包落在同一组页上，
+  随机到达时平均等半个装页周期。App 约 1 核 CPU 即消耗在这一循环的解码上。证据为当次只读诊断（`voxel_page_load_round`、`voxel_page_retire`、
+  `residency_status` 采样：空闲需求 observation 175 + thermal 162 = 337 页，150 页只由准备作用域短暂需要）。
+- **处置**：工作集窗口 τ = 30 s（§4.3）使 NPC 间隔远小于 τ 的重复准备不再触发退休；采样求值（§4.4）使每次释放不再做全量闭包。
+  每页内存实测约 0.1 MB（驻留 312 → 462 页时 World 引用 binary 89 → 103 MB），τ 内多保留的页对 4600m 上限影响可忽略。
+  上线树 = `fda167cd`（r3）+ 本分支；五个测试文件的冲突取 `fda167cd` 版（两侧均为同一 `claim_deadline` 替身追赶）。

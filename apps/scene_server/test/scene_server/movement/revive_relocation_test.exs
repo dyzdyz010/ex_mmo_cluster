@@ -471,7 +471,9 @@ defmodule SceneServer.Movement.ReviveRelocationTest do
     assert_in_delta feet_y, y - half, 1.0e-12
     gate = self()
     identity = start.identity
-    assert_receive {:authority, {:body_coherence, 20, factor, ^gate, ^identity}}, 2000
+
+    # 上报者带自身 Player PID，World 据此监视并清理施法者缓存（决策稿 §4.2 第 4 条 caster_monitors）。
+    assert_receive {:authority, {:body_coherence, 20, ^p, factor, ^gate, ^identity}}, 2000
     assert factor == 0.0
 
     # 覆盖出生点的窗口异步到达：等它排进 Player 的 FIFO 再推进 tick，窗口在下一个 tick 安装。

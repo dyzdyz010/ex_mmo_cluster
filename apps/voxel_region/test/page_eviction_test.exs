@@ -6,7 +6,7 @@ defmodule VoxelRegion.PageEvictionTest do
   """
   use ExUnit.Case, async: false
   alias VoxelRegion.{OverlayLog, World}
-  alias VoxelRegion.TestSupport.Source
+  alias VoxelRegion.TestSupport.{Source, WorldClock}
   alias VoxelRegion.World.Pages
 
   defmodule HeldEnsure do
@@ -88,9 +88,11 @@ defmodule VoxelRegion.PageEvictionTest do
     root = Path.join(System.tmp_dir!(), "page_eviction_#{System.pid()}_#{System.unique_integer([:positive])}")
     File.mkdir_p!(Path.join(root, "prefabs"))
     on_exit(fn -> File.rm_rf!(root) end)
+    # 本文件其余用例验证“最后需求释放 → 退休”本身：工作集窗口 τ 取 0；τ 自身的保留与到期只由带 `idle_s` 的用例验证。
     opts = [source: context[:source] || Source, root: root, observer: self(), name: nil,
       prefab_catalog_path: Path.join(root, "prefabs"), production_materials: [11, 19],
-      log: context[:log] || OverlayLog.File]
+      log: context[:log] || OverlayLog.File, residency_idle_s: context[:idle_s] || 0]
+    opts = if context[:idle_s], do: Keyword.put(opts, :clock, {WorldClock, start_supervised!({WorldClock, 0})}), else: opts
     opts = if context[:properties], do: Keyword.put(opts, :property_catalog_path, VoxelRegion.TestSupport.catalog()), else: opts
     opts = if context[:thermal] do
       materials = for id <- 0..23 do
@@ -199,6 +201,79 @@ defmodule VoxelRegion.PageEvictionTest do
     refute Pages.resident?(:sys.get_state(c.world), key)
     assert World.seq(c.world) == 0
     assert World.residency_status(c.world).status == :ready
+  end
+
+  # 回归（2026-12-05 信标传送）：如园整树被 prepare_beacon 装入后，读条期间无需求即被退休，commit_beacon 与目的地窗口各自冷装重来。
+  # 去掉工作集窗口（释放即退休）时第一处保留断言失败；去掉到期唤醒时最后的退休断言失败。
+  @tag idle_s: 30
+  test "工作集窗口：释放后τ内再次需要不退休不重装；最后一次释放满τ后无其他活动也按时退休", c do
+    key = {0, {0, 0, 0}}
+    box = {{0, 0, 0}, {1, 1, 1}}
+    clock = elem(Keyword.fetch!(c.opts, :clock), 1)
+    assert :ok = World.set_simulation_windows(c.world, [box])
+    assert [%{material: 0}] = World.material_snapshot(c.world, [], [{2, 1, 2}]).probe_occupancy
+    epoch = :sys.get_state(c.world).retire_epoch
+
+    # 第一段需求释放（t = 0）：未满 τ 仍驻留。
+    assert :ok = World.set_simulation_windows(c.world, [])
+    assert Pages.resident?(:sys.get_state(c.world), key)
+    WorldClock.advance(clock, 29_000)
+    assert Pages.resident?(:sys.get_state(c.world), key)
+
+    # 第二段需求在 τ 内到来：页仍在，读取不经退休重装；释放后从这一刻（t = 29 s）重新计时。
+    assert :ok = World.set_simulation_windows(c.world, [box])
+    assert [%{material: 0}] = World.material_snapshot(c.world, [], [{2, 1, 2}]).probe_occupancy
+    assert :ok = World.set_simulation_windows(c.world, [])
+    WorldClock.advance(clock, 29_000)
+    state = :sys.get_state(c.world)
+    assert Pages.resident?(state, key)
+    assert state.retire_epoch == epoch
+    assert World.residency_status(c.world).retired_pages == 0
+
+    # 最后一次释放满 τ（t = 59 s）：只靠工作集定时器唤醒维护即退休，不需要别的输入。
+    WorldClock.advance(clock, 1_000)
+    await(fn -> not Pages.resident?(:sys.get_state(c.world), key) end)
+    assert World.residency_status(c.world).retired_pages > 0
+    assert World.residency_status(c.world).idle_pages == 0
+  end
+
+  # 回归（2026-12-05 信标出发后远景吞吐）：每个公共 serve 释放准备都触发一次全部 owner 的整树闭包求值
+  # （如园驻留时 40–60 ms/次），World 每秒 500–850 ms 花在驻留维护上，serve 由 30–35 次/s 降到 6–17 次/s。
+  # 改前：十次 serve 各求值一次（+10），且采样间隙内的短 serve 不重置空闲计时（t = 30 s 即退休）。
+  @tag idle_s: 30
+  test "采样工作集：Δ内的维护请求合并为一次求值；短serve按释放时刻重新计时", c do
+    key = {0, {3, 0, 0}}
+    clock = elem(Keyword.fetch!(c.opts, :clock), 1)
+    serve = fn -> assert %{region: {3, 0, 0}} = VoxelRegion.TestSupport.payload(c.world, 0, {3, 0, 0}) end
+
+    # t = 0：冷装并完成首次采样；同一时刻再做十次 serve，释放请求在 Δ（1 s）内合并，不逐次求值。
+    serve.()
+    before = World.residency_status(c.world).evaluations
+    for _ <- 1..10, do: serve.()
+    assert World.residency_status(c.world).evaluations - before <= 1
+    assert Pages.resident?(:sys.get_state(c.world), key)
+
+    # Δ 到期由 World 时钟唤醒，补做被合并的那次求值；此后该页从最后一次释放（t = 0）起空闲计时。
+    sampled = World.residency_status(c.world).evaluations
+    WorldClock.advance(clock, 1_000)
+    await(fn -> World.residency_status(c.world).evaluations > sampled end)
+    assert World.residency_status(c.world).idle_pages > 0
+
+    # t = 20 s：先 serve 无关区域完成一次采样，再做一次不跨采样的短 serve，该页的引用只留在引用位里。
+    WorldClock.advance(clock, 19_000)
+    assert %{region: {5, 0, 0}} = VoxelRegion.TestSupport.payload(c.world, 0, {5, 0, 0})
+    sampled = World.residency_status(c.world).evaluations
+    serve.()
+    assert World.residency_status(c.world).evaluations == sampled
+    # 下一次采样（t = 45 s 才送达）计入该引用：空闲计时从 20 s 重新开始，此刻仍驻留。
+    WorldClock.advance(clock, 25_000)
+    await(fn -> World.residency_status(c.world).evaluations > sampled end)
+    assert Pages.resident?(:sys.get_state(c.world), key)
+    assert World.residency_status(c.world).retired_pages == 0
+
+    # t = 50 s：距最后一次引用满 τ，按时退休。
+    WorldClock.advance(clock, 5_000)
+    await(fn -> not Pages.resident?(:sys.get_state(c.world), key) end)
   end
 
   @tag source: HeldEnsure

@@ -187,7 +187,9 @@ defmodule SceneServer.Movement.VoximCollisionTransferTest do
       chunks: [c0, c1]
     }
 
-    seed = CollisionUpdates.new(CountingNative) |> CollisionUpdates.initialize_stream_seed(seed_snap)
+    seed =
+      CollisionUpdates.new(CountingNative) |> CollisionUpdates.initialize_stream_seed(seed_snap)
+
     assert_received {:native_set_chunks, init_ops}
     assert length(init_ops) == 2
 

@@ -79,7 +79,8 @@ defmodule VoxelRegion.ResidencyRequiredTest do
       macro_region_owners: %{dense_page => %{child => 50_000}},
       attachment_regions: %{dense_page => %{{0, 0, {0, 0, 0}} => {aid, 11}}},
       attachment_region_aids: %{dense_page => %{aid => 1}},
-      attachment_owners: %{aid => {child, 0}}
+      attachment_owners: %{aid => {child, 0}},
+      beacons: %{}
     }
 
     {{elapsed_us, result}, calls} =
@@ -95,9 +96,10 @@ defmodule VoxelRegion.ResidencyRequiredTest do
     assert elapsed_us < 100_000
 
     # 装页任务在途时，自动 Residency.maintain 保留 wanted 标志并跳过无效闭包，待任务清空后立刻执行
+    # （τ = 0：每个边界立即求值，不受采样周期合并影响）
     with_task =
       state
-      |> Map.merge(%{residency: Residency.new(), page_store: %{cut: nil, published: 0}, resident: MapSet.new(), retire_epoch: 0})
+      |> Map.merge(%{residency: Residency.new(residency_idle_s: 0), page_store: %{cut: nil, published: 0}, resident: MapSet.new(), retire_epoch: 0})
       |> put_in([:page_load, :tasks], %{make_ref() => %{entries: []}})
       |> Residency.request()
 

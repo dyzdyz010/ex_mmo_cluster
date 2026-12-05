@@ -70,7 +70,13 @@ defmodule VoxelRegion.BodyContactWorldTest do
 
   defp next, do: System.unique_integer([:positive, :monotonic])
   defp observe(w), do: VoxelRegion.TestSupport.observe(w, [@cid], @box)
-  defp commit(w), do: (send(w, :thermal_commit); observe(w))
+  # 提交缺页时走模拟装页（`voxel_simulation_io_started`）异步完成，observe 可能先于该段回传作答：等实际收口再观察
+  # （同 combustion / energy_material 用例）。改前在 dfed94e0 上同一用例 4 次失败 2 次（heats 只有 1 段，迟到 1.5 s 后才到齐）。
+  defp commit(w) do
+    send(w, :thermal_commit)
+    true = Enum.find_value(1..500, fn _ -> VoxelRegion.TestSupport.simulation_settled?(w) || (Process.sleep(10); nil) end)
+    observe(w)
+  end
   defp contact(w, feet, fields \\ %{}), do: send(w, {:body_contact, @cid, self(), Map.merge(@body, Map.put(fields, :feet, feet))})
 
   # 本段起点组织块温度 = 段末 − tissue_j / C_t。

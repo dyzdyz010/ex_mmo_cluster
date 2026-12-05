@@ -76,6 +76,11 @@ defmodule VoxelRegion.World.PageLoad do
     end
   end
 
+  @doc "caller 名下准备作用域（`token` 限定单个）的读取需求；释放前交驻留登记引用。"
+  def preparation_needs(state, caller, token \\ :any) do
+    for {t, %{caller: ^caller, needs: needs}} <- state.page_load.preparations, token in [:any, t], do: needs
+  end
+
   @doc "调用方DOWN释放它尚未完成的所有准备作用域。"
   def release_preparations(state, caller) do
     Enum.reduce(state.page_load.preparations, state, fn

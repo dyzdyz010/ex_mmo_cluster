@@ -160,7 +160,10 @@ defmodule GateServer.Session.QuicConnectionBoundsTest do
 
       # 收到控制流的 send_shutdown_complete 后才关闭传输层并取消兜底定时器
       assert {:noreply, done} =
-               QuicConnection.handle_info({:quic, :send_shutdown_complete, :ctrl, true}, still_armed)
+               QuicConnection.handle_info(
+                 {:quic, :send_shutdown_complete, :ctrl, true},
+                 still_armed
+               )
 
       assert done.shutdown_timer == nil
       assert_receive {:quicer_shutdown, :test_connection, 0, 0}
@@ -238,7 +241,10 @@ defmodule GateServer.Session.QuicConnectionBoundsTest do
 
     # 空闲已开流直接提交，不误杀首次大帧
     assert {:noreply, s1} =
-             QuicConnection.handle_info({:mmo_voxel_bytes, idle_vox.identity, big_frame}, idle_vox)
+             QuicConnection.handle_info(
+               {:mmo_voxel_bytes, idle_vox.identity, big_frame},
+               idle_vox
+             )
 
     assert s1.closing == false
     assert MapSet.member?(s1.busy, 2)
@@ -285,8 +291,8 @@ defmodule GateServer.Session.QuicConnectionBoundsTest do
     join_frame = <<1, byte_size(join_bytes)::32, join_bytes::binary>>
 
     for {reply, expected_reason} <- [
-          {{%Session.Identity{session_epoch: 10, scene_id: 1, scene_epoch: 1}, {:error, :stale_owner}},
-           :duplicate_character},
+          {{%Session.Identity{session_epoch: 10, scene_id: 1, scene_epoch: 1},
+            {:error, :stale_owner}}, :duplicate_character},
           {{%Session.Identity{session_epoch: 11, scene_id: 1, scene_epoch: 1},
             {:error, {:join_failed, {:timeout, :scene_stalled}}}}, :scene_unavailable},
           {{nil, {:error, {:claim_timeout, {:timeout, :registry_busy}}}}, :scene_unavailable}

@@ -127,7 +127,9 @@ defmodule VoxelRegion.PageWriteBudgetTest do
       {chunk, VoxelRegion.EpochChunk.from_map(chunk, cells)}
     end
     dirty = MapSet.new(Map.keys(values), &{:chunk, :epochs, &1})
+    # anima / quote_admissions 取 World 初始值（world.ex 构造）：PageCut.maybe_open 在开切点前清理二者，空表即无事可做。
     state = %{seq: 1, thermal_run: nil, thermal: nil, protection: %{regions: %{}},
+      anima: %{}, quote_admissions: %{},
       epochs: values, page_dirty: dirty,
       page_store: PageCut.new(0, opts)} |> Map.merge(extra)
     state = put_in(state.page_store.writer, self()) |> PageCut.want()

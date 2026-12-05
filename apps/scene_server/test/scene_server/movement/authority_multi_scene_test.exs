@@ -68,7 +68,9 @@ defmodule SceneServer.Movement.AuthorityMultiSceneTest do
     # 中心格 {1, 1} 在 X 与 Z 上四面封闭 [40, 80) × [40, 80)
     assert domains[{1, 1}] == {{40.0, :neg_infinity, 40.0}, {80.0, :infinity, 80.0}}
     # 西南角 {0, 0} 向 -X/-Z 无限延伸，向 +X/+Z 截断于 40
-    assert domains[{0, 0}] == {{:neg_infinity, :neg_infinity, :neg_infinity}, {40.0, :infinity, 40.0}}
+    assert domains[{0, 0}] ==
+             {{:neg_infinity, :neg_infinity, :neg_infinity}, {40.0, :infinity, 40.0}}
+
     # 东边中格 {2, 1} 向 +X 无限延伸，其余三面封闭
     assert domains[{2, 1}] == {{80.0, :neg_infinity, 40.0}, {:infinity, :infinity, 80.0}}
 
@@ -92,7 +94,11 @@ defmodule SceneServer.Movement.AuthorityMultiSceneTest do
     upper = {{0.0, 32.0, 0.0}, {64.0, 64.0, 64.0}}
 
     assert Authority.shared_face(lower, upper) == {:upper, 1, 32.0}
-    assert Authority.derive(lower, [upper]) == {{:neg_infinity, :neg_infinity, :neg_infinity}, {:infinity, 32.0, :infinity}}
-    assert Authority.derive(upper, [lower]) == {{:neg_infinity, 32.0, :neg_infinity}, {:infinity, :infinity, :infinity}}
+
+    assert Authority.derive(lower, [upper]) ==
+             {{:neg_infinity, :neg_infinity, :neg_infinity}, {:infinity, 32.0, :infinity}}
+
+    assert Authority.derive(upper, [lower]) ==
+             {{:neg_infinity, 32.0, :neg_infinity}, {:infinity, :infinity, :infinity}}
   end
 end

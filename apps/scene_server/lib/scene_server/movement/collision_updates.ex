@@ -74,7 +74,12 @@ defmodule SceneServer.Movement.CollisionUpdates do
         )
       else
         :timer.tc(fn ->
-          apply_native(updates.native, updates.native.new_world(), snapshot.chunks, Map.get(snapshot, :solids, []))
+          apply_native(
+            updates.native,
+            updates.native.new_world(),
+            snapshot.chunks,
+            Map.get(snapshot, :solids, [])
+          )
         end)
       end
 
@@ -103,7 +108,14 @@ defmodule SceneServer.Movement.CollisionUpdates do
     old_solids = Map.get(updates.solid_artifacts, updates.revision, %{})
 
     {us, world} =
-      apply_window_diff(updates.native, updates.world, old_chunks, old_solids, new_chunks, new_solids)
+      apply_window_diff(
+        updates.native,
+        updates.world,
+        old_chunks,
+        old_solids,
+        new_chunks,
+        new_solids
+      )
 
     revision = updates.revision + 1
 
@@ -184,11 +196,19 @@ defmodule SceneServer.Movement.CollisionUpdates do
       checkpoint.revisions
       |> Enum.reverse()
       |> Enum.reduce({[], 0, seed_world, seed_chunks, seed_solids}, fn {tick, revision, chunks},
-                                                                       {acc, us_acc, prev_world, prev_chunks, prev_solids} ->
+                                                                       {acc, us_acc, prev_world,
+                                                                        prev_chunks, prev_solids} ->
         next_solids = Map.get(solid_arts, revision, %{})
 
         {us, world} =
-          apply_window_diff(updates.native, prev_world, prev_chunks, prev_solids, chunks, next_solids)
+          apply_window_diff(
+            updates.native,
+            prev_world,
+            prev_chunks,
+            prev_solids,
+            chunks,
+            next_solids
+          )
 
         {[{tick, revision, world} | acc], us_acc + us, world, chunks, next_solids}
       end)
@@ -228,7 +248,9 @@ defmodule SceneServer.Movement.CollisionUpdates do
 
           seed_chunks =
             if u.seed_chunks != nil and chunks != [] do
-              Enum.reduce(chunks, u.seed_chunks, fn chunk, acc -> Map.put(acc, chunk.coord, chunk) end)
+              Enum.reduce(chunks, u.seed_chunks, fn chunk, acc ->
+                Map.put(acc, chunk.coord, chunk)
+              end)
             else
               u.seed_chunks
             end

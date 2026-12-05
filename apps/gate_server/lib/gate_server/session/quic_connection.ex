@@ -550,7 +550,9 @@ defmodule GateServer.Session.QuicConnection do
     )
 
     state.scene.leave(pending.route.scene_ref, pending.identity)
-    {:noreply, close(%{state | pending_transfer: nil}, :transport_closed, "transfer_ready_timeout")}
+
+    {:noreply,
+     close(%{state | pending_transfer: nil}, :transport_closed, "transfer_ready_timeout")}
   end
 
   def handle_info({:transfer_ready_timeout, _fresh}, state), do: {:noreply, state}

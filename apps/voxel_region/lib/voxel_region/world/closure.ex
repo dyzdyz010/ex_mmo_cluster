@@ -399,7 +399,10 @@ defmodule VoxelRegion.World.Closure do
     end
   end
 
-  defp beacons(state, ids) do
+  defp beacons(state, ids), do: beacon_seeds(state, ids)
+
+  @doc "信标核心的读取闭包种子 `{区域键, 身份}`：出发两次校验与信标常驻驻留（`Beacons.residency_dependencies/1`）共用。"
+  def beacon_seeds(state, ids) do
     cores = for id <- ids, {:ok, beacon} <- [Map.fetch(state.beacons, id)], do: beacon.core
     micro(state, cores)
   end

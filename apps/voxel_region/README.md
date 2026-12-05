@@ -55,7 +55,9 @@ flowchart LR
 ## 观察入口
 
 - `VoxelRegion.World.stats/1`：缓存、页表、驻留、模拟进度的计数（不扫描数据）。
-- `VoxelRegion.World.residency_status/1`：页驻留与退休状态及阻退原因。
+- `VoxelRegion.World.residency_status/1`：页驻留与退休状态、阻退原因、工作集窗口内待退休页数（`idle_pages`）、
+  需求集合求值次数（`evaluations`）与最近一次求值耗时（`evaluate_us`）。
+- 结构化日志 `voxel_page_retire pages=… resident=… idle=… published=…`：本轮退休页数与仍在工作集窗口内的无需求页数。
 - `VoxelRegion.World.admission_status/1`、`simulation_windows/1`：请求接纳队列与模拟窗口。
 - 结构化日志：`voxel_region transaction`（每笔提交）、`world_access_denied`（授权拒绝）、`voxel_page_retire_blocked`（退休被阻）。
 

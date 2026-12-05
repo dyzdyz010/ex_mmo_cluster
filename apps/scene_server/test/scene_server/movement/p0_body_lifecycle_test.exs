@@ -303,7 +303,11 @@ defmodule SceneServer.Movement.P0BodyLifecycleTest do
 
     # 目标 Player 以 :prepared 态导入带进食收据的 tail delta（此时 body_owned == false）
     id2 = %Session.Identity{session_epoch: 2, scene_id: 1, scene_epoch: 1}
-    updates = CollisionUpdates.new(SceneServer.Native.VoximMovement) |> CollisionUpdates.initialize(ctx.snapshot)
+
+    updates =
+      CollisionUpdates.new(SceneServer.Native.VoximMovement)
+      |> CollisionUpdates.initialize(ctx.snapshot)
+
     now = System.monotonic_time(:microsecond)
 
     food_delta = %Voxel.CanonicalDelta{
@@ -356,7 +360,13 @@ defmodule SceneServer.Movement.P0BodyLifecycleTest do
 
     # 再开一个预备 Player，在 :prepared 态消费收据（仍不 ack），正式 activate 持久化后立即补发 {:food_receipt_ack, cid, 1}
     id3 = %Session.Identity{session_epoch: 3, scene_id: 1, scene_epoch: 1}
-    prepared2 = start_supervised!({Player, Keyword.put(target_opts, :identity, id3) |> Keyword.put(:epoch, 3)}, id: :prepared_food_activate)
+
+    prepared2 =
+      start_supervised!(
+        {Player, Keyword.put(target_opts, :identity, id3) |> Keyword.put(:epoch, 3)},
+        id: :prepared_food_activate
+      )
+
     send(prepared2, {:timeline, 1, 1, 1, [], []})
     assert Player.body_snapshot(prepared2).food_cursors == %{731 => 1}
     refute_receive {:food_receipt_ack, ^cid, _}, 50

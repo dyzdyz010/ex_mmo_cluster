@@ -143,7 +143,9 @@ case System.get_env("VOXIM_EDIT_BOUNDS") do
 
   _ ->
     if config_path = System.get_env("VOXIM_M1_CONFIG") do
-      config :voxel_region, :edit_bounds, SceneServer.Movement.Scene.load_config!(config_path).bounds
+      config :voxel_region,
+             :edit_bounds,
+             SceneServer.Movement.Scene.load_config!(config_path).bounds
     end
 end
 
