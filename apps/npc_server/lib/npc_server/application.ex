@@ -27,6 +27,7 @@ defmodule NpcServer.Application do
 
     children = [
       NpcServer.Http,
+      NpcServer.MindCore.MemoryLimiter,
       {Registry, keys: :duplicate, name: NpcServer.Names},
       # 崩溃域：这里是**所有** NPC 的父监督者，缺省强度（3 次 / 5 秒）会让一次全节点级别的抖动
       # （World 或 Session 一起变慢，所有 NPC 同时超时）把整组 NPC 永久带走。所以显式放宽，并且

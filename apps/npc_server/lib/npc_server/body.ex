@@ -125,6 +125,9 @@ defmodule NpcServer.Body do
   @doc "进程外 / 慢 Brain 异步投回命令；形状见 `NpcServer.Brain`。"
   def command(body, command), do: GenServer.cast(body, {:command, command})
 
+  @doc "异步从 World 刷新本角色的最新余额缓存（不产生 Brain Outcome；供入场与创世补料后立即同步）。"
+  def refresh_balances(body), do: GenServer.cast(body, :refresh_balances)
+
   @doc "派生缓存、在途命令与最近的 Outcome（新在前）；不是世界真值。"
   def observe(body), do: GenServer.call(body, :observe)
 
@@ -276,13 +279,18 @@ defmodule NpcServer.Body do
       # 只用于置 clock_ready；送帧不依赖本地时钟映射。
       Player.time_probe(player, identity, %Session.TimeProbe{request_id: 1, client_send_us: 0})
 
+      world_ref = Map.get(route, :world_ref)
+
+      if world_ref != nil,
+        do: send(state.worker, {:prefetch_balances, self(), world_ref, state.cid})
+
       {:noreply,
        %{
          state
          | identity: identity,
            player: player,
            player_monitor: Process.monitor(player),
-           world_ref: Map.get(route, :world_ref),
+           world_ref: world_ref,
            party: fetch_party_roster(state.party_server, state.cid)
        }}
     else
@@ -444,6 +452,14 @@ defmodule NpcServer.Body do
 
   @impl true
   def handle_cast({:command, command}, state), do: {:noreply, apply_commands(state, [command])}
+
+  def handle_cast(:refresh_balances, state) do
+    if state.world_ref != nil do
+      send(state.worker, {:prefetch_balances, self(), state.world_ref, state.cid})
+    end
+
+    {:noreply, state}
+  end
 
   @impl true
   def handle_info(
@@ -647,6 +663,13 @@ defmodule NpcServer.Body do
 
     {:noreply, think(state, {event, message})}
   end
+
+  # 异步余额预取回执（不产生 Brain Outcome，只在有有效结果时刷新缓存）。
+  def handle_info({:npc_balances_prefetched, balances}, state) when is_list(balances) do
+    {:noreply, %{state | balances: balances}}
+  end
+
+  def handle_info({:npc_balances_prefetched, _}, state), do: {:noreply, state}
 
   # 跨 Scene 队伍花名册推送（由 WorldServer.Party 在建队/变动/解散时推送）。
   def handle_info({:mmo_party_roster, party}, state) do
@@ -1791,6 +1814,17 @@ defmodule NpcServer.Body do
             )
         end
 
+        world_calls()
+
+      {:prefetch_balances, body, world_ref, cid} ->
+        balances =
+          try do
+            World.material_balances(world_ref, cid)
+          catch
+            _, _ -> nil
+          end
+
+        send(body, {:npc_balances_prefetched, balances})
         world_calls()
 
       {:call, body, id, session, call, ingress} ->

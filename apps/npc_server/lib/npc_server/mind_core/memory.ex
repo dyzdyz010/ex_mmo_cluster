@@ -23,10 +23,11 @@ defmodule NpcServer.MindCore.Memory do
 
   alias NpcServer.Life.Hindsight
   alias NpcServer.Mind
-  alias NpcServer.MindCore.Store
+  alias NpcServer.MindCore.{MemoryLimiter, Store}
 
   @default_recall_timeout_ms 12_000
   @default_retain_timeout_ms 120_000
+  @max_per_recall_concurrency 2
   @default_recall_people 2
   @default_place_radius_m 16.0
   @max_focus_text_chars 180
@@ -212,7 +213,12 @@ defmodule NpcServer.MindCore.Memory do
 
       started = System.monotonic_time(:millisecond)
 
-      case adapter.recall(base_cfg, desc, now_ms) do
+      result =
+        MemoryLimiter.with_permit(cfg.recall_timeout_ms, fn ->
+          adapter.recall(base_cfg, desc, now_ms)
+        end)
+
+      case result do
         {:ok, %{results: results}} when is_list(results) ->
           merged = Mind.merge_recalled([results])
           items = Enum.map(merged, &Mind.recalled(&1, now_ms))
@@ -266,16 +272,21 @@ defmodule NpcServer.MindCore.Memory do
       |> Map.put(:timeout_ms, cfg.recall_timeout_ms)
       |> then(fn c -> if lane == :background, do: Hindsight.for_background_recall(c), else: c end)
 
-    stream_timeout = cfg.recall_timeout_ms + 1_000
+    stream_timeout = cfg.recall_timeout_ms + 4_000
 
     outcomes =
       queries
       |> Enum.with_index(1)
       |> Task.async_stream(
         fn {desc, idx} ->
-          {idx, desc, adapter.recall(base_cfg, desc, now_ms)}
+          res =
+            MemoryLimiter.with_permit(cfg.recall_timeout_ms, fn ->
+              adapter.recall(base_cfg, desc, now_ms)
+            end)
+
+          {idx, desc, res}
         end,
-        max_concurrency: max(1, length(queries)),
+        max_concurrency: min(@max_per_recall_concurrency, max(1, length(queries))),
         timeout: stream_timeout,
         on_timeout: :kill_task,
         ordered: true
@@ -326,7 +337,12 @@ defmodule NpcServer.MindCore.Memory do
     hcfg = cfg |> Map.take([:url, :bank, :timeout_ms]) |> Map.put(:mental_models, false)
 
     with {:ok, ensured_now?} <- ensure_if_needed(adapter, hcfg, cfg.who, ensured?) do
-      case adapter.retain(hcfg, episodes) do
+      retain_res =
+        MemoryLimiter.with_permit(min(cfg.timeout_ms, 30_000), fn ->
+          adapter.retain(hcfg, episodes)
+        end)
+
+      case retain_res do
         {:ok, %{retained: retained, facts: facts}} ->
           {:ok, %{ensured: true, retained: retained, facts: facts}}
 

@@ -206,9 +206,11 @@ case Map.get(spec, "genesis_supply") do
 
     quantities = Map.new(target_ids, &{&1, units})
 
-    for {name, cid, _} <- results do
+    for {name, cid, reg_res} <- results do
       case World.material_supply(World, cid, supply_id, quantities) do
         {:ok, seq} ->
+          with {:ok, %{pid: pid}} <- reg_res, do: Body.refresh_balances(pid)
+
           IO.puts(
             "npc_qinglan_mind_core_supply name=#{name} cid=#{cid} supply_id=#{supply_id} " <>
               "materials=#{map_size(quantities)} units=#{units} seq=#{seq}"
