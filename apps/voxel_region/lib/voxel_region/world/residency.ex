@@ -8,6 +8,12 @@ defmodule VoxelRegion.World.Residency do
   同一玩家操作会分几段先后读同一批页（信标：准备 → 读条 τ_windup → 提交 → 目的地窗口），
   段间需求短暂为空；无窗口时每段都把整棵实例树退休后冷装重来（如园约 13 s/次）。
   τ 只推迟退休，不新增需求来源，也不改变哪些页必须驻留；显式维护入口（`maintain_immediate/1`）不等窗口。
+
+  需求集合按采样周期 Δ = min(τ, 1 s) 求值（采样工作集：Denning 1968 以采样间隔近似 W(t, τ)；
+  WSClock，Carr & Hennessy, SOSP 1981 按周期扫描引用位）。一次求值要对全部需求 owner 做整树闭包（如园驻留时约 1700 页、
+  40–60 ms）；生命周期边界（每个公共 serve 请求释放准备、热/液体 tick、DOWN）只登记请求，Δ 内合并为一次，
+  到期由 World 时钟唤醒。Δ 内开始又结束的准备作用域按“引用位”记下读取需求与释放时刻，下次采样计入，
+  使其页的空闲计时与逐次求值相同。τ = 0 时 Δ = 0，每个边界照旧立即求值。
   """
   require Logger
   alias VoxelRegion.CollisionSource
@@ -15,21 +21,36 @@ defmodule VoxelRegion.World.Residency do
 
   # 需长于单个操作内两段读之间的最长空档（信标读条 6.86 s 加提交到目的地窗口登记）。
   @idle_retain_s 30
+  # 采样周期上限：远小于 τ，退休时刻误差不超过一个周期；单次求值成本按此摊薄到 World 时间的几个百分点。
+  @sample_ms 1_000
 
   @doc """
-  World 构造时的派生维护状态；不保存第二份页内容或活动真值。`idle` 只记“首次观察到无需求”的时刻，
+  World 构造时的派生维护状态；不保存第二份页内容或活动真值。`idle` 只记“最后一次被引用后首次无需求”的时刻，
   每次维护按当前候选整表重建，规模不超过驻留页数。τ 可由 World 启动选项 `residency_idle_s` 覆盖，缺省读应用环境。
+  `referenced` 是上次采样后已结束的准备作用域 `{需求, 释放时刻}`，每次采样清空；`evaluations` 计需求集合求值次数。
   """
   def new(opts \\ []) do
     idle_s = Keyword.get(opts, :residency_idle_s, Application.get_env(:voxel_region, :residency_idle_s, @idle_retain_s))
-    %{wanted: false, retired_pages: 0, last: %{status: :idle}, idle_ms: round(idle_s * 1000), idle: %{}, timer: nil}
+    idle_ms = round(idle_s * 1000)
+    %{wanted: false, retired_pages: 0, last: %{status: :idle}, idle_ms: idle_ms, sample_ms: min(idle_ms, @sample_ms),
+      idle: %{}, timer: nil, timer_at: nil, sampled_at: nil, referenced: [], evaluations: 0}
   end
 
   @doc "合法生命周期边界请求一次维护，同回合多次请求合并。"
   def request(state), do: put_in(state.residency.wanted, true)
 
-  @doc "工作集窗口到期：清掉已触发的定时器并请求一次维护；过期定时器忽略。"
-  def wake(%{residency: %{timer: ref}} = state, ref), do: request(put_in(state.residency.timer, nil))
+  @doc "准备作用域结束（释放或 caller DOWN）前登记其读取需求：Δ 内开始又结束的引用也在下次采样计入。"
+  def referenced(state, []), do: state
+  # τ = 0 时每个边界立即求值，没有采样间隙需要引用位补记。
+  def referenced(%{residency: %{sample_ms: 0}} = state, _needs), do: state
+
+  def referenced(state, needs),
+    do: update_in(state.residency.referenced, &[{needs, Clock.monotonic(state)} | &1])
+
+  @doc "采样或工作集窗口到期：清掉已触发的定时器并请求一次维护；过期定时器忽略。"
+  def wake(%{residency: %{timer: ref}} = state, ref),
+    do: request(%{state | residency: %{state.residency | timer: nil, timer_at: nil}})
+
   def wake(state, _stale), do: state
 
   @doc "当前需求闭包及各原因页数；身份闭包使用现有home、整树covers和附件归属。"
@@ -96,33 +117,54 @@ defmodule VoxelRegion.World.Residency do
   @doc "只投影一次维护结果，不导出canonical页、逐槽或全state。"
   def observe(state), do: Map.merge(state.residency.last, %{retired_pages: state.residency.retired_pages,
     retire_epoch: Map.get(state, :retire_epoch, 0), preparations: map_size(state.page_load.preparations),
-    idle_pages: map_size(state.residency.idle)})
+    idle_pages: map_size(state.residency.idle), evaluations: state.residency.evaluations})
 
-  @doc "有维护请求时在当前World合法回合中固定退休和generation，再开放后续输入；装页任务在途时保留请求，待整批装页收口后再执行。"
+  @doc """
+  有维护请求时在当前World合法回合中固定退休和generation，再开放后续输入；装页任务在途时保留请求，待整批装页收口后再执行。
+  距上次采样不足 Δ 时保留请求并排一次到期唤醒，Δ 内的请求合并为一次求值。
+  """
   def maintain(%{residency: %{wanted: false}} = state), do: state
 
   def maintain(%{page_load: %{tasks: tasks}} = state) when map_size(tasks) > 0, do: state
 
-  def maintain(state), do: maintain_now(put_in(state.residency.wanted, false), state.residency.idle_ms)
+  # τ = 0：每个边界立即求值，不读时钟（与无工作集窗口时相同）。
+  def maintain(%{residency: %{sample_ms: 0}} = state),
+    do: maintain_now(put_in(state.residency.wanted, false), state.residency.idle_ms, nil)
 
-  @doc "显式维护入口（`World.maintain_residency/1`）：立即执行一次驻留闭包评估与退页，不因在途装页推迟、不等工作集窗口。"
-  def maintain_immediate(state), do: maintain_now(put_in(state.residency.wanted, false), 0)
+  def maintain(%{residency: residency} = state) do
+    now = Clock.monotonic(state)
+    due = if residency.sampled_at, do: residency.sampled_at + residency.sample_ms, else: now
+    if now >= due, do: maintain_now(put_in(state.residency.wanted, false), residency.idle_ms, now), else: arm(state, due)
+  end
 
-  defp maintain_now(state, idle_ms) do
+  @doc "显式维护入口（`World.maintain_residency/1`）：立即执行一次驻留闭包评估与退页，不因在途装页推迟、不等工作集窗口或采样周期。"
+  def maintain_immediate(state), do: maintain_now(put_in(state.residency.wanted, false), 0, nil)
+
+  # `now` 为 nil 时不计采样时刻（下一次边界照常求值），只在确有无需求页时读时钟。
+  defp maintain_now(state, idle_ms, now) do
+    started = System.monotonic_time(:microsecond)
+    referenced = state.residency.referenced
+    # 引用位每次采样清空（含阻退结果），规模不超过一个采样周期内结束的准备作用域数。
+    state = %{state | residency: %{state.residency | referenced: [], sampled_at: now,
+      evaluations: state.residency.evaluations + 1}}
+
     with {:ok, required, reasons} when required != :all <- required(state),
-         {:ok, blocked} <- Pages.residency_closure(state, persistence_pages(state), []) do
+         {:ok, blocked} <- Pages.residency_closure(state, persistence_pages(state), []),
+         {:ok, recent} <- project(state, Enum.map(referenced, &elem(&1, 0))) do
       # 全量迁移只在首个已发布边界转为有限页集；其后一直由装页owner登记。
       resident = if state.resident == :all, do: MapSet.union(Pages.loaded_keys(state), required), else: state.resident
       unneeded = resident |> MapSet.union(state.page_load.staged) |> MapSet.difference(required) |> MapSet.difference(blocked)
-      {candidates, idle} = settle_idle(state, unneeded, idle_ms)
+      {candidates, idle} = settle_idle(state, unneeded, idle_ms, now, recent, referenced)
       state = %{state | resident: resident}
       count = MapSet.size(candidates)
       state = if count == 0, do: state, else: state |> Pages.retire(candidates) |> Thermal.release_residency(candidates)
       if count > 0, do: Logger.info("voxel_page_retire pages=#{count} resident=#{MapSet.size(state.resident)} idle=#{map_size(idle)} published=#{state.page_store.published}")
       state = %{state | residency: %{state.residency | retired_pages: state.residency.retired_pages + count, idle: idle,
         last: %{status: :ready, required_pages: MapSet.size(required), reasons: reasons,
-          persistent_blocked_pages: MapSet.size(blocked), retired_last: count, resident_pages: MapSet.size(state.resident)}}}
-      arm(state, idle_ms)
+          persistent_blocked_pages: MapSet.size(blocked), retired_last: count, resident_pages: MapSet.size(state.resident),
+          evaluate_us: System.monotonic_time(:microsecond) - started}}}
+      # 仍有等待中的无需求页时按最早到期时刻排一次唤醒，安静世界也会按时收回内存。
+      if map_size(idle) > 0, do: arm(state, Enum.min(Map.values(idle)) + idle_ms), else: state
     else
       {:ok, :all, reasons} -> put_in(state.residency.last, %{status: :blocked, reason: :all_required, reasons: reasons})
       {:error, reason} ->
@@ -135,25 +177,36 @@ defmodule VoxelRegion.World.Residency do
   end
 
   # 无需求页沿用首次观察到无需求的时刻（重新被需要即从表中消失、下次重新计时）；连续无需求满 τ 的才退休。
-  defp settle_idle(state, unneeded, idle_ms) do
-    if MapSet.size(unneeded) == 0, do: {unneeded, %{}}, else: settle_idle(state, unneeded, idle_ms, Clock.monotonic(state))
+  # 上次采样后被已结束准备作用域引用过的页，从最近一次释放时刻重新计时（合并引用取最晚时刻，只会保留更久）。
+  defp settle_idle(state, unneeded, idle_ms, now, recent, referenced) do
+    if MapSet.size(unneeded) == 0,
+      do: {unneeded, %{}},
+      else: settle_waiting(state, unneeded, idle_ms, now, recent, referenced)
   end
 
-  defp settle_idle(state, unneeded, idle_ms, now) do
-    since = Map.new(unneeded, &{&1, Map.get(state.residency.idle, &1, now)})
+  defp settle_waiting(state, unneeded, idle_ms, now, recent, referenced) do
+    now = now || Clock.monotonic(state)
+    touched = referenced |> Enum.map(&elem(&1, 1)) |> Enum.max(fn -> nil end)
+
+    since =
+      Map.new(unneeded, fn page ->
+        if recent == :all or MapSet.member?(recent, page),
+          do: {page, touched},
+          else: {page, Map.get(state.residency.idle, page, now)}
+      end)
+
     {due, waiting} = Enum.split_with(since, fn {_page, at} -> now - at >= idle_ms end)
     {MapSet.new(due, &elem(&1, 0)), Map.new(waiting)}
   end
 
-  # 仍有等待中的无需求页且没有在途定时器时，按最早到期时刻排一次唤醒，安静世界也会按时收回内存。
-  defp arm(%{residency: %{timer: nil, idle: idle}} = state, idle_ms) when map_size(idle) > 0 do
-    earliest = idle |> Map.values() |> Enum.min()
-    ref = make_ref()
-    Clock.send_after(state, self(), {:timeout, ref, :residency_idle}, max(earliest + idle_ms - Clock.monotonic(state), 0))
-    put_in(state.residency.timer, ref)
-  end
+  # 单一唤醒定时器：已排的唤醒不晚于 `at` 时保留，否则改排到 `at`（旧定时器到达时按过期忽略）。
+  defp arm(%{residency: %{timer: ref, timer_at: armed}} = state, at) when ref != nil and armed <= at, do: state
 
-  defp arm(state, _idle_ms), do: state
+  defp arm(state, at) do
+    ref = make_ref()
+    Clock.send_after(state, self(), {:timeout, ref, :residency_idle}, max(at - Clock.monotonic(state), 0))
+    %{state | residency: %{state.residency | timer: ref, timer_at: at}}
+  end
 
   # 当前dirty和未发布cut各自拥有同一页内容的未持久版本；cut清空前不能将dirty=[]当持久确认。
   defp persistence_pages(state) do

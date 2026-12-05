@@ -237,6 +237,45 @@ defmodule VoxelRegion.PageEvictionTest do
     assert World.residency_status(c.world).idle_pages == 0
   end
 
+  # 回归（2026-12-05 信标出发后远景吞吐）：每个公共 serve 释放准备都触发一次全部 owner 的整树闭包求值
+  # （如园驻留时 40–60 ms/次），World 每秒 500–850 ms 花在驻留维护上，serve 由 30–35 次/s 降到 6–17 次/s。
+  # 改前：十次 serve 各求值一次（+10），且采样间隙内的短 serve 不重置空闲计时（t = 30 s 即退休）。
+  @tag idle_s: 30
+  test "采样工作集：Δ内的维护请求合并为一次求值；短serve按释放时刻重新计时", c do
+    key = {0, {3, 0, 0}}
+    clock = elem(Keyword.fetch!(c.opts, :clock), 1)
+    serve = fn -> assert %{region: {3, 0, 0}} = VoxelRegion.TestSupport.payload(c.world, 0, {3, 0, 0}) end
+
+    # t = 0：冷装并完成首次采样；同一时刻再做十次 serve，释放请求在 Δ（1 s）内合并，不逐次求值。
+    serve.()
+    before = World.residency_status(c.world).evaluations
+    for _ <- 1..10, do: serve.()
+    assert World.residency_status(c.world).evaluations - before <= 1
+    assert Pages.resident?(:sys.get_state(c.world), key)
+
+    # Δ 到期由 World 时钟唤醒，补做被合并的那次求值；此后该页从最后一次释放（t = 0）起空闲计时。
+    sampled = World.residency_status(c.world).evaluations
+    WorldClock.advance(clock, 1_000)
+    await(fn -> World.residency_status(c.world).evaluations > sampled end)
+    assert World.residency_status(c.world).idle_pages > 0
+
+    # t = 20 s：先 serve 无关区域完成一次采样，再做一次不跨采样的短 serve，该页的引用只留在引用位里。
+    WorldClock.advance(clock, 19_000)
+    assert %{region: {5, 0, 0}} = VoxelRegion.TestSupport.payload(c.world, 0, {5, 0, 0})
+    sampled = World.residency_status(c.world).evaluations
+    serve.()
+    assert World.residency_status(c.world).evaluations == sampled
+    # 下一次采样（t = 45 s 才送达）计入该引用：空闲计时从 20 s 重新开始，此刻仍驻留。
+    WorldClock.advance(clock, 25_000)
+    await(fn -> World.residency_status(c.world).evaluations > sampled end)
+    assert Pages.resident?(:sys.get_state(c.world), key)
+    assert World.residency_status(c.world).retired_pages == 0
+
+    # t = 50 s：距最后一次引用满 τ，按时退休。
+    WorldClock.advance(clock, 5_000)
+    await(fn -> not Pages.resident?(:sys.get_state(c.world), key) end)
+  end
+
   @tag source: HeldEnsure
   test "公共serve预备完成到真实使用之间有owner，外部ensure不让窗口释放退休其页", c do
     key = {0, {3, 0, 0}}

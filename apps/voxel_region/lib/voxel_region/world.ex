@@ -1417,6 +1417,7 @@ defmodule VoxelRegion.World do
   def handle_cast({:release_preparation, token, caller}, state) do
     {:noreply,
      state
+     |> Residency.referenced(VoxelRegion.World.PageLoad.preparation_needs(state, caller, token))
      |> VoxelRegion.World.PageLoad.release_preparation(token, caller)
      |> Residency.request()
      |> Residency.maintain()
@@ -3286,7 +3287,11 @@ defmodule VoxelRegion.World do
   end
 
   defp info({:DOWN, _ref, :process, pid, _reason}, state) do
-    state = state |> VoxelRegion.World.PageLoad.release_preparations(pid) |> Residency.request()
+    state =
+      state
+      |> Residency.referenced(VoxelRegion.World.PageLoad.preparation_needs(state, pid))
+      |> VoxelRegion.World.PageLoad.release_preparations(pid)
+      |> Residency.request()
     state = VoxelRegion.World.MagicAdmission.down(state, pid)
     {windows, changed} = VoxelRegion.World.SimulationWindows.remove(state.simulation_windows, pid)
 
