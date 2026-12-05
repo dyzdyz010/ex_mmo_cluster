@@ -47,16 +47,24 @@ defmodule NpcServer.NpcBodyCrashDomainTest do
       ExUnit.CaptureLog.capture_log(fn ->
         body = start_body()
 
-        # 第一次 claim：故意不回。`GenServer.call` 5 秒后超时，Body 必须还活着。
-        assert_receive {:"$gen_call", first, {:claim, _scene, _route, %{id: @npc, kind: "npc"}}},
+        # 第一次 claim：故意不回。`WorldServer.Session.claim/5` 默认 15 秒超时（ffba7879 起，原为
+        # `GenServer.call` 默认 5 秒），超时后由调用方 cast `{:cancel_claim, cid, req_ref}` 撤销同一请求并返回失败。
+        assert_receive {:"$gen_call", first,
+                        {:claim_deadline, req_ref, _deadline_ms, _scene, _route,
+                         %{id: @npc, kind: "npc"}}},
                        2_000
 
         assert Process.alive?(body)
+        assert_receive {:"$gen_cast", {:cancel_claim, @npc, ^req_ref}}, 15_000 + 2_000
+        assert Process.alive?(body)
 
-        # 超时之后 1 秒重试：新的 call 到达，这次接受它。
+        # 超时之后 1 秒（`@reclaim_ms`）重试：新的 call 到达，这次接受它。
         assert_receive {:"$gen_call", retried,
-                        {:claim, _scene, _route, %{id: @npc, kind: "npc"}}},
-                       9_000
+                        {:claim_deadline, retry_ref, _deadline_ms, _scene, _route,
+                         %{id: @npc, kind: "npc"}}},
+                       1_000 + 2_000
+
+        refute retry_ref == req_ref
 
         refute retried == first
         assert Process.alive?(body)

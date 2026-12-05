@@ -67,10 +67,12 @@ defmodule GateServer.SpellBookDispatchTest do
   defp joined_connection(cid, session_epoch) do
     identity = %Session.Identity{session_epoch: session_epoch, scene_id: 1, scene_epoch: 1}
 
+    # World 会话登记处替身：`WorldServer.Session.claim/5` 在调用方冻结截止时间后发
+    # `{:claim_deadline, req_ref, deadline_ms, scene, route, character}`。
     listener =
       spawn_link(fn ->
         receive do
-          {:"$gen_call", from, {:claim, _, _, _}} ->
+          {:"$gen_call", from, {:claim_deadline, _, _, _, _, _}} ->
             GenServer.reply(from, {identity, {:ok, self()}})
         end
       end)

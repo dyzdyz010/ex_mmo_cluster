@@ -1321,10 +1321,12 @@ defmodule M4aGateTransferTest do
   end
 
   defp authenticated_state(old) do
+    # World 会话登记处替身：`WorldServer.Session.claim/5` 发 `{:claim_deadline, req_ref, deadline_ms, scene, route, character}`。
     listener =
       spawn_link(fn ->
         receive do
-          {:"$gen_call", from, {:claim, _, _, _}} -> GenServer.reply(from, {old, {:ok, self()}})
+          {:"$gen_call", from, {:claim_deadline, _, _, _, _, _}} ->
+            GenServer.reply(from, {old, {:ok, self()}})
         end
       end)
 
