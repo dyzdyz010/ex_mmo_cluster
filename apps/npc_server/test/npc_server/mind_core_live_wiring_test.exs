@@ -262,14 +262,16 @@ defmodule NpcServer.MindCoreLiveWiringTest do
     test "OpenAI 兼容 :openai 形状对 fact_stop / tier / slot 同样正确生效" do
       cid = 950_000 + System.unique_integer([:positive])
 
+      # `:openai` 形状：问法与选项在 user 消息末尾的 `# Question` 段（system 只有固定输出契约）。
       request_stub = fn _ep, payload ->
-        sys = payload.messages |> hd() |> Map.fetch!(:content)
+        user = payload.messages |> List.last() |> Map.fetch!(:content)
+        [_view, question] = String.split(user, "# Question", parts: 2)
 
         choice =
           cond do
-            String.contains?(sys, "- stop_and_think:") -> "stop_and_think"
-            String.contains?(sys, "- 4:") -> "4"
-            String.contains?(sys, "- v1:") -> "v1"
+            String.contains?(question, "- stop_and_think:") -> "stop_and_think"
+            String.contains?(question, "- 4:") -> "4"
+            String.contains?(question, "- v1:") -> "v1"
             true -> "none_fits"
           end
 

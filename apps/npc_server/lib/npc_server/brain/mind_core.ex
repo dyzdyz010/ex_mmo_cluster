@@ -1830,9 +1830,10 @@ defmodule NpcServer.Brain.MindCore do
         }
       end
 
+    # 视图在前、这次的新事实在后：易变内容不打断与其他判定共享的缓存前缀（见 Render.mind/4 的段落次序）。
     situation =
-      "New fact [##{fact.id} #{fact.kind}]: #{fact.text}\n\n" <>
-        Render.mind(store, obs, now, persona: persona_text(profile), profile: profile)
+      Render.mind(store, obs, now, persona: persona_text(profile), profile: profile) <>
+        "\n\nNew fact [##{fact.id} #{fact.kind}]: #{fact.text}"
 
     case ask_real_jev_choice(
            profile,
@@ -1870,10 +1871,10 @@ defmodule NpcServer.Brain.MindCore do
     until_str = format_game_time(gap.until)
 
     situation =
-      "Current situation: You have finished what you were doing and have no ready task right now.\n" <>
+      Render.mind(store, obs, now, persona: persona_text(profile), profile: profile) <>
+        "\n\nCurrent situation: You have finished what you were doing and have no ready task right now.\n" <>
         "Your next scheduled item is [#{gap.node_id}] \"#{gap.what}\", starting at #{until_str} (#{gap.gap_minutes} minutes from now).\n" <>
-        "Nothing else in your plan is scheduled to start before then.\n\n" <>
-        Render.mind(store, obs, now, persona: persona_text(profile), profile: profile)
+        "Nothing else in your plan is scheduled to start before then."
 
     case ask_real_jev_choice(
            profile,
@@ -2003,8 +2004,8 @@ defmodule NpcServer.Brain.MindCore do
     }
 
     situation =
-      "Plan item #{root_id}: #{node && node.what} (why: #{node && node.why})\n\n" <>
-        Render.mind(store, obs, now, persona: persona_text(profile), profile: profile)
+      Render.mind(store, obs, now, persona: persona_text(profile), profile: profile) <>
+        "\n\nPlan item #{root_id}: #{node && node.what} (why: #{node && node.why})"
 
     case ask_real_jev_choice(profile, cid, :mind_core_tier, jev_profile, situation, 2) do
       {:ok, choice} -> String.to_integer(choice)
@@ -3266,7 +3267,11 @@ defmodule NpcServer.Brain.MindCore do
                   )
 
                 batch_chars =
-                  Map.get(state.profile, :retain_batch_chars, @default_retain_batch_chars)
+                  Map.get(
+                    state.profile,
+                    :retain_batch_chars,
+                    positive_int_env("NPC_RETAIN_BATCH_CHARS", @default_retain_batch_chars)
+                  )
 
                 debounce_ms =
                   Map.get(

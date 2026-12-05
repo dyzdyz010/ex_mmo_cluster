@@ -231,3 +231,24 @@ Hindsight 的用量是事后读到的：读回间隔内、以及到线那一刻�
     已有行 × 20/3 向上取整——按上面的倍数关系即官方人民币价重算，当日总额不断档。
   - 验证：WSL 私有 PG16 上迁到 `20261205000001` 插 4 行（含未定价）→ 迁移后 ¥2 / ¥0.04 / 零头 1→7 / null 保持；回滚还原；
     `npc_spend_price_test` 新增退役变量拒绝用例；计费相关 14 个文件 187 例、`data_service` 账本 3 例通过，两 app `--warnings-as-errors` 编译通过。
+
+- 2026-12-05：**降用量第一步：提示词稳定内容前置 + 巩固降思考档 + 放宽记忆写入**（用户定，选 ①“只改配置”与 ②“提示词稳定内容放前面”；
+  ③ 少判、④ 收紧表思考、⑤ 关巩固暂不做）。
+  - 账本（青岚当日 07:53–10:44 UTC，1457 次、¥21.84）：Hindsight `consolidation` 289 次 ¥9.60（44%，平均 8.8 k 入、缓存 32%、
+    **思考 2.65 k**）；`mind_core_outer` 357 次 ¥4.34（36 k 入、缓存 91%）；`retain` 370 次 ¥2.45；`fact_stop` / `tier` / `slot` /
+    `idle_gap` 401 次 ¥5.14（每次 7–9 k 入，**缓存 0.1%–1.4%**）。r6 重启后 4 人同时重规划，约 ¥40 / 小时，12:19 UTC 到停止线。
+  - 根因与依据：
+    - 缓存：DeepSeek《上下文硬盘缓存》（api-docs.deepseek.com/zh-cn/guides/kv_cache，2026-12-05 核对）只命中从请求开头起完整匹配的前缀。
+      Jev `:openai` 把问法与选项放 system（每种问法不同，slot 的选项就是候选），`Render.mind/4` 第三段 `# Right now` 首行是时间，
+      fact_stop / tier / idle_gap 还把这次的新事实放在 user 最前——同一角色的请求几乎没有共同前缀。
+    - 巩固：Hindsight 0.10.3 每次 retain 后排一次巩固，没有频率开关；巩固思考档位不设时回落 `HINDSIGHT_API_LLM_REASONING_EFFORT=medium`
+      （容器内源码 `engine/memory_engine.py:2979`），DeepSeek 按 high。
+    - 写入频率：r3 起生产已设 `NPC_RETAIN_BATCH_MIN=20`、`NPC_RETAIN_DEBOUNCE_MS=180000`，但字数阈值（缺省 1800，没有环境变量）
+      总是先到，实际每人约 78 s 写一次。
+  - 改动：Jev `:openai` 的 system 改为固定输出契约，问法与选项接在 user（state）之后；`Render.mind/4` 段落按变化快慢排
+    （身份 → 方式 → 原子 → 地志 / 区域 / 来源 / 设计 → 认识 → 日记 → 职责 → 日程 / 计划 / 在途 → 召回 → 近期事实 → 此刻）；
+    fact_stop / tier / idle_gap 的本次内容挪到视图之后；新增 `NPC_RETAIN_BATCH_CHARS`。青岚 r7：`NPC_RETAIN_DEBOUNCE_MS=300000`、
+    `NPC_RETAIN_BATCH_CHARS=6000`，Hindsight `HINDSIGHT_API_CONSOLIDATION_LLM_REASONING_EFFORT=low`（同时写进 `deploy/hindsight/Dockerfile`）。
+  - 取舍：只调次序不改内容，NPC 判断依据不变；“此刻”移到最后、紧挨问题，属近因位置，不削弱。巩固低档可能降低观察质量、
+    写入攒批让记忆最多晚 5 分钟入库，均为用户接受的代价。预期（未实测）：小请求命中由约 1% 升到一半以上；巩固单次思考明显下降、
+    次数随批量变大而减少（巩固按每 8 条事实一调用，次数降幅小于写入次数降幅）。上线后按 operation 对比账本的缓存率与思考 token 复核。

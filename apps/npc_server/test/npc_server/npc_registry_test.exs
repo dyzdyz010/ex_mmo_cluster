@@ -1486,22 +1486,24 @@ defmodule NpcServer.NpcRegistryTest do
 
         assert_receive {:jev_http, request}, 30_000
 
-        # 请求是 chat completions 形状：model / 顺序固定的 system 判据 / 心智快照作 user / 思考强度与输出上限。
+        # 请求是 chat completions 形状：model / 固定的 system 输出契约 / 心智快照在前、顺序固定的判据在后作 user /
+        # 思考强度与输出上限。
         assert request["model"] == "deepseek-flash"
         assert request["max_tokens"] == 8192
         assert request["reasoning_effort"] == "medium"
 
         assert [
                  %{"role" => "system", "content" => system},
-                 %{"role" => "user", "content" => state}
+                 %{"role" => "user", "content" => user}
                ] =
                  request["messages"]
 
-        assert system =~ "- stay_here: Stay where you are."
-        assert system =~ "- walk_east: Walk to the east post."
-        assert :binary.match(system, "stay_here") < :binary.match(system, "walk_east")
         assert system =~ ~s({"choice": )
-        assert state =~ "Character: Lin, a builder."
+        assert user =~ "Character: Lin, a builder."
+        assert user =~ "- stay_here: Stay where you are."
+        assert user =~ "- walk_east: Walk to the east post."
+        assert :binary.match(user, "stay_here") < :binary.match(user, "walk_east")
+        assert :binary.match(user, "Character: Lin") < :binary.match(user, "stay_here")
 
         # 真实 Body 按 chat 应答里的 choice 执行活动：走到 (8, 10)。
         travel =

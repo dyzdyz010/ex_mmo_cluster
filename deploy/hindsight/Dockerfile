@@ -97,6 +97,11 @@ ENV HINDSIGHT_API_EMBEDDINGS_PROVIDER=onnx \
     HINDSIGHT_API_LLM_PROVIDER=openai \
     HINDSIGHT_API_LLM_REASONING_EFFORT=medium \
     HINDSIGHT_API_RETAIN_LLM_REASONING_EFFORT=low \
-    HINDSIGHT_API_REFLECT_LLM_REASONING_EFFORT=high
+    HINDSIGHT_API_REFLECT_LLM_REASONING_EFFORT=high \
+    HINDSIGHT_API_CONSOLIDATION_LLM_REASONING_EFFORT=low
+
+# 巩固（consolidation）的思考档位：不设时回落 HINDSIGHT_API_LLM_REASONING_EFFORT（0.10.3 源码 engine/memory_engine.py:2979），
+# 而 DeepSeek 只认 none/low/high/max、medium 按 high。2026-12-05 青岚账本：巩固占全部模型花费 44%，每次平均 2.65 k 思考 token。
+# 青岚生产的镜像 e7-0.10.3-20261120 早于本行，由 r7 起的 hindsight.env 设同一个值；下次重建镜像后两处一致。
 
 USER hindsight

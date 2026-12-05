@@ -574,6 +574,24 @@ defmodule NpcServer.MindCoreDecideExecutorTest do
       assert inner =~ "# Right now"
       assert inner =~ "# Ways of doing things"
       assert inner =~ "# What I have come to understand"
+
+      # 缓存前缀：稳定段在前、此刻在最后；只换时刻与召回的两次渲染，到“召回”段之前逐字相同。
+      pos = fn heading -> :binary.match(text, heading) |> elem(0) end
+      assert pos.("# Who I am") < pos.("# Ways of doing things")
+      assert pos.("# Ways of doing things") < pos.("# Basic actions the world provides")
+      assert pos.("# Basic actions the world provides") < pos.("# Things I mean to do")
+      assert pos.("# Things I mean to do") < pos.("# What I remember (recalled)")
+      assert pos.("# What I remember (recalled)") < pos.("# Right now")
+
+      later =
+        Render.mind(store, observe, %{@day1_0800 | minute: @day1_0800.minute + 37},
+          profile: @profile,
+          with_atoms: true,
+          recalled: ["Something else surfaced."]
+        )
+
+      [stable | _] = String.split(text, "# What I remember (recalled)")
+      assert String.starts_with?(later, stable)
     end
 
     test "Render.slot_facts 区分黑名单槽（仅 pick）与普通槽（pick 或 values）并透明呈现 B-7 区域" do

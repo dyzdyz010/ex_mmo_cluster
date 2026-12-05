@@ -36,24 +36,31 @@ defmodule NpcServer.MindCore.Render do
     profile = Keyword.get(opts, :profile, %{})
     qv = QueueView.compute(store, norm_now)
 
+    # 段落按“变得多慢”从前往后排：DeepSeek 上下文缓存只命中从请求开头起完整匹配的前缀，越稳定的段越靠前，
+    # 同一角色的各次请求（各种 Jev 判定、边干边聊、表思考首轮）才能共享人设、方式、地志等大段内容。
+    # 此刻（时间、位置、生存态、附近的人）每次都变，放最后；调用方要问的事接在整份视图之后。
     sections =
       [
+        # 几乎不变：身份、方式（只有用过后的统计会变）、原子能力。
         render_who_i_am(store, observe, opts),
-        render_directions(store),
-        render_right_now(store, observe, norm_now),
+        render_ways(store, profile),
+        if(Keyword.get(opts, :with_atoms, false), do: render_atoms(profile), else: nil),
+        # 偶尔变：地志、区域、材料来源、设计、认识、日记。
         render_known_place(store),
         render_regions(store),
         render_sources(store),
         render_designs(store, opts),
-        render_recalled(Keyword.get(opts, :recalled)),
-        render_recent_facts(store.facts),
         render_understanding(store.understanding),
         render_journal(store.diary),
+        # 随计划推进而变：职责与牵挂（含最近一次履职）、日程、计划项、在途调用。
+        render_directions(store),
         render_today_schedule(store, qv, norm_now),
         render_plan_items(store, qv, norm_now),
         render_active_calls(store),
-        render_ways(store, profile),
-        if(Keyword.get(opts, :with_atoms, false), do: render_atoms(profile), else: nil)
+        # 每次都可能不同：召回的长期记忆、近期事实、此刻。
+        render_recalled(Keyword.get(opts, :recalled)),
+        render_recent_facts(store.facts),
+        render_right_now(store, observe, norm_now)
       ]
       |> Enum.reject(&is_nil/1)
 

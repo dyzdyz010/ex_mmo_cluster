@@ -120,23 +120,45 @@ defmodule NpcServer.NpcJevTest do
       }
     end
 
-    test "request: system carries the criteria in order and the JSON contract; state is the user message" do
+    test "request: system is the fixed JSON contract; user is the state followed by the question and criteria in order" do
       body = Jev.body(endpoint(), selection_profile(), "It is morning. I am at the square.")
 
       assert body.model == "deepseek-flash"
       assert body.max_tokens == 8192
       assert body.reasoning_effort == "medium"
       assert [%{role: "system"}, %{role: "user"}] = body.messages
-      assert Enum.at(body.messages, 1).content == "It is morning. I am at the square."
 
       system = Enum.at(body.messages, 0).content
-      assert system =~ "Decide what this character does next."
-      assert system =~ "- build_hut: Build the small hut east of the square."
-      assert system =~ "- visit_plaza: Walk to the plaza"
-      # 选项次序由调用方给：build_hut 必须在 visit_plaza 之前。
-      assert :binary.match(system, "build_hut") < :binary.match(system, "visit_plaza")
       assert system =~ ~s({"choice": )
       assert system =~ "confidence"
+
+      user = Enum.at(body.messages, 1).content
+      assert String.starts_with?(user, "It is morning. I am at the square.\n\n")
+      assert user =~ "Decide what this character does next."
+      assert user =~ "- build_hut: Build the small hut east of the square."
+      assert user =~ "- visit_plaza: Walk to the plaza"
+
+      # 选项次序由调用方给：build_hut 必须在 visit_plaza 之前；问法整体在 state 之后。
+      assert :binary.match(user, "build_hut") < :binary.match(user, "visit_plaza")
+      assert :binary.match(user, "It is morning") < :binary.match(user, "Decide what")
+    end
+
+    # DeepSeek 上下文缓存只命中从请求开头起完整匹配的前缀：不同问法、同一份 state 的两次请求，
+    # 从 system 到 state 结尾必须逐字相同，差异只能出现在 state 之后的问题部分。
+    test "request: different questions over the same state share the whole prefix up to the end of the state" do
+      state = "It is morning. I am at the square."
+
+      other = %{
+        instructions: "Rate how urgent this is.",
+        activities: Jason.OrderedObject.new([{"1", "Low."}, {"4", "Critical."}])
+      }
+
+      a = Jev.body(endpoint(), selection_profile(), state)
+      b = Jev.body(endpoint(), other, state)
+
+      assert Enum.at(a.messages, 0) == Enum.at(b.messages, 0)
+      assert String.starts_with?(Enum.at(a.messages, 1).content, state <> "\n\n")
+      assert String.starts_with?(Enum.at(b.messages, 1).content, state <> "\n\n")
     end
 
     test "request: no reasoning_effort field when the endpoint does not configure one" do

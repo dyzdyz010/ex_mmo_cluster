@@ -20,7 +20,8 @@ defmodule NpcServer.Jev do
 
   - `:answers`（缺省，TypeSafe System One）：一问一答的 JSON，`questions` 里带选项与判据，应答是
     `answers.activity.{choice,confidence}`。中断与 harm 护栏都只支持这一种。
-  - `:openai`（OpenAI 兼容 chat completions，例如本机的 deepseek）：判据与输出契约写进 system，`state` 作 user，
+  - `:openai`（OpenAI 兼容 chat completions，例如本机的 deepseek）：system 只放固定的输出契约，user 是 `state` 后接问法与判据
+    （易变的问题放在最后，让同一角色的各次请求共享缓存前缀，见 `openai_body/4` 的注释），
     应答取 `choices[0].message.content` 里的 JSON `{"choice", "confidence", "reason"}`。**只有选择位置用它**
     （`Selector.top1`）；中断策略遇到这种应答一律当拿不准（继续），因为它要的 `noul`/多问一答的语义这里没有。
   - `endpoint.reasoning_effort`（`:low | :medium | :high`）给了就随请求发；没给就不发。
@@ -145,7 +146,12 @@ defmodule NpcServer.Jev do
     %{model: endpoint.model, state: state, questions: questions}
   end
 
-  # OpenAI 兼容 chat completions：判据与输出契约进 system，state 作 user；要求和解析都只有一个 JSON 对象。
+  # OpenAI 兼容 chat completions：system 只放固定不变的输出契约；user 先放 state，问法与选项排在最后。
+  # 要求和解析都只有一个 JSON 对象。
+  #
+  # 为什么这样排：DeepSeek 的上下文缓存只命中“从请求开头起、完整匹配”的前缀（官方《上下文硬盘缓存》，2026-12-05 核对）。
+  # 问法与选项因问题而异（slot 的选项就是这次的候选），放进 system 会让请求第一段就分叉，同一角色的各种问法连人设与
+  # 世界描述都共享不了缓存。2026-12-05 青岚账本：fact_stop / tier / slot / idle_gap 每次 7–9 k 入、缓存命中 0.1%–1.4%。
   defp openai_body(endpoint, profile, situation, planned_action) do
     state =
       if planned_action, do: situation <> " Planned action: " <> planned_action, else: situation
@@ -154,8 +160,8 @@ defmodule NpcServer.Jev do
       model: endpoint.model,
       max_tokens: Map.get(endpoint, :max_tokens, @openai_max_tokens),
       messages: [
-        %{role: "system", content: openai_system(profile)},
-        %{role: "user", content: state}
+        %{role: "system", content: openai_system()},
+        %{role: "user", content: state <> "\n\n" <> openai_question(profile)}
       ]
     }
 
@@ -173,18 +179,27 @@ defmodule NpcServer.Jev do
   end
 
   @doc """
-  `:openai` 入口的 system 提示词：调用方给的问法 → 选项与判据（次序由调用方给）→ 输出契约。
+  `:openai` 入口的 system 提示词：与问题无关的固定输出契约，所有调用方、所有问法逐字相同（可作缓存前缀）。
   选项名要求逐字照抄；置信度只写进日志（选择位置不设门槛），所以要模型给 0–1 的数。
   """
-  def openai_system(profile) do
+  def openai_system do
     """
+    You will read a situation, then a question with a list of options at the end of the user message.
+    Choose exactly one option.
+
+    Reply with a single JSON object and nothing else, in this shape:
+    {"choice": "<exactly one option name from the list>", "confidence": <number from 0 to 1>, "reason": "<one short sentence>"}
+    """
+  end
+
+  @doc "`:openai` 入口 user 消息的结尾：调用方给的问法 → 选项与判据（次序由调用方给）。"
+  def openai_question(profile) do
+    """
+    # Question
     #{profile.instructions}
 
     The options, in the order the caller gave them (option name: criterion):
     #{option_lines(profile.activities)}
-
-    Reply with a single JSON object and nothing else, in this shape:
-    {"choice": "<exactly one option name from the list>", "confidence": <number from 0 to 1>, "reason": "<one short sentence>"}
     """
   end
 
