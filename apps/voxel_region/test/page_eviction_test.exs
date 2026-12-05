@@ -6,7 +6,7 @@ defmodule VoxelRegion.PageEvictionTest do
   """
   use ExUnit.Case, async: false
   alias VoxelRegion.{OverlayLog, World}
-  alias VoxelRegion.TestSupport.Source
+  alias VoxelRegion.TestSupport.{Source, WorldClock}
   alias VoxelRegion.World.Pages
 
   defmodule HeldEnsure do
@@ -88,9 +88,11 @@ defmodule VoxelRegion.PageEvictionTest do
     root = Path.join(System.tmp_dir!(), "page_eviction_#{System.pid()}_#{System.unique_integer([:positive])}")
     File.mkdir_p!(Path.join(root, "prefabs"))
     on_exit(fn -> File.rm_rf!(root) end)
+    # 本文件其余用例验证“最后需求释放 → 退休”本身：工作集窗口 τ 取 0；τ 自身的保留与到期只由带 `idle_s` 的用例验证。
     opts = [source: context[:source] || Source, root: root, observer: self(), name: nil,
       prefab_catalog_path: Path.join(root, "prefabs"), production_materials: [11, 19],
-      log: context[:log] || OverlayLog.File]
+      log: context[:log] || OverlayLog.File, residency_idle_s: context[:idle_s] || 0]
+    opts = if context[:idle_s], do: Keyword.put(opts, :clock, {WorldClock, start_supervised!({WorldClock, 0})}), else: opts
     opts = if context[:properties], do: Keyword.put(opts, :property_catalog_path, VoxelRegion.TestSupport.catalog()), else: opts
     opts = if context[:thermal] do
       materials = for id <- 0..23 do
@@ -199,6 +201,40 @@ defmodule VoxelRegion.PageEvictionTest do
     refute Pages.resident?(:sys.get_state(c.world), key)
     assert World.seq(c.world) == 0
     assert World.residency_status(c.world).status == :ready
+  end
+
+  # 回归（2026-12-05 信标传送）：如园整树被 prepare_beacon 装入后，读条期间无需求即被退休，commit_beacon 与目的地窗口各自冷装重来。
+  # 去掉工作集窗口（释放即退休）时第一处保留断言失败；去掉到期唤醒时最后的退休断言失败。
+  @tag idle_s: 30
+  test "工作集窗口：释放后τ内再次需要不退休不重装；最后一次释放满τ后无其他活动也按时退休", c do
+    key = {0, {0, 0, 0}}
+    box = {{0, 0, 0}, {1, 1, 1}}
+    clock = elem(Keyword.fetch!(c.opts, :clock), 1)
+    assert :ok = World.set_simulation_windows(c.world, [box])
+    assert [%{material: 0}] = World.material_snapshot(c.world, [], [{2, 1, 2}]).probe_occupancy
+    epoch = :sys.get_state(c.world).retire_epoch
+
+    # 第一段需求释放（t = 0）：未满 τ 仍驻留。
+    assert :ok = World.set_simulation_windows(c.world, [])
+    assert Pages.resident?(:sys.get_state(c.world), key)
+    WorldClock.advance(clock, 29_000)
+    assert Pages.resident?(:sys.get_state(c.world), key)
+
+    # 第二段需求在 τ 内到来：页仍在，读取不经退休重装；释放后从这一刻（t = 29 s）重新计时。
+    assert :ok = World.set_simulation_windows(c.world, [box])
+    assert [%{material: 0}] = World.material_snapshot(c.world, [], [{2, 1, 2}]).probe_occupancy
+    assert :ok = World.set_simulation_windows(c.world, [])
+    WorldClock.advance(clock, 29_000)
+    state = :sys.get_state(c.world)
+    assert Pages.resident?(state, key)
+    assert state.retire_epoch == epoch
+    assert World.residency_status(c.world).retired_pages == 0
+
+    # 最后一次释放满 τ（t = 59 s）：只靠工作集定时器唤醒维护即退休，不需要别的输入。
+    WorldClock.advance(clock, 1_000)
+    await(fn -> not Pages.resident?(:sys.get_state(c.world), key) end)
+    assert World.residency_status(c.world).retired_pages > 0
+    assert World.residency_status(c.world).idle_pages == 0
   end
 
   @tag source: HeldEnsure

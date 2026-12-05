@@ -1189,7 +1189,7 @@ defmodule VoxelRegion.World do
           resident: :all,
           retire_epoch: 0,
           page_load: VoxelRegion.World.PageLoad.new(),
-          residency: Residency.new(),
+          residency: Residency.new(opts),
           # structure 的 `(level, L0 页)` 片段索引、L1–L5 树冠片段与附件 id 的区域计数（M2b 派生，可由驻留真值重算）。
           structure_pages: %{},
           canopy: %{},
@@ -2861,6 +2861,9 @@ defmodule VoxelRegion.World do
     do: {:noreply, VoxelRegion.World.PageCut.want(put_in(state.page_store.timer, nil))}
 
   defp info({:timeout, _stale, :page_cut}, state), do: {:noreply, state}
+
+  # 工作集窗口到期（`Residency` τ）：只请求一次维护，退休与否仍由当前需求闭包决定。
+  defp info({:timeout, ref, :residency_idle}, state), do: {:noreply, Residency.wake(state, ref)}
 
   defp info({:timeout, ref, :replica_retire}, %{page_store: %{replica_timer: ref}} = state),
     do:

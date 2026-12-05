@@ -126,3 +126,18 @@ flowchart LR
 2. **跨重启墙钟回拨下的灵炁瞬时值表示差异（#17）**：`AnimaField` 契约明确规定跨重启墙钟回拨时 `Δt = max(now_us - at_us, 0)` 且归一化删除已吸附记录时将 `rest - A₀` 兑现进 `field_background_j`。若进程在灵炁记录被归一化清理后发生跨重启墙钟回拨，已清理格按静息值求值（例如 `2000 J`），而未清理的退休页记录按旧地标求值（例如 `190 J`），虽每条记录的账目闭合式仍成立，但两者在回拨瞬间存在瞬时值差异。引入跨 `ServerTime` 持久化单调时钟下限属于跨子系统基础设施议题，不在本次内存驻留修复范围内，留作后续独立决策。
 3. **Scene 节点永久失联下的 CP 锁出策略**：为防止网络分区脑裂丢弃未落盘 `Body` 状态，`WorldServer.Session` 在 `:noconnection` 下保留 `characters` / `draining` 并在 `:nodeup` 重连后自动回收。若某个 Scene 节点硬件永久损毁且永不以同名重启，该节点上曾活跃的角色会持续拒绝重新登录直到 World 重启；后续运维化应增加显式、带审计日志的 `WorldServer.Session.release_node/2` 运维指令或与 `BodyStore` epoch fence 联动的有界租约。
 4. **软态跨区 AOI 呈现边界**：`Replication` 明确按软态视野呈现定位（非权威真值），单跳切点桥覆盖正常移交间隙；在极端多跳（3+ Scene）且跨链路消息严重滞留交错的罕见时序下，观察者视野允许短时闪现并在后续 tick 自然收敛，不再为软态呈现层维护复杂多跳异步围栏。
+
+### 4.3 回归修复：退页无工作集窗口导致信标传送反复冷装（2026-12-05）
+
+- **现象**：`voxim-server:20261205-qinglan`（本稿 S2 解除阻退后首次真正退页）同一打包客户端、同一夹具（4600m / 1.8 CPU）青岚驿 → 如园信标传送：
+  请求 → 读条开始 13.1 / 13.4 s（20261204 为 0 s），请求 → 出发 33.5 / 33.7 s（6.86 s），出发 → 落点 49.8 / 50.8 s（17.2 s），客户端加载 60 s 超时后重载。
+  证据：`Voxim/Saved/Playtest/release-20261204-qinglan-r2/smoke-20261205/{s1,s2}/server.log`。
+- **根因**：`Residency.maintain_now/1` 在最后需求释放的下一次维护即退休页。信标一次传送分三段读同一棵如园实例树（约 1900 行 / 24 MB）：
+  `prepare_beacon` 冷装 13.4 s → 0.5 s 后 `voxel_page_retire pages=151` → 读条结束 `commit_beacon` 再冷装 13.5 s → 0.5 s 后再退 151 页 → 目的地窗口再装 18.7 s。
+  20261204 及更早镜像因 `natural_activity_unregistered` 全局阻退，世界全量常驻，从未暴露。正常走动中同一 270 / 141 页集合 2 s 内反复退装亦同因。
+- **决策与依据**：采用 Denning 工作集模型（P. J. Denning, “The Working Set Model for Program Behavior”, CACM 11(5), 1968：保留最近 τ 内被引用的页以防抖动），
+  与 Caffeine `expireAfterAccess` 同类的按空闲时长淘汰。`Residency` 只在页**连续无需求满 τ**（`residency_idle_s`，默认 30 s，大于信标读条 6.86 s 与提交到窗口登记的空档）后退休；
+  需求来源与闭包不变，τ 只推迟退休；最早到期时刻由 World 时钟定时器唤醒维护，安静世界也按时收回内存；显式 `maintain_residency/1` 不等窗口。
+  内存上界从 O(当前需求) 变为 O(最近 τ 内的需求)，仍满足“常驻 O(活跃区域) + 有界缓存”。
+- **未覆盖**：冷目的地的首次装入（如园整树约 13 s @1.8 CPU）不受 τ 影响，仍是首个传送者的读条前等待；是否常驻信标落点或缩小信标核心校验闭包是独立决策。
+- **验证**：`apps/voxel_region/test/page_eviction_test.exs` 新增工作集窗口回归（改前红、改后绿）；本地 WSL 原生服务端 + 同一打包客户端信标实跑见同目录 `smoke-fix-*`。

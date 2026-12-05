@@ -111,8 +111,9 @@ defmodule VoxelRegion.PageOnDemandTest do
     on_exit(fn -> GateRead.clear() end)
     on_exit(fn -> GateSource.clear() end)
 
+    # 本文件的 P1 用例验证“最后需求释放 → 退休”本身：工作集窗口 τ 取 0（τ 的保留与到期见 `page_eviction_test.exs`）。
     opts = [source: Source, root: root, observer: self(), name: nil, log: log, production_materials: [11, 19],
-      prefab_catalog_path: Path.join(root, "prefabs")]
+      prefab_catalog_path: Path.join(root, "prefabs"), residency_idle_s: 0]
 
     # 液体用例：已发布目录 + 液体步进参数（步长 1 小时，步进由用例手动投递，同 `liquid_world_test`）。
     opts =
